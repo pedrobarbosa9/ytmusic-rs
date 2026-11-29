@@ -65,6 +65,10 @@ enum AppMsg {
     Related { video_id: String, result: anyhow::Result<Related> },
     /// Todas as faixas de uma playlist/álbum para fixar offline.
     PinTracks { playlist_id: String, title: String, result: anyhow::Result<Vec<Track>> },
+    /// `yt-dlp --version` para a tela de Configurações.
+    YtdlpVersion(Option<String>),
+    /// Resultado do `yt-dlp -U`.
+    YtdlpUpdated(anyhow::Result<String>),
     /// Faixas de um álbum/playlist pedidas pelo menu do card.
     CollectionTracks { title: String, op: CollectionOp, result: anyhow::Result<Vec<Track>> },
 }
@@ -593,6 +597,26 @@ impl YtmApp {
                     tracing::warn!("conta: {}", redact::error(&e));
                     self.toast("Não foi possível confirmar a conta — a sessão pode ter expirado");
                 }
+                AppMsg::YtdlpVersion(v) => {
+                    if let Some(Dialog::Settings { ytdlp, .. }) = &mut self.dialog {
+                        ytdlp.version = Some(v.unwrap_or_else(|| "desconhecida".into()));
+                    }
+                }
+                AppMsg::YtdlpUpdated(res) => {
+                    let (ok, msg) = match res {
+                        Ok(m) => (true, m),
+                        Err(e) => (false, format!("Não foi possível atualizar: {}", redact::error(&e))),
+                    };
+                    self.toast(if ok { "yt-dlp verificado/atualizado" } else { "Falha ao atualizar o yt-dlp" });
+                    if let Some(Dialog::Settings { ytdlp, .. }) = &mut self.dialog {
+                        ytdlp.updating = false;
+                        ytdlp.result = Some((ok, msg));
+                        ytdlp.version = None;
+                    }
+                    // Versão nova (ou a mesma) na tela.
+                    let resolver = self.resolver.clone();
+                    self.spawn(async move { AppMsg::YtdlpVersion(resolver.ytdlp_version().await) });
+                }
                 AppMsg::Playlists(Ok(list)) => {
                     self.playlists = list;
                     self.playlists_loading = false;
@@ -991,7 +1015,13 @@ impl YtmApp {
             }
             Action::OpenSettings => {
                 let used_mb = self.offline.status().used_bytes / (1024 * 1024);
-                self.dialog = Some(Dialog::Settings { draft: self.settings.clone(), used_mb });
+                let path = self.resolver.ytdlp_path();
+                let ytdlp = dialogs::YtdlpPanel { path: path.as_ref().map(|p| p.display().to_string()), ..Default::default() };
+                self.dialog = Some(Dialog::Settings { draft: self.settings.clone(), used_mb, ytdlp });
+                if path.is_some() {
+                    let resolver = self.resolver.clone();
+                    self.spawn(async move { AppMsg::YtdlpVersion(resolver.ytdlp_version().await) });
+                }
             }
             Action::OpenCreatePlaylist { video_ids } => {
                 if self.require_login() {
@@ -1093,6 +1123,14 @@ impl YtmApp {
         let api = self.api.clone();
         match action {
             DialogAction::Close => self.dialog = None,
+            DialogAction::UpdateYtdlp => {
+                if let Some(Dialog::Settings { ytdlp, .. }) = &mut self.dialog {
+                    ytdlp.updating = true;
+                    ytdlp.result = None;
+                }
+                let resolver = self.resolver.clone();
+                self.spawn(async move { AppMsg::YtdlpUpdated(resolver.update_ytdlp().await) });
+            }
             DialogAction::SaveSettings(s) => {
                 self.dialog = None;
                 if s != self.settings {

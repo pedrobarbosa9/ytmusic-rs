@@ -1,0 +1,4 @@
+# CRT do MSVC linkado estaticamente: o .exe roda num Windows recém-instalado
+# sem o pacote Visual C++ Redistributable (vcruntime140.dll). Sem target-cpu=native.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

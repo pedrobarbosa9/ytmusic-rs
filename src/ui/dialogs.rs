@@ -14,8 +14,22 @@ pub enum Dialog {
     /// `label` = o que será adicionado; `filter` = busca rápida nas playlists.
     AddTo { label: String, video_ids: Vec<String>, filter: String, busy: bool, error: Option<String> },
     /// Preferências de reprodução e modo offline (`used_mb` = espaço já ocupado).
-    Settings { draft: Settings, used_mb: u64 },
+    Settings { draft: Settings, used_mb: u64, ytdlp: YtdlpPanel },
 }
+
+/// Seção "yt-dlp" das Configurações: versão encontrada e atualização em um clique.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct YtdlpPanel {
+    /// Caminho do yt-dlp em uso (`None` = não encontrado).
+    pub path: Option<String>,
+    /// `None` = ainda consultando.
+    pub version: Option<String>,
+    pub updating: bool,
+    /// Resultado da última atualização: (sucesso, mensagem).
+    pub result: Option<(bool, String)>,
+}
+
+pub const UPDATE_YTDLP: &str = "Atualizar yt-dlp";
 
 impl Dialog {
     pub fn set_busy(&mut self, b: bool) {
@@ -48,6 +62,8 @@ pub enum DialogAction {
     AddTo { playlist_id: String, video_ids: Vec<String> },
     NewPlaylistWith(Vec<String>),
     SaveSettings(Settings),
+    /// `yt-dlp -U` (a resposta chega por `AppMsg::YtdlpUpdated`).
+    UpdateYtdlp,
 }
 
 pub const SETTINGS_SAVE: &str = "Salvar";
@@ -83,12 +99,17 @@ fn hint(ui: &mut egui::Ui, text: impl Into<String>) {
     ui.label(egui::RichText::new(text.into()).font(theme::font(12.0)).color(theme::TEXT_DIM));
 }
 
-fn settings_form(ui: &mut egui::Ui, draft: &mut Settings, used_mb: u64) -> Option<DialogAction> {
+fn settings_form(ui: &mut egui::Ui, draft: &mut Settings, used_mb: u64, ytdlp: &YtdlpPanel) -> Option<DialogAction> {
     header(ui, "Configurações");
     let mut hotkey_error = None;
+    let mut update = false;
     egui::ScrollArea::vertical().max_height(470.0).auto_shrink([false, true]).show(ui, |ui| {
         hotkey_error = settings_body(ui, draft, used_mb);
+        update = ytdlp_section(ui, ytdlp);
     });
+    if update {
+        return Some(DialogAction::UpdateYtdlp);
+    }
     if let Some(e) = &hotkey_error {
         ui.colored_label(theme::ERROR, e);
     }
@@ -183,6 +204,34 @@ fn settings_body(ui: &mut egui::Ui, draft: &mut Settings, used_mb: u64) -> Optio
         }
     });
     error
+}
+
+/// Versão do yt-dlp + botão de atualização com retorno na própria tela.
+fn ytdlp_section(ui: &mut egui::Ui, st: &YtdlpPanel) -> bool {
+    section(ui, "Extração de áudio (yt-dlp)");
+    let mut clicked = false;
+    match &st.path {
+        None => hint(ui, "yt-dlp não encontrado: coloque o yt-dlp.exe na pasta do ytmusic-rs.exe."),
+        Some(path) => {
+            let version = st.version.as_deref().unwrap_or("consultando…");
+            ui.label(egui::RichText::new(format!("Versão {version}")).font(theme::font(13.0)));
+            hint(ui, path);
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if st.updating {
+                    ui.add(egui::Spinner::new().size(16.0));
+                    ui.label(egui::RichText::new("Atualizando o yt-dlp…").font(theme::font(13.0)).color(theme::TEXT_DIM));
+                } else if ui.button(UPDATE_YTDLP).on_hover_text("O YouTube muda o player com frequência: atualize se as músicas pararem de tocar.").clicked() {
+                    clicked = true;
+                }
+            });
+            if let Some((ok, msg)) = &st.result {
+                let color = if *ok { theme::OFFLINE } else { theme::ERROR };
+                ui.add(egui::Label::new(egui::RichText::new(msg).font(theme::font(12.0)).color(color)).wrap());
+            }
+        }
+    }
+    clicked
 }
 
 fn header(ui: &mut egui::Ui, title: &str) {
@@ -317,7 +366,7 @@ pub fn show(ctx: &egui::Context, dialog: &mut Dialog, playlists: &[(String, Stri
                     action = Some(DialogAction::Close);
                 }
             }
-            Dialog::Settings { draft, used_mb } => action = settings_form(ui, draft, *used_mb),
+            Dialog::Settings { draft, used_mb, ytdlp } => action = settings_form(ui, draft, *used_mb, ytdlp),
         }
     });
     if modal.should_close() && action.is_none() {

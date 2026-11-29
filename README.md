@@ -6,34 +6,31 @@ Cliente desktop nativo e leve para o YouTube Music no Windows, escrito em Rust. 
 
 ## Instalação (Windows 10/11 x64)
 
-1. Baixe `ytmusic-rs-v1.0.0-windows-x64.zip` na página de [Releases](https://github.com/pedrobarbosa9/ytmusic-rs/releases) e extraia numa pasta qualquer (ex.: `C:\Programas\ytmusic-rs`).
-2. Baixe o **yt-dlp** (`yt-dlp.exe`, em [github.com/yt-dlp/yt-dlp/releases](https://github.com/yt-dlp/yt-dlp/releases/latest)) e coloque-o **na mesma pasta** do `ytmusic-rs.exe`.
-3. Abra o `ytmusic-rs.exe`. Pronto: o Início já funciona sem login.
+1. Baixe `ytmusic-rs-v1.0.0-windows-x64.zip` na página de [Releases](https://github.com/pedrobarbosa9/ytmusic-rs/releases) (e, se quiser, confira o `.sha256`).
+2. Extraia numa pasta qualquer (ex.: `C:\Programas\ytmusic-rs`).
+3. Abra o `ytmusic-rs.exe`. Pronto: nada para instalar.
+
+O pacote é **autossuficiente**: traz o `yt-dlp.exe` (extração do áudio) e o `deno.exe` (runtime JS que o yt-dlp usa para faixas que exigem conta e para a qualidade Alta de 256 kbps), ambos binários oficiais com o SHA-256 conferido. O `ytmusic-rs.exe` usa o CRT estático, então também não precisa do Visual C++ Redistributable. O único componente do sistema usado é o WebView2 da janela de login, que já vem no Windows 10/11 atualizado.
 
 ```
 ytmusic-rs\
 ├── ytmusic-rs.exe
-├── yt-dlp.exe        ← você adiciona
-├── deno.exe          ← opcional (veja abaixo)
+├── yt-dlp.exe
+├── deno.exe
 ├── README.md
-└── LICENSE
+├── LICENSE
+└── THIRD_PARTY_NOTICES.txt   (licenças do yt-dlp, do Deno e das bibliotecas Rust)
 ```
 
-**Uso 100% portátil:** os executáveis ficam juntos na pasta. Para levar também os dados (banco, downloads offline e sessão), defina `YTMUSIC_DATA_DIR`:
+**Manter funcionando:** o YouTube muda o player de tempos em tempos. Se as músicas pararem de tocar, abra **Configurações › Extração de áudio (yt-dlp) › Atualizar yt-dlp**. O próprio yt-dlp baixa a versão nova do GitHub e confere as somas assinadas. A versão em uso aparece na mesma tela.
+
+**Uso 100% portátil:** a pasta pode ir para um pendrive. Para levar também os dados (banco, downloads offline e sessão), defina `YTMUSIC_DATA_DIR`:
 
 ```powershell
 $env:YTMUSIC_DATA_DIR = "D:\ytmusic-dados"; .\ytmusic-rs.exe
 ```
 
-### Requisitos e opcionais
-
-| Item | Para quê | Como obter |
-|---|---|---|
-| **yt-dlp** (obrigatório) | Gera as URLs de áudio | `yt-dlp.exe` ao lado do app, ou `winget install yt-dlp.yt-dlp` |
-| Node.js **ou** Deno (opcional) | Faixas que exigem conta (idade, Premium) e qualidade **Alta** (256 kbps, Premium) | `deno.exe` ao lado do app, `winget install OpenJS.NodeJS.LTS` ou `winget install DenoLand.Deno` |
-| WebView2 Runtime | Janela de login do Google | Já vem no Windows 11 (no 10, instale pelo site da Microsoft) |
-
-O app procura os programas nesta ordem: a pasta do `ytmusic-rs.exe`, o `PATH` e as pastas do winget. Se faltar algo, um aviso no topo da janela explica o que fazer. O botão **Verificar de novo** encontra o programa sem reiniciar o app.
+Os programas são procurados nesta ordem: a pasta do `ytmusic-rs.exe`, o `PATH` e as pastas do winget. Então também dá para apagar o `yt-dlp.exe`/`deno.exe` do pacote e usar versões instaladas no sistema (`winget install yt-dlp.yt-dlp`, `winget install DenoLand.Deno` ou Node.js). Se faltar algo, um aviso no topo da janela explica o que fazer, com o botão **Verificar de novo**.
 
 ## Login
 
@@ -82,9 +79,9 @@ O app procura os programas nesta ordem: a pasta do `ytmusic-rs.exe`, o `PATH` e 
 
 | Sintoma | O que fazer |
 |---|---|
-| Aviso "yt-dlp não encontrado" | Coloque o `yt-dlp.exe` na pasta do app e clique em **Verificar de novo**. |
-| Uma faixa específica não toca ("exige conta") | Faça login. Se ainda falhar, instale Node.js ou Deno (veja os opcionais). |
-| Parou de tocar tudo de repente | O YouTube muda com frequência. Atualize o yt-dlp: `yt-dlp.exe -U`. |
+| Aviso "yt-dlp não encontrado" | O `yt-dlp.exe` do pacote foi apagado ou bloqueado pelo antivírus: extraia de novo e clique em **Verificar de novo**. |
+| Uma faixa específica não toca ("exige conta") | Faça login (o `deno.exe` do pacote já cobre o modo logado). |
+| Parou de tocar tudo de repente | O YouTube muda com frequência: **Configurações › Atualizar yt-dlp**. (Instalado pelo winget? `winget upgrade yt-dlp.yt-dlp`.) |
 | "Sem conexão com a internet" | As músicas baixadas continuam tocando em **Biblioteca › Downloads**. |
 | Janela de login não abre | Instale o WebView2 Runtime da Microsoft. |
 | Logs para relatar um problema | `%LOCALAPPDATA%\ytmusic-rs\ytmusic-rs.log` (sem cookies nem tokens). |
@@ -102,12 +99,13 @@ CPU em % do total da máquina (16 threads, como no Gerenciador de Tarefas). Entr
 
 ## Compilar do código-fonte
 
-Requisitos: Rust estável (MSVC) e o Visual Studio Build Tools (C++, com o Windows SDK, que fornece o `rc.exe` para o ícone).
+Requisitos: Rust estável (MSVC) e o Visual Studio Build Tools (C++, com o Windows SDK, que fornece o `rc.exe` para o ícone). O `.cargo/config.toml` liga o CRT estático.
 
 ```powershell
 cargo build --release          # target\release\ytmusic-rs.exe
 cargo test                     # testes offline (parsers, QA de bordas, layout em várias resoluções)
 cargo clippy --all-targets -- -D warnings
+powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1   # zip autossuficiente em dist\
 ```
 
 A arquitetura, os contratos internos e as decisões técnicas estão em [`CLAUDE.md`](CLAUDE.md).

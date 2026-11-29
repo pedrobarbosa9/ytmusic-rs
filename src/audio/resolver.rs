@@ -309,6 +309,62 @@ impl Resolver {
     }
 }
 
+/// Executa o yt-dlp com argumentos fixos (sem cookies, sem shell) e devolve
+/// (sucesso, stdout + stderr). Usado por `--version` e `-U`.
+async fn run_plain(exe: &Path, args: &[&str], timeout: Duration) -> Result<(bool, String)> {
+    let mut cmd = tokio::process::Command::new(exe);
+    cmd.args(args)
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let out = tokio::time::timeout(timeout, cmd.output()).await.context("yt-dlp: tempo esgotado")?.context("falha ao executar yt-dlp")?;
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    text.push('\n');
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    Ok((out.status.success(), text))
+}
+
+/// Linha mais útil da saída do `yt-dlp -U` (a última com conteúdo, sem segredos).
+pub fn update_summary(output: &str) -> String {
+    let lines: Vec<&str> = output.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let pick = lines
+        .iter()
+        .rev()
+        .find(|l| l.contains("ERROR") || l.contains("Updated yt-dlp") || l.contains("up to date"))
+        .or(lines.last())
+        .copied()
+        .unwrap_or("sem resposta do yt-dlp");
+    redact(pick.trim_start_matches("ERROR:").trim())
+}
+
+impl Resolver {
+    /// Versão do yt-dlp encontrado (`yt-dlp --version`).
+    pub async fn ytdlp_version(&self) -> Option<String> {
+        let exe = self.ytdlp_path()?;
+        let (ok, out) = run_plain(&exe, &["--version"], Duration::from_secs(20)).await.ok()?;
+        ok.then(|| out.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default().to_owned())
+    }
+
+    /// `yt-dlp -U`: atualiza o executável standalone (o próprio yt-dlp baixa do
+    /// GitHub e confere as somas assinadas). Instalações por winget/pip recusam e
+    /// a mensagem explica o que fazer. URLs em cache continuam válidas.
+    pub async fn update_ytdlp(&self) -> Result<String> {
+        let exe = self.ytdlp_path().ok_or_else(|| anyhow!("{YTDLP_MISSING}"))?;
+        let (ok, out) = run_plain(&exe, &["--ignore-config", "-U"], Duration::from_secs(180)).await?;
+        let summary = update_summary(&out);
+        if ok && !out.contains("ERROR") {
+            Ok(summary)
+        } else {
+            bail!("{summary}")
+        }
+    }
+}
+
 /// `%(duration)s` do yt-dlp: "NA", negativo, `inf` ou `nan` = desconhecida
 /// (`Duration::from_secs_f64` entra em pânico com esses valores).
 fn parse_ytdlp_duration(s: &str) -> Option<Duration> {
@@ -394,6 +450,17 @@ mod tests {
     }
 
     #[test]
+    fn update_messages() {
+        let up = "Current version: stable@2026.11.23 from yt-dlp/yt-dlp\nLatest version: stable@2026.11.23 from yt-dlp/yt-dlp\nyt-dlp is up to date (stable@2026.11.23 from yt-dlp/yt-dlp)\n";
+        assert_eq!(update_summary(up), "yt-dlp is up to date (stable@2026.11.23 from yt-dlp/yt-dlp)");
+        let done = "Updating to stable@2026.12.01 from yt-dlp/yt-dlp ...\nUpdated yt-dlp to stable@2026.12.01 from yt-dlp/yt-dlp\n";
+        assert_eq!(update_summary(done), "Updated yt-dlp to stable@2026.12.01 from yt-dlp/yt-dlp");
+        let winget = "Current version: stable@2026.11.23\nERROR: You installed yt-dlp with winget; use that to update\n";
+        assert_eq!(update_summary(winget), "You installed yt-dlp with winget; use that to update");
+        assert_eq!(update_summary(""), "sem resposta do yt-dlp");
+    }
+
+    #[test]
     fn cache_keys_per_quality() {
         assert_eq!(cache_key("dQw4w9WgXcQ", AudioQuality::Medium), "dQw4w9WgXcQ");
         assert_eq!(cache_key("dQw4w9WgXcQ", AudioQuality::High), "dQw4w9WgXcQ@high");
@@ -446,6 +513,47 @@ mod tests {
         let high = resolver.resolve("pMt0tVdInfc", AudioQuality::High, Some(&session)).await.expect("Alta com sessão");
         let itag = high.url.split(['?', '&']).find_map(|kv| kv.strip_prefix("itag=")).unwrap_or("?").to_owned();
         println!("Alta com sessão -> itag {itag}");
+    }
+
+    /// `yt-dlp -U` num yt-dlp.exe standalone (copiado para uma pasta temporária):
+    /// `YTMUSIC_TEST_YTDLP=<yt-dlp.exe> cargo test live_ytdlp_update -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn live_ytdlp_update() {
+        let src = std::env::var("YTMUSIC_TEST_YTDLP").expect("YTMUSIC_TEST_YTDLP=<yt-dlp.exe standalone>");
+        let dir = std::env::temp_dir().join(format!("ytm-ytdlp-upd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("yt-dlp.exe");
+        std::fs::copy(&src, &exe).unwrap();
+        let r = Resolver::with_tools(Arc::new(Store::in_memory(1).unwrap()), Tools { ytdlp: Some(exe), js_runtime: None });
+        let before = r.ytdlp_version().await.expect("versão");
+        let t0 = std::time::Instant::now();
+        let msg = r.update_ytdlp().await.expect("atualização");
+        let after = r.ytdlp_version().await.expect("versão depois");
+        println!("{before} -> {after}: {msg} ({:.1} s)", t0.elapsed().as_secs_f32());
+        assert!(msg.contains("up to date") || msg.contains("Updated yt-dlp"), "{msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Par empacotado no zip (yt-dlp + deno da pasta do app): anônimo em Média e,
+    /// com a sessão salva, Alta pelo modo logado (que exige o runtime JS).
+    /// `YTMUSIC_TEST_YTDLP=<yt-dlp.exe> YTMUSIC_TEST_DENO=<deno.exe> cargo test live_bundle_tools -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn live_bundle_tools() {
+        let ytdlp = PathBuf::from(std::env::var("YTMUSIC_TEST_YTDLP").expect("YTMUSIC_TEST_YTDLP"));
+        let deno = std::env::var("YTMUSIC_TEST_DENO").expect("YTMUSIC_TEST_DENO");
+        let tools = Tools { ytdlp: Some(ytdlp), js_runtime: Some(format!("deno:{deno}")) };
+        let r = Resolver::with_tools(Arc::new(Store::in_memory(1).unwrap()), tools);
+        let itag = |u: &str| u.split(['?', '&']).find_map(|kv| kv.strip_prefix("itag=")).unwrap_or("?").to_owned();
+        let anon = r.resolve("jNQXAC9IVRw", AudioQuality::Medium, None).await.expect("anônimo");
+        println!("anônimo Média -> itag {}", itag(&anon.url));
+        if let Some(session) = crate::auth::session::load() {
+            let high = r.run("pMt0tVdInfc", AudioQuality::High, Some(&session)).await.map_err(RunError::into_anyhow).expect("logado com deno");
+            println!("logado Alta (deno) -> itag {}", itag(&high.url));
+        } else {
+            println!("sem sessão salva: modo logado não testado");
+        }
     }
 
     /// Formatos por qualidade (todos AAC-LC em M4A).
