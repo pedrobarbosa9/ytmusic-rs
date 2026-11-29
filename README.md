@@ -35,7 +35,7 @@ cargo build --release
 | CPU tocando com a janela visível | ~0,01 % |
 | Minimizado | ~11 MB de working set, 0 % CPU/GPU |
 | Janela vazia do egui (só driver OpenGL) | ~130 MB — piso do driver, não do app |
-| Navegando + tocando com o painel aberto (`--soak`) | ver `CLAUDE.md` §7 |
+| `--soak 10` navegando + tocando + painel (Fase 3) | texturas fixas em 80; heap vivo do Rust estável (+0,0 MB); privado estabiliza após ~6 ciclos (fragmentação do heap, sem vazamento) |
 
 ## Desenvolvimento
 

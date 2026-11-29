@@ -37,7 +37,7 @@ wry = "0.50"
 tao = "0.32"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Threading", "Win32_System_ProcessStatus"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_Memory"] }
 
 [dev-dependencies]
 # Testes de UI headless (cliques simulados por rótulo, sem janela nem mouse)

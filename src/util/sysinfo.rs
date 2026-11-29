@@ -46,6 +46,27 @@ pub fn rust_heap_bytes() -> usize {
     LIVE_BYTES.load(Ordering::Relaxed)
 }
 
+/// Heap padrão do processo (onde o `System` do Rust aloca): (alocado, comprometido).
+/// Comprometido ≫ alocado e crescendo com o heap vivo estável = fragmentação.
+#[cfg(windows)]
+pub fn process_heap() -> (usize, usize) {
+    use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapSummary, HEAP_SUMMARY};
+    // SAFETY: estrutura zerada com `cb` correto; heap padrão do próprio processo.
+    unsafe {
+        let mut s: HEAP_SUMMARY = std::mem::zeroed();
+        s.cb = std::mem::size_of::<HEAP_SUMMARY>() as u32;
+        if HeapSummary(GetProcessHeap(), 0, &mut s) == 0 {
+            return (0, 0);
+        }
+        (s.cbAllocated, s.cbCommitted)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn process_heap() -> (usize, usize) {
+    (0, 0)
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ProcessMemory {
     /// Working set (o que o Gerenciador de Tarefas mostra por padrão).
