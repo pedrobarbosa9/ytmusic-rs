@@ -13,18 +13,20 @@ cargo build --release
 
 ## Login
 
-- **Entrar com o Google**: abre uma janela segura em processo separado; ao concluir, ela fecha e só os cookies da sessão ficam salvos, criptografados com DPAPI.
-- **Importar do navegador**: Firefox é lido direto (sem cópias em disco). Outros navegadores usam o yt-dlp; Chrome/Edge recentes podem falhar por causa da criptografia por app.
+- **Entrar com o Google**: janela segura em processo separado; ao concluir, só os cookies da sessão ficam salvos, criptografados com DPAPI. `ytmusic-rs.exe --login` faz só isso e sai.
+- **Importar do navegador**: Firefox é lido direto (sem cópias em disco). Outros navegadores usam o yt-dlp.
 - **cookies.txt**: arquivo no formato Netscape.
 
 ## Recursos
 
-- Início com chips de humor/atividade e rolagem infinita; Explorar (lançamentos, paradas, momentos e gêneros).
-- Páginas de artista, álbum e playlist (Reproduzir, Aleatório, Rádio, Salvar na biblioteca, Inscrever-se).
-- Busca com autocomplete (250 ms), histórico local, card de melhor resultado e filtros (Músicas, Vídeos, Álbuns, Artistas, Playlists da comunidade, Perfis).
-- Biblioteca da conta: playlists, músicas curtidas, álbuns, artistas e histórico, com ordenação; criar, editar, excluir playlists e adicionar/remover músicas.
-- Reprodução gapless com pré-carga, seek, volume logarítmico, fila "A seguir", "Tocar a seguir" e "Adicionar à fila" (clique direito ou ⋮).
-- Atalhos: espaço (tocar/pausar), Alt+← / Alt+→ (voltar/avançar), Ctrl+L ou `/` (buscar).
+- Início com chips de humor e rolagem infinita; Explorar; artista, álbum e playlist; busca com autocomplete, histórico, melhor resultado e filtros.
+- Biblioteca da conta (playlists, curtidas, álbuns, artistas, histórico) e edição de playlists.
+- Player igual ao site: música avulsa vira rádio infinito, automix ao fim de álbuns, chips de refinamento da fila ("Descobrir", "Em alta"...), arrastar para reordenar, aleatório, repetir (fila/faixa), Gostei/Não gostei, alternância Música ↔ Vídeo mantendo a posição.
+- Painel com **A seguir**, **Letras** (oficial do YouTube Music; sincronizada via LRCLIB quando a oficial não tem tempo, com clique para pular) e **Relacionados**.
+- O que você ouve vai para o Histórico da conta (pode desligar em Configurações).
+- **Modo offline**: baixe faixas ou fixe álbuns/playlists inteiros; a reprodução usa o arquivo local antes da rede. Limite de espaço configurável.
+- Normalização de volume por faixa e qualidade Alta/Média/Economia (AAC).
+- Reprodução gapless, atalhos: espaço (tocar/pausar), Alt+← / Alt+→, Ctrl+L ou `/` (buscar).
 
 ## Métricas (release, RTX 5060 Ti, Windows 11)
 
@@ -33,12 +35,11 @@ cargo build --release
 | CPU tocando com a janela visível | ~0,01 % |
 | Minimizado | ~11 MB de working set, 0 % CPU/GPU |
 | Janela vazia do egui (só driver OpenGL) | ~130 MB — piso do driver, não do app |
-| Navegando (Início, Explorar, busca, artista, álbum, playlist) | ~100–110 MB de working set |
-| `--soak 10` (230 navegações) | texturas fixas em 80; memória privada do ciclo 2 ao 10: −2,4 MB (sem vazamento) |
+| Navegando + tocando com o painel aberto (`--soak`) | ver `CLAUDE.md` §7 |
 
 ## Desenvolvimento
 
-Comandos, arquitetura, decisões e contrato da API estão em [`CLAUDE.md`](CLAUDE.md).
+Arquitetura, contratos, comandos e decisões estão em [`CLAUDE.md`](CLAUDE.md).
 
 ```powershell
 cargo test
@@ -47,5 +48,6 @@ cargo clippy --all-targets -- -D warnings
 
 ## Limitações
 
-- Só AAC/M4A é decodificado (o symphonia não tem Opus).
-- Ainda não há bandeja do sistema, teclas de mídia, letras nem modo offline.
+- Só AAC-LC/M4A (o decodificador não tem Opus nem SBR do HE-AAC).
+- A alternância Música ↔ Vídeo depende de o YouTube Music oferecer a versão vinculada para a conta/região.
+- Ainda sem bandeja do sistema, teclas de mídia e atalhos globais (Fase 4).

@@ -12,6 +12,8 @@ mod ext;
 mod models;
 mod offline;
 mod ui;
+#[cfg(test)]
+mod live_auth;
 mod util;
 
 use std::path::PathBuf;

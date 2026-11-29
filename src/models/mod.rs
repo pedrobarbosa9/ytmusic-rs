@@ -380,7 +380,7 @@ pub enum AudioQuality {
     /// 128 kbps AAC-LC (itag 140).
     #[default]
     Medium,
-    /// 48 kbps HE-AAC (itag 139).
+    /// Menor AAC-LC disponível (HE-AAC/itag 139 evitado: o symphonia ignora o SBR).
     Low,
 }
 

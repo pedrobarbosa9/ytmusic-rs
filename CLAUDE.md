@@ -1,96 +1,147 @@
-# ytmusic-rs — guia técnico (memória entre sessões)
+# ytmusic-rs — mapa técnico (memória entre sessões)
 
-Cliente desktop nativo do YouTube Music em Rust: InnerTube `WEB_REMIX` + egui/glow + symphonia/rodio + yt-dlp. Windows é o alvo principal.
+Cliente desktop nativo do YouTube Music em Rust: InnerTube `WEB_REMIX` + egui 0.31/glow + symphonia/rodio + yt-dlp. Windows é o alvo. **Leia este arquivo primeiro; abra `src/` só para detalhes de implementação.** UI e mensagens em pt-BR.
 
-## Comandos
+## 1. Comandos
 
 ```powershell
-cargo build --release                                   # binário em target\release\ytmusic-rs.exe
-cargo clippy --all-targets -- -D warnings               # tem que passar limpo
-cargo test                                              # unitários + UI headless (egui_kittest), offline
-cargo test client::live_tests -- --ignored --nocapture  # InnerTube real (anônimo)
-cargo test live_resolve -- --ignored --nocapture        # yt-dlp -> download -> symphonia -> seek
-cargo test live_engine -- --ignored --nocapture         # toca no dispositivo real (volume baixo)
-.\target\release\ytmusic-rs.exe --soak 10               # estresse de navegação; relatório em %LOCALAPPDATA%\ytmusic-rs\soak-report.txt
-cargo run --release --example bare_window               # baseline de memória do driver de vídeo
+cargo build --release                                    # target\release\ytmusic-rs.exe
+cargo clippy --all-targets -- -D warnings                # obrigatório limpo
+cargo test                                               # unitários + parsers sobre fixtures + UI headless (kittest), offline
+cargo test live_ -- --ignored --nocapture                # todos os ao vivo anônimos (rede, yt-dlp; live_engine toca no dispositivo)
+cargo test client::live_tests -- --ignored --nocapture   # InnerTube anônimo (home, chips, rádio, busca, paginação)
+cargo test live_quality -- --ignored --nocapture         # itag por qualidade + decodificação symphonia
+cargo test live_lrclib -- --ignored --nocapture
+cargo test live_ytdlp_stdin -- --ignored --nocapture     # cookies falsos via stdin: nenhum arquivo criado
+cargo test live_auth -- --ignored --nocapture --test-threads=1   # CONTA REAL (sessão de --login); desfaz as mutações
+.\target\release\ytmusic-rs.exe --login                  # janela de login Google -> salva sessão DPAPI -> sai (não imprime cookies)
+.\target\release\ytmusic-rs.exe --soak 6                 # estresse (volume 0); relatório %LOCALAPPDATA%\ytmusic-rs\soak-report.txt
+cargo run --release --example bare_window                # baseline de memória do driver
 ```
 
-- Toolchain: rustup MSVC + VS Build Tools (C++). yt-dlp via winget (o app procura também em `%LOCALAPPDATA%\Microsoft\WinGet\Packages\yt-dlp*`).
-- Log: `%LOCALAPPDATA%\ytmusic-rs\ytmusic-rs.log` (`RUST_LOG=ytmusic_rs=debug`). Banco: `%LOCALAPPDATA%\ytmusic-rs\library.db`. Sessão: `%APPDATA%\ytmusic-rs\session.dat` (DPAPI).
-- Fixtures reais (2026, sem tracking) em `tests/fixtures/*.json`; para regerar, buscar com um script Python e remover `trackingParams`, `clickTrackingParams`, `accessibility*`, `menu` etc.
+- Toolchain: rustup MSVC + VS Build Tools (C++). yt-dlp via winget (também procurado em `%LOCALAPPDATA%\Microsoft\WinGet\Packages\yt-dlp*` ou `YTMUSIC_YTDLP`).
+- Arquivos do app: log `%LOCALAPPDATA%\ytmusic-rs\ytmusic-rs.log` (`RUST_LOG=ytmusic_rs=debug`), banco `...\library.db`, offline `...\offline\<videoId>.m4a`, stream temporário `...\audio\` (limpo ao iniciar), sessão `%APPDATA%\ytmusic-rs\session.dat` (DPAPI).
+- Args (`main.rs`): nenhum = app; `--login`; `--soak N`; `--login-webview <perfil>` (processo filho interno).
+- Fixtures reais anônimas em `tests/fixtures/*.json`. Regerar: script Python buscando o endpoint e removendo `trackingParams`, `clickTrackingParams`, `accessibility*`, `menu`, `loggingContext`, `responseContext`, `frameworkUpdates`; URLs de telemetria viram exemplos.
+- Git: repositório local (`main`); commits terminam com a linha `Co-Authored-By` da sessão.
 
-## Mapa de `src/`
+## 2. Mapa de módulos e contratos
 
-| Módulo | Responsabilidade |
+### `api/`
+| Arquivo | Responsabilidade / onde mexer | Contratos |
+|---|---|---|
+| `innertube/client.rs` | Todo HTTP InnerTube. Novo endpoint = método aqui + parser com teste em fixture. | `InnerTube::new(http, hl, gl)`, `set_session(Option<Arc<Session>>)`, `logged_in()`, `http()`, `bootstrap()` (ytcfg: `clientVersion`, `VISITOR_DATA`, `jsUrl`). Leitura: `browse(&BrowseTarget)->Page`, `home(params)`, `browse_continuation(&Continuation)->PageChunk`, `search(q, params)->SearchResults`, `search_continuation`, `suggestions(input)`, `library(LibraryTab, LibrarySort)->Page`, `watch_queue(video?, playlist?, params?)->WatchQueue`, `watch_continuation(token)`, `watch_info(video, playlist?)->WatchInfo`, `lyrics(MPLY…)->Option<Lyrics>`, `related(MPTR…)->Related`, `player_meta(video)->PlayerMeta`, `account_info()`. Telemetria: `report_playback(&meta, cpn)`, `report_watchtime(&meta, cpn, secs, finished)`, `new_cpn()`. Mutações (exigem login, `require_auth`): `create_playlist`, `edit_playlist`, `add_to_playlist`, `remove_from_playlist(id, &[(videoId,setVideoId)])`, `delete_playlist`, `set_in_library`, `set_like(video, LikeStatus)`, `set_subscribed`. Internos: `post`/`post_as(ClientKind::{WebRemix,AndroidMusic})`, `auth_headers`, `signature_timestamp()` (baixa o player JS 1×), `stats_url()` (só `s./www.youtube.com/api/stats/{playback,watchtime}` → reescreve para music.youtube.com). |
+| `innertube/parser.rs` | JSON → `models` (funções puras, testadas em fixtures). | `parse_page`, `parse_section`, `parse_item`, `parse_track_rows`, `parse_continuation`, `parse_search(_continuation)`, `parse_suggestions`, `parse_watch_queue`, `parse_watch_continuation`, `parse_watch_info(v, videoId)` (abas MPLY/MPTR, `likeStatus` por busca recursiva em `playerOverlays`, counterpart), `parse_lyrics_plain`, `parse_lyrics_timed`, `parse_related`, `parse_player_meta`, `playability_ok`, `parse_account`, `parse_created_playlist`, `mutation_ok`. |
+| `innertube/{nav,context,auth_header}.rs` | Navegação tolerante (`nav`, `nav_str`, `nav_arr`, `text_of`, `first_entry`, `page_type`, `best_thumbnail`); `ClientConfig{client_version, visitor_data, player_js, hl, gl}`; `sapisid_hash(sapisid, origin, ts)`. | |
+| `lrclib.rs` | Fallback de letras (`lrclib.net/api/get`, depois `/search` com duração ±5 s). UA genérico, só título/artista/álbum/duração saem. | `fetch(http, &Track)->Option<Lyrics>`, `parse_lrc(text)` |
+| `mod.rs` | `build_http_client()` (rustls, pool 2), `USER_AGENT` (Chrome desktop). | |
+
+### `audio/`
+| Arquivo | Responsabilidade | Contratos |
+|---|---|---|
+| `controller.rs` | Tarefa tokio dona da fila: resolve, pré-carga gapless, rádio infinito, chips, Música↔Vídeo, offline-first, normalização, telemetria. Comportamento de reprodução = aqui. | `PlayerHandle::spawn(rt, api, resolver, offline, settings, repaint)`, `.send(PlayerCmd)`, `.view()->MutexGuard<PlayerView>`, `.engine()`, `.subscribe()->broadcast<PlayerEvent>`. `PlayerCmd::{PlayItem, PlayTarget, PlayTracks{tracks,start,shuffle,playlist_id}, PlayIndex, PlayNext, Enqueue, Remove, Move{from,to}, Next, Prev, ToggleShuffle, CycleRepeat, QueueChip(i), SwitchCounterpart, SetCounterpart{video_id,counterpart}, Settings}`. `PlayerEvent::{TrackChanged(Track), Stopped}`. `PlayerView{queue: Queue, loading, loading_more, chips, local, playlist_id, error:(seq,msg)}`. |
+| `queue.rs` | Lógica pura da fila (testada). | `Queue{items, index, repeat}`: `set`, `current`, `remaining`, `auto_next` (respeita repetir), `manual_next/prev`, `insert_next`, `enqueue`, `remove` (nunca a atual), `move_item`, `set_shuffle` (embaralha só as próximas; desligar restaura a ordem), `replace_upcoming` (chips), `append` (dedupe). `Repeat::{Off,All,One}.cycle()`. `shuffle_in_place` (Fisher–Yates). |
+| `engine.rs` | API do motor (lock-free via atômicos em `Shared`). | `AudioEngine::{load(id, MediaSource, hint, gain), preload(...), play_preloaded(id), clear_preload, stop, pause, resume, toggle_pause, seek, set_volume(0..1), status()->Status{state,position,duration}}`. `MediaSource::{Url, File}`. `AudioEvent::{Started, Finished, Error}`. `normalization_gain(lufs, on)` (ref. -14 LUFS, +4/-15 dB), `perceptual_gain` (50 dB log). |
+| `decoder.rs` | Thread `ytm-decoder`: symphonia, seek nativo fMP4 + fallback por varredura, gapless (pending), ganho por faixa no `Chunk`. | `DecoderCmd`, `spawn` (crate) |
+| `output.rs` | Thread `ytm-output` (rodio/cpal): reamostragem linear com estado, volume × ganho da faixa com rampa de 12 ms, `soft_limit` (joelho 0,9), libera o dispositivo após 5 s ocioso. | |
+| `stream.rs` | Download por `Range` (2 MB) para arquivo temp + leitor `Read+Seek` bloqueante cancelável. `StreamFile::local(path)` = arquivo offline (não apaga). | |
+| `resolver.rs` | yt-dlp + cache de URL (SQLite, chave `videoId` p/ Média, `videoId@high|low`). | `Resolver::new(store)`, `resolve(video, AudioQuality, Option<&Session>)`, `invalidate`, `ytdlp_path` |
+
+### Demais
+| Módulo | Responsabilidade | Contratos |
+|---|---|---|
+| `offline/mod.rs` | Downloads (1 por vez, semáforo), índice SQLite, teto configurável (recusa, nunca apaga sozinho), `.part`→rename, limpa `.part` órfãos ao iniciar, LUFS gravado. | `Offline::new(store, dir, api, resolver, rt, repaint)->Arc`, `local_file(id)->Option<(PathBuf, lufs)>` (confere tamanho; corrige índice), `download(tracks, pin: Option<(id,título)>)`, `remove`, `unpin(id)->apagados`, `playlist_tracks`, `tracks`, `pinned`, `is_downloaded`, `is_pinned`, `status()->OfflineStatus`, `take_notices()`, `set_settings`. |
+| `cache/store.rs` | SQLite único: `covers`, `stream_urls`, `search_history`, `tracks`, `plays`, `settings`, `offline_tracks`, `offline_playlists`, `offline_links`. | `settings()/save_settings`, `offline_*`, `cover_get/put` (LRU), `url_get/put/invalidate`, `search_add/history/remove`, `record_play` |
+| `cache/{paths,url_cache}.rs` | Pastas (`config_dir`, `cache_dir`, `audio_tmp_dir`, `offline_dir`); TTL de URL (≤5 h, `expire=` − 10 min). | |
+| `auth/` | `webview.rs` login efêmero (processo filho wry/tao, captura cookies HttpOnly), `import.rs` (Firefox nativo em memória; Chromium via yt-dlp + `shred`; cookies.txt), `session.rs` (`Session{cookies, created_at, source}`, `cookie_header`, `sapisid`, `save/load/delete`), `secure_store.rs` (DPAPI `protect/unprotect`). | |
+| `ext/` | `trait Extension{name, on_player_event}`; `spawn_host(rx, exts)` em thread `ytm-ext`. `history.rs` grava plays locais. | |
+| `models/mod.rs` | Tipos de domínio. | `Track{video_id,title,artist,album,duration,thumbnail,set_video_id,is_video,counterpart}` (`from_item`, `swapped`), `Counterpart{track, segments}` (`map_position`), `Segment`, `WatchQueue{tracks,chips,continuation,automix,playlist_id}`, `QueueChip`, `WatchInfo{lyrics_id,related_id,like_status,counterpart}`, `LikeStatus`, `Lyrics{lines,synced,source}` (`active_line`), `LyricLine`, `Related{sections,about}`, `PlayerMeta{loudness_lufs,playback_url,watchtime_url}`, `AudioQuality::{High,Medium,Low}`, `Settings{quality,normalize,report_history,offline_limit_mb}`, `Page/Section/MediaItem/PlayTarget/BrowseTarget/Continuation/Chip`, `LibraryTab` (+`Downloads`, `is_local`), `LibrarySort`, `Privacy`. |
+| `util/` | `redact.rs` (`redact`, `error(&anyhow)`), `validate.rs` (`is_video_id`, `is_safe_token`, `is_allowed_image_url`, `is_allowed_stream_url`), `sysinfo.rs`. | |
+| `live_auth.rs` | Testes `#[ignore]` com a conta real (Início, Biblioteca, like/dislike ida-e-volta, playlist temporária, telemetria→Histórico, Música↔Vídeo). | |
+
+### `ui/` (egui 0.31)
+| Arquivo | Responsabilidade |
 |---|---|
-| `main.rs` | args: normal, `--login-webview <perfil>` (processo filho), `--soak N` |
-| `api/innertube/client.rs` | HTTP InnerTube: `browse`, `browse_continuation`, `search`, `search_continuation`, `suggestions`, `library`, `watch_queue`, `account_info` + mutações |
-| `api/innertube/parser.rs` | JSON → `models` (feeds, artista, álbum, playlist, busca, sugestões, fila, continuações) |
-| `api/innertube/{nav,context,auth_header}.rs` | navegação tolerante em JSON, contexto `WEB_REMIX`, `SAPISIDHASH` |
-| `auth/` | `webview.rs` login efêmero (wry/tao em processo filho), `import.rs` (Firefox nativo, Chromium via yt-dlp, cookies.txt), `session.rs` (cookies, validação), `secure_store.rs` (DPAPI) |
-| `audio/` | `resolver.rs` (yt-dlp + cache), `stream.rs` (download por Range → arquivo temp), `decoder.rs` (symphonia, thread), `output.rs` (rodio/cpal), `engine.rs` (API do motor), `controller.rs` (fila, pré-carga, eventos) |
-| `cache/` | `store.rs` (SQLite: capas, URLs, histórico de buscas, plays), `url_cache.rs`, `paths.rs` |
-| `ext/` | trait `Extension` + host; `history.rs` grava plays no SQLite |
-| `ui/` | `app.rs` (estado, roteamento, mutações, layout), `router.rs` (pilha voltar/avançar), `pages/` (feed, detail, search, library), `widgets.rs`, `thumbs.rs`, `search_bar.rs`, `dialogs.rs`, `login.rs`, `player_bar.rs`, `queue.rs`, `sidebar.rs`, `soak.rs`, `theme.rs` |
-| `util/` | `redact.rs` (segredos fora de logs), `validate.rs` (ids/URLs), `sysinfo.rs` (memória do processo) |
-| `models/` | tipos de domínio (`Page`, `Section`, `MediaItem`, `Track`, `BrowseTarget`, `LibraryTab`...) |
+| `app.rs` | `YtmApp`: serviços, `AppMsg` (std mpsc) dos `spawn`, `handle_action`, mutações, painel (watch_info/letras/relacionados sob demanda), downloads, Configurações, layout, soak. `fetch_lyrics` (oficial → LRCLIB) e `all_tracks` (para fixar). |
+| `actions.rs` | `enum Action` (tudo que telas emitem). Nova interação = variante + braço em `handle_action`. |
+| `router.rs` | `Route::{Home, Explore, Browse, Search, Library(tab)}`, `Nav` (pilha 24; 5 atrás com dados), `PageState`. Nova tela = `Route` + `YtmApp::load_state` + `pages/`. |
+| `pages/` | `feed`, `detail` (artista, álbum/playlist + `virtual_track_list`, botão ⬇ fixar), `search`, `library` (abas + Downloads). `Ctx{thumbs, offline, playing, logged_in}`. |
+| `panel.rs` | Painel direito (380 px) com abas A SEGUIR / LETRAS / RELACIONADOS; `PanelState`, `Load<T>`; letra sincronizada com auto-scroll, clique → `SeekTo`, rolagem manual pausa o acompanhamento. |
+| `queue.rs` | Aba A seguir: capa, chips, lista virtualizada, arrastar para reordenar, menu (remover). |
+| `player_bar.rs` | Barra: progresso, controles, Gostei/Não gostei, seletor Música\|Vídeo, aleatório, repetir, volume, painel. `BarState`, `PlayerAction`. |
+| `widgets.rs` | Cards, linhas, `track_row`, menus (`song_menu_items` com `RowExtra::{None, OwnedPlaylist, Downloaded}`; "Iniciar rádio" = `song_radio`/`item_radio`), `virtual_rows`, `sections`. |
+| `dialogs.rs` | Modais de playlist + `Dialog::Settings` (qualidade, normalização, histórico da conta, limite offline). |
+| `theme.rs` | **Todas** as cores/fontes. `font/font_bold` encaixam em 9 tamanhos. |
+| `thumbs.rs`, `search_bar.rs`, `sidebar.rs`, `login.rs`, `soak.rs` | Texturas LRU, busca com autocomplete, lateral, modal de login, modo soak. |
 
-## Threads e canais
+## 3. Concorrência e estado
 
 ```
 egui (thread principal) ── Action ──> YtmApp::handle_action
-   │  spawn(tokio, 2 workers) ──> InnerTube/yt-dlp ── AppMsg (std mpsc) + request_repaint ──┘
-   │  PlayerCmd (tokio mpsc) ──> Ctl (tarefa tokio: fila, resolve, pré-carga)
-   │                               └── AudioEngine (crossbeam) ──> thread ytm-decoder ── Chunk(bounded 32) ──> thread ytm-output (cpal callback)
-   │                               <── AudioEvent (tokio mpsc) ──┘
-   └── PlayerEvent (broadcast) ──> thread ytm-ext (extensões)
+ │  spawn(tokio, 2 workers) ─> InnerTube / yt-dlp / LRCLIB ─ AppMsg (std mpsc) + request_repaint ─┘
+ │  PlayerCmd (tokio mpsc) ─> Ctl (tarefa tokio: Queue, resolve, pré-carga, rádio, chips, telemetria)
+ │       │   └─ spawn: offline.local_file → senão join(resolver.resolve, api.player_meta ≤1,5 s)
+ │       └─ AudioEngine (crossbeam) ─> ytm-decoder ─ Chunk{gain} (bounded 32 ≈3 s) ─> ytm-output (cpal)
+ │                                 <── AudioEvent (tokio mpsc) ──┘
+ │  PlayerView: Arc<Mutex> (UI lê/clona por frame)
+ ├─ PlayerEvent (broadcast) ─> ytm-ext (extensões)
+ └─ Offline (Arc): tarefas tokio + Semaphore(1) ─> download Range ─> SQLite; avisos via take_notices + repaint
+SQLite: um Connection atrás de Mutex no Store (capas, URLs, histórico, settings, offline)
 ```
 
-- Telas carregam via `YtmApp::load_state` com `AbortHandle`; trocar de tela chama `PageState::suspend()` (aborta HTTP) e `ThumbCache::cancel_pending()`.
-- O controlador de fila roda no tokio: a fila avança e pré-carrega mesmo minimizado (sem repaint).
+- Trocar de tela: `PageState::suspend()` aborta o HTTP; `ThumbCache::cancel_pending()`.
+- Fila avança, estende rádio e pré-carrega minimizado (sem repaint). UI minimizada não desenha.
+- Faixa atual mudou → `watch_info` (avaliação, abas, counterpart → `PlayerCmd::SetCounterpart`); letras/relacionados só ao abrir a aba.
+- Rádio infinito: com ≤3 faixas restantes (e repetir ≠ fila) busca `continuation` → `automix` → automix descoberto pela playlist de origem (`PlayTracks.playlist_id`).
+- Música↔Vídeo: `Track::swapped` troca a faixa, `map_position` calcula a posição, `pending_seek` aplica após `load`.
+- Telemetria: `Started` → `stats/playback` (precisa de `PlayerMeta` do slot); troca/fim → `stats/watchtime` (segundos ouvidos). Só logado e com "Registrar histórico" ligado.
 
-## Pontos de extensão
+## 4. Restrições e decisões críticas
 
-- Nova extensão: implementar `ext::Extension` e registrar em `YtmApp::new` (`ext::spawn_host`). Recebe `PlayerEvent::{TrackChanged, Stopped}`.
-- Nova tela: variante em `router::Route`, carregamento em `YtmApp::load_state`, desenho em `ui/pages/`.
-- Novo endpoint: método em `client.rs` + parser com teste sobre fixture real.
-- Letras sincronizadas: `next` → aba de letras (`browseId MPLYt…`), parser `timedLyricsModel` (ver ytmusicapi). Equalizador: estágio no `Consumer` de `output.rs`. Offline: `stream.rs` já grava em arquivo; persistir em vez de apagar.
+- **Áudio: só AAC-LC em M4A.** symphonia não decodifica Opus; no HE-AAC (itag 139) decodifica só o núcleo LC a 22,05 kHz sem SBR (sem erro nem distorção de tempo, mas banda ~11 kHz) — medido em `live_quality_decode`. Por isso: Alta = `141/…/140` (256 kbps só Premium), Média = 140, **Economia = menor AAC-LC disponível** (no YouTube hoje também é o 140). Download em arquivo temp (RAM constante), gapless via pré-carga no decoder.
+- **Normalização**: LUFS = `trackAbsoluteLoudnessLkfs` ou `loudnessDb + loudnessTargetLkfs` (sem alvo: −14). Ganho para −14 LUFS, máx. +4 dB/−15 dB, limitador suave. `loudnessDb` sozinho é relativo ao alvo de −7 LKFS das respostas de 2026 (por isso não usar "atenua só se > 0").
+- **Memória**: janela eframe vazia com OpenGL = ~130 MB no driver NVIDIA (Vulkan ~309 MB). Minimizado: `SetProcessWorkingSetSize(-1,-1)` + `thumbs.clear()` → ~11 MB WS. Renderer = glow.
+- **Limites**: texturas LRU 80 (`thumbs::MAX_TEXTURES`, não despeja o visível); capas 250→200 MB; pilha 24 telas (5 com dados); histórico de buscas 200; PCM ~3 s; offline padrão 4 GB (configurável); um download offline por vez; `all_tracks` até 2000 faixas.
+- **Tipografia**: 9 tamanhos fixos (`theme::SIZES`). Tamanhos soltos incham o atlas (WS 163→105 MB). Nunca `FontId::new` arbitrário; use `theme::font*`.
+- **Cores**: só constantes de `theme.rs` (superfícies, texto, `ON_LIGHT/ON_DARK`, camadas translúcidas `ROW_HOVER`…). Base para o futuro sistema de temas.
+- **Repaint reativo**: tocando 500 ms; letra sincronizada visível 150 ms; arrastando seek 16 ms; download ativo 1 s; minimizado nada.
+- **Testes de UI**: `egui_kittest` (liga `accesskit`; `eframe` em dev-deps também). Widgets desenhados à mão expõem rótulo via `widget_info`. Spinners repintam sempre: use `run_steps`, não `run`. Cliques por PostMessage não servem.
+- **egui 0.31** (há 0.37): migrar exige revisar `Modal`, `menu_button`, `UiBuilder`, `CornerRadius`, `popup_below_widget`.
 
-## Decisões e restrições
+## 5. Segurança (regras)
 
-- **Áudio M4A/AAC só**: symphonia não decodifica Opus; yt-dlp pede `bestaudio[ext=m4a][acodec^=mp4a.40.2]/140`. Download em arquivo temp (RAM constante), seek nativo do fMP4 com fallback por varredura, gapless via pré-carga no decoder, reamostragem linear com estado no `Consumer`.
-- **Memória**: janela eframe vazia com OpenGL = ~130 MB no driver NVIDIA (medido; Vulkan ~309 MB). Minimizado: `SetProcessWorkingSetSize(-1,-1)` + `thumbs.clear()` → ~11 MB WS. Renderer = glow.
-- **Limites**: texturas LRU 80 (`thumbs::MAX_TEXTURES`, nunca despeja o que está visível); capas em disco 250 MB → limpa até 200 MB (`store::COVERS_MAX_BYTES`); pilha de navegação 24 telas, só 5 atrás da atual mantêm dados (`router.rs`); histórico de buscas 200; fila de PCM ~3 s.
-- **Tipografia**: `theme::font*` encaixa tamanhos em uma escala fixa. Com ~15 tamanhos soltos o WS navegando era ~163 MB; com a escala, ~105 MB. Não use `FontId::new` com tamanhos arbitrários.
-- **Último soak (10 ciclos, release)**: WS 101–109 MB, privado 121–132 MB, ciclo 2→10 privado −2,4 MB; texturas 80, telas carregadas 6, downloads pendentes 0.
-- **Repaint reativo**: só pede frames tocando (500 ms) ou em animações; minimizado não desenha.
-- **egui 0.31** (há 0.37 no crates.io): migrar exige revisar `Modal`, `menu_button`, `UiBuilder`, `CornerRadius`.
-- **Testes de UI**: `egui_kittest` (dev-dep) liga `accesskit`; o `eframe` em dev-dependencies também liga, senão o `egui-winit` não compila. Cliques simulados por PostMessage não servem (winit recebe `WM_MOUSELEAVE` porque o cursor real está fora).
+- Sessão só em disco via DPAPI (`secure_store`) com entropia própria; JSON zerado (`zeroize`); `StoredCookie` com `Debug` manual e zera no `Drop`. `--login` imprime só contagem/origem.
+- Nada de cookies/`SAPISIDHASH`/query de URL em logs, toasts ou erros: `util::redact::error(&e)`; reqwest com `.without_url()`.
+- **yt-dlp**: `--ignore-config`, `--`, só videoId validado, URL de saída HTTPS googlevideo. Sem cookies por padrão. Se o erro exigir conta (`needs_auth`: idade, bot, Premium, privado), nova tentativa com `--config-locations -` e **stdin** = `--add-headers 'Cookie:…'` (aspas simples; recusa `'`/quebra de linha), URL `www.youtube.com` (o yt-dlp escopa o Cookie ao host), buffer zerado após escrever. **Nunca `--cookies -`**: no yt-dlp 2026.11.23 não lê stdin e grava o jar em texto num arquivo `-`. Nunca passar `-v` com cookies (o debug imprime o stdin).
+- Telemetria só para `s./www.youtube.com/api/stats/{playback,watchtime}` reescrito para music.youtube.com. LRCLIB recebe só metadados da faixa.
+- Miniaturas só de CDNs permitidos; chaves de capa SHA-1; arquivos offline nomeados pelo videoId validado.
+- Mutações exigem login, validam ids e títulos (`<`/`>` proibidos, máx. 150).
+- `.gitignore` cobre `*.db*`, `session.dat`, cookies, `*.m4a`, `*.part`, logs, scratchpad.
 
-## Segurança (regras)
+## 6. Contrato InnerTube (`WEB_REMIX`)
 
-- Sessão só em disco via DPAPI (`secure_store`), com entropia própria; buffers JSON zerados (`zeroize`). `StoredCookie` tem `Debug` manual e zera o valor no `Drop`.
-- Nada de cookies/`SAPISIDHASH`/query de URLs em logs, toasts ou erros: formatar erros com `util::redact::error(&e)`; erros do reqwest com `.without_url()`.
-- yt-dlp roda **sem cookies** (evita cookies.txt em texto puro), com `--ignore-config` e `--`, só com videoId validado (`validate::is_video_id`); URL devolvida tem que ser HTTPS do googlevideo.
-- Miniaturas só de CDNs permitidos (`validate::is_allowed_image_url`); chaves do cache de capas são SHA-1 (sem nomes de arquivo externos).
-- Import do Firefox lê `cookies.sqlite` em memória (`deserialize_read_exact`); import Chromium via yt-dlp grava o jar numa pasta do app e faz `shred` logo depois.
-- Mutações exigem login (`require_auth`), validam ids e títulos (`<`/`>` proibidos, máx. 150).
+- `POST https://music.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false`, corpo `context.client{clientName: WEB_REMIX, clientVersion, hl, gl, visitorData, platform: DESKTOP}`.
+- `clientVersion`/`VISITOR_DATA`/`jsUrl` do `ytcfg` de music.youtube.com; fallback `1.YYYYMMDD.01.00`.
+- Headers: `X-Youtube-Client-Name: 67`, `X-Youtube-Client-Version`, `Origin`/`X-Origin`, `X-Goog-Visitor-Id`, `Cookie`; logado: `Authorization: SAPISIDHASH <ts>_<sha1("<ts> <SAPISID> https://music.youtube.com")>` + `X-Goog-AuthUser: 0`. Anônimo: `Cookie: SOCS=CAI`.
+- **`player`** só responde `OK` com `playbackContext.contentPlaybackContext.signatureTimestamp` (extraído de `signatureTimestamp:NNNNN` no player JS `jsUrl`); sem ele: `UNPLAYABLE "A página precisa ser atualizada"`. Usado só para `playerConfig.audioConfig` e `playbackTracking.videostats{Playback,Watchtime}Url` (stream vem do yt-dlp).
+- **Telemetria**: GET da URL com `ver=2&c=WEB_REMIX&cver&cpn` (+ `st=0&et&cmt&state&final=1` no watchtime), cookies e SAPISIDHASH. `cpn` = 16 chars base64url por reprodução.
+- **`next`** `{videoId?, playlistId (RDAMVM<id> = rádio da faixa), params?, isAudioOnly, enablePersistentPlaylistPanel, tunerSettingValue: AUTOMIX_SETTING_NORMAL, watchEndpointMusicSupportedConfigs}` → `…watchNextTabbedResultsRenderer.tabs`: [0] `musicQueueRenderer{content.playlistPanelRenderer{contents, playlistId, continuations[0].nextRadioContinuationData.continuation}, subHeaderChipCloud.chipCloudRenderer.chips[].chipCloudChipRenderer.navigationEndpoint.queueUpdateCommand.fetchContentsCommand.watchEndpoint{playlistId, params}}`; abas com `browseEndpoint.browseId` `MPLYt…` (letras) e `MPTRt…` (relacionados). Itens: `playlistPanelVideoRenderer`; com versão vinculada `playlistPanelVideoWrapperRenderer{primaryRenderer, counterpart[0]{counterpartRenderer, segmentMap.segment[]{primaryVideoStartTimeMilliseconds, counterpartVideoStartTimeMilliseconds, durationMilliseconds}}}` (não aparece para visitante); fim de álbum: `automixPreviewVideoRenderer…watchPlaylistEndpoint{RDAMPL<id>, params}`. Avaliação: `playerOverlays…likeStatusEntity.likeStatus` (ou `likeButtonRenderer.likeStatus`). Continuação do rádio: `next {continuation}` → `continuationContents.playlistPanelContinuation`. `musicVideoType`: ATV = música, OMV/UGC = vídeo.
+- **Letras**: `browse {browseId: MPLY…}` com cliente `ANDROID_MUSIC 7.21.50` (anônimo) → `contents.elementRenderer…timedLyricsModel.lyricsData.timedLyricsData[]{lyricLine, cueRange.startTimeMilliseconds}` (`sourceMessage`); sem `cueRange` = não sincronizada. `WEB_REMIX` → `sectionListRenderer.contents[].musicDescriptionShelfRenderer.description` (texto). Estratégia: oficial sincronizada → LRCLIB sincronizada → oficial texto → LRCLIB texto.
+- **Relacionados**: `browse {MPTR…}` → `sectionListRenderer.contents`: carrosséis (Talvez você também goste, Playlists recomendadas, Outras apresentações, Artistas parecidos) + `musicDescriptionShelfRenderer` (Sobre o artista).
+- browseIds: `FEmusic_home` (+params do chip), `FEmusic_explore`, `FEmusic_charts`, `FEmusic_moods_and_genres(_category)`, `FEmusic_new_releases(_albums|_videos)`, artista `UC…`, álbum `MPREb_…`, playlist `VL…`, curtidas `VLLM`, `FEmusic_liked_playlists`, `FEmusic_liked_albums`, `FEmusic_library_corpus_track_artists`, `FEmusic_history`. Ordenação: A–Z `ggMGKgQIARAA`, Z–A `ggMGKgQIARAB`, recentes `ggMGKgQIABAB`.
+- Continuações de `browse`/`search`: clássica `nextContinuationData.continuation` → `?ctoken=&continuation=&type=next` → `continuationContents.{sectionListContinuation|musicShelfContinuation|gridContinuation}`; 2025 `continuationItemRenderer…continuationCommand.token` → corpo `{"continuation": t}` → `onResponseReceivedActions[0].appendContinuationItemsAction.continuationItems`.
+- Busca: `search {query, params?}`; Todos = `musicCardShelfRenderer` + `itemSectionRenderer`; filtros = params dos chips. Sugestões: `music/get_search_suggestions {input}`.
+- Mutações: `playlist/create {title, description, privacyStatus, videoIds?}`, `browse/edit_playlist {playlistId, actions:[ACTION_SET_PLAYLIST_NAME|DESCRIPTION|PRIVACY, ACTION_ADD_VIDEO{addedVideoId}, ACTION_REMOVE_VIDEO{removedVideoId,setVideoId}]}`, `playlist/delete`, `like/like|dislike|removelike {target:{videoId|playlistId}}`, `subscription/subscribe|unsubscribe {channelIds}`. `setVideoId` = `playlistItemData.playlistSetVideoId`.
 
-## Contrato InnerTube (`WEB_REMIX`)
+## 7. Medições
 
-- `POST https://music.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false`, corpo com `context.client {clientName: WEB_REMIX, clientVersion, hl, gl, visitorData}`.
-- `clientVersion`/`VISITOR_DATA` lidos do `ytcfg` de `music.youtube.com` (`bootstrap`); fallback `1.YYYYMMDD.01.00`.
-- Headers: `X-Youtube-Client-Name: 67`, `X-Youtube-Client-Version`, `Origin`/`X-Origin`, `X-Goog-Visitor-Id`, `Cookie`; logado: `Authorization: SAPISIDHASH <ts>_<sha1("<ts> <SAPISID> https://music.youtube.com")>` e `X-Goog-AuthUser: 0`. Sem conta: `Cookie: SOCS=CAI`.
-- browseIds: `FEmusic_home` (+`params` do chip), `FEmusic_explore`, `FEmusic_charts`, `FEmusic_moods_and_genres`, `FEmusic_moods_and_genres_category` (+params), `FEmusic_new_releases(_albums|_videos)`, artista `UC…`, álbum `MPREb_…`, playlist `VL…`, curtidas `VLLM`, biblioteca `FEmusic_liked_playlists`, `FEmusic_liked_albums`, `FEmusic_library_corpus_track_artists`, `FEmusic_history`.
-- Ordenação da biblioteca (`params`): A–Z `ggMGKgQIARAA`, Z–A `ggMGKgQIARAB`, recentes `ggMGKgQIABAB`.
-- Continuações: clássica `nextContinuationData.continuation` → `?ctoken=&continuation=&type=next` → `continuationContents.{sectionListContinuation|musicShelfContinuation|gridContinuation}`; 2025 `continuationItemRenderer…continuationCommand.token` → corpo `{"continuation": t}` → `onResponseReceivedActions[0].appendContinuationItemsAction.continuationItems`.
-- Busca: `search {query, params?}`; "Todos" = `musicCardShelfRenderer` (melhor resultado) + `itemSectionRenderer` de 1 item; filtros = params dos chips (`musicShelfRenderer` + continuação clássica). Sugestões: `music/get_search_suggestions {input}`.
-- Fila: `next {videoId?, playlistId (RDAMVM<id> = rádio), isAudioOnly, enablePersistentPlaylistPanel}` → `playlistPanelRenderer`.
-- Mutações: `playlist/create {title, description, privacyStatus, videoIds?}`, `browse/edit_playlist {playlistId, actions:[ACTION_SET_PLAYLIST_NAME|DESCRIPTION|PRIVACY, ACTION_ADD_VIDEO{addedVideoId}, ACTION_REMOVE_VIDEO{removedVideoId,setVideoId}]}`, `playlist/delete`, `like/like|removelike {target:{playlistId|videoId}}`, `subscription/subscribe|unsubscribe {channelIds}`. `setVideoId` = `playlistItemData.playlistSetVideoId`.
+- Soak fase 2 (10 ciclos): WS 101–109 MB, privado 121–132 MB, ciclo 2→10 privado −2,4 MB; texturas 80.
+- Soak fase 3: ver seção atualizada abaixo.
 
-## Roadmap
+## 8. Roadmap
 
-- [x] Fase 1: login efêmero + DPAPI, InnerTube, Início, motor de áudio gapless, player.
-- [x] Fase 2: chips de humor, Explorar (lançamentos, paradas, gêneros), artista/álbum/playlist, busca com autocomplete/histórico/filtros/melhor resultado, biblioteca com ordenação, mutações (criar/editar/excluir playlist, adicionar/remover faixas, salvar na biblioteca, curtir, inscrever), LRU 80 + capas em SQLite, redaction de segredos, extensões, `--soak`.
-- [ ] Mutações testadas ao vivo com conta real (testes manuais; não há teste automatizado que altere a conta).
-- [ ] Bandeja do sistema, teclas de mídia/SMTC, letras sincronizadas, Discord RPC, equalizador, modo offline, fonte CJK opcional.
+- [x] Fase 1: login efêmero + DPAPI, InnerTube, Início, motor gapless, player.
+- [x] Fase 2: chips, Explorar, artista/álbum/playlist, busca completa, biblioteca, mutações, LRU 80 + capas SQLite, redaction, extensões, `--soak`.
+- [x] Fase 3: fila dinâmica (rádio infinito, automix, chips, reordenar, aleatório, repetir), painel A seguir/Letras (oficial + LRCLIB)/Relacionados, Música↔Vídeo, Gostei/Não gostei, telemetria de reprodução, yt-dlp com cookies via stdin, modo offline, normalização, qualidade, cores em `theme.rs`, `--login`, git.
+- [ ] Fase 4: integração nativa com o SO (`souvlaki`: SMTC/teclas de mídia), bandeja do sistema com 0% GPU, atalhos globais, auditoria final (segurança/memória).
+- [ ] Backlog: Sistema de Temas Customizáveis (paleta em runtime sobre `theme.rs`), Discord RPC, equalizador (estágio no `Consumer`), fonte CJK opcional, migração egui 0.37.

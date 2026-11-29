@@ -12,12 +12,12 @@ use super::actions::Action;
 use super::dialogs::{self, Dialog, DialogAction};
 use super::login::{self, LoginAction, LoginUi};
 use super::pages;
-use super::panel::{self, Load, PanelState};
+use super::panel::{self, Load, PanelState, PanelTab};
 use super::player_bar::{self, BarState, PlayerAction, PlayerUi};
 use super::router::{Content, Nav, Route};
 use super::search_bar::{SearchBar, SearchEvent};
 use super::sidebar;
-use super::soak::{self, Soak, Step};
+use super::soak::{self, Soak, SoakTab, Step};
 use super::thumbs::ThumbCache;
 use super::widgets;
 use super::theme;
@@ -104,6 +104,7 @@ pub struct YtmApp {
     window_title: String,
     was_minimized: bool,
     soak: Option<Soak>,
+    soak_seen: soak::Seen,
 }
 
 impl YtmApp {
@@ -169,6 +170,7 @@ impl YtmApp {
             window_title: String::new(),
             was_minimized: false,
             soak: opts.soak_cycles.map(Soak::new),
+            soak_seen: soak::Seen::default(),
         };
         if app.soak.is_some() {
             // O soak toca faixas de verdade para exercitar fila/letras/relacionados: sem som.
@@ -1090,7 +1092,34 @@ impl YtmApp {
         let loaded = self.nav.loaded_count();
         let covers = self.store.covers_bytes();
         let atlas = ctx.fonts(|f| f.font_image_size());
-        let step = soak.tick(ready, || soak::sample_now(stats.textures, stats.pending, loaded, covers, atlas))?;
+        // Evidências da fase 3 (acumuladas no ciclo, zeradas a cada amostra).
+        {
+            let seen = &mut self.soak_seen;
+            let v = self.player.view();
+            seen.played |= self.player.engine().status().state == PlaybackState::Playing;
+            seen.queue_len = seen.queue_len.max(v.queue.len());
+            seen.chips = seen.chips.max(v.chips.len());
+            seen.chip_applied |= v.chips.iter().skip(1).any(|c| c.selected);
+            if let Some(l) = self.panel.lyrics.ready() {
+                seen.lyrics |= l.is_some();
+                seen.lyrics_synced |= l.as_ref().is_some_and(|l| l.synced);
+            }
+            if let Some(r) = self.panel.related.ready() {
+                seen.related_sections = seen.related_sections.max(r.sections.len());
+            }
+            seen.downloads |= matches!(st.route, Route::Library(t) if t.is_local()) && st.content.is_some();
+            seen.settings |= matches!(self.dialog, Some(Dialog::Settings { .. }));
+        }
+        let seen = self.soak_seen;
+        let mut sampled = false;
+        let step = soak.tick(ready, || {
+            sampled = true;
+            soak::sample_now(stats.textures, stats.pending, loaded, covers, atlas, seen)
+        });
+        if sampled {
+            self.soak_seen = soak::Seen::default();
+        }
+        let step = step?;
         let first = |kind: ItemKind| -> Option<Action> {
             let p = self.nav.current().page()?;
             let item = p.sections.iter().flat_map(|s| &s.items).find(|i| i.kind == kind)?;
@@ -1117,6 +1146,31 @@ impl YtmApp {
             Step::FirstAlbum => first(ItemKind::Album),
             Step::FirstPlaylist => first(ItemKind::Playlist),
             Step::Back => Some(Action::Back),
+            Step::PlaySong => {
+                let s = self.nav.current().search()?;
+                let item = s.items.iter().find(|i| i.video_id.is_some())?.clone();
+                Some(Action::PlayItem(Box::new(item)))
+            }
+            Step::Panel(tab) => {
+                self.panel.open = true;
+                self.panel.tab = match tab {
+                    SoakTab::Queue => PanelTab::Queue,
+                    SoakTab::Lyrics => PanelTab::Lyrics,
+                    SoakTab::Related => PanelTab::Related,
+                };
+                None
+            }
+            Step::QueueChip => (self.player.view().chips.len() > 1).then_some(Action::QueueChip(1)),
+            Step::Downloads => Some(Action::Navigate(Route::Library(LibraryTab::Downloads))),
+            Step::OpenSettings => Some(Action::OpenSettings),
+            Step::CloseDialog => {
+                self.dialog = None;
+                None
+            }
+            Step::Stop => {
+                self.player.engine().stop();
+                None
+            }
             Step::Scroll(y) => {
                 self.nav.current_mut().scroll_to = Some(y);
                 None

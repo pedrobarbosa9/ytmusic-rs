@@ -61,7 +61,7 @@ fn settings_form(ui: &mut egui::Ui, draft: &mut Settings, used_mb: u64) -> Optio
                 let hint = match q {
                     AudioQuality::High => "Alta — 256 kbps (Premium) ou 128 kbps",
                     AudioQuality::Medium => "Média — 128 kbps AAC",
-                    AudioQuality::Low => "Economia — 48 kbps HE-AAC",
+                    AudioQuality::Low => "Economia — menor AAC-LC disponível",
                 };
                 ui.selectable_value(&mut draft.quality, q, hint);
             }

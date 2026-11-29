@@ -1,6 +1,8 @@
 //! Modo `--soak N`: navega sozinho por N ciclos (Início, Explorar, paradas,
-//! gêneros, busca + filtros, artista, álbum, playlist, voltar...) e registra
-//! a memória do processo a cada ciclo para provar ausência de vazamentos.
+//! gêneros, busca + filtros, artista, álbum, playlist, voltar...) e, desde a
+//! fase 3, toca uma faixa (volume 0) para exercitar fila/rádio, chips e as abas
+//! A seguir/Letras/Relacionados, além de Downloads e Configurações. Registra a
+//! memória do processo a cada ciclo para provar ausência de vazamentos.
 //! O relatório vai para `%LOCALAPPDATA%\ytmusic-rs\soak-report.txt`.
 
 use std::time::{Duration, Instant};
@@ -23,6 +25,23 @@ pub enum Step {
     FirstAlbum,
     FirstPlaylist,
     Back,
+    /// Toca a primeira música da busca (rádio da faixa, volume 0).
+    PlaySong,
+    Panel(SoakTab),
+    /// Segundo chip de refinamento da fila.
+    QueueChip,
+    Downloads,
+    OpenSettings,
+    CloseDialog,
+    /// Para a reprodução no fim do ciclo.
+    Stop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SoakTab {
+    Queue,
+    Lyrics,
+    Related,
 }
 
 const CYCLE: &[Step] = &[
@@ -37,6 +56,11 @@ const CYCLE: &[Step] = &[
     Step::Scroll(2000.0),
     Step::Search,
     Step::FilterSongs,
+    Step::PlaySong,
+    Step::Panel(SoakTab::Queue),
+    Step::QueueChip,
+    Step::Panel(SoakTab::Lyrics),
+    Step::Panel(SoakTab::Related),
     Step::Scroll(2500.0),
     Step::FilterAlbums,
     Step::SearchAll,
@@ -49,6 +73,11 @@ const CYCLE: &[Step] = &[
     Step::Back,
     Step::Back,
     Step::Back,
+    Step::Downloads,
+    Step::OpenSettings,
+    Step::CloseDialog,
+    Step::Panel(SoakTab::Queue),
+    Step::Stop,
 ];
 
 /// Tempo para miniaturas visíveis carregarem antes do próximo passo.
@@ -64,6 +93,22 @@ pub struct Sample {
     pub covers_disk_kb: u64,
     /// Lado do atlas de fontes do egui (largura x altura em px).
     pub font_atlas: [usize; 2],
+    /// Evidências das telas da fase 3 neste ciclo.
+    pub seen: Seen,
+}
+
+/// O que as etapas da fase 3 de fato alcançaram durante o ciclo.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Seen {
+    pub played: bool,
+    pub queue_len: usize,
+    pub chips: usize,
+    pub chip_applied: bool,
+    pub lyrics: bool,
+    pub lyrics_synced: bool,
+    pub related_sections: usize,
+    pub downloads: bool,
+    pub settings: bool,
 }
 
 pub struct Soak {
@@ -140,6 +185,11 @@ impl Soak {
             s.font_atlas[0],
             s.font_atlas[1]
         ));
+        let v = s.seen;
+        self.lines.push(format!(
+            "          tocou {} | fila {} | chips {} (aplicado {}) | letra {} (sincronizada {}) | relacionados {} seções | downloads {} | configurações {}",
+            v.played, v.queue_len, v.chips, v.chip_applied, v.lyrics, v.lyrics_synced, v.related_sections, v.downloads, v.settings
+        ));
         tracing::info!("{}", self.lines.last().expect("linha"));
         self.samples.push(s);
         if self.cycle >= self.cycles {
@@ -168,8 +218,16 @@ impl Soak {
     }
 }
 
-pub fn sample_now(textures: usize, pending: usize, loaded_pages: usize, covers_bytes: u64, font_atlas: [usize; 2]) -> Sample {
+pub fn sample_now(
+    textures: usize,
+    pending: usize,
+    loaded_pages: usize,
+    covers_bytes: u64,
+    font_atlas: [usize; 2],
+    seen: Seen,
+) -> Sample {
     Sample {
+        seen,
         font_atlas,
         mem: process_memory(),
         textures,
