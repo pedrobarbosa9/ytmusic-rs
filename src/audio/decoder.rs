@@ -1,0 +1,567 @@
+//! Thread de decodificação (symphonia). Produz blocos PCM para o canal de saída,
+//! trata seek e encadeia a faixa pré-carregada sem lacuna (gapless).
+
+use std::path::PathBuf;
+use std::sync::atomic::Ordering::*;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{anyhow, Context, Result};
+use crossbeam_channel::{Receiver, SendTimeoutError, Sender};
+use symphonia::core::audio::SampleBuffer;
+use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL};
+use symphonia::core::errors::Error as SymError;
+use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
+use symphonia::core::io::MediaSourceStream;
+use symphonia::core::meta::MetadataOptions;
+use symphonia::core::probe::Hint;
+use symphonia::core::units::{Time, TimeBase};
+use tokio::sync::mpsc::UnboundedSender;
+
+use super::engine::{AudioEvent, Chunk, MediaSource, PlaybackState, Shared};
+use super::stream::StreamFile;
+
+/// Frames por bloco enviado à saída (~93 ms a 44,1 kHz).
+const TARGET_FRAMES: usize = 4096;
+
+pub(crate) enum DecoderCmd {
+    Load { id: u64, src: MediaSource, gen: u64, epoch: u64, duration_hint: Option<Duration>, gain: f32 },
+    Preload { id: u64, src: MediaSource, epoch: u64, duration_hint: Option<Duration>, gain: f32 },
+    PlayPreloaded { gen: u64 },
+    ClearPreload,
+    Seek { gen: u64, pos: Duration },
+    Stop,
+    Shutdown,
+}
+
+pub(crate) struct DecoderCtx {
+    pub cmd_rx: Receiver<DecoderCmd>,
+    pub chunk_tx: Sender<Chunk>,
+    pub shared: Arc<Shared>,
+    pub events: UnboundedSender<AudioEvent>,
+    pub rt: tokio::runtime::Handle,
+    pub http: reqwest::Client,
+    pub tmp_dir: PathBuf,
+}
+
+struct Pending {
+    id: u64,
+    stream: Arc<StreamFile>,
+    epoch: u64,
+    duration_hint: Option<Duration>,
+    gain: f32,
+}
+
+struct ActiveTrack {
+    id: u64,
+    stream: Arc<StreamFile>,
+    epoch: u64,
+    duration_hint: Option<Duration>,
+    gain: f32,
+    format: Box<dyn FormatReader>,
+    decoder: Box<dyn Decoder>,
+    track_id: u32,
+    time_base: Option<TimeBase>,
+    rate: u32,
+    channels: u16,
+    dur_ms: u64,
+    /// Após um seek: descarta pacotes que terminam antes deste timestamp.
+    skip_until: Option<u64>,
+    sbuf: Option<SampleBuffer<f32>>,
+    sbuf_frames: usize,
+    sbuf_channels: usize,
+    eof: bool,
+}
+
+struct DecoderThread {
+    ctx: DecoderCtx,
+    gen: u64,
+    active: Option<ActiveTrack>,
+    pending: Option<Pending>,
+}
+
+pub(crate) fn spawn(ctx: DecoderCtx) {
+    std::thread::Builder::new()
+        .name("ytm-decoder".into())
+        .spawn(move || DecoderThread { ctx, gen: 0, active: None, pending: None }.run())
+        .expect("falha ao criar a thread de decodificação");
+}
+
+enum Step {
+    Chunk(Chunk),
+    Eof,
+}
+
+impl DecoderThread {
+    fn run(mut self) {
+        loop {
+            let cmd = if self.active.is_none() {
+                match self.ctx.cmd_rx.recv() {
+                    Ok(c) => Some(c),
+                    Err(_) => return,
+                }
+            } else {
+                self.ctx.cmd_rx.try_recv().ok()
+            };
+            if let Some(cmd) = cmd {
+                if !self.handle(cmd) {
+                    return;
+                }
+                continue;
+            }
+
+            let gen = self.gen;
+            let Some(at) = self.active.as_mut() else { continue };
+            match decode_chunk(at, gen) {
+                Ok(Step::Chunk(chunk)) => {
+                    if !self.send_chunk(chunk) {
+                        return;
+                    }
+                }
+                Ok(Step::Eof) => self.on_eof(),
+                Err(e) => {
+                    let at = self.active.take().expect("faixa ativa");
+                    if self.ctx.shared.epoch.load(Acquire) == at.epoch {
+                        tracing::warn!("erro de decodificação: {e:#}");
+                        self.ctx.shared.set_state(PlaybackState::Stopped);
+                        let _ = self.ctx.events.send(AudioEvent::Error(at.id, format!("{e:#}")));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Retorna `false` quando a thread deve terminar.
+    fn handle(&mut self, cmd: DecoderCmd) -> bool {
+        match cmd {
+            DecoderCmd::Load { id, src, gen, epoch, duration_hint, gain } => {
+                self.gen = gen;
+                self.active = None;
+                self.pending = None;
+                match self.open_source(src, id) {
+                    Ok(stream) => self.activate(Pending { id, stream, epoch, duration_hint, gain }),
+                    Err(e) => self.report(id, epoch, anyhow!(e).context("falha ao abrir o áudio")),
+                }
+            }
+            DecoderCmd::Preload { id, src, epoch, duration_hint, gain } => {
+                if epoch == self.ctx.shared.epoch.load(Acquire) {
+                    match self.open_source(src, id) {
+                        Ok(stream) => self.pending = Some(Pending { id, stream, epoch, duration_hint, gain }),
+                        Err(e) => tracing::warn!("pré-carga falhou: {e}"),
+                    }
+                }
+            }
+            DecoderCmd::PlayPreloaded { gen } => {
+                self.gen = gen;
+                self.active = None;
+                if let Some(p) = self.pending.take() {
+                    self.activate(p);
+                } else {
+                    self.ctx.shared.set_state(PlaybackState::Stopped);
+                }
+            }
+            DecoderCmd::ClearPreload => self.pending = None,
+            DecoderCmd::Seek { gen, pos } => {
+                self.gen = gen;
+                if let Some(at) = self.active.as_mut() {
+                    if let Err(e) = seek_track(at, &self.ctx.shared, pos) {
+                        let id = at.id;
+                        let epoch = at.epoch;
+                        self.active = None;
+                        self.report(id, epoch, e);
+                    }
+                }
+            }
+            DecoderCmd::Stop => {
+                self.active = None;
+                self.pending = None;
+            }
+            DecoderCmd::Shutdown => return false,
+        }
+        true
+    }
+
+    fn open_source(&self, src: MediaSource, id: u64) -> std::io::Result<Arc<StreamFile>> {
+        match src {
+            MediaSource::Url(url) => StreamFile::start(&self.ctx.rt, &self.ctx.http, url, &self.ctx.tmp_dir, id),
+            MediaSource::File(path) => StreamFile::local(path),
+        }
+    }
+
+    fn activate(&mut self, p: Pending) {
+        let (id, epoch) = (p.id, p.epoch);
+        match open_track(id, p.stream, epoch, p.duration_hint, p.gain, &self.ctx.shared) {
+            Ok(t) => {
+                if t.dur_ms > 0 && self.ctx.shared.track.load(Acquire) == id {
+                    self.ctx.shared.duration_ms.store(t.dur_ms, Release);
+                }
+                self.active = Some(t);
+            }
+            Err(e) => self.report(id, epoch, e),
+        }
+    }
+
+    fn report(&self, id: u64, epoch: u64, e: anyhow::Error) {
+        // Cancelamentos (nova faixa escolhida) não são erros para o usuário.
+        if self.ctx.shared.epoch.load(Acquire) != epoch {
+            return;
+        }
+        tracing::warn!("faixa {id}: {e:#}");
+        self.ctx.shared.set_state(PlaybackState::Stopped);
+        let _ = self.ctx.events.send(AudioEvent::Error(id, format!("{e:#}")));
+    }
+
+    fn on_eof(&mut self) {
+        let finished = self.active.take().expect("faixa ativa");
+        if let Some(p) = self.pending.take() {
+            // Gapless: a próxima faixa entra no mesmo fluxo, sem trocar a geração.
+            self.activate(p);
+            if self.active.is_some() {
+                return;
+            }
+        }
+        let end = Chunk {
+            gen: self.gen,
+            track: finished.id,
+            rate: finished.rate,
+            channels: finished.channels,
+            start_frame: 0,
+            dur_ms: finished.dur_ms,
+            end: true,
+            gain: finished.gain,
+            data: Vec::new(),
+        };
+        self.send_chunk(end);
+    }
+
+    /// Envia com espera interrompível: comandos continuam sendo atendidos
+    /// enquanto o canal está cheio (ex.: pausado). Retorna `false` no shutdown.
+    fn send_chunk(&mut self, mut chunk: Chunk) -> bool {
+        loop {
+            match self.ctx.chunk_tx.send_timeout(chunk, Duration::from_millis(60)) {
+                Ok(()) => return true,
+                Err(SendTimeoutError::Timeout(c)) => {
+                    chunk = c;
+                    while let Ok(cmd) = self.ctx.cmd_rx.try_recv() {
+                        if !self.handle(cmd) {
+                            return false;
+                        }
+                    }
+                    if chunk.gen != self.gen {
+                        return true; // bloco obsoleto (seek/load/stop)
+                    }
+                }
+                Err(SendTimeoutError::Disconnected(_)) => return false,
+            }
+        }
+    }
+}
+
+fn open_track(
+    id: u64,
+    stream: Arc<StreamFile>,
+    epoch: u64,
+    duration_hint: Option<Duration>,
+    gain: f32,
+    shared: &Arc<Shared>,
+) -> Result<ActiveTrack> {
+    let reader = stream.reader(shared.clone(), epoch).context("abrindo cache de áudio")?;
+    let mss = MediaSourceStream::new(Box::new(reader), Default::default());
+    let mut hint = Hint::new();
+    hint.with_extension("m4a");
+    let probed = symphonia::default::get_probe()
+        .format(&hint, mss, &FormatOptions { enable_gapless: true, ..Default::default() }, &MetadataOptions::default())
+        .context("formato de áudio não suportado")?;
+    let format = probed.format;
+    let track = format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        .ok_or_else(|| anyhow!("nenhuma trilha de áudio decodificável"))?;
+    let params = track.codec_params.clone();
+    let decoder = symphonia::default::get_codecs()
+        .make(&params, &DecoderOptions::default())
+        .context("codec não suportado (apenas AAC/M4A nesta versão)")?;
+
+    let rate = params.sample_rate.unwrap_or(44_100);
+    let channels = params.channels.map(|c| c.count() as u16).unwrap_or(2);
+    let dur_ms = match (params.n_frames, params.time_base) {
+        (Some(n), Some(tb)) => {
+            let t = tb.calc_time(n);
+            (t.seconds as f64 * 1000.0 + t.frac * 1000.0) as u64
+        }
+        (Some(n), None) => n * 1000 / rate as u64,
+        _ => duration_hint.map_or(0, |d| d.as_millis() as u64),
+    };
+
+    Ok(ActiveTrack {
+        id,
+        stream,
+        epoch,
+        duration_hint,
+        gain,
+        track_id: track.id,
+        time_base: params.time_base,
+        format,
+        decoder,
+        rate,
+        channels,
+        dur_ms,
+        skip_until: None,
+        sbuf: None,
+        sbuf_frames: 0,
+        sbuf_channels: 0,
+        eof: false,
+    })
+}
+
+fn ts_to_frames(time_base: Option<TimeBase>, rate: u32, ts: u64) -> u64 {
+    match time_base {
+        Some(tb) => {
+            let t = tb.calc_time(ts);
+            ((t.seconds as f64 + t.frac) * rate as f64) as u64
+        }
+        None => ts,
+    }
+}
+
+fn secs_to_ts(at: &ActiveTrack, secs: f64) -> u64 {
+    match at.time_base {
+        Some(tb) if tb.numer > 0 => (secs * tb.denom as f64 / tb.numer as f64) as u64,
+        _ => (secs * at.rate as f64) as u64,
+    }
+}
+
+fn seek_track(at: &mut ActiveTrack, shared: &Arc<Shared>, pos: Duration) -> Result<()> {
+    let time = Time::new(pos.as_secs(), pos.subsec_nanos() as f64 / 1e9);
+    match at.format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(at.track_id) }) {
+        Ok(seeked) => {
+            at.decoder.reset();
+            at.skip_until = Some(seeked.required_ts);
+            at.eof = false;
+            Ok(())
+        }
+        Err(e) => {
+            // Fallback robusto (ex.: MP4 fragmentado sem índice): reabre do início
+            // e pula pacotes pelo timestamp, sem decodificá-los (muito rápido).
+            tracing::debug!("seek nativo falhou ({e}); usando varredura");
+            let mut fresh = open_track(at.id, at.stream.clone(), at.epoch, at.duration_hint, at.gain, shared)?;
+            fresh.skip_until = Some(secs_to_ts(&fresh, pos.as_secs_f64()));
+            *at = fresh;
+            Ok(())
+        }
+    }
+}
+
+fn decode_chunk(at: &mut ActiveTrack, gen: u64) -> Result<Step> {
+    if at.eof {
+        return Ok(Step::Eof);
+    }
+    let mut data: Vec<f32> = Vec::with_capacity(TARGET_FRAMES * at.channels.max(1) as usize);
+    let mut start_frame: Option<u64> = None;
+    let mut retries_left = 3;
+
+    loop {
+        let packet = match at.format.next_packet() {
+            Ok(p) => p,
+            Err(SymError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                at.eof = true;
+                break;
+            }
+            Err(SymError::ResetRequired) => {
+                at.decoder.reset();
+                continue;
+            }
+            Err(SymError::IoError(e)) => return Err(anyhow!(e).context("leitura do stream")),
+            Err(e) => return Err(anyhow!(e).context("demux")),
+        };
+        if packet.track_id() != at.track_id {
+            continue;
+        }
+        let ts = packet.ts();
+        if let Some(skip) = at.skip_until {
+            if ts + packet.dur() <= skip {
+                continue;
+            }
+            at.skip_until = None;
+        }
+
+        let decoded = match at.decoder.decode(&packet) {
+            Ok(d) => d,
+            Err(SymError::DecodeError(e)) => {
+                tracing::debug!("pacote corrompido ignorado: {e}");
+                retries_left -= 1;
+                if retries_left == 0 {
+                    return Err(anyhow!("muitos pacotes corrompidos"));
+                }
+                continue;
+            }
+            Err(e) => return Err(anyhow!(e).context("decodificação")),
+        };
+        let spec = *decoded.spec();
+        let frames = decoded.frames();
+        if frames == 0 {
+            continue;
+        }
+        let ch = spec.channels.count();
+        if !data.is_empty() && (ch as u16 != at.channels || spec.rate != at.rate) {
+            // Mudança de formato no meio do bloco (raro): termina o bloco aqui.
+            // O pacote atual é perdido (~23 ms), aceitável nessa situação.
+            at.channels = ch as u16;
+            at.rate = spec.rate;
+            break;
+        }
+        at.channels = ch as u16;
+        at.rate = spec.rate;
+
+        if at.sbuf.is_none() || decoded.capacity() > at.sbuf_frames || ch != at.sbuf_channels {
+            at.sbuf = Some(SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));
+            at.sbuf_frames = decoded.capacity();
+            at.sbuf_channels = ch;
+        }
+        if start_frame.is_none() {
+            start_frame = Some(ts_to_frames(at.time_base, at.rate, ts));
+        }
+        let sbuf = at.sbuf.as_mut().expect("sample buffer");
+        sbuf.copy_interleaved_ref(decoded);
+        data.extend_from_slice(sbuf.samples());
+        if data.len() / ch >= TARGET_FRAMES {
+            break;
+        }
+    }
+
+    if data.is_empty() {
+        return Ok(Step::Eof);
+    }
+    Ok(Step::Chunk(Chunk {
+        gen,
+        track: at.id,
+        rate: at.rate,
+        channels: at.channels,
+        start_frame: start_frame.unwrap_or(0),
+        dur_ms: at.dur_ms,
+        end: false,
+        gain: at.gain,
+        data,
+    }))
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+    use crate::audio::engine::PlaybackState;
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8};
+
+    fn shared() -> Arc<Shared> {
+        Arc::new(Shared {
+            gen: AtomicU64::new(0),
+            epoch: AtomicU64::new(0),
+            paused: AtomicBool::new(false),
+            volume_bits: AtomicU32::new(1f32.to_bits()),
+            state: AtomicU8::new(PlaybackState::Loading as u8),
+            track: AtomicU64::new(1),
+            pos_frames: AtomicU64::new(0),
+            rate: AtomicU32::new(44_100),
+            duration_ms: AtomicU64::new(0),
+        })
+    }
+
+    /// Cada qualidade: itag escolhido, taxa/canais e se o tempo decodificado bate
+    /// com os timestamps (detecta HE-AAC/SBR mal interpretado: áudio "acelerado").
+    /// `cargo test live_quality_decode -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_quality_decode() {
+        use crate::models::AudioQuality;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let resolver = crate::audio::resolver::Resolver::new(Arc::new(crate::cache::store::Store::in_memory(1).unwrap()));
+        let http = crate::api::build_http_client().unwrap();
+        for q in AudioQuality::ALL {
+            let r = rt.block_on(resolver.resolve("dQw4w9WgXcQ", q, None)).expect("resolve");
+            let itag = r.url.split(['?', '&']).find_map(|kv| kv.strip_prefix("itag=")).unwrap_or("?").to_owned();
+            let sf = StreamFile::start(rt.handle(), &http, r.url, &std::env::temp_dir(), 7).unwrap();
+            let mut at = match open_track(7, sf, 0, r.duration, 1.0, &shared()) {
+                Ok(a) => a,
+                Err(e) => panic!("{}: itag {itag} não abre no symphonia: {e:#}", q.label()),
+            };
+            let (mut frames, mut peak, mut last_start, mut rate) = (0u64, 0f32, 0u64, at.rate);
+            while frames < 30 * at.rate as u64 {
+                match decode_chunk(&mut at, 0) {
+                    Ok(Step::Chunk(c)) => {
+                        frames += (c.data.len() / c.channels as usize) as u64;
+                        peak = c.data.iter().fold(peak, |p, s| p.max(s.abs()));
+                        last_start = c.start_frame;
+                        rate = c.rate;
+                    }
+                    Ok(Step::Eof) => break,
+                    Err(e) => panic!("{}: itag {itag} falha ao decodificar: {e:#}", q.label()),
+                }
+            }
+            let decoded_s = frames as f64 / rate as f64;
+            let ts_s = last_start as f64 / rate as f64;
+            println!(
+                "{:<8} itag {itag:>3}: {} Hz, {} ch, pico {peak:.2}, decodificado {decoded_s:.1} s vs timestamps {ts_s:.1} s",
+                q.label(),
+                rate,
+                at.channels
+            );
+            assert!(peak > 0.05, "silencioso");
+            assert!(rate >= 44_100, "{}: só AAC-LC de banda cheia (HE-AAC perderia o SBR)", q.label());
+            assert!((decoded_s - ts_s).abs() < 1.0, "tempo decodificado diverge dos timestamps (SBR?)");
+        }
+    }
+
+    /// yt-dlp -> download progressivo -> symphonia -> seek. `cargo test -- --ignored live_`
+    #[test]
+    #[ignore]
+    fn live_resolve_decode_seek() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let resolver = crate::audio::resolver::Resolver::new(Arc::new(crate::cache::store::Store::in_memory(1).unwrap()));
+        let r = rt.block_on(resolver.resolve("dQw4w9WgXcQ", crate::models::AudioQuality::Medium, None)).expect("resolve");
+        println!("ext={} dur={:?}", r.ext, r.duration);
+        let shared = Arc::new(Shared {
+            gen: AtomicU64::new(0),
+            epoch: AtomicU64::new(0),
+            paused: AtomicBool::new(false),
+            volume_bits: AtomicU32::new(1f32.to_bits()),
+            state: AtomicU8::new(PlaybackState::Loading as u8),
+            track: AtomicU64::new(1),
+            pos_frames: AtomicU64::new(0),
+            rate: AtomicU32::new(44_100),
+            duration_ms: AtomicU64::new(0),
+        });
+        let http = crate::api::build_http_client().unwrap();
+        let t0 = std::time::Instant::now();
+        let sf = StreamFile::start(rt.handle(), &http, r.url, &std::env::temp_dir(), 1).unwrap();
+        let mut at = open_track(1, sf, 0, r.duration, 1.0, &shared).expect("open");
+        println!("aberto em {:?}: {} Hz, {} ch, {} ms", t0.elapsed(), at.rate, at.channels, at.dur_ms);
+
+        let mut frames = 0usize;
+        let mut peak = 0f32;
+        while frames < at.rate as usize * 5 {
+            match decode_chunk(&mut at, 0).expect("decode") {
+                Step::Chunk(c) => {
+                    frames += c.data.len() / c.channels as usize;
+                    peak = c.data.iter().fold(peak, |p, s| p.max(s.abs()));
+                }
+                Step::Eof => panic!("EOF cedo demais"),
+            }
+        }
+        println!("5 s decodificados em {:?}, pico {peak:.3}", t0.elapsed());
+        assert!(peak > 0.05, "áudio silencioso?");
+
+        let t1 = std::time::Instant::now();
+        seek_track(&mut at, &shared, Duration::from_secs(120)).expect("seek");
+        let Step::Chunk(c) = decode_chunk(&mut at, 0).expect("decode pós-seek") else { panic!("EOF") };
+        let secs = c.start_frame as f64 / c.rate as f64;
+        println!("seek para 120 s -> {secs:.2} s em {:?}", t1.elapsed());
+        assert!((secs - 120.0).abs() < 1.0);
+
+        // Até o fim, para validar EOF.
+        let mut chunks = 0;
+        while let Step::Chunk(_) = decode_chunk(&mut at, 0).expect("decode") {
+            chunks += 1;
+        }
+        println!("EOF após +{chunks} blocos; total {:?}", t0.elapsed());
+    }
+}
