@@ -18,6 +18,9 @@ mod util;
 
 use std::path::PathBuf;
 
+#[global_allocator]
+static ALLOC: util::sysinfo::CountingAlloc = util::sysinfo::CountingAlloc;
+
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {

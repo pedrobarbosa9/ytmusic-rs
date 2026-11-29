@@ -19,7 +19,7 @@ cargo test live_auth -- --ignored --nocapture --test-threads=1   # CONTA REAL (s
 cargo run --release --example bare_window                # baseline de memória do driver
 ```
 
-- Toolchain: rustup MSVC + VS Build Tools (C++). yt-dlp via winget (também procurado em `%LOCALAPPDATA%\Microsoft\WinGet\Packages\yt-dlp*` ou `YTMUSIC_YTDLP`).
+- Toolchain: rustup MSVC + VS Build Tools (C++). yt-dlp via winget (também procurado em `%LOCALAPPDATA%\Microsoft\WinGet\Packages\yt-dlp*` ou `YTMUSIC_YTDLP`). Para faixas que exigem conta e para Alta/256 kbps: **deno ou Node.js** no PATH (ou `%ProgramFiles%\nodejs`) — sem runtime JS o yt-dlp logado não lista formatos.
 - Arquivos do app: log `%LOCALAPPDATA%\ytmusic-rs\ytmusic-rs.log` (`RUST_LOG=ytmusic_rs=debug`), banco `...\library.db`, offline `...\offline\<videoId>.m4a`, stream temporário `...\audio\` (limpo ao iniciar), sessão `%APPDATA%\ytmusic-rs\session.dat` (DPAPI).
 - Args (`main.rs`): nenhum = app; `--login`; `--soak N`; `--login-webview <perfil>` (processo filho interno).
 - Fixtures reais anônimas em `tests/fixtures/*.json`. Regerar: script Python buscando o endpoint e removendo `trackingParams`, `clickTrackingParams`, `accessibility*`, `menu`, `loggingContext`, `responseContext`, `frameworkUpdates`; URLs de telemetria viram exemplos.
@@ -45,7 +45,7 @@ cargo run --release --example bare_window                # baseline de memória 
 | `decoder.rs` | Thread `ytm-decoder`: symphonia, seek nativo fMP4 + fallback por varredura, gapless (pending), ganho por faixa no `Chunk`. | `DecoderCmd`, `spawn` (crate) |
 | `output.rs` | Thread `ytm-output` (rodio/cpal): reamostragem linear com estado, volume × ganho da faixa com rampa de 12 ms, `soft_limit` (joelho 0,9), libera o dispositivo após 5 s ocioso. | |
 | `stream.rs` | Download por `Range` (2 MB) para arquivo temp + leitor `Read+Seek` bloqueante cancelável. `StreamFile::local(path)` = arquivo offline (não apaga). | |
-| `resolver.rs` | yt-dlp + cache de URL (SQLite, chave `videoId` p/ Média, `videoId@high|low`). | `Resolver::new(store)`, `resolve(video, AudioQuality, Option<&Session>)`, `invalidate`, `ytdlp_path` |
+| `resolver.rs` | yt-dlp + cache de URL (SQLite, chave `videoId` p/ Média, `videoId@high|low`). Anônimo primeiro; logado (stdin) se o erro exigir conta, ou direto em Alta com sessão (Premium → itag 141). Detecta runtime JS (`find_js_runtime`: deno > node) para `--js-runtimes`. | `Resolver::new(store)`, `resolve(video, AudioQuality, Option<&Session>)`, `invalidate`, `ytdlp_path` |
 
 ### Demais
 | Módulo | Responsabilidade | Contratos |
@@ -57,7 +57,7 @@ cargo run --release --example bare_window                # baseline de memória 
 | `ext/` | `trait Extension{name, on_player_event}`; `spawn_host(rx, exts)` em thread `ytm-ext`. `history.rs` grava plays locais. | |
 | `models/mod.rs` | Tipos de domínio. | `Track{video_id,title,artist,album,duration,thumbnail,set_video_id,is_video,counterpart}` (`from_item`, `swapped`), `Counterpart{track, segments}` (`map_position`), `Segment`, `WatchQueue{tracks,chips,continuation,automix,playlist_id}`, `QueueChip`, `WatchInfo{lyrics_id,related_id,like_status,counterpart}`, `LikeStatus`, `Lyrics{lines,synced,source}` (`active_line`), `LyricLine`, `Related{sections,about}`, `PlayerMeta{loudness_lufs,playback_url,watchtime_url}`, `AudioQuality::{High,Medium,Low}`, `Settings{quality,normalize,report_history,offline_limit_mb}`, `Page/Section/MediaItem/PlayTarget/BrowseTarget/Continuation/Chip`, `LibraryTab` (+`Downloads`, `is_local`), `LibrarySort`, `Privacy`. |
 | `util/` | `redact.rs` (`redact`, `error(&anyhow)`), `validate.rs` (`is_video_id`, `is_safe_token`, `is_allowed_image_url`, `is_allowed_stream_url`), `sysinfo.rs`. | |
-| `live_auth.rs` | Testes `#[ignore]` com a conta real (Início, Biblioteca, like/dislike ida-e-volta, playlist temporária, telemetria→Histórico, Música↔Vídeo). | |
+| `live_auth.rs` | Testes `#[ignore]` com a conta real; todos desfazem o que mudam: Início + Biblioteca, like→dislike→neutro conferido no `next`, playlist temporária (criar/adicionar/renomear/remover/excluir em guarda), salvar/remover álbum, telemetria→topo do Histórico, Música↔Vídeo (dados) e **ponta a ponta no controlador** (motor real, volume 0). | |
 
 ### `ui/` (egui 0.31)
 | Arquivo | Responsabilidade |
@@ -98,7 +98,7 @@ SQLite: um Connection atrás de Mutex no Store (capas, URLs, histórico, setting
 
 ## 4. Restrições e decisões críticas
 
-- **Áudio: só AAC-LC em M4A.** symphonia não decodifica Opus; no HE-AAC (itag 139) decodifica só o núcleo LC a 22,05 kHz sem SBR (sem erro nem distorção de tempo, mas banda ~11 kHz) — medido em `live_quality_decode`. Por isso: Alta = `141/…/140` (256 kbps só Premium), Média = 140, **Economia = menor AAC-LC disponível** (no YouTube hoje também é o 140). Download em arquivo temp (RAM constante), gapless via pré-carga no decoder.
+- **Áudio: só AAC-LC em M4A.** symphonia não decodifica Opus; no HE-AAC (itag 139) decodifica só o núcleo LC a 22,05 kHz sem SBR (sem erro nem distorção de tempo, mas banda ~11 kHz) — medido em `live_quality_decode`. Por isso: Alta = `141/…/140` (256 kbps; só aparece logado em conta Premium, via sessão no stdin + runtime JS), Média = 140, **Economia = menor AAC-LC disponível** (no YouTube hoje também é o 140). Download em arquivo temp (RAM constante), gapless via pré-carga no decoder.
 - **Normalização**: LUFS = `trackAbsoluteLoudnessLkfs` ou `loudnessDb + loudnessTargetLkfs` (sem alvo: −14). Ganho para −14 LUFS, máx. +4 dB/−15 dB, limitador suave. `loudnessDb` sozinho é relativo ao alvo de −7 LKFS das respostas de 2026 (por isso não usar "atenua só se > 0").
 - **Memória**: janela eframe vazia com OpenGL = ~130 MB no driver NVIDIA (Vulkan ~309 MB). Minimizado: `SetProcessWorkingSetSize(-1,-1)` + `thumbs.clear()` → ~11 MB WS. Renderer = glow.
 - **Limites**: texturas LRU 80 (`thumbs::MAX_TEXTURES`, não despeja o visível); capas 250→200 MB; pilha 24 telas (5 com dados); histórico de buscas 200; PCM ~3 s; offline padrão 4 GB (configurável); um download offline por vez; `all_tracks` até 2000 faixas.
@@ -112,7 +112,7 @@ SQLite: um Connection atrás de Mutex no Store (capas, URLs, histórico, setting
 
 - Sessão só em disco via DPAPI (`secure_store`) com entropia própria; JSON zerado (`zeroize`); `StoredCookie` com `Debug` manual e zera no `Drop`. `--login` imprime só contagem/origem.
 - Nada de cookies/`SAPISIDHASH`/query de URL em logs, toasts ou erros: `util::redact::error(&e)`; reqwest com `.without_url()`.
-- **yt-dlp**: `--ignore-config`, `--`, só videoId validado, URL de saída HTTPS googlevideo. Sem cookies por padrão. Se o erro exigir conta (`needs_auth`: idade, bot, Premium, privado), nova tentativa com `--config-locations -` e **stdin** = `--add-headers 'Cookie:…'` (aspas simples; recusa `'`/quebra de linha), URL `www.youtube.com` (o yt-dlp escopa o Cookie ao host), buffer zerado após escrever. **Nunca `--cookies -`**: no yt-dlp 2026.11.23 não lê stdin e grava o jar em texto num arquivo `-`. Nunca passar `-v` com cookies (o debug imprime o stdin).
+- **yt-dlp**: `--ignore-config`, `--`, só videoId validado, URL de saída HTTPS googlevideo. Sem cookies por padrão. Se o erro exigir conta (`needs_auth`: idade, bot, Premium, privado), nova tentativa com `--config-locations -` e **stdin** = `--add-headers 'Cookie:…'` (aspas simples; recusa `'`/quebra de linha), URL `www.youtube.com` (o yt-dlp escopa o Cookie ao host), buffer zerado após escrever. **Nunca `--cookies -`**: no yt-dlp 2026.11.23 não lê stdin e grava o jar em texto num arquivo `-`. Nunca passar `-v` com cookies (o debug imprime o stdin). Desde o yt-dlp 2025.11 os clientes que aceitam cookies exigem runtime JS (EJS): sem deno/node o modo logado volta "The page needs to be reloaded"/sem formatos; com `--js-runtimes node:<caminho>` lista 140/141.
 - Telemetria só para `s./www.youtube.com/api/stats/{playback,watchtime}` reescrito para music.youtube.com. LRCLIB recebe só metadados da faixa.
 - Miniaturas só de CDNs permitidos; chaves de capa SHA-1; arquivos offline nomeados pelo videoId validado.
 - Mutações exigem login, validam ids e títulos (`<`/`>` proibidos, máx. 150).
@@ -136,7 +136,8 @@ SQLite: um Connection atrás de Mutex no Store (capas, URLs, histórico, setting
 ## 7. Medições
 
 - Soak fase 2 (10 ciclos): WS 101–109 MB, privado 121–132 MB, ciclo 2→10 privado −2,4 MB; texturas 80.
-- Soak fase 3: ver seção atualizada abaixo.
+- Soak fase 3 (release): ver abaixo.
+- Conta real (29/11/2026, `live_auth`, 8/8): Início 3 seções + 11 chips na 1ª página; Biblioteca carrega as 5 abas (Álbuns vazia na conta → validada salvando/removendo um álbum: 0→1→0); like/dislike/removelike refletidos no `next`; `stats/playback`+`watchtime` aceitos e a faixa no topo do Histórico em ~5 s; playlist temporária completa e excluída; fila logada traz `playlistPanelVideoWrapperRenderer` (16–20 de 50 com versão vinculada); alternância no controlador 60,0 s → 61,5 s (mapa esperava 61,2 s) em ~3 s; yt-dlp logado via stdin: Média 140, Alta 141, nenhum arquivo criado.
 
 ## 8. Roadmap
 

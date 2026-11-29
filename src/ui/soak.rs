@@ -87,6 +87,8 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(25);
 #[derive(Debug, Clone, Copy)]
 pub struct Sample {
     pub mem: ProcessMemory,
+    /// Heap vivo do Rust (alocador contador).
+    pub rust_heap: usize,
     pub textures: usize,
     pub pending_thumbs: usize,
     pub loaded_pages: usize,
@@ -174,10 +176,11 @@ impl Soak {
         self.cycle += 1;
         self.step = 0;
         self.lines.push(format!(
-            "ciclo {:>2}: WS {:>6.1} MB | privado {:>6.1} MB | texturas {:>3} | downloads pendentes {:>2} | telas carregadas {:>2} | capas em disco {:>6} KB | atlas {}x{}",
+            "ciclo {:>2}: WS {:>6.1} MB | privado {:>6.1} MB | heap Rust {:>6.1} MB | texturas {:>3} | downloads pendentes {:>2} | telas carregadas {:>2} | capas em disco {:>6} KB | atlas {}x{}",
             self.cycle,
             s.mem.working_set as f64 / 1048576.0,
             s.mem.private as f64 / 1048576.0,
+            s.rust_heap as f64 / 1048576.0,
             s.textures,
             s.pending_thumbs,
             s.loaded_pages,
@@ -204,11 +207,13 @@ impl Soak {
             let n = (self.samples.len() - 2).max(1) as f64;
             let ws = (last.mem.working_set as f64 - first.mem.working_set as f64) / 1048576.0;
             let pv = (last.mem.private as f64 - first.mem.private as f64) / 1048576.0;
+            let hp = (last.rust_heap as f64 - first.rust_heap as f64) / 1048576.0;
             self.lines.push(format!(
-                "variação do ciclo 2 ao {}: WS {ws:+.1} MB ({:+.2} MB/ciclo), privado {pv:+.1} MB ({:+.2} MB/ciclo)",
+                "variação do ciclo 2 ao {}: WS {ws:+.1} MB ({:+.2} MB/ciclo), privado {pv:+.1} MB ({:+.2} MB/ciclo), heap Rust {hp:+.1} MB ({:+.2} MB/ciclo)",
                 self.samples.len(),
                 ws / n,
-                pv / n
+                pv / n,
+                hp / n
             ));
         }
         let report = self.lines.join("\n");
@@ -228,6 +233,7 @@ pub fn sample_now(
 ) -> Sample {
     Sample {
         seen,
+        rust_heap: crate::util::sysinfo::rust_heap_bytes(),
         font_atlas,
         mem: process_memory(),
         textures,

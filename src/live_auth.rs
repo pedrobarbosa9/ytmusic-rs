@@ -160,3 +160,87 @@ async fn live_auth_song_video_switch_keeps_position() {
     let back = track.swapped().unwrap().counterpart.unwrap();
     assert!(back.map_position(mapped).abs_diff(pos) < 1000, "ida e volta preserva a posição");
 }
+
+/// Salvar/remover álbum da biblioteca (aba Álbuns com dado real; estado restaurado).
+#[tokio::test]
+#[ignore]
+async fn live_auth_save_album_roundtrip() {
+    let (api, _) = api().await;
+    // "A Night At The Opera" (fixture `album.json`).
+    const ALBUM: &str = "OLAK5uy_l1f7SwAdoPQcJCeha3GlMxYiLQxtu4v14";
+    let count = |p: &crate::models::Page| p.sections.iter().map(|s| s.items.len()).sum::<usize>();
+    let before = count(&api.library(LibraryTab::Albums, LibrarySort::RecentlyAdded).await.expect("álbuns"));
+    api.set_in_library(ALBUM, true).await.expect("salvar");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let during = api.library(LibraryTab::Albums, LibrarySort::RecentlyAdded).await.expect("álbuns");
+    let found = during.sections.iter().flat_map(|s| &s.items).any(|i| i.kind == crate::models::ItemKind::Album);
+    api.set_in_library(ALBUM, false).await.expect("remover");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let after = count(&api.library(LibraryTab::Albums, LibrarySort::RecentlyAdded).await.expect("álbuns"));
+    println!("álbuns na biblioteca: antes {before}, com o salvo {}, depois {after}", count(&during));
+    assert!(found && count(&during) == before + 1, "álbum salvo não apareceu na aba Álbuns");
+    assert_eq!(after, before, "estado da biblioteca restaurado");
+}
+
+/// Música ↔ Vídeo de ponta a ponta no controlador (motor real, volume 0):
+/// toca, pula para 60 s, alterna e confere a posição mapeada na outra versão.
+#[test]
+#[ignore]
+fn live_auth_controller_switch_end_to_end() {
+    use crate::audio::controller::{PlayerCmd, PlayerHandle};
+    use crate::audio::PlaybackState;
+    use std::time::Instant;
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (api, _) = rt.block_on(api());
+    let api = Arc::new(api);
+    let q = rt.block_on(api.watch_queue(Some(SONG), None, None)).expect("rádio");
+    let track = q.tracks.into_iter().find(|t| t.counterpart.is_some()).expect("faixa com versão vinculada");
+    let cp_id = track.counterpart.as_ref().unwrap().track.video_id.clone();
+    let expected_ms = track.counterpart.as_ref().unwrap().map_position(60_000);
+
+    let store = Arc::new(crate::cache::store::Store::in_memory(1).unwrap());
+    let resolver = Arc::new(crate::audio::resolver::Resolver::new(store.clone()));
+    let dir = std::env::temp_dir().join(format!("ytm-live-switch-{}", std::process::id()));
+    let offline = crate::offline::Offline::new(store, dir.clone(), api.clone(), resolver.clone(), rt.handle().clone(), Arc::new(|| {}));
+    // Sem telemetria aqui (o histórico já é testado à parte).
+    let settings = crate::models::Settings { report_history: false, ..Default::default() };
+    let player = PlayerHandle::spawn(rt.handle(), api, resolver, offline, settings, Arc::new(|| {}));
+    player.engine().set_volume(0.0);
+
+    let wait = |what: &str, secs: u64, cond: &dyn Fn() -> bool| {
+        let t0 = Instant::now();
+        while !cond() {
+            assert!(t0.elapsed() < Duration::from_secs(secs), "timeout: {what}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        println!("{what} em {:.1} s", t0.elapsed().as_secs_f32());
+    };
+    player.send(PlayerCmd::PlayTracks { tracks: vec![track.clone()], start: 0, shuffle: false, playlist_id: None });
+    wait("tocando a versão original", 30, &|| player.engine().status().state == PlaybackState::Playing);
+    player.engine().seek(Duration::from_secs(60));
+    wait("posição em 60 s", 30, &|| {
+        let s = player.engine().status();
+        s.state == PlaybackState::Playing && s.position >= Duration::from_secs(60)
+    });
+    let before = player.engine().status().position.as_millis() as u64;
+    player.send(PlayerCmd::SwitchCounterpart);
+    wait("tocando a versão vinculada", 40, &|| {
+        player.view().current().is_some_and(|t| t.video_id == cp_id) && player.engine().status().state == PlaybackState::Playing
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    let after = player.engine().status().position.as_millis() as u64;
+    let want = track.counterpart.as_ref().unwrap().map_position(before);
+    println!(
+        "{} -> {}: posição {:.1} s -> {:.1} s (esperado ~{:.1} s; mapa de 60 s = {:.1} s)",
+        track.video_id,
+        cp_id,
+        before as f64 / 1000.0,
+        after as f64 / 1000.0,
+        want as f64 / 1000.0,
+        expected_ms as f64 / 1000.0
+    );
+    player.engine().stop();
+    let _ = std::fs::remove_dir_all(dir);
+    assert!(after.abs_diff(want) < 3_000, "posição não foi mantida ao alternar");
+}
