@@ -57,7 +57,14 @@ pub fn show(
         ui.add_space(28.0);
     }
     if res.items.is_empty() && res.top.is_none() {
-        ui.label(egui::RichText::new(format!("Nenhum resultado para \"{query}\"")).color(theme::TEXT_DIM));
+        widgets::empty_state(
+            ui,
+            "🔍",
+            &format!("Nenhum resultado para \"{query}\""),
+            "Confira a ortografia ou tente outras palavras (artista, música, álbum).",
+            None,
+            out,
+        );
         return;
     }
     if !res.items.is_empty() {

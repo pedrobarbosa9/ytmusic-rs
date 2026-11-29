@@ -1,5 +1,6 @@
-# Build
+# Build e pacotes de distribuição
 /target
+/dist/
 
 # Bancos SQLite (o app usa %LOCALAPPDATA%, mas nunca versionar cópias locais)
 *.db

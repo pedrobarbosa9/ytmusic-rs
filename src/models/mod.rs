@@ -320,12 +320,14 @@ impl Counterpart {
     /// Posição equivalente na versão vinculada (continuidade ao alternar).
     /// Fora dos trechos mapeados, usa o trecho mais próximo.
     pub fn map_position(&self, pos_ms: u64) -> u64 {
-        let inside = self.segments.iter().find(|s| pos_ms >= s.primary_ms && pos_ms < s.primary_ms + s.duration_ms);
+        // Saturante: os trechos vêm do servidor (valores hostis não estouram).
+        let inside =
+            self.segments.iter().find(|s| pos_ms >= s.primary_ms && pos_ms < s.primary_ms.saturating_add(s.duration_ms));
         match inside {
-            Some(s) => s.counterpart_ms + (pos_ms - s.primary_ms),
+            Some(s) => s.counterpart_ms.saturating_add(pos_ms - s.primary_ms),
             None => match self.segments.iter().min_by_key(|s| s.primary_ms.abs_diff(pos_ms)) {
                 Some(s) if pos_ms < s.primary_ms => s.counterpart_ms,
-                Some(s) => s.counterpart_ms + s.duration_ms,
+                Some(s) => s.counterpart_ms.saturating_add(s.duration_ms),
                 None => pos_ms,
             },
         }
@@ -684,7 +686,8 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
     let mut total: u64 = 0;
     let mut parts = 0;
     for p in s.trim().split(':') {
-        total = total * 60 + p.trim().parse::<u64>().ok()?;
+        // checked: duração hostil ("99999999999999999999:00") não pode estourar.
+        total = total.checked_mul(60)?.checked_add(p.trim().parse::<u64>().ok()?)?;
         parts += 1;
     }
     (parts > 0 && parts <= 3).then(|| Duration::from_secs(total))

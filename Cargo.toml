@@ -1,10 +1,13 @@
 [package]
 name = "ytmusic-rs"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 description = "Cliente desktop nativo e leve para o YouTube Music (InnerTube WEB_REMIX)"
-license = "MIT"
+license = "Apache-2.0"
+repository = "https://github.com/pedrobarbosa9/ytmusic-rs"
+readme = "README.md"
 publish = false
+build = "build.rs"
 
 [dependencies]
 anyhow = "1"
@@ -43,7 +46,7 @@ raw-window-handle = "0.6"
 global-hotkey = "0.7"
 souvlaki = "0.9"
 tray-icon = "0.21"
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_Memory", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Dwm"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_Memory", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Dwm"] }
 
 [features]
 # Alocador global opcional sob o contador do soak. Avaliado na fase 4 e deixado
@@ -52,12 +55,18 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Securit
 default = []
 mimalloc = ["dep:mimalloc"]
 
+[build-dependencies]
+# Ícone, versão e manifesto embutidos no .exe (precisa do rc.exe do Windows SDK).
+winresource = "0.1"
+
 [dev-dependencies]
 # Testes de UI headless (cliques simulados por rótulo, sem janela nem mouse)
-egui_kittest = "0.31"
+egui_kittest = { version = "0.31", features = ["eframe"] }
 # O kittest liga `egui/accesskit`; o egui-winit precisa do mesmo recurso (só nos testes).
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "accesskit"] }
 
+# Sem `-C target-cpu=native` (nem aqui nem em .cargo/config.toml): o binário
+# roda em qualquer x86-64 com Windows 10/11.
 [profile.release]
 opt-level = 3
 lto = "thin"

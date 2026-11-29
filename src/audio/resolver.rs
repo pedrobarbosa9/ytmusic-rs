@@ -13,7 +13,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -29,6 +29,9 @@ use crate::util::validate::{is_allowed_stream_url, is_video_id};
 
 #[cfg(windows)]
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Início da mensagem de erro quando não há yt-dlp (o controlador não pula a fila).
+pub const YTDLP_MISSING: &str = "yt-dlp não encontrado";
 
 /// Só AAC-LC em M4A: o symphonia não tem Opus e, no HE-AAC (itag 139), decodifica
 /// só o núcleo LC a 22,05 kHz, sem SBR (banda ~11 kHz) — testado em
@@ -83,11 +86,34 @@ pub struct ResolvedStream {
 
 /// Resolve `videoId` -> URL de áudio (yt-dlp em background + cache SQLite).
 pub struct Resolver {
-    ytdlp: Option<PathBuf>,
+    tools: RwLock<Tools>,
+    /// Programas fixados (testes): nunca procura de novo.
+    fixed: bool,
+    cache: UrlCache,
+}
+
+/// Programas externos encontrados (procurados de novo por [`Resolver::rescan`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Tools {
+    pub ytdlp: Option<PathBuf>,
     /// `--js-runtimes` para as execuções logadas (os clientes do YouTube que
     /// aceitam cookies exigem decifrar assinaturas em JS desde o yt-dlp 2025.11).
-    js_runtime: Option<String>,
-    cache: UrlCache,
+    pub js_runtime: Option<String>,
+}
+
+impl Tools {
+    fn discover() -> Self {
+        let t = Tools { ytdlp: find_ytdlp(), js_runtime: find_js_runtime() };
+        match &t.ytdlp {
+            Some(p) => tracing::info!("yt-dlp: {}", p.display()),
+            None => tracing::warn!("yt-dlp não encontrado"),
+        }
+        match &t.js_runtime {
+            Some(r) => tracing::info!("runtime JS do yt-dlp (modo logado): {}", r.split(':').next().unwrap_or(r)),
+            None => tracing::warn!("sem deno/node: faixas que exigem conta não terão formatos no yt-dlp"),
+        }
+        t
+    }
 }
 
 enum RunError {
@@ -115,21 +141,32 @@ fn cache_key(video_id: &str, q: AudioQuality) -> String {
 
 impl Resolver {
     pub fn new(store: Arc<Store>) -> Self {
-        let ytdlp = find_ytdlp();
-        match &ytdlp {
-            Some(p) => tracing::info!("yt-dlp: {}", p.display()),
-            None => tracing::warn!("yt-dlp não encontrado"),
-        }
-        let js_runtime = find_js_runtime();
-        match &js_runtime {
-            Some(r) => tracing::info!("runtime JS do yt-dlp (modo logado): {}", r.split(':').next().unwrap_or(r)),
-            None => tracing::warn!("sem deno/node: faixas que exigem conta não terão formatos no yt-dlp"),
-        }
-        Self { ytdlp, js_runtime, cache: UrlCache::new(store) }
+        Self { tools: RwLock::new(Tools::discover()), fixed: false, cache: UrlCache::new(store) }
     }
 
-    pub fn ytdlp_path(&self) -> Option<&Path> {
-        self.ytdlp.as_deref()
+    /// Programas fixos, sem nova procura (testes: máquina sem yt-dlp, yt-dlp com erro).
+    #[cfg(test)]
+    pub fn with_tools(store: Arc<Store>, tools: Tools) -> Self {
+        Self { tools: RwLock::new(tools), fixed: true, cache: UrlCache::new(store) }
+    }
+
+    pub fn tools(&self) -> Tools {
+        self.tools.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Procura yt-dlp e deno/node de novo (o usuário acabou de instalar ou de
+    /// copiar o `yt-dlp.exe` para a pasta do app). Devolve o novo estado.
+    pub fn rescan(&self) -> Tools {
+        if self.fixed {
+            return self.tools();
+        }
+        let t = Tools::discover();
+        *self.tools.write().unwrap_or_else(|p| p.into_inner()) = t.clone();
+        t
+    }
+
+    pub fn ytdlp_path(&self) -> Option<PathBuf> {
+        self.tools.read().unwrap_or_else(|p| p.into_inner()).ytdlp.clone()
     }
 
     pub fn invalidate(&self, video_id: &str) {
@@ -153,7 +190,7 @@ impl Resolver {
             return Ok(ResolvedStream { url: c.url, ext: c.ext, duration: c.duration_ms.map(Duration::from_millis) });
         }
         // Alta com conta (Premium): direto pela sessão, onde o 141 (256 kbps) aparece.
-        if quality == AudioQuality::High && self.js_runtime.is_some() {
+        if quality == AudioQuality::High && self.tools().js_runtime.is_some() {
             if let Some(s) = session {
                 match self.run(video_id, quality, Some(s)).await {
                     Ok(r) => {
@@ -185,9 +222,14 @@ impl Resolver {
         quality: AudioQuality,
         session: Option<&Session>,
     ) -> Result<ResolvedStream, RunError> {
-        let exe = self.ytdlp.as_ref().ok_or_else(|| {
+        let mut tools = self.tools();
+        if tools.ytdlp.as_ref().is_none_or(|p| !p.is_file()) {
+            // Instalado/copiado depois de abrir o app, ou apagado: procura de novo.
+            tools = self.rescan();
+        }
+        let exe = tools.ytdlp.clone().ok_or_else(|| {
             RunError::Other(anyhow!(
-                "yt-dlp não encontrado. Instale com `winget install yt-dlp.yt-dlp` ou defina YTMUSIC_YTDLP"
+                "{YTDLP_MISSING}: coloque o yt-dlp.exe na pasta do ytmusic-rs.exe ou instale com `winget install yt-dlp.yt-dlp`"
             ))
         })?;
         let mut stdin_buf = match session {
@@ -205,7 +247,7 @@ impl Resolver {
         cmd.args(["--ignore-config", "--no-playlist", "--no-warnings", "--no-progress"]);
         if authed {
             cmd.args(["--config-locations", "-"]);
-            if let Some(rt) = &self.js_runtime {
+            if let Some(rt) = &tools.js_runtime {
                 cmd.args(["--js-runtimes", rt]);
             }
         }
@@ -217,6 +259,9 @@ impl Resolver {
             } else {
                 format!("https://music.youtube.com/watch?v={video_id}")
             })
+            // Mensagens de erro em UTF-8 (o Python usaria a página de código do console).
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8")
             .stdin(if authed { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -259,19 +304,42 @@ impl Resolver {
             return Err(RunError::Other(anyhow!("yt-dlp retornou uma URL de mídia inesperada")));
         }
         let ext = lines.next().unwrap_or("m4a").to_owned();
-        let duration = lines.next().and_then(|d| d.parse::<f64>().ok()).map(Duration::from_secs_f64);
+        let duration = lines.next().and_then(parse_ytdlp_duration);
         Ok(ResolvedStream { url: url.to_owned(), ext, duration })
     }
 }
 
-/// deno (padrão do yt-dlp) ou node, procurados no PATH e no local do instalador.
-fn find_js_runtime() -> Option<String> {
-    let paths: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
-    let exe = |name: &str| if cfg!(windows) { format!("{name}.exe") } else { name.to_owned() };
-    if paths.iter().any(|d| d.join(exe("deno")).is_file()) {
-        return Some("deno".into());
+/// `%(duration)s` do yt-dlp: "NA", negativo, `inf` ou `nan` = desconhecida
+/// (`Duration::from_secs_f64` entra em pânico com esses valores).
+fn parse_ytdlp_duration(s: &str) -> Option<Duration> {
+    let d = s.trim().parse::<f64>().ok()?;
+    (d.is_finite() && d > 0.0 && d < 1.0e7).then(|| Duration::from_secs_f64(d))
+}
+
+/// Pasta do `ytmusic-rs.exe` (modo portátil: yt-dlp.exe/deno.exe/node.exe ao lado).
+fn exe_dir() -> Option<PathBuf> {
+    std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf))
+}
+
+/// Pastas de busca: a do app primeiro, depois o PATH.
+fn search_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = exe_dir().into_iter().collect();
+    if let Some(path) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path).filter(|d| d.is_absolute()));
     }
-    let mut node: Vec<PathBuf> = paths.iter().map(|d| d.join(exe("node"))).collect();
+    dirs
+}
+
+/// deno (padrão do yt-dlp) ou node: pasta do app, PATH e local do instalador do Node.
+/// Sempre com caminho absoluto (`deno:<caminho>`/`node:<caminho>`): o yt-dlp não
+/// precisa procurar nada no PATH.
+fn find_js_runtime() -> Option<String> {
+    let exe = |name: &str| if cfg!(windows) { format!("{name}.exe") } else { name.to_owned() };
+    let dirs = search_dirs();
+    if let Some(p) = dirs.iter().map(|d| d.join(exe("deno"))).find(|p| p.is_file()) {
+        return Some(format!("deno:{}", p.display()));
+    }
+    let mut node: Vec<PathBuf> = dirs.iter().map(|d| d.join(exe("node"))).collect();
     if let Some(pf) = std::env::var_os("ProgramFiles") {
         node.push(PathBuf::from(pf).join("nodejs").join(exe("node")));
     }
@@ -284,12 +352,8 @@ fn find_ytdlp() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("YTMUSIC_YTDLP") {
         candidates.push(PathBuf::from(p));
     }
-    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
-        candidates.push(dir.join(exe_name));
-    }
-    if let Some(path) = std::env::var_os("PATH") {
-        candidates.extend(std::env::split_paths(&path).map(|d| d.join(exe_name)));
-    }
+    // Pasta do app (uso portátil: os dois .exe juntos) e depois o PATH.
+    candidates.extend(search_dirs().into_iter().map(|d| d.join(exe_name)));
     // O winget atualiza o PATH só para novos processos: procura direto nas pastas dele.
     if let Some(local) = dirs::data_local_dir() {
         let winget = local.join("Microsoft").join("WinGet");

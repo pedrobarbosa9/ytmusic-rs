@@ -91,9 +91,13 @@ fn downloads(ui: &mut Ui, st: &PageState, cx: &mut Ctx, out: &mut Vec<Action>) {
         ui.add_space(16.0);
     }
     if p.tracks.is_empty() {
-        ui.label(
-            egui::RichText::new("Nenhuma música baixada. Use “⬇ Baixar” no menu de uma faixa ou no cabeçalho de álbuns e playlists.")
-                .color(theme::TEXT_DIM),
+        widgets::empty_state(
+            ui,
+            "⬇",
+            "Nenhuma música baixada",
+            "Use “Baixar” no menu de três pontos de uma faixa ou o botão ⬇ no cabeçalho de álbuns e playlists para ouvir sem internet.",
+            Some(("Explorar músicas", Action::Navigate(crate::ui::router::Route::Home))),
+            out,
         );
         return;
     }
@@ -145,7 +149,15 @@ pub fn show(ui: &mut Ui, st: &PageState, tab: LibraryTab, cx: &mut Ctx, out: &mu
         return;
     }
     if p.sections.iter().all(|s| s.items.is_empty()) {
-        ui.label(egui::RichText::new("Nada por aqui ainda.").color(theme::TEXT_DIM));
+        let (icon, title, hint) = match tab {
+            LibraryTab::Playlists => ("☰", "Nenhuma playlist ainda", "Crie uma pelo menu de três pontos de qualquer música (“Adicionar à playlist” › “Nova playlist”)."),
+            LibraryTab::LikedSongs => ("👍", "Nenhuma música curtida", "Toque em 👍 no player ou use a tecla L para curtir o que está tocando."),
+            LibraryTab::Albums => ("💿", "Nenhum álbum salvo", "Abra um álbum e use “Salvar na biblioteca”."),
+            LibraryTab::Artists => ("👤", "Nenhum artista", "Inscreva-se em artistas para vê-los aqui."),
+            LibraryTab::History => ("▶", "Histórico vazio", "O que você ouvir aparece aqui (com “Registrar histórico” ligado nas Configurações)."),
+            LibraryTab::Downloads => ("⬇", "Nada por aqui ainda", ""),
+        };
+        widgets::empty_state(ui, icon, title, hint, None, out);
     }
     for (si, sec) in p.sections.iter().enumerate() {
         if sec.layout == SectionLayout::List {

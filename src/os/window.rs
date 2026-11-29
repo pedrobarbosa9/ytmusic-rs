@@ -202,3 +202,45 @@ mod tests {
         assert!(ctx.has_requested_repaint());
     }
 }
+
+/// Gera `assets/icon.ico` (ícone do executável, embutido pelo `build.rs`) a
+/// partir do mesmo desenho da janela/bandeja, em PNG por tamanho (Vista+).
+/// `cargo test generate_exe_icon -- --ignored`
+#[cfg(test)]
+#[test]
+#[ignore]
+fn generate_exe_icon() {
+    use image::ImageEncoder;
+    let sizes = [16u32, 20, 24, 32, 40, 48, 64, 128, 256];
+    let pngs: Vec<Vec<u8>> = sizes
+        .iter()
+        .map(|&s| {
+            let mut out = Vec::new();
+            image::codecs::png::PngEncoder::new(&mut out)
+                .write_image(&icon_rgba(s), s, s, image::ExtendedColorType::Rgba8)
+                .unwrap();
+            out
+        })
+        .collect();
+    let mut ico = Vec::new();
+    ico.extend_from_slice(&[0, 0, 1, 0]);
+    ico.extend_from_slice(&(sizes.len() as u16).to_le_bytes());
+    let mut offset = 6 + 16 * sizes.len() as u32;
+    for (s, png) in sizes.iter().zip(&pngs) {
+        let dim = if *s >= 256 { 0 } else { *s as u8 };
+        ico.extend_from_slice(&[dim, dim, 0, 0]);
+        ico.extend_from_slice(&1u16.to_le_bytes()); // planos
+        ico.extend_from_slice(&32u16.to_le_bytes()); // bits por pixel
+        ico.extend_from_slice(&(png.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&offset.to_le_bytes());
+        offset += png.len() as u32;
+    }
+    for png in &pngs {
+        ico.extend_from_slice(png);
+    }
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("icon.ico"), &ico).unwrap();
+    println!("assets/icon.ico: {} bytes, {} tamanhos", ico.len(), sizes.len());
+}
+

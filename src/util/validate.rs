@@ -11,20 +11,47 @@ pub fn is_safe_token(s: &str) -> bool {
     !s.is_empty() && s.len() <= 4096 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_=%.".contains(&b))
 }
 
-/// Só baixa miniaturas por HTTPS dos CDNs de imagem do Google/YouTube.
-pub fn is_allowed_image_url(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else { return false };
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = host.split(':').next().unwrap_or("");
-    const ALLOWED: &[&str] = &["googleusercontent.com", "ggpht.com", "ytimg.com", "gstatic.com"];
-    !host.is_empty() && ALLOWED.iter().any(|d| host == *d || host.ends_with(&format!(".{d}")))
+/// Host de uma URL `https://` interpretada como o reqwest a interpretaria
+/// (WHATWG: `\` vira `/`, host em minúsculas, IDNA). Recusa credenciais na
+/// URL e portas diferentes de 443. Cortar a string à mão deixava passar
+/// `https://evil.com\.googlevideo.com/` (o host real é evil.com).
+fn https_host(url: &str) -> Option<String> {
+    // O parser corrige espaços/controles silenciosamente; aqui é recusa.
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let u = reqwest::Url::parse(url).ok()?;
+    if u.scheme() != "https" || !u.username().is_empty() || u.password().is_some() || u.port().is_some_and(|p| p != 443) {
+        return None;
+    }
+    // `domain()` é None para IP literal: nunca é um CDN permitido.
+    u.domain().map(str::to_owned)
 }
 
-/// URLs de mídia devolvidas pelo yt-dlp devem ser HTTPS do googlevideo.
+fn host_in(host: &str, domains: &[&str]) -> bool {
+    domains.iter().any(|d| host == *d || host.strip_suffix(d).is_some_and(|p| p.ends_with('.')))
+}
+
+const IMAGE_HOSTS: &[&str] = &["googleusercontent.com", "ggpht.com", "ytimg.com", "gstatic.com"];
+const STREAM_HOSTS: &[&str] = &["googlevideo.com", "youtube.com"];
+
+/// Só baixa miniaturas por HTTPS dos CDNs de imagem do Google/YouTube.
+pub fn is_allowed_image_url(url: &str) -> bool {
+    https_host(url).is_some_and(|h| host_in(&h, IMAGE_HOSTS))
+}
+
+/// URLs de mídia devolvidas pelo yt-dlp devem ser HTTPS do googlevideo
+/// (ou manifestos em `*.youtube.com`).
 pub fn is_allowed_stream_url(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else { return false };
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    host.ends_with(".googlevideo.com") || host.ends_with(".youtube.com")
+    https_host(url).is_some_and(|h| h != "googlevideo.com" && host_in(&h, STREAM_HOSTS))
+}
+
+/// Redirecionamentos que o cliente HTTP aceita seguir: só HTTPS para os
+/// domínios que o app já usa (YouTube, CDNs do Google, LRCLIB).
+pub fn is_allowed_redirect(url: &reqwest::Url) -> bool {
+    const HOSTS: &[&str] =
+        &["youtube.com", "googlevideo.com", "google.com", "googleusercontent.com", "ggpht.com", "ytimg.com", "gstatic.com", "lrclib.net"];
+    https_host(url.as_str()).is_some_and(|h| host_in(&h, HOSTS))
 }
 
 #[cfg(test)]
@@ -48,6 +75,30 @@ mod tests {
         assert!(!is_allowed_image_url("https://googleusercontent.com.evil.com/x"));
         assert!(is_allowed_stream_url("https://rr1---sn-x.googlevideo.com/videoplayback?a=1"));
         assert!(!is_allowed_stream_url("file:///etc/passwd"));
+        // Truques de parsing: o host real precisa estar na lista.
+        for bad in [
+            "https://evil.com\\.googlevideo.com/videoplayback",
+            "https://evil.com\\@x.googlevideo.com/",
+            "https://x.googlevideo.com@evil.com/",
+            "https://user:pw@x.googlevideo.com/",
+            "https://x.googlevideo.com.evil.com/",
+            "https://xgooglevideo.com/",
+            "https://googlevideo.com/",
+            "https://x.googlevideo.com:8443/",
+            "https://142.250.0.1/videoplayback",
+            "http://x.googlevideo.com/",
+            "https://evil.com/#.googlevideo.com",
+            " https://x.googlevideo.com/ evil",
+        ] {
+            assert!(!is_allowed_stream_url(bad), "{bad}");
+        }
+        assert!(is_allowed_stream_url("https://RR1---SN-X.GOOGLEVIDEO.COM/videoplayback"), "host normalizado");
+        assert!(is_allowed_stream_url("https://x.googlevideo.com:443/a"));
+        assert!(!is_allowed_image_url("https://evil.com\\.ytimg.com/x.jpg"));
+        assert!(!is_allowed_image_url("https://i.ytimg.com@evil.com/x.jpg"));
+        assert!(is_allowed_redirect(&reqwest::Url::parse("https://consent.youtube.com/m?x").unwrap()));
+        assert!(!is_allowed_redirect(&reqwest::Url::parse("https://evil.com/").unwrap()));
+        assert!(!is_allowed_redirect(&reqwest::Url::parse("http://www.youtube.com/").unwrap()));
         assert!(is_safe_token("VLPLB7ytXqZFMkM"));
         assert!(!is_safe_token("a b"));
     }

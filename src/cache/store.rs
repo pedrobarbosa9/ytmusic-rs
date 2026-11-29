@@ -54,8 +54,12 @@ impl Store {
     }
 
     fn init(conn: Connection, covers_max: u64) -> Result<Self> {
+        // Outro processo com o mesmo banco (segunda instância, antivírus, backup):
+        // espera até 5 s pelo lock em vez de falhar com SQLITE_BUSY.
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
+            "PRAGMA foreign_keys=ON;
+             PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
              PRAGMA cache_size=-2048;           -- ~2 MB de cache de páginas
              PRAGMA temp_store=MEMORY;

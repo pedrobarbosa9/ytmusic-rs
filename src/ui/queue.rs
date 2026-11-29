@@ -11,6 +11,8 @@ use crate::audio::controller::PlayerView;
 use crate::models::fmt_duration;
 
 const ROW_H: f32 = 56.0;
+/// Título + artista + espaços abaixo da capa.
+const HEADER_TEXT_H: f32 = 62.0;
 
 /// Estado de arraste da fila (vive no painel entre frames).
 #[derive(Default)]
@@ -22,15 +24,21 @@ pub struct QueueUi {
 pub fn show(ui: &mut Ui, view: &PlayerView, st: &mut QueueUi, thumbs: &mut ThumbCache, out: &mut Vec<Action>) {
     let q = &view.queue;
     if let Some(cur) = view.current() {
-        // Única imagem carregada em alta resolução: a da faixa atual.
-        let side = ui.available_width().min(260.0);
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), side), Sense::hover());
-        let img = Rect::from_center_size(rect.center(), vec2(side, side));
-        thumb(ui, thumbs, cur.thumbnail.as_deref(), img, 8);
-        ui.add_space(8.0);
-        ui.label(egui::RichText::new(&cur.title).font(theme::font_bold(18.0)));
+        // Única imagem carregada em alta resolução: a da faixa atual. A capa
+        // encolhe com a altura da janela para sempre sobrar espaço para ~4
+        // linhas da fila (em 720p/560 px a capa de 260 px escondia a lista).
+        let reserve = HEADER_TEXT_H + if view.chips.is_empty() { 0.0 } else { 46.0 } + 4.0 * ROW_H;
+        let side = ui.available_width().min(260.0).min(ui.available_height() - reserve);
+        if side >= 96.0 {
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), side), Sense::hover());
+            let img = Rect::from_center_size(rect.center(), vec2(side, side));
+            thumb(ui, thumbs, cur.thumbnail.as_deref(), img, 8);
+            ui.add_space(8.0);
+        }
+        // Uma linha cada (reticências): título longo não empurra a fila para baixo.
+        ui.add(egui::Label::new(egui::RichText::new(&cur.title).font(theme::font_bold(18.0))).truncate());
         let sub = if view.local { format!("{}  •  ⬇ offline", cur.artist) } else { cur.artist.clone() };
-        ui.label(egui::RichText::new(sub).color(theme::TEXT_DIM));
+        ui.add(egui::Label::new(egui::RichText::new(sub).color(theme::TEXT_DIM)).truncate());
         ui.add_space(10.0);
     }
 

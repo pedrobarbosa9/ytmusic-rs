@@ -212,6 +212,8 @@ impl PlayerHandle {
             telemetry_wanted: None,
             sleep: None,
             warmed: None,
+            resolve_task: None,
+            recovered: None,
         };
         rt.spawn(ctl.run(rx, ev_rx));
         Self { tx, view, engine, events }
@@ -306,6 +308,11 @@ struct Ctl {
     sleep: Option<SleepTimer>,
     /// videoId cuja URL já foi aquecida como próxima faixa.
     warmed: Option<String>,
+    /// Resolução da faixa escolhida em andamento: cliques rápidos em "Próxima"
+    /// abortam a anterior (o yt-dlp morre junto, `kill_on_drop`).
+    resolve_task: Option<tokio::task::AbortHandle>,
+    /// Última recuperação automática (URL expirada no meio da faixa): uma por faixa a cada minuto.
+    recovered: Option<(String, std::time::Instant)>,
 }
 
 impl Ctl {
@@ -912,14 +919,14 @@ impl Ctl {
         self.spawn_resolve(id, idx, false, track);
     }
 
-    fn spawn_resolve(&self, id: u64, idx: usize, preload: bool, track: Track) {
+    fn spawn_resolve(&mut self, id: u64, idx: usize, preload: bool, track: Track) {
         let resolver = self.resolver.clone();
         let offline = self.offline.clone();
         let api = self.api.clone();
         let settings = self.settings.clone();
         let tx = self.tx.clone();
         let want_meta = settings.normalize || (settings.report_history && api.logged_in());
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let video_id = track.video_id.clone();
             // 1) Arquivo offline: toca sem rede; metadados (telemetria) chegam depois.
             if let Some((path, lufs)) = offline.local_file(&video_id) {
@@ -963,6 +970,11 @@ impl Ctl {
             });
             let _ = tx.send(Msg::Resolved { id, idx, preload, video_id, result });
         });
+        if !preload {
+            if let Some(old) = self.resolve_task.replace(task.abort_handle()) {
+                old.abort();
+            }
+        }
     }
 
     fn on_resolved(&mut self, id: u64, idx: usize, preload: bool, video_id: String, result: anyhow::Result<Prepared>) {
@@ -1109,13 +1121,31 @@ impl Ctl {
                     self.preload = None;
                     return;
                 }
+                let was_current = self.current.is_some_and(|c| c.id == id);
                 let slot = self.current.filter(|c| c.id == id).or(self.loading.filter(|l| l.id == id));
                 if let Some(s) = slot {
-                    if let Some(t) = self.view().queue.items.get(s.idx) {
+                    let video_id = self.view().queue.items.get(s.idx).map(|t| t.video_id.clone());
+                    if let Some(v) = &video_id {
                         // URL possivelmente expirada/bloqueada: força nova resolução.
-                        self.resolver.invalidate(&t.video_id);
+                        self.resolver.invalidate(v);
                     }
                     self.current = None;
+                    // Queda no meio da faixa (URL do googlevideo expirou durante uma
+                    // pausa longa, troca de rede): resolve de novo e retoma da posição,
+                    // uma vez por faixa a cada minuto; senão segue para a próxima.
+                    let recent = |r: &Option<(String, std::time::Instant)>| {
+                        r.as_ref().is_some_and(|(v, t)| Some(v) == video_id.as_ref() && t.elapsed() < Duration::from_secs(60))
+                    };
+                    if was_current && video_id.is_some() && !recent(&self.recovered) {
+                        let pos = self.engine.status().position;
+                        tracing::info!("stream interrompido ({}); resolvendo de novo", redact::redact(&msg));
+                        self.recovered = video_id.map(|v| (v, std::time::Instant::now()));
+                        self.play_index(s.idx);
+                        if let Some(l) = self.loading {
+                            self.pending_seek = Some((l.id, pos));
+                        }
+                        return;
+                    }
                     self.fail(s.idx, msg);
                 }
             }
@@ -1161,7 +1191,13 @@ impl Ctl {
     }
 
     fn fail(&mut self, idx: usize, msg: String) {
+        // Sem yt-dlp nenhuma faixa resolve: parar já em vez de pular a fila (a UI mostra como resolver).
+        let missing_tool = msg.contains(crate::audio::resolver::YTDLP_MISSING);
         self.error(msg);
+        if missing_tool {
+            self.engine.stop();
+            return;
+        }
         self.fail_streak += 1;
         let next = self.view().queue.manual_next().filter(|&n| n != idx);
         match next {
@@ -1300,6 +1336,145 @@ mod live_tests {
         wait("pausou pelo timer", 6, &|| p.engine().status().state == PlaybackState::Paused);
         p.engine().stop();
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod live_qa {
+    //! Estresse do controlador com rede, yt-dlp e motor reais (volume 0):
+    //! `cargo test live_qa -- --ignored --nocapture --test-threads=1`
+    use super::*;
+    use crate::cache::store::{CachedStream, Store};
+    use crate::models::Segment;
+
+    struct Rig {
+        rt: tokio::runtime::Runtime,
+        p: PlayerHandle,
+        api: Arc<InnerTube>,
+        store: Arc<Store>,
+        resolver: Arc<Resolver>,
+        dir: std::path::PathBuf,
+    }
+
+    fn rig() -> Rig {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let api = Arc::new(InnerTube::new(crate::api::build_http_client().unwrap(), "pt", "BR"));
+        rt.block_on(api.bootstrap()).expect("bootstrap");
+        let store = Arc::new(Store::in_memory(1).unwrap());
+        let resolver = Arc::new(Resolver::new(store.clone()));
+        let dir = std::env::temp_dir().join(format!("ytm-live-qa-{}", std::process::id()));
+        let offline = Offline::new(store.clone(), dir.clone(), api.clone(), resolver.clone(), rt.handle().clone(), Arc::new(|| {}));
+        let settings = Settings { report_history: false, ..Default::default() };
+        let p = PlayerHandle::spawn(rt.handle(), api.clone(), resolver.clone(), offline, settings, Arc::new(|| {}));
+        p.engine().set_volume(0.0);
+        Rig { rt, p, api, store, resolver, dir }
+    }
+
+    fn wait(what: &str, secs: u64, cond: &dyn Fn() -> bool) -> f32 {
+        let t0 = Instant::now();
+        while !cond() {
+            assert!(t0.elapsed() < Duration::from_secs(secs), "timeout: {what}");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let s = t0.elapsed().as_secs_f32();
+        println!("{what}: {s:.1} s");
+        s
+    }
+
+    fn ytdlp_processes() -> usize {
+        let out = std::process::Command::new("tasklist").args(["/FI", "IMAGENAME eq yt-dlp.exe", "/NH"]).output();
+        out.map(|o| String::from_utf8_lossy(&o.stdout).matches("yt-dlp.exe").count()).unwrap_or(0)
+    }
+
+    fn radio(r: &Rig, n: usize) -> Vec<Track> {
+        let q = r.rt.block_on(r.api.watch_queue(Some("dQw4w9WgXcQ"), None, None)).expect("rádio");
+        assert!(q.tracks.len() >= n, "rádio com {} faixas", q.tracks.len());
+        q.tracks.into_iter().take(n).collect()
+    }
+
+    /// 10 cliques em "Próxima" sem pausa: termina na 11ª faixa, só ela toca e
+    /// as resoluções abandonadas são abortadas (yt-dlp não se acumula). Depois,
+    /// 31 seeks durante o download e 5 alternâncias Música↔Vídeo em buffering.
+    #[test]
+    #[ignore]
+    fn live_qa_rapid_next_seek_storm_and_counterpart() {
+        let r = rig();
+        let tracks = radio(&r, 12);
+        let ids: Vec<String> = tracks.iter().map(|t| t.video_id.clone()).collect();
+        let before = ytdlp_processes();
+        r.p.send(PlayerCmd::PlayTracks { tracks, start: 0, shuffle: false, playlist_id: None });
+        for _ in 0..10 {
+            r.p.send(PlayerCmd::Next);
+        }
+        std::thread::sleep(Duration::from_millis(600));
+        let during = ytdlp_processes().saturating_sub(before);
+        println!("yt-dlp simultâneos logo após 10× Próxima: {during}");
+        assert!(during <= 2, "resoluções abandonadas deveriam ser abortadas ({during} yt-dlp)");
+        wait("11ª faixa tocando", 45, &|| {
+            r.p.engine().status().state == PlaybackState::Playing && r.p.view().index() == Some(10)
+        });
+        assert_eq!(r.p.view().current().map(|t| t.video_id.clone()), Some(ids[10].clone()));
+        assert!(r.p.view().error.is_none(), "nenhum erro: {:?}", r.p.view().error);
+
+        // Tempestade de seek durante o download progressivo.
+        let dur = r.p.engine().status().duration.unwrap_or(Duration::from_secs(150)).as_secs().max(80);
+        let mut x = 17u64;
+        for _ in 0..30 {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            r.p.send(PlayerCmd::SeekTo(Duration::from_secs((x >> 33) % (dur - 10))));
+        }
+        r.p.send(PlayerCmd::SeekTo(Duration::from_secs(60)));
+        wait("posição final após 31 seeks", 20, &|| {
+            let s = r.p.engine().status();
+            s.state == PlaybackState::Playing && (60..70).contains(&s.position.as_secs())
+        });
+
+        // Música ↔ Vídeo durante o buffering: versão vinculada sintética (a 12ª faixa).
+        let other = r.p.view().queue.items[11].clone();
+        let cp = Counterpart { track: other, segments: vec![Segment { primary_ms: 0, counterpart_ms: 0, duration_ms: 600_000 }] };
+        r.p.send(PlayerCmd::SetCounterpart { video_id: ids[10].clone(), counterpart: Box::new(cp) });
+        r.p.send(PlayerCmd::PlayIndex(10));
+        for _ in 0..5 {
+            r.p.send(PlayerCmd::SwitchCounterpart);
+        }
+        // Número ímpar de alternâncias termina na versão vinculada, tocando.
+        wait("versão vinculada tocando após 5 alternâncias em buffering", 45, &|| {
+            let (loading, cur) = {
+                let v = r.p.view();
+                (v.loading, v.current().map(|t| t.video_id.clone()))
+            };
+            !loading && cur.as_deref() == Some(ids[11].as_str()) && r.p.engine().status().state == PlaybackState::Playing
+        });
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(r.p.view().current().map(|t| t.video_id.clone()), Some(ids[11].clone()), "estável");
+        assert_eq!(r.p.engine().status().state, PlaybackState::Playing);
+        r.p.engine().stop();
+        let _ = std::fs::remove_dir_all(&r.dir);
+    }
+
+    /// URL do googlevideo recusada (403, como uma URL expirada durante uma pausa
+    /// longa): o controlador resolve outra URL e toca, sem pular a faixa.
+    #[test]
+    #[ignore]
+    fn live_qa_expired_url_recovers() {
+        let r = rig();
+        let vid = "jNQXAC9IVRw";
+        let good = r.rt.block_on(r.resolver.resolve(vid, crate::models::AudioQuality::Medium, None)).expect("resolve");
+        // Assinatura adulterada = 403 do googlevideo.
+        let bad = good.url.replacen("sig=", "sig=AAAA", 1).replacen("&lsig=", "&lsig=AAAA", 1);
+        assert_ne!(bad, good.url);
+        let exp = crate::cache::url_cache::now_unix() + 3600;
+        r.store.url_put(vid, &CachedStream { url: bad, ext: "m4a".into(), duration_ms: Some(19_000), expires_at: exp });
+        let first = Track { video_id: vid.into(), title: vid.into(), ..Default::default() };
+        let second = Track { video_id: "dQw4w9WgXcQ".into(), title: "segunda".into(), ..Default::default() };
+        r.p.send(PlayerCmd::PlayTracks { tracks: vec![first, second], start: 0, shuffle: false, playlist_id: None });
+        wait("tocando após recuperar a URL", 60, &|| r.p.engine().status().state == PlaybackState::Playing);
+        assert_eq!(r.p.view().index(), Some(0), "a mesma faixa, sem pular");
+        assert!(r.p.view().error.is_none(), "recuperação silenciosa: {:?}", r.p.view().error);
+        let fresh = r.store.url_get(vid).map(|c| c.url).unwrap_or_default();
+        assert!(!fresh.contains("sig=AAAA"), "URL ruim substituída no cache");
+        r.p.engine().stop();
+        let _ = std::fs::remove_dir_all(&r.dir);
     }
 }
 

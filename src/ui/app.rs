@@ -79,6 +79,10 @@ pub struct StartOptions {
     pub soak_cycles: Option<u32>,
 }
 
+#[cfg(test)]
+#[path = "layout_tests.rs"]
+mod layout_tests;
+
 pub struct YtmApp {
     rt: Option<tokio::runtime::Runtime>,
     handle: tokio::runtime::Handle,
@@ -123,6 +127,10 @@ pub struct YtmApp {
     playlists_loading: bool,
     /// Aviso de sessão expirada fechado pelo usuário (até o próximo login).
     expired_dismissed: bool,
+    /// yt-dlp e runtime JS encontrados (banner de dependências).
+    tools: crate::audio::resolver::Tools,
+    /// Aviso de runtime JS ausente dispensado nesta execução.
+    js_hint_dismissed: bool,
     /// Grava/restaura a fila (desligado no `--soak` para não sobrescrever a do usuário).
     persist: bool,
     tray_tooltip: String,
@@ -186,7 +194,10 @@ impl YtmApp {
         {
             let (p, s) = (player.clone(), store.clone());
             let quit: Arc<dyn Fn() + Send + Sync> = Arc::new(move || os::shutdown(&p, &s, persist));
-            if let Err(e) = os::tray::install(os_handle.clone(), quit) {
+            // Testes headless (kittest) não criam ícone de bandeja de verdade.
+            if cfg!(test) {
+                drop(quit);
+            } else if let Err(e) = os::tray::install(os_handle.clone(), quit) {
                 tracing::warn!("ícone da bandeja indisponível: {e:#}");
             }
         }
@@ -230,6 +241,8 @@ impl YtmApp {
             mini_on_top: true,
             playlists_loading: false,
             expired_dismissed: false,
+            tools: Default::default(),
+            js_hint_dismissed: false,
             persist,
             tray_tooltip: String::new(),
             soak_tray: Arc::default(),
@@ -248,9 +261,8 @@ impl YtmApp {
         }
         app.set_volume(app.player_ui.effective_volume());
         app.apply_hotkeys();
-        if app.resolver.ytdlp_path().is_none() {
-            app.toast("yt-dlp não encontrado: instale com `winget install yt-dlp.yt-dlp` para reproduzir");
-        }
+        // Sem yt-dlp/deno/node: banner fixo com instruções (`deps_banner`).
+        app.tools = app.resolver.tools();
         let session = if app.soak.is_some() { None } else { auth::session::load() };
         app.apply_session(session, true);
         app
@@ -1029,6 +1041,17 @@ impl YtmApp {
                     }
                 });
             }
+            Action::RescanTools => {
+                self.tools = self.resolver.rescan();
+                self.toast(match (&self.tools.ytdlp, &self.tools.js_runtime) {
+                    (None, _) => "yt-dlp ainda não encontrado",
+                    (Some(_), None) if self.logged_in => "yt-dlp encontrado (sem Node.js/Deno: faixas que exigem conta podem falhar)",
+                    _ => "Tudo pronto para tocar",
+                });
+            }
+            Action::OpenUrl(url) => {
+                self.ctx.open_url(egui::OpenUrl::new_tab(url));
+            }
             Action::ToggleMini => {
                 let on = self.mini.is_none();
                 let ctx = self.ctx.clone();
@@ -1130,7 +1153,7 @@ impl YtmApp {
                 self.login_task = Some(self.spawn(async { AppMsg::Login(auth::webview::login_via_webview().await) }));
             }
             LoginAction::FromBrowser(browser) => {
-                let ytdlp = self.resolver.ytdlp_path().map(|p| p.to_path_buf());
+                let ytdlp = self.resolver.ytdlp_path();
                 self.login.busy = Some(format!("Lendo cookies do {browser}…"));
                 self.login.error = None;
                 self.login_task = Some(self.spawn(async move {
@@ -1186,6 +1209,10 @@ impl YtmApp {
     // ---- desenho -------------------------------------------------------------
 
     fn top_bar(&mut self, ctx: &egui::Context, out: &mut Vec<Action>) {
+        a11y_group(ctx, "top-bar", || self.top_bar_inner(ctx, out));
+    }
+
+    fn top_bar_inner(&mut self, ctx: &egui::Context, out: &mut Vec<Action>) {
         egui::TopBottomPanel::top("top")
             .exact_height(64.0)
             .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(16, 0)))
@@ -1358,26 +1385,33 @@ impl YtmApp {
         if !self.api.session_expired() || self.expired_dismissed || self.login.busy.is_some() {
             return;
         }
-        egui::TopBottomPanel::top("session-expired")
-            .frame(egui::Frame::new().fill(theme::WARNING_BG).inner_margin(egui::Margin::symmetric(16, 8)))
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("⚠").font(theme::font(16.0)).color(theme::WARNING));
-                    ui.label(
-                        egui::RichText::new(SESSION_EXPIRED)
-                            .font(theme::font(14.0))
-                            .color(theme::TEXT),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if widgets::icon_button(ui, "✖", 13.0, true).on_hover_text("Dispensar").clicked() {
-                            self.expired_dismissed = true;
-                        }
-                        if widgets::pill(ui, RENEW_LOGIN, true).clicked() {
-                            out.push(Action::RenewLogin);
-                        }
-                    });
-                });
-            });
+        match banner(ctx, "session-expired", SESSION_EXPIRED, &[RENEW_LOGIN], true) {
+            Some(BannerClick::Button(_)) => out.push(Action::RenewLogin),
+            Some(BannerClick::Dismiss) => self.expired_dismissed = true,
+            None => {}
+        }
+    }
+
+    /// Programas externos ausentes: yt-dlp (nada toca sem ele) e, logado,
+    /// deno/node (faixas que exigem conta e qualidade Alta).
+    fn deps_banner(&mut self, ctx: &egui::Context, out: &mut Vec<Action>) {
+        if self.soak.is_some() {
+            return;
+        }
+        if self.tools.ytdlp.is_none() {
+            match banner(ctx, "deps-ytdlp", YTDLP_BANNER, &[RESCAN, DOWNLOAD_YTDLP], false) {
+                Some(BannerClick::Button(0)) => out.push(Action::RescanTools),
+                Some(BannerClick::Button(_)) => out.push(Action::OpenUrl(YTDLP_RELEASES)),
+                _ => {}
+            }
+        } else if self.logged_in && self.tools.js_runtime.is_none() && !self.js_hint_dismissed {
+            match banner(ctx, "deps-js", JS_RUNTIME_BANNER, &[RESCAN, DOWNLOAD_NODE], true) {
+                Some(BannerClick::Button(0)) => out.push(Action::RescanTools),
+                Some(BannerClick::Button(_)) => out.push(Action::OpenUrl(NODE_DOWNLOAD)),
+                Some(BannerClick::Dismiss) => self.js_hint_dismissed = true,
+                None => {}
+            }
+        }
     }
 
     /// Janela compacta: capa, título, artista, controles, curtir e "sempre no topo".
@@ -1650,6 +1684,74 @@ async fn all_tracks(api: &InnerTube, browse: &BrowseTarget) -> anyhow::Result<Ve
     Ok(tracks)
 }
 
+pub const YTDLP_BANNER: &str = "yt-dlp não encontrado — sem ele as músicas não tocam. Coloque o yt-dlp.exe na mesma pasta do ytmusic-rs.exe (uso portátil) ou instale com: winget install yt-dlp.yt-dlp";
+pub const JS_RUNTIME_BANNER: &str = "Para faixas que exigem conta e para a qualidade Alta (256 kbps), o yt-dlp precisa do Node.js ou do Deno. Instale um deles ou coloque o deno.exe na pasta do app.";
+pub const RESCAN: &str = "Verificar de novo";
+pub const DOWNLOAD_YTDLP: &str = "Baixar yt-dlp";
+pub const DOWNLOAD_NODE: &str = "Baixar Node.js";
+pub const YTDLP_RELEASES: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest";
+pub const NODE_DOWNLOAD: &str = "https://nodejs.org/pt/download";
+
+/// Agrupa os widgets de um painel fixo num nó da árvore de acessibilidade (o
+/// egui 0.31 deixa a árvore plana). Usado pela auditoria de layout para separar
+/// as barras fixas do conteúdo rolável; sem accesskit é só `f()`.
+pub fn a11y_group<R>(ctx: &egui::Context, name: &'static str, f: impl FnOnce() -> R) -> R {
+    #[cfg(test)]
+    {
+        let id = egui::Id::new(("a11y-group", name));
+        ctx.accesskit_node_builder(id, |n| {
+            n.set_role(egui::accesskit::Role::Group);
+            n.set_label(name);
+        });
+        ctx.with_accessibility_parent(id, f)
+    }
+    #[cfg(not(test))]
+    {
+        let _ = (ctx, name);
+        f()
+    }
+}
+
+pub enum BannerClick {
+    Button(usize),
+    Dismiss,
+}
+
+/// Faixa de aviso no topo: ícone, texto que quebra linha (nunca passa por baixo
+/// dos botões em janelas estreitas) e botões à direita.
+pub fn banner(ctx: &egui::Context, id: &str, text: &str, buttons: &[&str], dismissible: bool) -> Option<BannerClick> {
+    let mut click = None;
+    a11y_group(ctx, "banner", || egui::TopBottomPanel::top(id.to_owned())
+        .frame(egui::Frame::new().fill(theme::WARNING_BG).inner_margin(egui::Margin::symmetric(16, 8)))
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                // Largura dos botões medida pelo texto (o resto fica para a mensagem).
+                let btn_w: f32 = buttons
+                    .iter()
+                    .map(|b| ui.fonts(|f| f.layout_no_wrap((*b).to_owned(), theme::font(14.0), theme::TEXT).size().x) + 44.0)
+                    .sum::<f32>()
+                    + if dismissible { 34.0 } else { 0.0 };
+                ui.label(egui::RichText::new("⚠").font(theme::font(16.0)).color(theme::WARNING));
+                let text_w = (ui.available_width() - btn_w - 12.0).max(160.0);
+                ui.allocate_ui_with_layout(vec2(text_w, 0.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.set_max_width(text_w);
+                    ui.add(egui::Label::new(egui::RichText::new(text).font(theme::font(14.0)).color(theme::TEXT)).wrap());
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if dismissible && widgets::icon_button(ui, "✖", 13.0, true).on_hover_text("Dispensar").clicked() {
+                        click = Some(BannerClick::Dismiss);
+                    }
+                    for (i, b) in buttons.iter().enumerate().rev() {
+                        if widgets::pill(ui, b, i == 0).clicked() {
+                            click = Some(BannerClick::Button(i));
+                        }
+                    }
+                });
+            });
+        }));
+    click
+}
+
 pub const SESSION_EXPIRED: &str =
     "Sua sessão do YouTube Music expirou. A reprodução continua; renove o login para voltar a sincronizar a biblioteca.";
 pub const RENEW_LOGIN: &str = "Renovar login";
@@ -1732,7 +1834,7 @@ impl eframe::App for YtmApp {
         self.ensure_loaded();
 
         let status = self.player.engine().status();
-        let (current, loading, error, shuffle, repeat, queue_playlist, sleep, resume_at) = {
+        let (current, loading, error, shuffle, repeat, queue_playlist, sleep, resume_at, local) = {
             let v = self.player.view();
             (
                 v.current().cloned(),
@@ -1743,6 +1845,7 @@ impl eframe::App for YtmApp {
                 v.playlist_id.clone(),
                 v.sleep,
                 v.resume_at,
+                v.local,
             )
         };
         self.on_track_changed(current.as_ref(), queue_playlist);
@@ -1750,7 +1853,11 @@ impl eframe::App for YtmApp {
         if let Some((seq, msg)) = error {
             if seq != self.last_error_seq {
                 self.last_error_seq = seq;
-                self.toast(format!("Reprodução: {msg}"));
+                self.tools = self.resolver.tools();
+                // Sem yt-dlp o banner fixo já explica o que fazer.
+                if !msg.contains(crate::audio::resolver::YTDLP_MISSING) {
+                    self.toast(format!("Reprodução: {msg}"));
+                }
             }
         }
         self.update_title(ctx, current.as_ref().map(|t| (t.title.clone(), t.artist.clone())));
@@ -1770,7 +1877,7 @@ impl eframe::App for YtmApp {
         self.keyboard(ctx, &mut actions);
 
         if self.mini.is_some() {
-            self.mini_ui(ctx, current.as_ref(), &status, loading);
+            a11y_group(ctx, "mini-player", || self.mini_ui(ctx, current.as_ref(), &status, loading));
             let dialog_action = match &mut self.dialog {
                 Some(d) => dialogs::show(ctx, d, &self.playlists, self.playlists_loading),
                 None => None,
@@ -1787,11 +1894,12 @@ impl eframe::App for YtmApp {
             return;
         }
 
+        self.deps_banner(ctx, &mut actions);
         self.expired_banner(ctx, &mut actions);
         self.top_bar(ctx, &mut actions);
 
         let mut player_action = None;
-        egui::TopBottomPanel::bottom("player")
+        a11y_group(ctx, "player-bar", || egui::TopBottomPanel::bottom("player")
             .exact_height(player_bar::BAR_HEIGHT)
             .frame(egui::Frame::new().fill(theme::PLAYER))
             .show(ctx, |ui| {
@@ -1804,9 +1912,10 @@ impl eframe::App for YtmApp {
                     panel_open: self.panel.open,
                     sleep,
                     resume_at,
+                    local,
                 };
                 player_action = player_bar::show(ui, &bar, &status, &mut self.player_ui, &mut self.thumbs);
-            });
+            }));
 
         let sidebar_idx = self.nav.current().route.sidebar_index();
         egui::SidePanel::left("sidebar")
@@ -1838,7 +1947,7 @@ impl eframe::App for YtmApp {
                 pages::show(ui, self.nav.current_mut(), &mut cx, &mut actions);
             });
 
-        let login_action = login::show(ctx, &mut self.login, self.resolver.ytdlp_path().is_some());
+        let login_action = login::show(ctx, &mut self.login, self.tools.ytdlp.is_some());
         let dialog_action = match &mut self.dialog {
             Some(d) => dialogs::show(ctx, d, &self.playlists, self.playlists_loading),
             None => None,

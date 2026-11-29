@@ -263,7 +263,11 @@ pub fn kebab(ui: &mut Ui, rect: Rect, id: egui::Id, show: bool, add: impl FnOnce
             ui.painter().circle_filled(rect.center() + vec2(0.0, dy), 1.8, theme::TEXT);
         }
     }
-    egui::popup::popup_below_widget(ui, popup, &resp, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
+    // Na metade de baixo da janela (barra do player, fim das listas) o menu abre
+    // para cima; a área do popup é limitada à tela, então também nunca sai pela direita.
+    let above = rect.center().y > ui.ctx().screen_rect().center().y;
+    let side = if above { egui::AboveOrBelow::Above } else { egui::AboveOrBelow::Below };
+    egui::popup::popup_above_or_below_widget(ui, popup, &resp, side, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
         ui.set_min_width(220.0);
         add(ui);
     });
@@ -627,15 +631,64 @@ pub fn spinner_centered(ui: &mut Ui, top: f32) {
     });
 }
 
+/// A mensagem de erro parece falta de internet (DNS, conexão recusada, tempo esgotado)?
+pub fn is_network_error(err: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "dns", "error sending request", "connect", "conexão", "timed out", "tempo esgotado", "os error 10051",
+        "os error 11001", "network", "unreachable",
+    ];
+    let lower = err.to_lowercase();
+    MARKERS.iter().any(|m| lower.contains(m))
+}
+
+pub const RETRY: &str = "Tentar novamente";
+pub const SEE_DOWNLOADS: &str = "Ver downloads";
+pub const OFFLINE_TITLE: &str = "Sem conexão com a internet";
+
+/// Falha ao carregar uma tela: sem rede, aponta os downloads (tocam sem internet).
 pub fn error_box(ui: &mut Ui, title: &str, err: &str, out: &mut Vec<Action>) {
+    let offline = is_network_error(err);
     ui.vertical_centered(|ui| {
-        ui.add_space(100.0);
-        ui.label(egui::RichText::new(title).font(theme::font_bold(18.0)));
+        ui.add_space(90.0);
+        ui.label(egui::RichText::new(if offline { "📶" } else { "⚠" }).font(theme::font(34.0)).color(theme::TEXT_DIM));
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new(if offline { OFFLINE_TITLE } else { title }).font(theme::font_bold(18.0)));
         ui.add_space(6.0);
-        ui.label(egui::RichText::new(err).color(theme::TEXT_DIM));
-        ui.add_space(12.0);
-        if ui.button("Tentar novamente").clicked() {
-            out.push(Action::Retry);
+        let detail = if offline {
+            "Verifique a conexão e tente de novo. As músicas baixadas continuam tocando sem internet.".to_owned()
+        } else {
+            err.to_owned()
+        };
+        ui.add(egui::Label::new(egui::RichText::new(detail).color(theme::TEXT_DIM)).wrap());
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            let w = if offline { 300.0 } else { 150.0 };
+            ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
+            if pill(ui, RETRY, true).clicked() {
+                out.push(Action::Retry);
+            }
+            if offline && pill(ui, SEE_DOWNLOADS, false).clicked() {
+                out.push(Action::LibraryTab(crate::models::LibraryTab::Downloads));
+            }
+        });
+    });
+}
+
+/// Tela vazia amigável: ícone, título, dica e um botão opcional.
+pub fn empty_state(ui: &mut Ui, icon: &str, title: &str, hint: &str, button: Option<(&str, Action)>, out: &mut Vec<Action>) {
+    ui.vertical_centered(|ui| {
+        ui.add_space(48.0);
+        ui.label(egui::RichText::new(icon).font(theme::font(34.0)).color(theme::TEXT_DIM));
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new(title).font(theme::font_bold(18.0)));
+        ui.add_space(4.0);
+        ui.add(egui::Label::new(egui::RichText::new(hint).color(theme::TEXT_DIM)).wrap());
+        if let Some((label, action)) = button {
+            ui.add_space(12.0);
+            if pill(ui, label, true).clicked() {
+                out.push(action);
+            }
         }
+        ui.add_space(24.0);
     });
 }

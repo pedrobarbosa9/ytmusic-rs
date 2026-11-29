@@ -9,6 +9,7 @@
 //! próximo frame) — com a janela oculta nenhum frame é pedido.
 
 pub mod discord;
+pub mod instance;
 #[cfg(windows)]
 mod media;
 #[cfg(windows)]
@@ -146,6 +147,9 @@ impl Bridge {
                 Ok(cmd) => self.on_cmd(cmd),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
+            }
+            if instance::show_requested() {
+                self.on_cmd(OsCmd::ShowWindow);
             }
             self.sync();
         }

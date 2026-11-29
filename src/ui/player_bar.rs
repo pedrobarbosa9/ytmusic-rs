@@ -102,7 +102,12 @@ pub struct BarState<'a> {
     pub sleep: Option<SleepTimer>,
     /// Posição restaurada (mostrada enquanto o motor está parado).
     pub resume_at: Option<Duration>,
+    /// A faixa atual toca do arquivo baixado (modo offline), não da rede.
+    pub local: bool,
 }
+
+pub const SOURCE_OFFLINE: &str = "⬇ Offline";
+pub const SOURCE_STREAM: &str = "📶 Streaming";
 
 pub const BAR_HEIGHT: f32 = 76.0;
 
@@ -226,23 +231,51 @@ pub fn show(
     let time = format!("{} / {}", fmt_duration(Duration::from_secs_f32(pos_s)), fmt_duration(dur));
     let r = ui.painter().text(pos2(controls.right() + 4.0, cy), Align2::LEFT_CENTER, &time, theme::font(12.0), theme::TEXT_DIM);
     ui.interact(r, ui.id().with("time"), Sense::hover()).widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &time));
+    let mut left_edge = r.right();
+    // Origem do áudio (acima do tempo): arquivo baixado ou rede.
+    if track.is_some() && status.state != PlaybackState::Stopped {
+        let (label, color, hint) = if bar.local {
+            (SOURCE_OFFLINE, theme::OFFLINE, "Tocando do arquivo baixado (sem rede)")
+        } else {
+            (SOURCE_STREAM, theme::TEXT_DIM, "Tocando pela internet")
+        };
+        let r = ui.painter().text(pos2(controls.right() + 4.0, cy - 16.0), Align2::LEFT_CENTER, label, theme::font(11.0), color);
+        left_edge = left_edge.max(r.right());
+        let resp = ui.interact(r, ui.id().with("source"), Sense::hover());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label));
+        resp.on_hover_text(hint);
+    }
     if let Some(s) = bar.sleep {
         let label = sleep_label(s);
         let r = ui.painter().text(pos2(controls.right() + 4.0, cy + 16.0), Align2::LEFT_CENTER, &label, theme::font(12.0), theme::ACCENT);
+        left_edge = left_edge.max(r.right());
         let resp = ui.interact(r, ui.id().with("sleep-indicator"), Sense::hover());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &label));
         resp.on_hover_text("Timer de desligamento ativo");
     }
 
     // --- Faixa atual (centro) + Gostei/Não gostei + ⋮ + Música/Vídeo ---
-    // Nunca invade os controles (esquerda) nem o volume (direita) em janelas estreitas.
-    let center_w = (row.width() * 0.42).clamp(300.0, 600.0).min(row.width() - 2.0 * 345.0).max(200.0);
-    let info = Rect::from_center_size(pos2(row.center().x, cy), vec2(center_w, 48.0));
+    // Centralizada como no site; em janelas estreitas ocupa o vão entre os
+    // controles/tempo (esquerda) e o volume (direita), sem invadir nenhum.
+    let narrow = row.width() < 1100.0;
+    let right_w = if narrow { 286.0 } else { 330.0 };
+    let gap_l = left_edge + 12.0;
+    let gap_r = row.right() - right_w - 8.0;
+    let ideal_w = (row.width() * 0.42).clamp(300.0, 600.0);
+    let info = if row.center().x - ideal_w / 2.0 >= gap_l && row.center().x + ideal_w / 2.0 <= gap_r {
+        Rect::from_center_size(pos2(row.center().x, cy), vec2(ideal_w, 48.0))
+    } else {
+        let w = (gap_r - gap_l).clamp(160.0, 600.0);
+        Rect::from_min_size(pos2(gap_l, cy - 24.0), vec2(w, 48.0))
+    };
+    let center_w = info.width();
     if let Some(t) = track {
         let img = Rect::from_min_size(info.min, vec2(48.0, 48.0));
         thumb(ui, thumbs, t.thumbnail.as_deref(), img, 3);
         let switch_w = if t.counterpart.is_some() && center_w >= 420.0 { 132.0 } else { 0.0 };
-        let likes_w = 116.0;
+        // Estreito: só o ⋮ (Gostei/Não gostei continuam no menu e no atalho L).
+        let compact = center_w < 330.0;
+        let likes_w = if compact { 36.0 } else { 116.0 };
         let x = img.right() + 12.0;
         let w = info.right() - x - likes_w - switch_w - 8.0;
 
@@ -252,21 +285,38 @@ pub fn show(
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let liked = bar.like == Some(LikeStatus::Like);
                 let disliked = bar.like == Some(LikeStatus::Dislike);
-                let r = toggle_button(ui, "👍", 16.0, liked).on_hover_text(if liked { "Remover Gostei" } else { "Gostei" });
-                r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Gostei"));
-                if r.clicked() {
-                    action = Some(PlayerAction::SetLike(if liked { LikeStatus::Indifferent } else { LikeStatus::Like }));
-                }
-                let r = toggle_button(ui, "👎", 16.0, disliked).on_hover_text(if disliked { "Remover Não gostei" } else { "Não gostei" });
-                r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Não gostei"));
-                if r.clicked() {
-                    action = Some(PlayerAction::SetLike(if disliked { LikeStatus::Indifferent } else { LikeStatus::Dislike }));
+                if !compact {
+                    let r = toggle_button(ui, "👍", 16.0, liked).on_hover_text(if liked { "Remover Gostei" } else { "Gostei" });
+                    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Gostei"));
+                    if r.clicked() {
+                        action = Some(PlayerAction::SetLike(if liked { LikeStatus::Indifferent } else { LikeStatus::Like }));
+                    }
+                    let r = toggle_button(ui, "👎", 16.0, disliked)
+                        .on_hover_text(if disliked { "Remover Não gostei" } else { "Não gostei" });
+                    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Não gostei"));
+                    if r.clicked() {
+                        action = Some(PlayerAction::SetLike(if disliked { LikeStatus::Indifferent } else { LikeStatus::Dislike }));
+                    }
                 }
                 let (k, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
                 let mut picked: Vec<Action> = Vec::new();
                 let mut sleep_pick = None;
                 let mut mini = false;
+                let mut like_pick = None;
                 kebab(ui, k, ui.id().with("bar-menu"), true, |ui| {
+                    if compact {
+                        let label = if liked { "👍  Remover Gostei" } else { "👍  Gostei" };
+                        if ui.button(label).clicked() {
+                            like_pick = Some(if liked { LikeStatus::Indifferent } else { LikeStatus::Like });
+                            close_menus(ui);
+                        }
+                        let label = if disliked { "👎  Remover Não gostei" } else { "👎  Não gostei" };
+                        if ui.button(label).clicked() {
+                            like_pick = Some(if disliked { LikeStatus::Indifferent } else { LikeStatus::Dislike });
+                            close_menus(ui);
+                        }
+                        ui.separator();
+                    }
                     song_menu_items(ui, t, RowExtra::None, &mut picked);
                     ui.separator();
                     sleep_menu(ui, bar.sleep, &mut sleep_pick);
@@ -276,7 +326,9 @@ pub fn show(
                     }
                 })
                 .on_hover_text("Mais opções");
-                if let Some(a) = picked.pop() {
+                if let Some(s) = like_pick {
+                    action = Some(PlayerAction::SetLike(s));
+                } else if let Some(a) = picked.pop() {
                     action = Some(PlayerAction::Song(a));
                 } else if let Some(s) = sleep_pick {
                     action = Some(PlayerAction::Sleep(s));
@@ -301,7 +353,7 @@ pub fn show(
     }
 
     // --- Volume, repetir, aleatório e painel (direita) ---
-    let right = Rect::from_min_size(pos2(row.right() - 330.0, cy - 18.0), vec2(318.0, 36.0));
+    let right = Rect::from_min_size(pos2(row.right() - right_w, cy - 18.0), vec2(right_w - 12.0, 36.0));
     ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let r = toggle_button(ui, "☰", 18.0, bar.panel_open).on_hover_text("A seguir / Letras / Relacionados");
@@ -325,7 +377,7 @@ pub fn show(
                 action = Some(PlayerAction::Shuffle);
             }
             ui.add_space(6.0);
-            ui.spacing_mut().slider_width = 100.0;
+            ui.spacing_mut().slider_width = if narrow { 64.0 } else { 100.0 };
             let before = st.volume;
             let slider = ui.add(egui::Slider::new(&mut st.volume, 0.0..=1.0).show_value(false));
             if slider.changed() && st.volume != before {

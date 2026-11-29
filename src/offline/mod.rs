@@ -46,6 +46,8 @@ struct State {
     active: Option<String>,
     /// Avisos para a UI (concluído, falhou, limite).
     notices: Vec<String>,
+    /// Faixas baixadas no lote atual (aviso único quando a fila esvazia).
+    batch_done: usize,
     settings: Settings,
 }
 
@@ -199,10 +201,15 @@ impl Offline {
                 }
                 match result {
                     Ok(()) => {
-                        if me.state().pending.is_empty() {
-                            me.notice("Downloads concluídos".into());
-                        } else {
-                            (me.repaint)();
+                        let done = {
+                            let mut st = me.state();
+                            st.batch_done += 1;
+                            st.pending.is_empty().then(|| std::mem::take(&mut st.batch_done))
+                        };
+                        match done {
+                            Some(1) => me.notice(format!("Download offline concluído: \"{}\"", t.title)),
+                            Some(n) => me.notice(format!("Downloads offline concluídos ({n} faixas)")),
+                            None => (me.repaint)(),
                         }
                     }
                     Err(e) => me.notice(format!("Falha ao baixar \"{}\": {}", t.title, redact::error(&e))),

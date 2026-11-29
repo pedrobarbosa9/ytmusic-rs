@@ -139,7 +139,10 @@ fn parse_timestamp(s: &str) -> Option<u64> {
     let (min, sec) = s.split_once(':')?;
     let min: u64 = min.trim().parse().ok()?;
     let sec: f64 = sec.trim().replace(',', ".").parse().ok()?;
-    (0.0..60.0).contains(&sec).then(|| min * 60_000 + (sec * 1000.0).round() as u64)
+    if !(0.0..60.0).contains(&sec) {
+        return None;
+    }
+    min.checked_mul(60_000)?.checked_add((sec * 1000.0).round() as u64)
 }
 
 #[cfg(test)]

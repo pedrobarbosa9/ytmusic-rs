@@ -1,0 +1,419 @@
+//! Auditoria de layout da v1.0: o app inteiro (`YtmApp`) desenhado headless em
+//! várias resoluções e escalas de DPI, com conteúdo real das fixtures.
+//!
+//! Verifica, nas faixas fixas (barra superior, banners, barra do player e
+//! mini-player): nenhum texto cortado pelo próprio recorte, nada fora da tela e
+//! nenhum controle sobreposto a outro. Também abre os menus ⋮ perto das bordas
+//! (devem caber na tela, abrindo para cima perto do rodapé) e procura glifos
+//! sem fonte ("tofu") em todos os textos da interface.
+//!
+//! `cargo test layout_ -- --nocapture`
+
+use std::sync::OnceLock;
+
+use eframe::egui::{self, pos2, vec2, Rect, Shape, Vec2};
+use egui_kittest::kittest::Queryable;
+use egui_kittest::Harness;
+
+use crate::ui::router::Content;
+use super::{StartOptions, YtmApp};
+use crate::ui::{player_bar, widgets};
+use crate::audio::controller::PlayerCmd;
+use crate::models::{SavedPlayer, Track};
+
+/// Dados isolados numa pasta temporária (nunca os do usuário).
+fn isolate() {
+    static DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let d = std::env::temp_dir().join(format!("ytm-layout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::env::set_var("YTMUSIC_DATA_DIR", &d);
+        d
+    });
+}
+
+fn fixture(name: &str) -> serde_json::Value {
+    let path = format!("{}/tests/fixtures/{name}.json", env!("CARGO_MANIFEST_DIR"));
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+fn queue_tracks() -> Vec<Track> {
+    let mut q = crate::api::innertube::parser::parse_watch_queue(&fixture("next_radio")).tracks;
+    // Título e artista enormes: a barra precisa reticenciar, não cortar nem empurrar.
+    if let Some(t) = q.first_mut() {
+        t.title = "Uma faixa com um título extremamente longo para testar reticências — versão estendida ao vivo (remaster 2026)".into();
+        t.artist = "Artista Muito Conhecido, Outro Artista Convidado, Mais Um Participante".into();
+    }
+    q
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Variant {
+    size: [f32; 2],
+    ppp: f32,
+    panel: bool,
+    deps_banner: bool,
+}
+
+fn app_harness(v: Variant) -> Harness<'static, YtmApp> {
+    isolate();
+    let mut h = Harness::builder()
+        .with_size(Vec2::from(v.size))
+        .with_pixels_per_point(v.ppp)
+        .build_eframe(|cc| {
+            crate::ui::theme::install(&cc.egui_ctx);
+            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+            let mut app = YtmApp::new(cc, rt, StartOptions::default());
+            // Conteúdo fixo (fixture do Início) em vez da rede.
+            let st = app.nav.current_mut();
+            st.suspend();
+            st.content = Some(Content::Page(Box::new(crate::api::innertube::parser::parse_page(&fixture("home")).unwrap())));
+            st.loading = false;
+            let tracks = queue_tracks();
+            app.player.send(PlayerCmd::Restore(Box::new(SavedPlayer {
+                tracks,
+                index: Some(0),
+                position_secs: 42.0,
+                volume: 0.0,
+                ..Default::default()
+            })));
+            app.panel.open = v.panel;
+            if v.deps_banner {
+                app.tools = Default::default();
+                app.logged_in = false;
+            }
+            app
+        });
+    // Fila restaurada chega pelo controlador (tarefa tokio).
+    for _ in 0..50 {
+        h.run_steps(1);
+        if h.state().player.view().current().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    h.run_steps(3);
+    h
+}
+
+fn texts(shape: &Shape, clip: Rect, out: &mut Vec<(Rect, Rect, String)>) {
+    match shape {
+        Shape::Text(t) => {
+            let r = t.visual_bounding_rect();
+            if r.is_positive() {
+                out.push((r, clip, t.galley.text().to_owned()));
+            }
+        }
+        Shape::Vec(v) => v.iter().for_each(|s| texts(s, clip, out)),
+        _ => {}
+    }
+}
+
+/// Faixas fixas da janela: (topo até o fim dos banners/barra superior, início da barra do player).
+fn bands(h: &Harness<'_, YtmApp>, screen: Rect) -> (f32, f32) {
+    let top = h
+        .state()
+        .ctx
+        .memory(|m| m.layer_ids().filter_map(|id| m.area_rect(id.id)).fold(64.0f32, |acc, r| if r.top() <= 0.5 && r.height() < 200.0 { acc.max(r.bottom()) } else { acc }));
+    (top, screen.bottom() - player_bar::BAR_HEIGHT)
+}
+
+/// Retorna a lista de problemas encontrados.
+fn audit(h: &Harness<'_, YtmApp>, label: &str, whole_screen: bool) -> Vec<String> {
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), h.state().ctx.screen_rect().size());
+    let (top, bottom) = bands(h, screen);
+    let top_band = Rect::from_min_max(screen.min, pos2(screen.right(), top));
+    let bottom_band = Rect::from_min_max(pos2(0.0, bottom), screen.max);
+    let tol = 1.5;
+    // Pertence a uma faixa fixa (barra superior/banners ou barra do player)?
+    let in_band = |r: Rect| whole_screen || top_band.expand(tol).contains_rect(r) || bottom_band.expand(tol).contains_rect(r);
+    let mut problems = Vec::new();
+
+    // 1) Textos de painéis fixos cortados pelo próprio recorte ou fora da tela.
+    // (O recorte de um painel fixo fica dentro da faixa; conteúdo rolável não.)
+    let mut all = Vec::new();
+    for cs in &h.output().shapes {
+        texts(&cs.shape, cs.clip_rect, &mut all);
+    }
+    for (r, clip, text) in &all {
+        if !clip.is_positive() || !clip.intersects(*r) || !in_band(*clip) {
+            continue;
+        }
+        if !clip.expand(tol).contains_rect(*r) || !screen.expand(tol).contains_rect(*r) {
+            problems.push(format!("{label}: texto cortado {:?} em {r:?} (recorte {clip:?})", text.chars().take(40).collect::<String>()));
+        }
+    }
+
+    // 2) Controles das barras fixas (grupos de acessibilidade) fora da tela ou
+    // sobrepostos. Coordenadas do accesskit em pixels físicos.
+    let ppp = h.state().ctx.pixels_per_point();
+    let mut ctrls: Vec<(Rect, String)> = Vec::new();
+    for group in ["top-bar", "banner", "player-bar", "mini-player"] {
+        let id = egui::accesskit::NodeId(egui::Id::new(("a11y-group", group)).value());
+        if let Some(node) = find_node(h.kittest_state().root(), id) {
+            collect_controls(node, &mut ctrls);
+        }
+    }
+    let ctrls: Vec<(Rect, String)> = ctrls
+        .into_iter()
+        .map(|(r, n)| (Rect::from_min_max((r.min.to_vec2() / ppp).to_pos2(), (r.max.to_vec2() / ppp).to_pos2()), n))
+        .collect();
+    let band_texts = all.iter().filter(|(r, c, _)| c.is_positive() && c.intersects(*r) && in_band(*c)).count();
+    println!("{label}: {band_texts} textos e {} controles nas faixas fixas", ctrls.len());
+    if std::env::var_os("YTM_LAYOUT_DEBUG").is_some() {
+        let mut every = Vec::new();
+        collect_controls(h.kittest_state().root(), &mut every);
+        println!("  faixas: topo<{top:.0} rodapé>{bottom:.0}; na faixa: {:?}", ctrls.iter().map(|(r, n)| format!("{n}@{:.0},{:.0}", r.center().x, r.center().y)).collect::<Vec<_>>());
+        println!("  todos: {:?}", every.iter().map(|(r, n)| format!("{n}@{:.0},{:.0}", r.center().x, r.center().y)).collect::<Vec<_>>());
+    }
+    assert!(band_texts >= 8 && ctrls.len() >= 6, "{label}: auditoria vazia");
+    for (r, name) in &ctrls {
+        if !screen.expand(tol).contains_rect(*r) {
+            problems.push(format!("{label}: controle fora da tela {name:?} {r:?}"));
+        }
+    }
+    for (i, (a, na)) in ctrls.iter().enumerate() {
+        for (b, nb) in &ctrls[i + 1..] {
+            let inter = a.intersect(*b);
+            let nested = a.contains_rect(*b) || b.contains_rect(*a);
+            if inter.is_positive() && inter.area() > 4.0 && !nested {
+                problems.push(format!("{label}: {na:?} {a:?} sobrepõe {nb:?} {b:?}"));
+            }
+        }
+    }
+    problems
+}
+
+fn find_node(node: egui_kittest::kittest::Node<'_>, id: egui::accesskit::NodeId) -> Option<egui_kittest::kittest::Node<'_>> {
+    if node.id() == id {
+        return Some(node);
+    }
+    node.query_all(egui_kittest::kittest::by().recursive(false)).find_map(|c| find_node(c, id))
+}
+
+fn collect_controls(node: egui_kittest::kittest::Node<'_>, out: &mut Vec<(Rect, String)>) {
+    use egui::accesskit::Role;
+    let control = matches!(node.role(), Role::Button | Role::Slider | Role::Link | Role::CheckBox | Role::TextInput | Role::ComboBox)
+        || node.is_clickable();
+    if control && !node.is_hidden()
+    {
+        if let Some(b) = node.bounding_box() {
+            let r = Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32));
+            if r.is_positive() {
+                out.push((r, node.label().unwrap_or_default()));
+            }
+        }
+    }
+    for child in node.query_all(egui_kittest::kittest::by().recursive(false)) {
+        collect_controls(child, out);
+    }
+}
+
+const SIZES: &[[f32; 2]] = &[
+    [900.0, 560.0],   // mínimo da janela
+    [900.0, 700.0],   // meia-tela
+    [1024.0, 576.0],  // 1280×720 a 125% de escala
+    [1280.0, 720.0],  // HD
+    [1920.0, 1080.0], // Full HD
+    [2560.0, 1440.0], // QHD
+];
+
+#[test]
+fn layout_full_app_all_resolutions() {
+    let mut problems = Vec::new();
+    let mut runs = 0;
+    for &size in SIZES {
+        for panel in [false, true] {
+            let v = Variant { size, ppp: 1.0, panel, deps_banner: false };
+            let h = app_harness(v);
+            problems.extend(audit(&h, &format!("{size:?} painel={panel}"), false));
+            runs += 1;
+        }
+    }
+    // Escalas de DPI (pontos lógicos × fator): 125%, 150%, 200%.
+    for (size, ppp) in [([1280.0, 720.0], 1.25), ([1280.0, 720.0], 1.5), ([1280.0, 720.0], 2.0), ([900.0, 560.0], 1.5)] {
+        let h = app_harness(Variant { size, ppp, panel: true, deps_banner: false });
+        problems.extend(audit(&h, &format!("{size:?} @{ppp}x"), false));
+        runs += 1;
+    }
+    println!("{runs} layouts auditados, {} problema(s)", problems.len());
+    assert!(problems.is_empty(), "problemas de layout:\n{}", problems.join("\n"));
+}
+
+/// Banner de dependências (sem yt-dlp) em janela estreita e larga: o texto quebra
+/// linha e nunca passa por baixo dos botões.
+#[test]
+fn layout_dependency_banner_wraps() {
+    let mut problems = Vec::new();
+    for size in [[900.0, 560.0], [1280.0, 720.0]] {
+        let h = app_harness(Variant { size, ppp: 1.0, panel: true, deps_banner: true });
+        h.get_by_label(super::RESCAN);
+        problems.extend(audit(&h, &format!("banner {size:?}"), false));
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn layout_mini_player() {
+    let mut problems = Vec::new();
+    for ppp in [1.0, 1.25, 1.5, 2.0] {
+        isolate();
+        let mut h = app_harness(Variant { size: [420.0, 132.0], ppp, panel: false, deps_banner: false });
+        h.state_mut().mini = Some(None);
+        h.run_steps(3);
+        problems.extend(audit(&h, &format!("mini-player @{ppp}x"), true));
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+fn physical_to_logical(h: &Harness<'_, YtmApp>, b: egui::accesskit::Rect) -> Rect {
+    let ppp = h.state().ctx.pixels_per_point();
+    Rect::from_min_max(pos2(b.x0 as f32 / ppp, b.y0 as f32 / ppp), pos2(b.x1 as f32 / ppp, b.y1 as f32 / ppp))
+}
+
+/// Botões presentes agora (para descobrir os itens de um menu recém-aberto).
+fn buttons(h: &Harness<'_, YtmApp>) -> Vec<(Rect, String)> {
+    let mut v = Vec::new();
+    collect_controls(h.kittest_state().root(), &mut v);
+    let ppp = h.state().ctx.pixels_per_point();
+    v.into_iter().map(|(r, n)| (Rect::from_min_max((r.min.to_vec2() / ppp).to_pos2(), (r.max.to_vec2() / ppp).to_pos2()), n)).collect()
+}
+
+fn new_items(before: &[(Rect, String)], after: Vec<(Rect, String)>) -> Vec<(Rect, String)> {
+    after.into_iter().filter(|(r, n)| !before.iter().any(|(br, bn)| bn == n && br.distance_sq_to_pos(r.center()) < 1.0)).collect()
+}
+
+/// Menus perto do rodapé e da borda direita cabem na tela e abrem para cima.
+#[test]
+fn layout_menus_near_edges_stay_on_screen() {
+    for size in [[900.0, 560.0], [1280.0, 720.0], [1920.0, 1080.0]] {
+        let mut h = app_harness(Variant { size, ppp: 1.0, panel: true, deps_banner: false });
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(size[0], size[1]));
+        let bar_top = size[1] - player_bar::BAR_HEIGHT;
+
+        // 1) ⋮ da barra do player (rodapé).
+        let before = buttons(&h);
+        let button = {
+            let node = h
+                .get_all_by_label(widgets::labels::MORE)
+                .filter(|n| n.bounding_box().is_some_and(|b| physical_to_logical(&h, b).center().y > bar_top))
+                .last()
+                .expect("⋮ da barra do player");
+            let r = physical_to_logical(&h, node.bounding_box().unwrap());
+            node.click();
+            r
+        };
+        h.run_steps(3);
+        let items = new_items(&before, buttons(&h));
+        assert!(items.len() >= 5, "{size:?}: menu do player com {} itens: {items:?}", items.len());
+        for (r, name) in &items {
+            assert!(screen.contains_rect(*r), "{size:?}: item {name:?} fora da tela: {r:?}");
+            assert!(r.bottom() <= button.top() + 1.0, "{size:?}: menu do rodapé deveria abrir para cima ({name:?} {r:?}, botão {button:?})");
+        }
+        h.press_key(egui::Key::Escape);
+        h.run_steps(2);
+
+        // 2) Clique direito na última linha visível da fila (canto inferior direito).
+        let before = buttons(&h);
+        let at = pos2(size[0] - 20.0, bar_top - 12.0);
+        for pressed in [true, false] {
+            h.input_mut().events.push(egui::Event::PointerMoved(at));
+            h.input_mut().events.push(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: Default::default(),
+            });
+            h.run_steps(1);
+        }
+        h.run_steps(3);
+        let items = new_items(&before, buttons(&h));
+        assert!(items.len() >= 5, "{size:?}: menu de contexto da fila com {} itens: {items:?}", items.len());
+        for (r, name) in &items {
+            assert!(screen.contains_rect(*r), "{size:?}: item {name:?} do menu da fila fora da tela: {r:?}");
+        }
+        let lowest = items.iter().map(|(r, _)| r.bottom()).fold(0.0f32, f32::max);
+        let rightmost = items.iter().map(|(r, _)| r.right()).fold(0.0f32, f32::max);
+        println!("{size:?}: menu do player acima do botão; menu da fila termina em x={rightmost:.0}/{} y={lowest:.0}/{}", size[0], size[1]);
+    }
+}
+
+/// Todo caractere não-ASCII usado em textos da interface tem glifo na fonte
+/// embutida (sem "tofu").
+#[test]
+fn layout_no_tofu_in_ui_strings() {
+    let ctx = egui::Context::default();
+    crate::ui::theme::install(&ctx);
+    let _ = ctx.run(egui::RawInput::default(), |_| {});
+    let root = format!("{}/src", env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push(p);
+            }
+        }
+    }
+    walk(&std::path::Path::new(&root).join("ui"), &mut files);
+    files.push(std::path::Path::new(&root).join("models/mod.rs"));
+    files.push(std::path::Path::new(&root).join("os/tray.rs"));
+    let mut missing = std::collections::BTreeMap::<char, String>::new();
+    let mut checked = std::collections::BTreeSet::new();
+    for f in &files {
+        let name = f.file_name().unwrap().to_string_lossy().to_string();
+        if name.ends_with("_tests.rs") {
+            continue; // textos de teste propositalmente estranhos
+        }
+        let src = std::fs::read_to_string(f).unwrap();
+        for lit in string_literals(&src) {
+            for c in lit.chars().filter(|c| !c.is_ascii() && !c.is_control()) {
+                // Seletores de variação/ZWJ não são desenhados.
+                if matches!(c, '\u{FE0F}' | '\u{200D}' | '\u{200B}') {
+                    continue;
+                }
+                checked.insert(c);
+                if !ctx.fonts(|fo| fo.has_glyph(&crate::ui::theme::font(14.0), c)) {
+                    missing.entry(c).or_insert_with(|| format!("{name}: {lit:?}"));
+                }
+            }
+        }
+    }
+    println!("{} caracteres não-ASCII distintos verificados em {} arquivos", checked.len(), files.len());
+    assert!(missing.is_empty(), "sem glifo: {:#?}", missing.iter().map(|(c, w)| format!("U+{:04X} {c} em {w}", *c as u32)).collect::<Vec<_>>());
+}
+
+/// Conteúdo dos literais `"..."` fora de comentários de linha (bom o bastante
+/// para o código do projeto; ignora `\u{...}`, só usado em testes).
+fn string_literals(src: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in src.lines() {
+        let code = line.trim_start();
+        if code.starts_with("//") {
+            continue;
+        }
+        let mut chars = line.chars().peekable();
+        let mut cur: Option<String> = None;
+        let mut prev = ' ';
+        while let Some(c) = chars.next() {
+            match (&mut cur, c) {
+                (None, '/') if chars.peek() == Some(&'/') => break,
+                (None, '"') if prev != '\'' => cur = Some(String::new()),
+                (Some(s), '\\') => {
+                    if let Some(n) = chars.next() {
+                        if n != 'u' {
+                            s.push(n);
+                        }
+                    }
+                }
+                (Some(_), '"') => out.push(cur.take().unwrap()),
+                (Some(s), c) => s.push(c),
+                _ => {}
+            }
+            prev = c;
+        }
+    }
+    out
+}

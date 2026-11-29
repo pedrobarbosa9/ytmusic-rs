@@ -132,8 +132,21 @@ async fn download(http: reqwest::Client, url: String, mut file: File, weak: Weak
         let mut resp = match resp {
             Ok(r) => r,
             Err(e) => {
+                let status = e.status();
+                // Servidor sem Content-Range: o fim do arquivo aparece como 416.
+                if status == Some(reqwest::StatusCode::RANGE_NOT_SATISFIABLE) && offset > 0 && total.is_none() {
+                    break;
+                }
+                // 401/403/404/410 (URL expirada ou recusada) não melhoram tentando de
+                // novo: falha logo para o controlador resolver outra URL. 408/429/5xx
+                // e quedas de conexão têm novas tentativas com espera crescente.
+                let fatal = status.is_some_and(|s| {
+                    s.is_client_error()
+                        && s != reqwest::StatusCode::TOO_MANY_REQUESTS
+                        && s != reqwest::StatusCode::REQUEST_TIMEOUT
+                });
                 retries += 1;
-                if retries > MAX_RETRIES {
+                if fatal || retries > MAX_RETRIES {
                     fail(&weak, format!("download falhou: {e}"));
                     return;
                 }
@@ -152,6 +165,7 @@ async fn download(http: reqwest::Client, url: String, mut file: File, weak: Weak
             fail(&weak, "o servidor ignorou o cabeçalho Range".into());
             return;
         }
+        let before = offset;
         loop {
             match resp.chunk().await {
                 Ok(Some(bytes)) => {
@@ -176,10 +190,24 @@ async fn download(http: reqwest::Client, url: String, mut file: File, weak: Weak
                 }
             }
         }
-        retries = 0;
         if ignored_range {
             break; // corpo completo recebido numa única resposta
         }
+        if offset == before {
+            // 206 sem bytes: fim do arquivo (sem tamanho conhecido) ou servidor
+            // com defeito — nunca repetir o mesmo pedido para sempre.
+            if offset > 0 && total.is_none() {
+                break;
+            }
+            retries += 1;
+            if retries > MAX_RETRIES {
+                fail(&weak, "o servidor de mídia não enviou dados".into());
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(400 * retries as u64)).await;
+            continue;
+        }
+        retries = 0;
     }
     let _ = file.flush();
     if let Some(sf) = weak.upgrade() {

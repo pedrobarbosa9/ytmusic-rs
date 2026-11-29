@@ -32,7 +32,7 @@ pub fn show(ui: &mut Ui, st: &PageState, p: &Page, cx: &mut Ctx, out: &mut Vec<A
         return;
     }
     if p.sections.is_empty() && p.continuation.is_none() {
-        ui.label(egui::RichText::new("Nada por aqui ainda.").color(theme::TEXT_DIM));
+        widgets::empty_state(ui, "📻", "Nada por aqui ainda", "Tente outra categoria ou volte mais tarde.", Some((widgets::RETRY, Action::Retry)), out);
     }
     widgets::sections(ui, st.id, &p.sections, cx.thumbs, cx.playing, out);
     load_more_sentinel(ui, p.continuation.is_some(), st.loading_more, out);

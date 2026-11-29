@@ -176,10 +176,14 @@ pub fn save(session: &Session) -> Result<()> {
     json.zeroize();
     let blob = blob?;
     let path = session_path();
+    if let Some(dir) = path.parent() {
+        secure_store::restrict_permissions(dir);
+    }
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, blob).context("falha ao gravar a sessão")?;
+    // ACL antes do rename: o arquivo final nunca existe com permissões herdadas.
+    secure_store::restrict_permissions(&tmp);
     std::fs::rename(&tmp, &path).context("falha ao gravar a sessão")?;
-    secure_store::restrict_permissions(&path);
     Ok(())
 }
 

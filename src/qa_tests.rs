@@ -1,0 +1,646 @@
+//! QA de pré-lançamento (v1.0): entradas hostis, concorrência no SQLite, falhas
+//! de rede/processos externos e primeira execução. Tudo offline e determinístico:
+//! `cargo test qa_`.
+//!
+//! (O crate é só binário: testes em `tests/` não enxergam os módulos internos,
+//! por isso a suíte vive aqui.)
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use crate::api::innertube::parser as p;
+use crate::models::{fmt_duration, parse_duration, sized_thumb, Counterpart, Lyrics, Segment, Track};
+
+// ---------------------------------------------------------------------------
+// Utilitários
+// ---------------------------------------------------------------------------
+
+/// xorshift64*: reprodutível sem dependências.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n.max(1) as u64) as usize
+    }
+}
+
+const FIXTURES: &[&str] = &[
+    "album", "artist", "charts", "explore", "home", "lyrics", "lyrics_timed", "mood_cat", "moods", "new_releases",
+    "next_album", "next_cont", "next_radio", "player", "playlist", "related", "search", "search_songs", "suggest",
+];
+
+fn fixture(name: &str) -> Value {
+    let path = format!("{}/tests/fixtures/{name}.json", env!("CARGO_MANIFEST_DIR"));
+    serde_json::from_str(&std::fs::read_to_string(path).expect("fixture")).expect("json")
+}
+
+/// Ponteiros JSON (RFC 6901) de todos os nós.
+fn pointers(v: &Value, cur: &mut String, out: &mut Vec<String>) {
+    out.push(cur.clone());
+    let len = cur.len();
+    match v {
+        Value::Object(m) => {
+            for (k, child) in m {
+                cur.push('/');
+                cur.push_str(&k.replace('~', "~0").replace('/', "~1"));
+                pointers(child, cur, out);
+                cur.truncate(len);
+            }
+        }
+        Value::Array(a) => {
+            for (i, child) in a.iter().enumerate() {
+                cur.push('/');
+                cur.push_str(&i.to_string());
+                pointers(child, cur, out);
+                cur.truncate(len);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Texto Unicode extremo: RTL/LTR override, ZWJ, combinantes, emoji, CJK,
+/// árabe, não-caracteres, NUL e linhas longas.
+fn extreme_text(rng: &mut Rng) -> String {
+    const PIECES: &[&str] = &[
+        "\u{202E}evil\u{202C}", "\u{200D}", "\u{200B}", "e\u{301}\u{302}\u{303}\u{304}\u{305}", "👨‍👩‍👧‍👦", "🏳️‍🌈",
+        "音楽の時間", "موسيقى", "\u{FFFF}", "\u{FEFF}", "\0", "\r\n", "\t", "𝕸𝖚𝖘𝖎𝖈", "Z̷̢͈͓̈́a̸̛̱̓l̴͙̓g̶̙͝o̵̘͐", "ﷺ",
+        "SAPISID=abc;", "https://x.googlevideo.com/v?sig=1", "%00%2F..%5C", "<script>", "'\"`$(calc)", "1:2:3",
+    ];
+    let mut s = String::new();
+    for _ in 0..(1 + rng.below(40)) {
+        s.push_str(PIECES[rng.below(PIECES.len())]);
+    }
+    if rng.below(8) == 0 {
+        s.push_str(&"ã".repeat(20_000));
+    }
+    s
+}
+
+fn hostile_value(rng: &mut Rng, orig: &Value) -> (Value, &'static str) {
+    match rng.below(22) {
+        0 => (Value::Null, "null"),
+        1 => (json!(true), "bool"),
+        2 => (json!(-1), "-1"),
+        3 => (json!(u64::MAX), "u64::MAX"),
+        4 => (json!(i64::MIN), "i64::MIN"),
+        5 => (json!(1e308), "1e308"),
+        6 => (json!(""), "string vazia"),
+        7 => (json!(extreme_text(rng)), "unicode extremo"),
+        8 => (json!([]), "array vazio"),
+        9 => (json!({}), "objeto vazio"),
+        10 => (json!([null, {}, [], ""]), "array lixo"),
+        11 => (json!({"runs": null, "text": 5, "simpleText": []}), "texto quebrado"),
+        12 => (json!({"runs": [{}, {"text": null}, {"text": "\u{202E}"}]}), "runs quebrados"),
+        13 => (json!("99999999999999999999:00"), "duração enorme"),
+        14 => (json!("-1:-1"), "duração negativa"),
+        15 => (json!("1:2:3:4:5:6"), "duração com partes demais"),
+        16 => (json!("٣:٤٥"), "dígitos árabes"),
+        17 => (json!("18446744073709551615"), "ms enormes"),
+        18 => (json!([orig.clone()]), "embrulhado em array"),
+        19 => (json!(orig.to_string()), "objeto virou string"),
+        20 => (json!({"continuation": "!!@@##", "nextContinuationData": {"continuation": null}}), "continuation quebrada"),
+        _ => (json!(":"), "dois-pontos"),
+    }
+}
+
+/// Remove o nó (chave de objeto ou item de array).
+fn delete_at(v: &mut Value, ptr: &str) -> bool {
+    let Some((parent, last)) = ptr.rsplit_once('/') else { return false };
+    let key = last.replace("~1", "/").replace("~0", "~");
+    match v.pointer_mut(parent) {
+        Some(Value::Object(m)) => m.remove(&key).is_some(),
+        Some(Value::Array(a)) => match key.parse::<usize>() {
+            Ok(i) if i < a.len() => {
+                a.remove(i);
+                true
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Campos que o parser lê de fato: metade das mutações mira neles.
+const HOT: &[&str] = &[
+    "text", "runs", "continuation", "videoId", "browseId", "playlistId", "thumbnails", "url", "contents", "items",
+    "segment", "Milliseconds", "lengthText", "duration", "header", "tabs", "chips", "likeStatus", "params", "title",
+    "subtitle", "endpoint", "Renderer", "lyricLine", "cueRange", "loudness", "videostats", "musicVideoType",
+];
+
+/// Todos os parsers e as funções de modelo que consomem o resultado.
+fn exercise(v: &Value) {
+    fn touch_track(t: &Track) {
+        let _ = t.link();
+        let _ = t.linked_artists();
+        if let Some(d) = t.duration {
+            let _ = fmt_duration(d);
+        }
+        if let Some(u) = &t.thumbnail {
+            let _ = sized_thumb(u, 120);
+        }
+        if let Some(cp) = &t.counterpart {
+            for pos in [0, 1, 61_234, u64::MAX / 2, u64::MAX] {
+                let _ = cp.map_position(pos);
+            }
+            let _ = t.swapped();
+        }
+    }
+    let touch_items = |items: &[crate::models::MediaItem]| {
+        for it in items {
+            if let Some(t) = Track::from_item(it) {
+                touch_track(&t);
+            }
+            if let Some(u) = &it.thumbnail {
+                let _ = sized_thumb(u, 226);
+            }
+        }
+    };
+    if let Ok(page) = p::parse_page(v) {
+        page.tracks.iter().for_each(touch_track);
+        page.sections.iter().for_each(|s| touch_items(&s.items));
+        let _ = format!("{page:?}");
+    }
+    let chunk = p::parse_continuation(v);
+    chunk.tracks.iter().for_each(touch_track);
+    touch_items(&chunk.items);
+    if let Ok(s) = p::parse_search(v) {
+        touch_items(&s.items);
+        let _ = format!("{s:?}");
+    }
+    touch_items(&p::parse_search_continuation(v).items);
+    let _ = p::parse_suggestions(v);
+    for q in [p::parse_watch_queue(v), p::parse_watch_continuation(v)] {
+        q.tracks.iter().for_each(touch_track);
+    }
+    let _ = p::parse_watch_info(v, "dQw4w9WgXcQ");
+    for l in [p::parse_lyrics_plain(v), p::parse_lyrics_timed(v)].into_iter().flatten() {
+        for pos in [0, 30_000, u64::MAX] {
+            let _ = l.active_line(pos);
+        }
+    }
+    let r = p::parse_related(v);
+    r.sections.iter().for_each(|s| touch_items(&s.items));
+    let _ = p::parse_player_meta(v);
+    let _ = p::playability_ok(v);
+    let _ = p::parse_account(v);
+    let _ = p::parse_created_playlist(v);
+    let _ = p::mutation_ok(v);
+    let _ = p::logged_in_flag(v);
+}
+
+// ---------------------------------------------------------------------------
+// 1. Respostas hostis do InnerTube: zero panic
+// ---------------------------------------------------------------------------
+
+/// Milhares de mutações sobre os payloads reais (nulos, tipos trocados, chaves
+/// removidas, Unicode extremo, durações e tokens inválidos, arrays vazios).
+#[test]
+fn qa_parsers_survive_hostile_innertube_json() {
+    let mut rng = Rng(0x5EED_1234_ABCD_0001);
+    let mut failures: Vec<String> = Vec::new();
+    let mut mutants = 0usize;
+    for name in FIXTURES {
+        let base = fixture(name);
+        let mut all = Vec::new();
+        pointers(&base, &mut String::new(), &mut all);
+        all.remove(0); // a raiz é testada à parte
+        let hot: Vec<&String> = all.iter().filter(|p| HOT.iter().any(|h| p.rsplit('/').next().unwrap_or("").contains(h))).collect();
+        for round in 0..220 {
+            let mut v = base.clone();
+            // Rodadas 0..180: uma mutação; 180..220: 25 mutações acumuladas.
+            let n = if round < 180 { 1 } else { 25 };
+            let mut desc = Vec::new();
+            for _ in 0..n {
+                let ptr = if rng.below(2) == 0 && !hot.is_empty() {
+                    hot[rng.below(hot.len())].clone()
+                } else {
+                    all[rng.below(all.len())].clone()
+                };
+                if rng.below(5) == 0 {
+                    if delete_at(&mut v, &ptr) {
+                        desc.push(format!("remove {ptr}"));
+                    }
+                } else if let Some(slot) = v.pointer_mut(&ptr) {
+                    let (new, what) = hostile_value(&mut rng, slot);
+                    *slot = new;
+                    desc.push(format!("{what} em {ptr}"));
+                }
+            }
+            mutants += 1;
+            if let Err(e) = catch_unwind(AssertUnwindSafe(|| exercise(&v))) {
+                let msg = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()));
+                failures.push(format!("{name}: {} -> panic {msg:?}", desc.join("; ")));
+            }
+        }
+        // Raiz trocada por cada valor hostil.
+        for _ in 0..24 {
+            let (root, what) = hostile_value(&mut rng, &base);
+            mutants += 1;
+            if catch_unwind(AssertUnwindSafe(|| exercise(&root))).is_err() {
+                failures.push(format!("{name}: raiz = {what}"));
+            }
+        }
+    }
+    println!("{mutants} respostas mutantes, {} panic(s)", failures.len());
+    assert!(failures.is_empty(), "parsers entraram em pânico:\n{}", failures.iter().take(15).cloned().collect::<Vec<_>>().join("\n"));
+}
+
+/// JSON truncado/lixo nunca chega aos parsers como `Value` válido, e um
+/// documento vazio/escalar não quebra nada.
+#[test]
+fn qa_truncated_and_scalar_documents() {
+    let raw = std::fs::read(format!("{}/tests/fixtures/home.json", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    for cut in [0, 1, 10, raw.len() / 3, raw.len() - 1] {
+        assert!(serde_json::from_slice::<Value>(&raw[..cut]).is_err(), "corte em {cut} não deveria ser JSON");
+    }
+    for v in [json!(null), json!(0), json!("x"), json!([]), json!({}), json!({"contents": null}), json!({"contents": {"singleColumnBrowseResultsRenderer": {"tabs": []}}})] {
+        exercise(&v);
+        assert!(p::parse_page(&v).is_err() || p::parse_page(&v).is_ok_and(|pg| pg.sections.is_empty()));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Escalares hostis (durações, LRC, mapa Música↔Vídeo, saída do yt-dlp)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn qa_hostile_scalars() {
+    for s in [
+        "", ":", "::", "1:", ":1", "-1:00", "1:-1", "99999999999999999999:00", "18446744073709551615:59",
+        "307445734561825860:00:00", "1:2:3:4", "٣:٤٥", "1.5:00", " 3 : 07 ", "3:07\u{200B}", "∞", "NaN",
+    ] {
+        let _ = parse_duration(s);
+    }
+    assert_eq!(parse_duration("3:07"), Some(Duration::from_secs(187)));
+    assert_eq!(parse_duration("18446744073709551615:59"), None, "estouro vira None");
+
+    let mut lrc = String::from("[99999999999999999999:00.00]x\n[18446744073709551615:00]y\n[00:59.99999999]z\n[-1:00]a\n[00:00\n[[[[\n]]]]\n[1:1e999]b\n");
+    lrc.push_str(&"[00:01.00]".repeat(5_000));
+    lrc.push_str("refrão\n");
+    let lines = crate::api::lrclib::parse_lrc(&lrc);
+    assert!(lines.iter().all(|l| l.start_ms.is_some()));
+
+    let cp = Counterpart {
+        track: Track::default(),
+        segments: vec![
+            Segment { primary_ms: u64::MAX - 5, counterpart_ms: u64::MAX, duration_ms: u64::MAX },
+            Segment { primary_ms: 0, counterpart_ms: u64::MAX, duration_ms: 10 },
+        ],
+    };
+    for pos in [0, 5, 9, 10, u64::MAX - 6, u64::MAX - 1, u64::MAX] {
+        let _ = cp.map_position(pos);
+    }
+    let unsorted = Lyrics {
+        lines: vec![
+            crate::models::LyricLine { start_ms: Some(9_000), text: "b".into() },
+            crate::models::LyricLine { start_ms: None, text: "a".into() },
+            crate::models::LyricLine { start_ms: Some(u64::MAX), text: "c".into() },
+        ],
+        synced: true,
+        source: String::new(),
+    };
+    for pos in [0, 9_000, u64::MAX] {
+        let _ = unsorted.active_line(pos);
+    }
+    let _ = fmt_duration(Duration::from_secs(u64::MAX));
+    for u in ["=", "https://lh3.googleusercontent.com/=", "https://yt3.ggpht.com/a=s", "=w=s=", ""] {
+        let _ = sized_thumb(u, 120);
+    }
+}
+
+/// `redact` corta strings em vários pontos: nunca no meio de um caractere.
+#[test]
+fn qa_redact_unicode_boundaries() {
+    let mut rng = Rng(42);
+    for _ in 0..3_000 {
+        let mut s = extreme_text(&mut rng);
+        if rng.below(2) == 0 {
+            s.insert_str(0, "Cookie: SAPISID=ção🎵; SID=x Authorization: SAPISIDHASH 1_ã ");
+        }
+        let out = crate::util::redact::redact(&s);
+        assert!(!out.contains("SAPISID=ção"), "segredo vazou");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. SQLite sob concorrência (duas conexões = duas instâncias/processos)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn qa_sqlite_two_connections_no_busy_errors() {
+    use crate::cache::store::{CachedStream, Store};
+    let dir = std::env::temp_dir().join(format!("ytm-qa-db-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("library.db");
+    let a = Arc::new(Store::open(&path).unwrap());
+    let b = Arc::new(Store::open(&path).unwrap());
+    let errors = Arc::new(AtomicU32::new(0));
+    let t0 = Instant::now();
+    let handles: Vec<_> = (0..8)
+        .map(|n| {
+            let s = if n % 2 == 0 { a.clone() } else { b.clone() };
+            let errors = errors.clone();
+            std::thread::spawn(move || {
+                let mut rng = Rng(n as u64 + 7);
+                for i in 0..150 {
+                    let key = format!("{n:02}{i:04}");
+                    if s.cover_put(&key, &vec![n as u8; 2048 + rng.below(4096)]).is_err() {
+                        errors.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let _ = s.cover_get(&key);
+                    let vid = format!("{:0>11}", format!("v{n}{i}"));
+                    s.url_put(&vid, &CachedStream { url: "https://x.googlevideo.com/a".into(), ext: "m4a".into(), duration_ms: Some(1), expires_at: u64::MAX / 4 });
+                    let _ = s.url_get(&vid);
+                    s.search_add(&format!("busca {n} {}", rng.below(30)));
+                    let t = Track { video_id: vid.clone(), title: "ção 🎵".into(), artist: "\u{202E}x".into(), ..Default::default() };
+                    s.record_play(&t);
+                    if s.offline_put(&t, 10, Some(-14.0), false).is_err() {
+                        errors.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if i % 10 == 0 {
+                        let mut st = s.settings();
+                        st.offline_limit_mb = 1000 + i as u64;
+                        s.save_settings(&st);
+                        s.save_player(&crate::models::SavedPlayer { tracks: vec![t.clone()], index: Some(0), ..Default::default() });
+                        let _ = s.load_player();
+                        let _ = s.offline_remove(&vid);
+                    }
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().expect("thread do SQLite entrou em pânico");
+    }
+    println!("8 threads × 150 iterações em 2 conexões: {:.1} s, {} erro(s)", t0.elapsed().as_secs_f32(), errors.load(Ordering::Relaxed));
+    assert_eq!(errors.load(Ordering::Relaxed), 0, "SQLITE_BUSY/locked com busy_timeout configurado");
+    assert!(a.load_player().is_some() && b.url_get(&format!("{:0>11}", "v0149")).is_some());
+    drop((a, b));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// 3. Rede: servidor HTTP local com falhas (Range, 4xx/5xx, queda no meio)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Fault {
+    /// 2 primeiras respostas 500/429, depois normal.
+    FlakyThenOk,
+    /// Primeira resposta cai no meio do corpo; depois normal.
+    DropMidBody,
+    /// Sempre 403 (URL do googlevideo expirada).
+    Forbidden,
+    /// Sempre 500.
+    AlwaysError,
+    /// 206 sem Content-Range; 416 ao pedir além do fim.
+    NoContentRange,
+    /// 206 sem corpo.
+    Empty206,
+}
+
+fn payload() -> Arc<Vec<u8>> {
+    let mut rng = Rng(99);
+    Arc::new((0..5 * 1024 * 1024 + 123).map(|_| rng.next() as u8).collect())
+}
+
+/// Servidor HTTP/1.1 mínimo (uma thread por conexão). Devolve a URL e o contador de pedidos.
+fn serve(fault: Fault, data: Arc<Vec<u8>>) -> (String, Arc<AtomicU32>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/videoplayback", listener.local_addr().unwrap());
+    let hits = Arc::new(AtomicU32::new(0));
+    let h = hits.clone();
+    std::thread::spawn(move || {
+        for conn in listener.incoming().flatten() {
+            let n = h.fetch_add(1, Ordering::SeqCst);
+            let data = data.clone();
+            std::thread::spawn(move || handle(conn, fault, n, &data));
+        }
+    });
+    (url, hits)
+}
+
+fn handle(mut c: TcpStream, fault: Fault, n: u32, data: &[u8]) {
+    let mut req = Vec::new();
+    let mut buf = [0u8; 1024];
+    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+        match c.read(&mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(k) => req.extend_from_slice(&buf[..k]),
+        }
+    }
+    let text = String::from_utf8_lossy(&req).to_lowercase();
+    let (start, end) = text
+        .lines()
+        .find_map(|l| l.strip_prefix("range: bytes="))
+        .and_then(|r| r.trim().split_once('-'))
+        .map(|(a, b)| (a.parse::<usize>().unwrap_or(0), b.parse::<usize>().unwrap_or(usize::MAX)))
+        .unwrap_or((0, usize::MAX));
+    let status = |c: &mut TcpStream, code: &str| {
+        let _ = write!(c, "HTTP/1.1 {code}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    };
+    match fault {
+        Fault::FlakyThenOk if n == 0 => return status(&mut c, "500 Internal Server Error"),
+        Fault::FlakyThenOk if n == 1 => return status(&mut c, "429 Too Many Requests"),
+        Fault::Forbidden => return status(&mut c, "403 Forbidden"),
+        Fault::AlwaysError => return status(&mut c, "500 Internal Server Error"),
+        Fault::Empty206 => {
+            let _ = write!(c, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", data.len());
+            return;
+        }
+        _ => {}
+    }
+    if start >= data.len() {
+        return status(&mut c, "416 Range Not Satisfiable");
+    }
+    let end = end.min(data.len() - 1);
+    let body = &data[start..=end];
+    let range = if fault == Fault::NoContentRange {
+        String::new()
+    } else {
+        format!("Content-Range: bytes {start}-{end}/{}\r\n", data.len())
+    };
+    let _ = write!(c, "HTTP/1.1 206 Partial Content\r\n{range}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+    if fault == Fault::DropMidBody && n == 0 {
+        let _ = c.write_all(&body[..100_000.min(body.len())]);
+        let _ = c.shutdown(std::net::Shutdown::Both);
+        return;
+    }
+    let _ = c.write_all(body);
+}
+
+fn shared() -> Arc<crate::audio::engine::Shared> {
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8};
+    Arc::new(crate::audio::engine::Shared {
+        gen: AtomicU64::new(0),
+        epoch: AtomicU64::new(0),
+        paused: AtomicBool::new(false),
+        volume_bits: std::sync::atomic::AtomicU32::new(0),
+        state: AtomicU8::new(0),
+        track: AtomicU64::new(1),
+        pos_frames: AtomicU64::new(0),
+        rate: std::sync::atomic::AtomicU32::new(44_100),
+        duration_ms: AtomicU64::new(0),
+    })
+}
+
+/// Baixa pelo `StreamFile` e lê tudo pelo leitor bloqueante (como o decodificador).
+fn download(fault: Fault) -> (std::io::Result<Vec<u8>>, Duration, u32) {
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let data = payload();
+    let (url, hits) = serve(fault, data.clone());
+    let dir = std::env::temp_dir().join(format!("ytm-qa-stream-{}-{fault:?}", std::process::id()));
+    // Cliente sem `https_only` (o servidor de teste é HTTP local).
+    let http = reqwest::Client::new();
+    let t0 = Instant::now();
+    let sf = crate::audio::stream::StreamFile::start(rt.handle(), &http, url, &dir, 1).unwrap();
+    let mut reader = sf.reader(shared(), 0).unwrap();
+    let mut out = Vec::new();
+    let r = reader.read_to_end(&mut out).map(|_| out);
+    let took = t0.elapsed();
+    drop(reader);
+    drop(sf);
+    let _ = std::fs::remove_dir_all(&dir);
+    let r = r.map(|bytes| {
+        assert_eq!(bytes.len(), data.len(), "{fault:?}: tamanho");
+        assert!(bytes == *data, "{fault:?}: conteúdo corrompido");
+        bytes
+    });
+    (r, took, hits.load(Ordering::SeqCst))
+}
+
+#[test]
+fn qa_stream_recovers_from_transient_failures() {
+    for fault in [Fault::FlakyThenOk, Fault::DropMidBody, Fault::NoContentRange] {
+        let (r, took, hits) = download(fault);
+        println!("{fault:?}: {} em {:.1} s, {hits} pedido(s)", if r.is_ok() { "completo" } else { "ERRO" }, took.as_secs_f32());
+        assert!(r.is_ok(), "{fault:?} deveria se recuperar: {:?}", r.err());
+    }
+}
+
+#[test]
+fn qa_stream_fails_cleanly_without_hanging() {
+    for (fault, max) in [(Fault::Forbidden, 2.0), (Fault::AlwaysError, 8.0), (Fault::Empty206, 8.0)] {
+        let (r, took, hits) = download(fault);
+        println!("{fault:?}: {:?} em {:.1} s, {hits} pedido(s)", r.as_ref().err().map(|e| e.to_string()), took.as_secs_f32());
+        assert!(r.is_err(), "{fault:?} deveria falhar");
+        assert!(took.as_secs_f32() < max, "{fault:?} demorou {:.1} s", took.as_secs_f32());
+        if fault == Fault::Forbidden {
+            assert_eq!(hits, 1, "403 não é repetido: o controlador resolve outra URL");
+        }
+        let msg = r.unwrap_err().to_string();
+        assert!(!msg.contains("127.0.0.1"), "URL fora das mensagens: {msg}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Processos externos: yt-dlp ausente ou com erro
+// ---------------------------------------------------------------------------
+
+#[test]
+fn qa_resolver_without_or_with_broken_ytdlp() {
+    use crate::audio::resolver::{Resolver, Tools, YTDLP_MISSING};
+    use crate::models::AudioQuality;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let store = Arc::new(crate::cache::store::Store::in_memory(1).unwrap());
+
+    let none = Resolver::with_tools(store.clone(), Tools::default());
+    let e = rt.block_on(none.resolve("dQw4w9WgXcQ", AudioQuality::Medium, None)).unwrap_err().to_string();
+    assert!(e.contains(YTDLP_MISSING) && e.contains("pasta do ytmusic-rs.exe"), "{e}");
+    assert!(rt.block_on(none.resolve("../../etc/x", AudioQuality::Medium, None)).is_err(), "videoId inválido");
+
+    // Um executável real que rejeita os argumentos e escreve "ERROR:" no stderr
+    // faz o papel de um yt-dlp quebrado/desatualizado.
+    let where_exe = std::path::PathBuf::from(std::env::var("SystemRoot").unwrap_or("C:\\Windows".into())).join("System32\\where.exe");
+    if where_exe.is_file() {
+        let broken = Resolver::with_tools(store, Tools { ytdlp: Some(where_exe), js_runtime: None });
+        let t0 = Instant::now();
+        let e = rt.block_on(broken.resolve("dQw4w9WgXcQ", AudioQuality::Medium, None)).unwrap_err().to_string();
+        println!("yt-dlp quebrado -> {e} ({:.1} s)", t0.elapsed().as_secs_f32());
+        assert!(e.starts_with("yt-dlp:"), "{e}");
+        assert!(t0.elapsed() < Duration::from_secs(10));
+    }
+}
+
+/// Fila com yt-dlp ausente: erro claro, nada de pular faixa por faixa nem travar.
+#[test]
+fn qa_controller_without_ytdlp_stops_with_clear_error() {
+    use crate::audio::controller::{PlayerCmd, PlayerHandle};
+    use crate::audio::resolver::{Resolver, Tools, YTDLP_MISSING};
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let store = Arc::new(crate::cache::store::Store::in_memory(1).unwrap());
+    let api = Arc::new(crate::api::innertube::InnerTube::new(crate::api::build_http_client().unwrap(), "pt", "BR"));
+    let resolver = Arc::new(Resolver::with_tools(store.clone(), Tools::default()));
+    let dir = std::env::temp_dir().join(format!("ytm-qa-ctl-{}", std::process::id()));
+    let offline = crate::offline::Offline::new(store, dir.clone(), api.clone(), resolver.clone(), rt.handle().clone(), Arc::new(|| {}));
+    let settings = crate::models::Settings { normalize: false, report_history: false, ..Default::default() };
+    let p = PlayerHandle::spawn(rt.handle(), api, resolver, offline, settings, Arc::new(|| {}));
+    let t = |id: &str| Track { video_id: id.into(), title: id.into(), ..Default::default() };
+    p.send(PlayerCmd::PlayTracks { tracks: vec![t("dQw4w9WgXcQ"), t("jNQXAC9IVRw"), t("pMt0tVdInfc")], start: 0, shuffle: false, playlist_id: None });
+    let t0 = Instant::now();
+    loop {
+        {
+            let v = p.view();
+            if let Some((_, msg)) = &v.error {
+                assert!(msg.contains(YTDLP_MISSING), "{msg}");
+                assert!(!v.loading);
+                assert_eq!(v.queue.index, Some(0), "não pulou a fila");
+                break;
+            }
+        }
+        assert!(t0.elapsed() < Duration::from_secs(5), "sem erro em 5 s");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Cliques rápidos continuam respondendo (sem deadlock no controlador).
+    for _ in 0..10 {
+        p.send(PlayerCmd::Next);
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let _ = p.view().queue.index;
+    assert_eq!(p.engine().status().state, crate::audio::PlaybackState::Stopped);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+// ---------------------------------------------------------------------------
+// 4. Primeira execução ("máquina limpa")
+// ---------------------------------------------------------------------------
+
+#[test]
+fn qa_clean_machine_store() {
+    let dir = std::env::temp_dir().join(format!("ytm-qa-clean-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = crate::cache::store::Store::open(&dir.join("library.db")).expect("banco novo");
+    let s = store.settings();
+    assert_eq!(s, crate::models::Settings::default(), "configurações padrão");
+    assert!(s.tray_on_close && !s.global_hotkeys && !s.discord_rpc, "padrões seguros");
+    assert!(store.load_player().is_none(), "sem fila salva");
+    assert!(store.offline_tracks().is_empty() && store.search_history("", 10).is_empty());
+    // Banco corrompido (lixo no arquivo): abrir falha com erro, sem pânico (o app cai para memória).
+    let bad = dir.join("ruim.db");
+    std::fs::write(&bad, b"isto nao e um banco sqlite".repeat(100)).unwrap();
+    assert!(crate::cache::store::Store::open(&bad).is_err());
+    // Fila salva corrompida (JSON inválido) = nenhuma fila, sem pânico.
+    drop(store);
+    let conn = rusqlite::Connection::open(dir.join("library.db")).unwrap();
+    conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('player_state','{\"tracks\":[{\"video_id\":5}]')", []).unwrap();
+    drop(conn);
+    let store = crate::cache::store::Store::open(&dir.join("library.db")).unwrap();
+    assert!(store.load_player().is_none());
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}

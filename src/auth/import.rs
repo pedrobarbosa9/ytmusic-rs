@@ -105,6 +105,8 @@ fn cookies_from_sqlite_bytes(bytes: &[u8]) -> Result<Vec<StoredCookie>> {
 async fn via_ytdlp(ytdlp: &Path, browser: &str) -> Result<Session> {
     let dir = crate::cache::paths::cache_dir().join("import");
     std::fs::create_dir_all(&dir)?;
+    // O cookie jar fica em texto por alguns segundos: pasta só do usuário atual.
+    super::secure_store::restrict_permissions(&dir);
     let tmp = dir.join(format!("jar-{}.txt", std::process::id()));
     let mut cmd = tokio::process::Command::new(ytdlp);
     cmd.args(["--ignore-config", "--cookies-from-browser", browser, "--cookies"])
@@ -140,6 +142,19 @@ async fn via_ytdlp(ytdlp: &Path, browser: &str) -> Result<Session> {
 }
 
 /// Sobrescreve com zeros e apaga (o jar tem cookies de todos os sites).
+/// Cookie jar que sobrou de uma importação interrompida (app morto no meio):
+/// sobrescrito e apagado na próxima abertura.
+pub fn sweep_stale_jars() {
+    let dir = crate::cache::paths::cache_dir().join("import");
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            if e.path().is_file() {
+                shred(&e.path());
+            }
+        }
+    }
+}
+
 fn shred(path: &Path) {
     if let Ok(len) = std::fs::metadata(path).map(|m| m.len()) {
         let _ = std::fs::write(path, vec![0u8; len as usize]);

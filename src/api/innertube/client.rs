@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use reqwest::header::{ACCEPT_LANGUAGE, AUTHORIZATION, COOKIE, ORIGIN, REFERER};
+use reqwest::header::{HeaderValue, ACCEPT_LANGUAGE, AUTHORIZATION, COOKIE, ORIGIN, REFERER};
 use serde_json::{json, Value};
 
 use super::auth_header::sapisid_hash;
@@ -89,11 +89,11 @@ impl InnerTube {
         format!("{}-{},{};q=0.9,en;q=0.8", cfg.hl, cfg.gl, cfg.hl)
     }
 
-    fn cookie_header(&self) -> String {
+    fn cookie_header(&self) -> HeaderValue {
         match self.session() {
-            Some(s) => s.cookie_header(),
+            Some(s) => sensitive(s.cookie_header()),
             // Sem conta: evita a tela de consentimento (EU) para o visitante anônimo.
-            None => "SOCS=CAI".to_owned(),
+            None => HeaderValue::from_static("SOCS=CAI"),
         }
     }
 
@@ -171,7 +171,7 @@ impl InnerTube {
         }
         if let Some(sapisid) = self.session().as_deref().and_then(Session::sapisid) {
             req = req
-                .header(AUTHORIZATION, sapisid_hash(sapisid, YTM_ORIGIN, now_unix()))
+                .header(AUTHORIZATION, sensitive(sapisid_hash(sapisid, YTM_ORIGIN, now_unix())))
                 .header("X-Goog-AuthUser", "0");
         }
         req
@@ -637,6 +637,19 @@ fn extract_ytcfg_str(html: &str, key: &str) -> Option<String> {
         }
     }
     serde_json::from_str::<String>(html.get(start..=i)?).ok().filter(|s| !s.is_empty())
+}
+
+/// Header com segredo (Cookie, SAPISIDHASH): marcado como sensível (fora do
+/// `Debug` e da tabela HPACK do HTTP/2) e a `String` de origem é zerada.
+fn sensitive(mut s: String) -> HeaderValue {
+    use zeroize::Zeroize;
+    let v = HeaderValue::from_bytes(s.as_bytes()).map(|mut v| {
+        v.set_sensitive(true);
+        v
+    });
+    s.zeroize();
+    // Bytes inválidos num header só aconteceriam com cookies corrompidos: vai vazio.
+    v.unwrap_or_else(|_| HeaderValue::from_static(""))
 }
 
 #[cfg(test)]

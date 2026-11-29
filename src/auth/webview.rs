@@ -75,11 +75,13 @@ pub fn run_login_window(profile_dir: PathBuf) -> Result<()> {
                     })
                     .collect();
                 if Session::new(cookies.clone(), SessionSource::Webview).is_ok() {
-                    if let Ok(json) = serde_json::to_string(&cookies) {
+                    if let Ok(mut json) = serde_json::to_string(&cookies) {
                         use std::io::Write;
+                        use zeroize::Zeroize;
                         let mut out = std::io::stdout().lock();
                         let _ = writeln!(out, "{OUTPUT_MARKER}{json}");
                         let _ = out.flush();
+                        json.zeroize();
                     }
                     *control_flow = ControlFlow::Exit;
                 }
@@ -98,11 +100,18 @@ pub fn run_login_window(profile_dir: PathBuf) -> Result<()> {
 
 /// Abre a janela de login em um processo isolado e aguarda a sessão.
 pub async fn login_via_webview() -> Result<Session> {
+    use zeroize::Zeroize;
     let exe = std::env::current_exe().context("caminho do executável")?;
-    let profile = std::env::temp_dir().join(format!("ytmusic-rs-login-{}", std::process::id()));
+    let profile = std::env::temp_dir().join(format!("{PROFILE_PREFIX}{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&profile);
+    // Perfil do WebView2 (cookies do Google) só legível pelo usuário atual.
+    std::fs::create_dir_all(&profile).context("perfil temporário do login")?;
+    super::secure_store::restrict_permissions(&profile);
+    // Apaga o perfil em qualquer saída: sucesso, erro ou login cancelado (a
+    // tarefa abortada derruba este future no meio do `.await`).
+    let _guard = ProfileGuard(profile.clone());
 
-    let output = tokio::process::Command::new(exe)
+    let mut output = tokio::process::Command::new(exe)
         .arg(LOGIN_ARG)
         .arg(&profile)
         .stdin(Stdio::null())
@@ -113,19 +122,56 @@ pub async fn login_via_webview() -> Result<Session> {
         .await
         .context("falha ao abrir a janela de login")?;
 
-    // O WebView2 pode segurar arquivos do perfil por alguns instantes após sair.
-    let profile_clone = profile.clone();
-    tokio::task::spawn_blocking(move || remove_dir_with_retry(&profile_clone));
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let Some(line) = stdout.lines().find_map(|l| l.strip_prefix(OUTPUT_MARKER)) else {
+    let parsed = {
+        let line = output
+            .stdout
+            .split(|&b| b == b'\n')
+            .find_map(|l| l.strip_prefix(OUTPUT_MARKER.as_bytes()));
+        line.map(|l| serde_json::from_slice::<Vec<StoredCookie>>(l.trim_ascii()))
+    };
+    // Os cookies em texto (stdout do filho) não ficam no heap.
+    output.stdout.zeroize();
+    let Some(parsed) = parsed else {
         if output.status.code() == Some(2) {
             bail!("login cancelado");
         }
         return Err(anyhow!("a janela de login terminou sem capturar a sessão ({})", output.status));
     };
-    let cookies: Vec<StoredCookie> = serde_json::from_str(line).context("cookies inválidos")?;
+    let cookies = parsed.context("cookies inválidos")?;
     Session::new(cookies, SessionSource::Webview)
+}
+
+const PROFILE_PREFIX: &str = "ytmusic-rs-login-";
+
+/// Remove o perfil temporário do WebView2 ao sair de escopo (em outra thread:
+/// o WebView2 pode segurar arquivos por alguns instantes após o processo sair).
+struct ProfileGuard(PathBuf);
+
+impl Drop for ProfileGuard {
+    fn drop(&mut self) {
+        let path = std::mem::take(&mut self.0);
+        let _ = std::thread::Builder::new().name("ytm-login-cleanup".into()).spawn(move || remove_dir_with_retry(&path));
+    }
+}
+
+/// Perfis de login deixados por uma execução que terminou à força (processo
+/// morto, queda de energia): apagados na próxima abertura do app.
+pub fn sweep_stale_profiles() {
+    let mine = format!("{PROFILE_PREFIX}{}", std::process::id());
+    let Ok(rd) = std::fs::read_dir(std::env::temp_dir()) else { return };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > Duration::from_secs(30 * 60));
+        if name.starts_with(PROFILE_PREFIX) && name != mine && old && e.path().is_dir() {
+            tracing::info!("apagando perfil de login antigo");
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
 }
 
 fn remove_dir_with_retry(path: &Path) {

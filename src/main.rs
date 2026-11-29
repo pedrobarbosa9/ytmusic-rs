@@ -15,6 +15,8 @@ mod os;
 mod ui;
 #[cfg(test)]
 mod live_auth;
+#[cfg(test)]
+mod qa_tests;
 mod util;
 
 use std::path::PathBuf;
@@ -42,15 +44,25 @@ fn main() -> anyhow::Result<()> {
         }
         // Teste de estresse de navegação/memória: `--soak 5`.
         Some("--soak") => {
-            init_logging();
             let cycles = args.next().and_then(|n| n.parse().ok()).unwrap_or(5);
-            ui::run(ui::StartOptions { soak_cycles: Some(cycles) })
+            run_app(ui::StartOptions { soak_cycles: Some(cycles) })
         }
-        _ => {
-            init_logging();
-            ui::run(ui::StartOptions::default())
-        }
+        _ => run_app(ui::StartOptions::default()),
     }
+}
+
+/// Abre a interface, a menos que outra instância já use a mesma pasta de
+/// dados — nesse caso ela é trazida para a frente e este processo sai.
+fn run_app(opts: ui::StartOptions) -> anyhow::Result<()> {
+    if let os::instance::Instance::AlreadyRunning = os::instance::acquire() {
+        return Ok(());
+    }
+    init_logging();
+    tracing::info!("ytmusic-rs {}", env!("CARGO_PKG_VERSION"));
+    // Sobras de uma execução encerrada à força (login/importação interrompidos).
+    auth::webview::sweep_stale_profiles();
+    auth::import::sweep_stale_jars();
+    ui::run(opts)
 }
 
 fn login_and_save() -> anyhow::Result<()> {

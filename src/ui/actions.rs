@@ -74,6 +74,10 @@ pub enum Action {
     Logout,
     Sleep(Option<SleepTimer>),
     ToggleMini,
+    /// Procura yt-dlp/deno/node de novo (banner de dependências).
+    RescanTools,
+    /// Abre uma página no navegador padrão (só URLs fixas do app).
+    OpenUrl(&'static str),
 }
 
 impl Action {

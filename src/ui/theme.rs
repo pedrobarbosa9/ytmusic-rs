@@ -39,6 +39,8 @@ pub const DANGER: Color32 = Color32::from_rgb(200, 40, 50);
 pub const WARNING_BG: Color32 = Color32::from_rgb(66, 48, 10);
 pub const WARNING: Color32 = Color32::from_rgb(255, 196, 0);
 pub const AVATAR: Color32 = Color32::from_rgb(0, 121, 107);
+/// Selo "Offline" no player (faixa tocando do disco).
+pub const OFFLINE: Color32 = Color32::from_rgb(76, 200, 120);
 
 // ---- camadas translúcidas (pré-multiplicadas) ------------------------------------
 const fn white(a: u8) -> Color32 {
