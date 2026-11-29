@@ -1,0 +1,56 @@
+[package]
+name = "ytmusic-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Cliente desktop nativo e leve para o YouTube Music (InnerTube WEB_REMIX)"
+license = "MIT"
+publish = false
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+crossbeam-channel = "0.5"
+dirs = "6"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
+zeroize = "1"
+# SQLite embutido: cache de capas, metadados, histórico de buscas, URLs resolvidas
+rusqlite = { version = "0.43", features = ["bundled", "serialize"] }
+
+# Async + HTTP (rustls, sem OpenSSL)
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "sync", "time"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip", "brotli", "deflate", "http2", "charset"] }
+
+# UI nativa: glow (OpenGL) consome bem menos memória que wgpu
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+rfd = "0.15"
+
+# Áudio: symphonia decodifica (AAC/M4A), rodio/cpal só faz a saída
+rodio = { version = "0.20", default-features = false }
+symphonia = { version = "0.5", default-features = false, features = ["aac", "isomp4"] }
+
+# Janela de login efêmera (processo filho isolado)
+wry = "0.50"
+tao = "0.32"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Threading", "Win32_System_ProcessStatus"] }
+
+[dev-dependencies]
+# Testes de UI headless (cliques simulados por rótulo, sem janela nem mouse)
+egui_kittest = "0.31"
+# O kittest liga `egui/accesskit`; o egui-winit precisa do mesmo recurso (só nos testes).
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "accesskit"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# Decodificadores de áudio/imagem rápidos mesmo em debug
+[profile.dev.package."*"]
+opt-level = 2

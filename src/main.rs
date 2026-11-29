@@ -1,0 +1,82 @@
+//! ytmusic-rs: cliente desktop nativo do YouTube Music (InnerTube `WEB_REMIX`).
+//! Mapa da arquitetura e decisões técnicas: ver `CLAUDE.md`.
+
+// Em release no Windows, sem console.
+#![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
+
+mod api;
+mod audio;
+mod auth;
+mod cache;
+mod ext;
+mod models;
+mod offline;
+mod ui;
+mod util;
+
+use std::path::PathBuf;
+
+fn main() -> anyhow::Result<()> {
+    let mut args = std::env::args().skip(1);
+    match args.next().as_deref() {
+        // Processo filho: janela de login efêmera (WebView2). Termina assim que
+        // os cookies de sessão são capturados, liberando toda a memória da WebView.
+        Some(auth::webview::LOGIN_ARG) => {
+            let profile = args
+                .next()
+                .map(PathBuf::from)
+                .ok_or_else(|| anyhow::anyhow!("diretório de perfil ausente"))?;
+            auth::webview::run_login_window(profile)
+        }
+        // Fluxo de teste dedicado: abre a janela de login do Google, salva a sessão
+        // com DPAPI e termina (nenhum cookie é impresso).
+        Some("--login") => {
+            init_logging();
+            login_and_save()
+        }
+        // Teste de estresse de navegação/memória: `--soak 5`.
+        Some("--soak") => {
+            init_logging();
+            let cycles = args.next().and_then(|n| n.parse().ok()).unwrap_or(5);
+            ui::run(ui::StartOptions { soak_cycles: Some(cycles) })
+        }
+        _ => {
+            init_logging();
+            ui::run(ui::StartOptions::default())
+        }
+    }
+}
+
+fn login_and_save() -> anyhow::Result<()> {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    println!("Janela de login aberta: entre com a conta Google e aguarde o YouTube Music carregar.");
+    let session = rt.block_on(auth::webview::login_via_webview())?;
+    auth::session::save(&session)?;
+    // Só metadados: quantidade de cookies e origem (nunca nomes de valor nem valores).
+    println!(
+        "Sessão salva com DPAPI em {} ({} cookies, origem {:?}).",
+        cache::paths::config_dir().join("session.dat").display(),
+        session.cookies.len(),
+        session.source
+    );
+    Ok(())
+}
+
+fn init_logging() {
+    use tracing_subscriber::EnvFilter;
+    // Nunca há segredos nos logs: erros passam por `util::redact` antes de serem registrados.
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("ytmusic_rs=info"));
+    let log_path = cache::paths::cache_dir().join("ytmusic-rs.log");
+    match std::fs::File::create(&log_path) {
+        Ok(file) => {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_ansi(false)
+                .with_writer(std::sync::Mutex::new(file))
+                .try_init();
+        }
+        Err(_) => {
+            let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+        }
+    }
+}

@@ -1,0 +1,265 @@
+//! Barra inferior fixa de reprodução: progresso arrastável, controles,
+//! Gostei/Não gostei, alternância Música/Vídeo, aleatório, repetir, volume e painel.
+
+use std::time::Duration;
+
+use eframe::egui::{self, pos2, vec2, Align2, CursorIcon, Rect, Response, Sense, Ui};
+
+use super::theme;
+use super::thumbs::ThumbCache;
+use super::widgets::{icon_button, text_line, thumb};
+use crate::audio::engine::Status;
+use crate::audio::queue::Repeat;
+use crate::audio::PlaybackState;
+use crate::models::{fmt_duration, LikeStatus, Track};
+
+pub enum PlayerAction {
+    TogglePause,
+    SetLike(LikeStatus),
+    Next,
+    Prev,
+    Seek(Duration),
+    Volume(f32),
+    TogglePanel,
+    Shuffle,
+    Repeat,
+    SwitchCounterpart,
+}
+
+pub struct PlayerUi {
+    pub volume: f32,
+    pub muted: bool,
+    pub seek_preview: Option<f32>,
+}
+
+impl Default for PlayerUi {
+    fn default() -> Self {
+        Self { volume: 0.8, muted: false, seek_preview: None }
+    }
+}
+
+impl PlayerUi {
+    pub fn effective_volume(&self) -> f32 {
+        if self.muted {
+            0.0
+        } else {
+            self.volume
+        }
+    }
+}
+
+/// Estado da fila/conta mostrado na barra.
+pub struct BarState<'a> {
+    pub track: Option<&'a Track>,
+    pub loading: bool,
+    pub shuffle: bool,
+    pub repeat: Repeat,
+    /// `None` = desconhecido/visitante.
+    pub like: Option<LikeStatus>,
+    pub panel_open: bool,
+}
+
+pub const BAR_HEIGHT: f32 = 76.0;
+
+fn toggle_button(ui: &mut Ui, icon: &str, size: f32, on: bool) -> Response {
+    let side = size + 16.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(side, side), Sense::click());
+    if on {
+        ui.painter().circle_filled(rect.center(), side / 2.0, theme::TOGGLE_ON);
+    } else if resp.hovered() {
+        ui.painter().circle_filled(rect.center(), side / 2.0, theme::ICON_HOVER);
+    }
+    let color = if on { theme::TEXT } else { theme::TEXT_DIM };
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon, theme::font(size), color);
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// Seletor "Música | Vídeo" (só aparece quando o `next` traz a versão vinculada).
+fn song_video_switch(ui: &mut Ui, rect: Rect, is_video: bool) -> bool {
+    let half = rect.width() / 2.0;
+    let mut clicked = false;
+    ui.painter().rect_filled(rect, 14, theme::SURFACE);
+    for (i, (label, active)) in [("Música", !is_video), ("Vídeo", is_video)].into_iter().enumerate() {
+        let r = Rect::from_min_size(pos2(rect.left() + half * i as f32, rect.top()), vec2(half, rect.height()));
+        let resp = ui.interact(r, ui.id().with(("song-video", i)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+        if active {
+            ui.painter().rect_filled(r.shrink(2.0), 12, theme::TEXT);
+        }
+        let color = if active { theme::ON_LIGHT } else { theme::TEXT };
+        ui.painter().text(r.center(), Align2::CENTER_CENTER, label, theme::font(13.0), color);
+        if resp.clicked() && !active {
+            clicked = true;
+        }
+    }
+    clicked
+}
+
+pub fn show(
+    ui: &mut Ui,
+    bar: &BarState<'_>,
+    status: &Status,
+    st: &mut PlayerUi,
+    thumbs: &mut ThumbCache,
+) -> Option<PlayerAction> {
+    let track = bar.track;
+    let mut action = None;
+    let full = ui.max_rect();
+
+    // --- Barra de progresso (largura total, arrastável) ---
+    let progress_rect = Rect::from_min_size(full.min, vec2(full.width(), 14.0));
+    let resp = ui.allocate_rect(progress_rect, Sense::click_and_drag());
+    let dur = status.duration.or(track.and_then(|t| t.duration)).unwrap_or(Duration::ZERO);
+    let dur_s = dur.as_secs_f32();
+    let pos_s = status.position.as_secs_f32().min(dur_s);
+    let frac_now = if dur_s > 0.0 { pos_s / dur_s } else { 0.0 };
+    let can_seek = dur_s > 0.0 && status.state != PlaybackState::Stopped;
+
+    if can_seek {
+        let pointer_frac = resp
+            .interact_pointer_pos()
+            .map(|p| ((p.x - progress_rect.left()) / progress_rect.width()).clamp(0.0, 1.0));
+        if resp.dragged() || resp.drag_started() {
+            st.seek_preview = pointer_frac;
+        }
+        if resp.drag_stopped() || resp.clicked() {
+            if let Some(f) = pointer_frac.or(st.seek_preview) {
+                action = Some(PlayerAction::Seek(Duration::from_secs_f32(f * dur_s)));
+            }
+            st.seek_preview = None;
+        }
+    }
+    let active = can_seek && (resp.hovered() || st.seek_preview.is_some());
+    let shown = st.seek_preview.unwrap_or(frac_now);
+    let bar_h = if active { 4.0 } else { 2.0 };
+    let line = Rect::from_min_size(pos2(full.left(), full.top()), vec2(full.width(), bar_h));
+    let p = ui.painter();
+    p.rect_filled(line, 0, theme::PROGRESS_TRACK);
+    p.rect_filled(Rect::from_min_size(line.min, vec2(line.width() * shown, bar_h)), 0, theme::ACCENT);
+    if active {
+        p.circle_filled(pos2(line.left() + line.width() * shown, line.center().y), 6.5, theme::ACCENT);
+        if let Some(hp) = resp.hover_pos() {
+            let f = ((hp.x - line.left()) / line.width()).clamp(0.0, 1.0);
+            let label = fmt_duration(Duration::from_secs_f32(f * dur_s));
+            p.text(pos2(hp.x, line.bottom() + 10.0), Align2::CENTER_TOP, label, theme::font(12.0), theme::TEXT);
+        }
+    }
+    if can_seek {
+        resp.on_hover_cursor(CursorIcon::PointingHand);
+    }
+
+    let row = Rect::from_min_max(pos2(full.left(), full.top() + 6.0), full.max);
+    let cy = row.center().y;
+
+    // --- Controles (esquerda, como no YouTube Music) ---
+    let controls = Rect::from_min_size(pos2(row.left() + 12.0, cy - 22.0), vec2(170.0, 44.0));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(controls), |ui| {
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if icon_button(ui, "⏮", 22.0, track.is_some()).on_hover_text("Anterior").clicked() {
+                action = Some(PlayerAction::Prev);
+            }
+            let playing = matches!(status.state, PlaybackState::Playing | PlaybackState::Buffering | PlaybackState::Loading);
+            if bar.loading || matches!(status.state, PlaybackState::Loading | PlaybackState::Buffering) {
+                let (r, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
+                ui.put(r, egui::Spinner::new().size(26.0).color(theme::TEXT));
+            } else {
+                let icon = if playing { "⏸" } else { "▶" };
+                if icon_button(ui, icon, 30.0, track.is_some()).on_hover_text("Reproduzir/pausar (espaço)").clicked() {
+                    action = Some(PlayerAction::TogglePause);
+                }
+            }
+            if icon_button(ui, "⏭", 22.0, track.is_some()).on_hover_text("Próxima").clicked() {
+                action = Some(PlayerAction::Next);
+            }
+        });
+    });
+    let time = format!("{} / {}", fmt_duration(Duration::from_secs_f32(pos_s)), fmt_duration(dur));
+    ui.painter().text(pos2(controls.right() + 4.0, cy), Align2::LEFT_CENTER, time, theme::font(12.0), theme::TEXT_DIM);
+
+    // --- Faixa atual (centro) + Gostei/Não gostei + Música/Vídeo ---
+    let center_w = (row.width() * 0.42).clamp(300.0, 600.0);
+    let info = Rect::from_center_size(pos2(row.center().x, cy), vec2(center_w, 48.0));
+    if let Some(t) = track {
+        let img = Rect::from_min_size(info.min, vec2(48.0, 48.0));
+        thumb(ui, thumbs, t.thumbnail.as_deref(), img, 3);
+        let switch_w = if t.counterpart.is_some() { 132.0 } else { 0.0 };
+        let likes_w = 80.0;
+        let x = img.right() + 12.0;
+        let w = info.right() - x - likes_w - switch_w - 8.0;
+
+        let likes = Rect::from_min_size(pos2(info.right() - likes_w - switch_w, info.top() + 6.0), vec2(likes_w, 36.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(likes), |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let liked = bar.like == Some(LikeStatus::Like);
+                let disliked = bar.like == Some(LikeStatus::Dislike);
+                let r = toggle_button(ui, "👍", 16.0, liked).on_hover_text(if liked { "Remover Gostei" } else { "Gostei" });
+                r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Gostei"));
+                if r.clicked() {
+                    action = Some(PlayerAction::SetLike(if liked { LikeStatus::Indifferent } else { LikeStatus::Like }));
+                }
+                let r = toggle_button(ui, "👎", 16.0, disliked).on_hover_text(if disliked { "Remover Não gostei" } else { "Não gostei" });
+                r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Não gostei"));
+                if r.clicked() {
+                    action = Some(PlayerAction::SetLike(if disliked { LikeStatus::Indifferent } else { LikeStatus::Dislike }));
+                }
+            });
+        });
+        if switch_w > 0.0 {
+            let sw = Rect::from_min_size(pos2(info.right() - switch_w + 8.0, info.center().y - 14.0), vec2(switch_w - 8.0, 28.0));
+            if song_video_switch(ui, sw, t.is_video) {
+                action = Some(PlayerAction::SwitchCounterpart);
+            }
+        }
+
+        text_line(ui, pos2(x, info.top() + 5.0), &t.title, theme::font_bold(15.0), theme::TEXT, w);
+        let sub = match &t.album {
+            Some(a) if !a.is_empty() => format!("{} • {}", t.artist, a),
+            _ => t.artist.clone(),
+        };
+        text_line(ui, pos2(x, info.top() + 26.0), &sub, theme::font(13.0), theme::TEXT_DIM, w);
+    }
+
+    // --- Volume, repetir, aleatório e painel (direita) ---
+    let right = Rect::from_min_size(pos2(row.right() - 330.0, cy - 18.0), vec2(318.0, 36.0));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let r = toggle_button(ui, "☰", 18.0, bar.panel_open).on_hover_text("A seguir / Letras / Relacionados");
+            if r.clicked() {
+                action = Some(PlayerAction::TogglePanel);
+            }
+            let (icon, on) = match bar.repeat {
+                Repeat::Off => ("🔁", false),
+                Repeat::All => ("🔁", true),
+                Repeat::One => ("🔂", true),
+            };
+            let r = toggle_button(ui, icon, 18.0, on).on_hover_text(bar.repeat.label());
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Repetir"));
+            if r.clicked() {
+                action = Some(PlayerAction::Repeat);
+            }
+            let r = toggle_button(ui, "🔀", 18.0, bar.shuffle)
+                .on_hover_text(if bar.shuffle { "Aleatório: ligado" } else { "Aleatório: desligado" });
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Aleatório"));
+            if r.clicked() {
+                action = Some(PlayerAction::Shuffle);
+            }
+            ui.add_space(6.0);
+            ui.spacing_mut().slider_width = 100.0;
+            let before = st.volume;
+            let slider = ui.add(egui::Slider::new(&mut st.volume, 0.0..=1.0).show_value(false));
+            if slider.changed() && st.volume != before {
+                st.muted = false;
+                action = Some(PlayerAction::Volume(st.effective_volume()));
+            }
+            let vol_icon = if st.muted || st.volume <= 0.001 { "🔇" } else if st.volume < 0.5 { "🔉" } else { "🔊" };
+            if icon_button(ui, vol_icon, 18.0, true).on_hover_text("Silenciar").clicked() {
+                st.muted = !st.muted;
+                action = Some(PlayerAction::Volume(st.effective_volume()));
+            }
+        });
+    });
+
+    action
+}

@@ -1,0 +1,40 @@
+# Build
+/target
+
+# Bancos SQLite (o app usa %LOCALAPPDATA%, mas nunca versionar cópias locais)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# Sessão criptografada (DPAPI) e qualquer cookie em texto
+session.dat
+*.dat
+cookies.txt
+*cookies*.txt
+# Arquivo que `yt-dlp --cookies -` criaria (nunca usamos, mas por garantia)
+/-
+
+# Caches temporários de áudio/capas/downloads offline
+*.part
+*.m4a
+*.tmp
+audio/
+offline/
+covers/
+
+# Relatórios e logs gerados
+*.log
+soak-report.txt
+
+# Pastas temporárias / scratchpad / editores
+scratchpad/
+tmp/
+.claude/settings.local.json
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+.DS_Store

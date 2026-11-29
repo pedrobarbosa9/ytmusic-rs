@@ -1,0 +1,635 @@
+//! Modelos de domínio, independentes do formato JSON do InnerTube.
+
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ItemKind {
+    Song,
+    Video,
+    Album,
+    Playlist,
+    Artist,
+    /// Mix/rádio (watchPlaylistEndpoint).
+    Radio,
+    Podcast,
+    Episode,
+    /// Botão de humor/gênero/atalho (`musicNavigationButtonRenderer`).
+    Category,
+    Unknown,
+}
+
+/// Destino de navegação (`browseEndpoint`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct BrowseTarget {
+    pub browse_id: String,
+    pub params: Option<String>,
+}
+
+impl BrowseTarget {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self { browse_id: id.into(), params: None }
+    }
+    pub fn with_params(id: impl Into<String>, params: Option<String>) -> Self {
+        Self { browse_id: id.into(), params }
+    }
+}
+
+/// Destino de reprodução (botão "play" sobre a miniatura).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlayTarget {
+    pub video_id: Option<String>,
+    pub playlist_id: Option<String>,
+    pub params: Option<String>,
+}
+
+impl PlayTarget {
+    pub fn is_some(&self) -> bool {
+        self.video_id.is_some() || self.playlist_id.is_some()
+    }
+}
+
+/// Item genérico de carrossel/lista/grade.
+#[derive(Debug, Clone)]
+pub struct MediaItem {
+    pub title: String,
+    pub subtitle: String,
+    /// Artistas extraídos dos `runs` com página de artista (pode estar vazio).
+    pub artists: String,
+    pub thumbnail: Option<String>,
+    pub kind: ItemKind,
+    pub video_id: Option<String>,
+    pub browse: Option<BrowseTarget>,
+    pub play: Option<PlayTarget>,
+    pub explicit: bool,
+    /// Cor da faixa lateral (botões de humor/gênero), ARGB.
+    pub color: Option<u32>,
+}
+
+impl MediaItem {
+    pub fn is_playable(&self) -> bool {
+        self.video_id.is_some() || self.play.as_ref().is_some_and(PlayTarget::is_some)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SectionLayout {
+    /// Carrossel de cards quadrados.
+    Carousel,
+    /// Grade de linhas (ex.: "Escolhas rápidas", "Top músicas").
+    List,
+    /// Grade que quebra linha (biblioteca, gêneros).
+    Grid,
+}
+
+#[derive(Debug, Clone)]
+pub struct Section {
+    pub title: String,
+    pub strapline: Option<String>,
+    pub layout: SectionLayout,
+    pub items: Vec<MediaItem>,
+    /// "Ver tudo"/"Mais".
+    pub more: Option<BrowseTarget>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Continuation {
+    /// Formato clássico: `?ctoken=..&continuation=..&type=next`.
+    Legacy(String),
+    /// Formato 2025: corpo `{"continuation": token}`.
+    Command(String),
+}
+
+/// Chip de filtro (humor na Início, tipo de resultado na busca, ordenação).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chip {
+    pub label: String,
+    pub params: Option<String>,
+    pub selected: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageKind {
+    Feed,
+    Artist,
+    Album,
+    Playlist,
+}
+
+/// Cabeçalho de páginas de artista/álbum/playlist.
+#[derive(Debug, Clone, Default)]
+pub struct PageHeader {
+    pub title: String,
+    pub subtitle: String,
+    pub second_subtitle: String,
+    pub description: Option<String>,
+    pub thumbnail: Option<String>,
+    /// Artista/dono (com link quando houver).
+    pub strapline: Option<String>,
+    pub strapline_target: Option<BrowseTarget>,
+    pub play: Option<PlayTarget>,
+    pub shuffle: Option<PlayTarget>,
+    pub radio: Option<PlayTarget>,
+    /// Id usado para salvar/remover da biblioteca (`like/like` com playlistId).
+    pub library_playlist_id: Option<String>,
+    pub in_library: Option<bool>,
+    /// Playlist editável pelo usuário logado.
+    pub owned: bool,
+    pub channel_id: Option<String>,
+    pub subscribed: Option<bool>,
+    pub subscribers: Option<String>,
+}
+
+/// Página navegável (feed, artista, álbum, playlist, categoria, biblioteca).
+#[derive(Debug, Clone)]
+pub struct Page {
+    pub kind: PageKind,
+    pub title: Option<String>,
+    pub header: Option<PageHeader>,
+    pub chips: Vec<Chip>,
+    pub sections: Vec<Section>,
+    pub tracks: Vec<Track>,
+    pub continuation: Option<Continuation>,
+    /// Paginação da lista de faixas (playlists grandes).
+    pub tracks_continuation: Option<Continuation>,
+}
+
+impl Page {
+    pub fn empty(kind: PageKind) -> Self {
+        Self {
+            kind,
+            title: None,
+            header: None,
+            chips: Vec::new(),
+            sections: Vec::new(),
+            tracks: Vec::new(),
+            continuation: None,
+            tracks_continuation: None,
+        }
+    }
+}
+
+/// Mais conteúdo de uma página (seções e/ou faixas).
+#[derive(Debug, Clone, Default)]
+pub struct PageChunk {
+    pub sections: Vec<Section>,
+    pub tracks: Vec<Track>,
+    pub items: Vec<MediaItem>,
+    pub continuation: Option<Continuation>,
+}
+
+/// Card "Melhor resultado" da busca.
+#[derive(Debug, Clone)]
+pub struct TopResult {
+    pub item: MediaItem,
+    pub extra: Vec<MediaItem>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SearchResults {
+    pub chips: Vec<Chip>,
+    pub top: Option<TopResult>,
+    pub items: Vec<MediaItem>,
+    pub continuation: Option<Continuation>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Suggestions {
+    pub queries: Vec<String>,
+    pub items: Vec<MediaItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Track {
+    pub video_id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: Option<String>,
+    pub duration: Option<Duration>,
+    pub thumbnail: Option<String>,
+    /// Id da entrada na playlist (necessário para removê-la).
+    pub set_video_id: Option<String>,
+    /// Videoclipe (OMV/UGC) em vez de faixa de áudio (ATV).
+    pub is_video: bool,
+    /// Versão vinculada (Música ↔ Vídeo) informada pelo `next`.
+    pub counterpart: Option<Box<Counterpart>>,
+}
+
+impl Track {
+    pub fn from_item(item: &MediaItem) -> Option<Track> {
+        let video_id = item.video_id.clone().or_else(|| item.play.as_ref().and_then(|p| p.video_id.clone()))?;
+        let artist = if item.artists.is_empty() { item.subtitle.clone() } else { item.artists.clone() };
+        Some(Track {
+            video_id,
+            title: item.title.clone(),
+            artist,
+            thumbnail: item.thumbnail.clone(),
+            is_video: item.kind == ItemKind::Video,
+            ..Default::default()
+        })
+    }
+
+    /// Troca esta faixa pela versão vinculada, mantendo o caminho de volta.
+    pub fn swapped(&self) -> Option<Track> {
+        let cp = self.counterpart.as_ref()?;
+        let mut back = self.clone();
+        back.counterpart = None;
+        let mut other = cp.track.clone();
+        other.counterpart = Some(Box::new(Counterpart {
+            track: back,
+            segments: cp.segments.iter().map(Segment::inverted).collect(),
+        }));
+        Some(other)
+    }
+}
+
+/// Trecho equivalente entre a faixa e a versão vinculada (`segmentMap`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Segment {
+    pub primary_ms: u64,
+    pub counterpart_ms: u64,
+    pub duration_ms: u64,
+}
+
+impl Segment {
+    fn inverted(&self) -> Segment {
+        Segment { primary_ms: self.counterpart_ms, counterpart_ms: self.primary_ms, duration_ms: self.duration_ms }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Counterpart {
+    pub track: Track,
+    pub segments: Vec<Segment>,
+}
+
+impl Counterpart {
+    /// Posição equivalente na versão vinculada (continuidade ao alternar).
+    /// Fora dos trechos mapeados, usa o trecho mais próximo.
+    pub fn map_position(&self, pos_ms: u64) -> u64 {
+        let inside = self.segments.iter().find(|s| pos_ms >= s.primary_ms && pos_ms < s.primary_ms + s.duration_ms);
+        match inside {
+            Some(s) => s.counterpart_ms + (pos_ms - s.primary_ms),
+            None => match self.segments.iter().min_by_key(|s| s.primary_ms.abs_diff(pos_ms)) {
+                Some(s) if pos_ms < s.primary_ms => s.counterpart_ms,
+                Some(s) => s.counterpart_ms + s.duration_ms,
+                None => pos_ms,
+            },
+        }
+    }
+}
+
+/// Chip de refinamento da fila ("Tudo", "Descobrir", "Em alta"...).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueChip {
+    pub label: String,
+    pub target: PlayTarget,
+    pub selected: bool,
+}
+
+/// Resposta do `next` para a fila "A seguir".
+#[derive(Debug, Clone, Default)]
+pub struct WatchQueue {
+    pub tracks: Vec<Track>,
+    pub chips: Vec<QueueChip>,
+    /// `nextRadioContinuationData`: mais faixas do rádio/mix (fila infinita).
+    pub continuation: Option<String>,
+    /// Mix automático oferecido ao fim de álbuns/playlists (`automixPreviewVideoRenderer`).
+    pub automix: Option<PlayTarget>,
+    pub playlist_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LikeStatus {
+    Like,
+    Dislike,
+    Indifferent,
+}
+
+impl LikeStatus {
+    pub fn from_api(s: &str) -> Option<Self> {
+        match s {
+            "LIKE" => Some(Self::Like),
+            "DISLIKE" => Some(Self::Dislike),
+            "INDIFFERENT" => Some(Self::Indifferent),
+            _ => None,
+        }
+    }
+}
+
+/// Dados da faixa atual vindos do `next`: abas e avaliação na conta.
+#[derive(Debug, Clone, Default)]
+pub struct WatchInfo {
+    pub lyrics_id: Option<String>,
+    pub related_id: Option<String>,
+    pub like_status: Option<LikeStatus>,
+    pub counterpart: Option<Box<Counterpart>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LyricLine {
+    pub start_ms: Option<u64>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lyrics {
+    pub lines: Vec<LyricLine>,
+    /// Todas as linhas têm tempo (rolagem e clique para pular).
+    pub synced: bool,
+    pub source: String,
+}
+
+impl Lyrics {
+    pub fn new(lines: Vec<LyricLine>, source: impl Into<String>) -> Self {
+        let synced = !lines.is_empty() && lines.iter().all(|l| l.start_ms.is_some());
+        Self { lines, synced, source: source.into() }
+    }
+
+    /// Índice do verso ativo em `pos_ms` (letras sincronizadas).
+    pub fn active_line(&self, pos_ms: u64) -> Option<usize> {
+        if !self.synced {
+            return None;
+        }
+        let n = self.lines.partition_point(|l| l.start_ms.unwrap_or(0) <= pos_ms);
+        n.checked_sub(1)
+    }
+}
+
+/// Aba "Relacionados" do `next`.
+#[derive(Debug, Clone, Default)]
+pub struct Related {
+    pub sections: Vec<Section>,
+    /// "Sobre o artista": (título, texto).
+    pub about: Option<(String, String)>,
+}
+
+/// Metadados do endpoint `player`: normalização e telemetria de reprodução.
+#[derive(Debug, Clone, Default)]
+pub struct PlayerMeta {
+    /// Volume integrado da faixa (LUFS), base da normalização.
+    pub loudness_lufs: Option<f32>,
+    pub playback_url: Option<String>,
+    pub watchtime_url: Option<String>,
+}
+
+/// Qualidade de áudio (todas em AAC/M4A, decodificáveis pelo symphonia).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub enum AudioQuality {
+    /// 256 kbps (itag 141, contas Premium) com fallback para 128 kbps.
+    High,
+    /// 128 kbps AAC-LC (itag 140).
+    #[default]
+    Medium,
+    /// 48 kbps HE-AAC (itag 139).
+    Low,
+}
+
+impl AudioQuality {
+    pub const ALL: [AudioQuality; 3] = [AudioQuality::High, AudioQuality::Medium, AudioQuality::Low];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AudioQuality::High => "Alta",
+            AudioQuality::Medium => "Média",
+            AudioQuality::Low => "Economia",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            AudioQuality::High => "high",
+            AudioQuality::Medium => "medium",
+            AudioQuality::Low => "low",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Self {
+        Self::ALL.into_iter().find(|q| q.key() == s).unwrap_or_default()
+    }
+}
+
+/// Preferências persistidas no SQLite (`settings`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settings {
+    pub quality: AudioQuality,
+    /// Normalização de volume por faixa (`loudnessDb`).
+    pub normalize: bool,
+    /// Envia `stats/playback`/`stats/watchtime` (histórico e recomendações da conta).
+    pub report_history: bool,
+    /// Teto do modo offline em MB.
+    pub offline_limit_mb: u64,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { quality: AudioQuality::Medium, normalize: true, report_history: true, offline_limit_mb: 4096 }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AccountInfo {
+    pub name: String,
+    pub handle: Option<String>,
+    pub photo: Option<String>,
+}
+
+/// Abas da biblioteca e seus `browseId`s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LibraryTab {
+    Playlists,
+    LikedSongs,
+    Albums,
+    Artists,
+    History,
+    /// Faixas e playlists salvas no disco (modo offline; não exige login).
+    Downloads,
+}
+
+impl LibraryTab {
+    pub const ALL: [LibraryTab; 6] = [
+        LibraryTab::Playlists,
+        LibraryTab::LikedSongs,
+        LibraryTab::Albums,
+        LibraryTab::Artists,
+        LibraryTab::History,
+        LibraryTab::Downloads,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LibraryTab::Playlists => "Playlists",
+            LibraryTab::LikedSongs => "Músicas curtidas",
+            LibraryTab::Albums => "Álbuns",
+            LibraryTab::Artists => "Artistas",
+            LibraryTab::History => "Histórico",
+            LibraryTab::Downloads => "Downloads",
+        }
+    }
+
+    /// Aba servida pelo banco local, sem rede.
+    pub fn is_local(self) -> bool {
+        self == LibraryTab::Downloads
+    }
+
+    pub fn browse_id(self) -> &'static str {
+        match self {
+            LibraryTab::Playlists => "FEmusic_liked_playlists",
+            LibraryTab::LikedSongs => "VLLM",
+            LibraryTab::Albums => "FEmusic_liked_albums",
+            LibraryTab::Artists => "FEmusic_library_corpus_track_artists",
+            LibraryTab::History => "FEmusic_history",
+            LibraryTab::Downloads => "",
+        }
+    }
+
+    pub fn sortable(self) -> bool {
+        matches!(self, LibraryTab::Albums | LibraryTab::Artists | LibraryTab::Playlists)
+    }
+}
+
+/// Ordenação da biblioteca (params do dropdown do site, mapeados pelo ytmusicapi).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum LibrarySort {
+    #[default]
+    RecentlyAdded,
+    AToZ,
+    ZToA,
+}
+
+impl LibrarySort {
+    pub const ALL: [LibrarySort; 3] = [LibrarySort::RecentlyAdded, LibrarySort::AToZ, LibrarySort::ZToA];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LibrarySort::RecentlyAdded => "Adicionados recentemente",
+            LibrarySort::AToZ => "A–Z",
+            LibrarySort::ZToA => "Z–A",
+        }
+    }
+
+    pub fn params(self) -> &'static str {
+        match self {
+            LibrarySort::AToZ => "ggMGKgQIARAA",
+            LibrarySort::ZToA => "ggMGKgQIARAB",
+            LibrarySort::RecentlyAdded => "ggMGKgQIABAB",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Privacy {
+    Private,
+    Unlisted,
+    Public,
+}
+
+impl Privacy {
+    pub fn api(self) -> &'static str {
+        match self {
+            Privacy::Private => "PRIVATE",
+            Privacy::Unlisted => "UNLISTED",
+            Privacy::Public => "PUBLIC",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Privacy::Private => "Particular",
+            Privacy::Unlisted => "Não listada",
+            Privacy::Public => "Pública",
+        }
+    }
+}
+
+/// "3:45" / "1:02:03" -> Duration
+pub fn parse_duration(s: &str) -> Option<Duration> {
+    let mut total: u64 = 0;
+    let mut parts = 0;
+    for p in s.trim().split(':') {
+        total = total * 60 + p.trim().parse::<u64>().ok()?;
+        parts += 1;
+    }
+    (parts > 0 && parts <= 3).then(|| Duration::from_secs(total))
+}
+
+pub fn fmt_duration(d: Duration) -> String {
+    let s = d.as_secs();
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
+}
+
+/// Reescreve URLs do Google (lh3/yt3) para o tamanho em pixels desejado,
+/// evitando baixar/decodificar imagens maiores que o necessário.
+pub fn sized_thumb(url: &str, px: u32) -> String {
+    let is_google_img = url.contains("googleusercontent.com") || url.contains("ggpht.com");
+    if is_google_img {
+        if let Some(idx) = url.rfind('=') {
+            if url[idx..].contains('w') || url[idx..].contains('s') {
+                return format!("{}=w{px}-h{px}-l90-rj", &url[..idx]);
+            }
+        }
+    }
+    url.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations() {
+        assert_eq!(parse_duration("3:45"), Some(Duration::from_secs(225)));
+        assert_eq!(parse_duration("1:02:03"), Some(Duration::from_secs(3723)));
+        assert_eq!(parse_duration("abc"), None);
+        assert_eq!(fmt_duration(Duration::from_secs(225)), "3:45");
+        assert_eq!(fmt_duration(Duration::from_secs(3723)), "1:02:03");
+    }
+
+    #[test]
+    fn counterpart_position_mapping_and_swap() {
+        let video = Track { video_id: "OMV00000000".into(), is_video: true, ..Default::default() };
+        let song = Track {
+            video_id: "ATV00000000".into(),
+            counterpart: Some(Box::new(Counterpart {
+                track: video,
+                // O clipe tem 10 s de introdução antes da música.
+                segments: vec![Segment { primary_ms: 0, counterpart_ms: 10_000, duration_ms: 200_000 }],
+            })),
+            ..Default::default()
+        };
+        let cp = song.counterpart.as_ref().unwrap();
+        assert_eq!(cp.map_position(60_000), 70_000);
+        assert_eq!(cp.map_position(250_000), 210_000, "após o fim do trecho, fixa no fim");
+        let v = song.swapped().unwrap();
+        assert!(v.is_video);
+        let back = v.counterpart.as_ref().unwrap();
+        assert_eq!(back.track.video_id, "ATV00000000");
+        assert_eq!(back.map_position(70_000), 60_000, "mapa invertido");
+        assert_eq!(back.map_position(5_000), 0, "introdução do clipe volta ao início");
+        assert_eq!(v.swapped().unwrap().video_id, "ATV00000000");
+    }
+
+    #[test]
+    fn lyrics_active_line() {
+        let l = |ms, t: &str| LyricLine { start_ms: Some(ms), text: t.into() };
+        let lyr = Lyrics::new(vec![l(1000, "a"), l(5000, "b"), l(9000, "c")], "x");
+        assert!(lyr.synced);
+        assert_eq!(lyr.active_line(500), None);
+        assert_eq!(lyr.active_line(1000), Some(0));
+        assert_eq!(lyr.active_line(8999), Some(1));
+        assert_eq!(lyr.active_line(60_000), Some(2));
+        let plain = Lyrics::new(vec![LyricLine { start_ms: None, text: "x".into() }], "y");
+        assert!(!plain.synced && plain.active_line(0).is_none());
+    }
+
+    #[test]
+    fn thumbs() {
+        assert_eq!(
+            sized_thumb("https://lh3.googleusercontent.com/abc=w120-h120-l90-rj", 300),
+            "https://lh3.googleusercontent.com/abc=w300-h300-l90-rj"
+        );
+        assert_eq!(sized_thumb("https://i.ytimg.com/vi/x/hq.jpg", 300), "https://i.ytimg.com/vi/x/hq.jpg");
+    }
+}
