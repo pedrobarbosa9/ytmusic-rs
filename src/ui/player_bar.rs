@@ -5,9 +5,11 @@ use std::time::Duration;
 
 use eframe::egui::{self, pos2, vec2, Align2, CursorIcon, Rect, Response, Sense, Ui};
 
+use super::actions::Action;
 use super::theme;
 use super::thumbs::ThumbCache;
-use super::widgets::{icon_button, text_line, thumb};
+use super::widgets::{close_menus, icon_button, kebab, song_menu_items, text_line, thumb, RowExtra};
+use crate::audio::controller::SleepTimer;
 use crate::audio::engine::Status;
 use crate::audio::queue::Repeat;
 use crate::audio::PlaybackState;
@@ -24,6 +26,46 @@ pub enum PlayerAction {
     Shuffle,
     Repeat,
     SwitchCounterpart,
+    /// Item do menu "⋮" da faixa atual (mesmo menu das linhas).
+    Song(Action),
+    Sleep(Option<SleepTimer>),
+    ToggleMini,
+}
+
+/// Opções do timer de desligamento (minutos).
+pub const SLEEP_MINUTES: [u64; 6] = [5, 15, 30, 45, 60, 90];
+pub const SLEEP_MENU: &str = "💤  Timer de desligamento";
+pub const MINI_PLAYER: &str = "🗕  Mini-player";
+
+/// Texto do timer ativo ("💤 12:04" / "💤 fim da faixa").
+pub fn sleep_label(t: SleepTimer) -> String {
+    match t {
+        SleepTimer::EndOfTrack => "💤 fim da faixa".to_owned(),
+        SleepTimer::At(at) => {
+            let left = at.saturating_duration_since(std::time::Instant::now());
+            format!("💤 {}", fmt_duration(left + Duration::from_millis(999)))
+        }
+    }
+}
+
+/// Submenu do timer: emite a escolha em `pick`.
+pub fn sleep_menu(ui: &mut Ui, current: Option<SleepTimer>, pick: &mut Option<Option<SleepTimer>>) {
+    ui.menu_button(SLEEP_MENU, |ui| {
+        for m in SLEEP_MINUTES {
+            if ui.button(format!("{m} minutos")).clicked() {
+                *pick = Some(Some(SleepTimer::At(std::time::Instant::now() + Duration::from_secs(m * 60))));
+                close_menus(ui);
+            }
+        }
+        if ui.button("Fim da faixa atual").clicked() {
+            *pick = Some(Some(SleepTimer::EndOfTrack));
+            close_menus(ui);
+        }
+        if current.is_some() && ui.button("Desligar timer").clicked() {
+            *pick = Some(None);
+            close_menus(ui);
+        }
+    });
 }
 
 pub struct PlayerUi {
@@ -57,6 +99,9 @@ pub struct BarState<'a> {
     /// `None` = desconhecido/visitante.
     pub like: Option<LikeStatus>,
     pub panel_open: bool,
+    pub sleep: Option<SleepTimer>,
+    /// Posição restaurada (mostrada enquanto o motor está parado).
+    pub resume_at: Option<Duration>,
 }
 
 pub const BAR_HEIGHT: f32 = 76.0;
@@ -111,7 +156,11 @@ pub fn show(
     let resp = ui.allocate_rect(progress_rect, Sense::click_and_drag());
     let dur = status.duration.or(track.and_then(|t| t.duration)).unwrap_or(Duration::ZERO);
     let dur_s = dur.as_secs_f32();
-    let pos_s = status.position.as_secs_f32().min(dur_s);
+    let raw_pos = match (status.state, bar.resume_at) {
+        (PlaybackState::Stopped, Some(r)) => r,
+        _ => status.position,
+    };
+    let pos_s = raw_pos.as_secs_f32().min(dur_s);
     let frac_now = if dur_s > 0.0 { pos_s / dur_s } else { 0.0 };
     let can_seek = dur_s > 0.0 && status.state != PlaybackState::Stopped;
 
@@ -175,16 +224,25 @@ pub fn show(
         });
     });
     let time = format!("{} / {}", fmt_duration(Duration::from_secs_f32(pos_s)), fmt_duration(dur));
-    ui.painter().text(pos2(controls.right() + 4.0, cy), Align2::LEFT_CENTER, time, theme::font(12.0), theme::TEXT_DIM);
+    let r = ui.painter().text(pos2(controls.right() + 4.0, cy), Align2::LEFT_CENTER, &time, theme::font(12.0), theme::TEXT_DIM);
+    ui.interact(r, ui.id().with("time"), Sense::hover()).widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &time));
+    if let Some(s) = bar.sleep {
+        let label = sleep_label(s);
+        let r = ui.painter().text(pos2(controls.right() + 4.0, cy + 16.0), Align2::LEFT_CENTER, &label, theme::font(12.0), theme::ACCENT);
+        let resp = ui.interact(r, ui.id().with("sleep-indicator"), Sense::hover());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &label));
+        resp.on_hover_text("Timer de desligamento ativo");
+    }
 
-    // --- Faixa atual (centro) + Gostei/Não gostei + Música/Vídeo ---
-    let center_w = (row.width() * 0.42).clamp(300.0, 600.0);
+    // --- Faixa atual (centro) + Gostei/Não gostei + ⋮ + Música/Vídeo ---
+    // Nunca invade os controles (esquerda) nem o volume (direita) em janelas estreitas.
+    let center_w = (row.width() * 0.42).clamp(300.0, 600.0).min(row.width() - 2.0 * 345.0).max(200.0);
     let info = Rect::from_center_size(pos2(row.center().x, cy), vec2(center_w, 48.0));
     if let Some(t) = track {
         let img = Rect::from_min_size(info.min, vec2(48.0, 48.0));
         thumb(ui, thumbs, t.thumbnail.as_deref(), img, 3);
-        let switch_w = if t.counterpart.is_some() { 132.0 } else { 0.0 };
-        let likes_w = 80.0;
+        let switch_w = if t.counterpart.is_some() && center_w >= 420.0 { 132.0 } else { 0.0 };
+        let likes_w = 116.0;
         let x = img.right() + 12.0;
         let w = info.right() - x - likes_w - switch_w - 8.0;
 
@@ -203,6 +261,27 @@ pub fn show(
                 r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Não gostei"));
                 if r.clicked() {
                     action = Some(PlayerAction::SetLike(if disliked { LikeStatus::Indifferent } else { LikeStatus::Dislike }));
+                }
+                let (k, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+                let mut picked: Vec<Action> = Vec::new();
+                let mut sleep_pick = None;
+                let mut mini = false;
+                kebab(ui, k, ui.id().with("bar-menu"), true, |ui| {
+                    song_menu_items(ui, t, RowExtra::None, &mut picked);
+                    ui.separator();
+                    sleep_menu(ui, bar.sleep, &mut sleep_pick);
+                    if ui.button(MINI_PLAYER).clicked() {
+                        mini = true;
+                        close_menus(ui);
+                    }
+                })
+                .on_hover_text("Mais opções");
+                if let Some(a) = picked.pop() {
+                    action = Some(PlayerAction::Song(a));
+                } else if let Some(s) = sleep_pick {
+                    action = Some(PlayerAction::Sleep(s));
+                } else if mini {
+                    action = Some(PlayerAction::ToggleMini);
                 }
             });
         });

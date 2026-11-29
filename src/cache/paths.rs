@@ -7,14 +7,19 @@ fn ensure(dir: PathBuf) -> PathBuf {
     dir
 }
 
+/// `YTMUSIC_DATA_DIR` = uma pasta só para tudo (modo portátil / testes isolados).
+fn data_override(sub: &str) -> Option<PathBuf> {
+    std::env::var_os("YTMUSIC_DATA_DIR").filter(|v| !v.is_empty()).map(|v| PathBuf::from(v).join(sub))
+}
+
 /// Configuração persistente (sessão criptografada, preferências).
 pub fn config_dir() -> PathBuf {
-    ensure(dirs::config_dir().unwrap_or_else(std::env::temp_dir).join(APP_DIR))
+    ensure(data_override("config").unwrap_or_else(|| dirs::config_dir().unwrap_or_else(std::env::temp_dir).join(APP_DIR)))
 }
 
 /// Cache descartável (URLs resolvidas, log).
 pub fn cache_dir() -> PathBuf {
-    ensure(dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join(APP_DIR))
+    ensure(data_override("cache").unwrap_or_else(|| dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join(APP_DIR)))
 }
 
 /// Arquivos temporários de streaming de áudio (apagados ao trocar de faixa).

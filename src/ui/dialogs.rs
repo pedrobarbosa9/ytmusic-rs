@@ -5,13 +5,14 @@ use eframe::egui::{self, vec2};
 
 use super::theme;
 use super::widgets;
-use crate::models::{AudioQuality, Privacy, Settings, Track};
+use crate::models::{AudioQuality, Privacy, Settings};
 
 pub enum Dialog {
     Create { title: String, description: String, privacy: Privacy, video_ids: Vec<String>, busy: bool, error: Option<String> },
     Edit { playlist_id: String, title: String, description: String, busy: bool, error: Option<String> },
     Delete { playlist_id: String, title: String, busy: bool, error: Option<String> },
-    AddTo { track: Box<Track>, busy: bool, error: Option<String> },
+    /// `label` = o que será adicionado; `filter` = busca rápida nas playlists.
+    AddTo { label: String, video_ids: Vec<String>, filter: String, busy: bool, error: Option<String> },
     /// Preferências de reprodução e modo offline (`used_mb` = espaço já ocupado).
     Settings { draft: Settings, used_mb: u64 },
 }
@@ -44,15 +45,65 @@ pub enum DialogAction {
     Create { title: String, description: String, privacy: Privacy, video_ids: Vec<String> },
     Edit { playlist_id: String, title: String, description: String },
     Delete { playlist_id: String },
-    AddTo { playlist_id: String, track: Box<Track> },
+    AddTo { playlist_id: String, video_ids: Vec<String> },
     NewPlaylistWith(Vec<String>),
     SaveSettings(Settings),
 }
 
 pub const SETTINGS_SAVE: &str = "Salvar";
 
+pub const ADD_FILTER_HINT: &str = "Buscar playlists";
+pub const NEW_PLAYLIST: &str = "➕  Nova playlist";
+
+/// Atalhos dentro do app (mostrados nas Configurações).
+pub const APP_SHORTCUTS: [(&str, &str); 9] = [
+    ("Espaço", "Reproduzir/pausar"),
+    ("← / →", "Voltar/avançar 5 s"),
+    ("Shift+N / Shift+P", "Próxima/anterior"),
+    ("Ctrl+F", "Buscar"),
+    ("L", "Curtir/descurtir"),
+    ("M", "Silenciar"),
+    ("Alt+← / Alt+→", "Navegar"),
+    ("Ctrl+M", "Mini-player"),
+    ("Esc", "Fechar menus/diálogos"),
+];
+
+/// Playlists cujo título contém o filtro (sem diferenciar maiúsculas).
+pub fn filter_playlists<'a>(playlists: &'a [(String, String)], filter: &str) -> Vec<&'a (String, String)> {
+    let f = filter.trim().to_lowercase();
+    playlists.iter().filter(|(_, name)| f.is_empty() || name.to_lowercase().contains(&f)).collect()
+}
+
+fn section(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(10.0);
+    ui.label(egui::RichText::new(title).font(theme::font_bold(15.0)));
+}
+
+fn hint(ui: &mut egui::Ui, text: impl Into<String>) {
+    ui.label(egui::RichText::new(text.into()).font(theme::font(12.0)).color(theme::TEXT_DIM));
+}
+
 fn settings_form(ui: &mut egui::Ui, draft: &mut Settings, used_mb: u64) -> Option<DialogAction> {
     header(ui, "Configurações");
+    let mut hotkey_error = None;
+    egui::ScrollArea::vertical().max_height(470.0).auto_shrink([false, true]).show(ui, |ui| {
+        hotkey_error = settings_body(ui, draft, used_mb);
+    });
+    if let Some(e) = &hotkey_error {
+        ui.colored_label(theme::ERROR, e);
+    }
+    let (ok, cancel) = footer(ui, false, &None, SETTINGS_SAVE, false);
+    if ok && hotkey_error.is_none() {
+        Some(DialogAction::SaveSettings(draft.clone()))
+    } else if cancel {
+        Some(DialogAction::Close)
+    } else {
+        None
+    }
+}
+
+/// Corpo das Configurações. Retorna o erro dos atalhos globais, se houver.
+fn settings_body(ui: &mut egui::Ui, draft: &mut Settings, used_mb: u64) -> Option<String> {
     ui.label(egui::RichText::new("Reprodução").font(theme::font_bold(15.0)));
     ui.horizontal(|ui| {
         ui.label("Qualidade do áudio");
@@ -86,14 +137,52 @@ fn settings_form(ui: &mut egui::Ui, draft: &mut Settings, used_mb: u64) -> Optio
     ui.label(
         egui::RichText::new(format!("Em uso: {:.1} GB", used_mb as f32 / 1024.0)).font(theme::font(12.0)).color(theme::TEXT_DIM),
     );
-    let (ok, cancel) = footer(ui, false, &None, SETTINGS_SAVE, false);
-    if ok {
-        Some(DialogAction::SaveSettings(draft.clone()))
-    } else if cancel {
-        Some(DialogAction::Close)
-    } else {
-        None
-    }
+
+    section(ui, "Janela e bandeja do sistema");
+    ui.checkbox(&mut draft.tray_on_close, "Fechar (X) esconde na bandeja e continua tocando");
+    ui.checkbox(&mut draft.tray_on_minimize, "Minimizar esconde na bandeja");
+    hint(ui, "Oculto na bandeja, a interface não desenha nada (0% de GPU). \"Sair\" fica no menu do ícone.");
+
+    section(ui, "Atalhos globais");
+    ui.checkbox(&mut draft.global_hotkeys, "Ativar atalhos globais (funcionam com o app em segundo plano)");
+    let mut error = None;
+    ui.add_enabled_ui(draft.global_hotkeys, |ui| {
+        egui::Grid::new("hotkeys").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+            for (label, value) in draft.hotkeys.entries_mut() {
+                ui.label(label);
+                ui.add(egui::TextEdit::singleline(value).desired_width(200.0).char_limit(48));
+                ui.end_row();
+            }
+        });
+        hint(ui, "Formato: ctrl+alt+KeyP, ctrl+shift+Space, alt+ArrowRight… Vazio = sem atalho. As teclas de mídia do teclado já funcionam sem isso.");
+        #[cfg(windows)]
+        if draft.global_hotkeys {
+            error = crate::os::tray::parse_hotkeys(&draft.hotkeys).err();
+        }
+    });
+
+    section(ui, "Discord");
+    ui.checkbox(&mut draft.discord_rpc, "Mostrar o que estou ouvindo no Discord (Rich Presence)");
+    ui.add_enabled_ui(draft.discord_rpc, |ui| {
+        ui.horizontal(|ui| {
+            ui.label("Application ID");
+            ui.add(egui::TextEdit::singleline(&mut draft.discord_app_id).desired_width(200.0).char_limit(20));
+        });
+        hint(ui, "Crie um aplicativo em discord.com/developers e cole o ID. Envia ao Discord local: música, artista, capa e tempo.");
+        if draft.discord_rpc && !crate::os::discord::valid_app_id(&draft.discord_app_id) {
+            error.get_or_insert_with(|| "Discord: informe um Application ID numérico".to_owned());
+        }
+    });
+
+    section(ui, "Atalhos do teclado (no app)");
+    egui::Grid::new("app-shortcuts").num_columns(2).spacing([12.0, 2.0]).show(ui, |ui| {
+        for (keys, what) in APP_SHORTCUTS {
+            ui.label(egui::RichText::new(keys).font(theme::font_bold(13.0)));
+            ui.label(egui::RichText::new(what).font(theme::font(13.0)).color(theme::TEXT_DIM));
+            ui.end_row();
+        }
+    });
+    error
 }
 
 fn header(ui: &mut egui::Ui, title: &str) {
@@ -126,8 +215,9 @@ fn footer(ui: &mut egui::Ui, busy: bool, error: &Option<String>, confirm: &str, 
     (ok, cancel)
 }
 
-/// Desenha o diálogo aberto. `playlists` = (id, título) da biblioteca do usuário.
-pub fn show(ctx: &egui::Context, dialog: &mut Dialog, playlists: &[(String, String)]) -> Option<DialogAction> {
+/// Desenha o diálogo aberto. `playlists` = (id, título) da biblioteca do usuário
+/// (`loading` = ainda sincronizando com a conta).
+pub fn show(ctx: &egui::Context, dialog: &mut Dialog, playlists: &[(String, String)], loading: bool) -> Option<DialogAction> {
     let mut action = None;
     let modal = egui::Modal::new(egui::Id::new("playlist-dialog")).show(ctx, |ui| {
         ui.set_width(420.0);
@@ -188,25 +278,40 @@ pub fn show(ctx: &egui::Context, dialog: &mut Dialog, playlists: &[(String, Stri
                     action = Some(DialogAction::Close);
                 }
             }
-            Dialog::AddTo { track, busy, error } => {
+            Dialog::AddTo { label, video_ids, filter, busy, error } => {
                 header(ui, "Adicionar à playlist");
-                ui.label(egui::RichText::new(format!("{} — {}", track.title, track.artist)).color(theme::TEXT_DIM));
+                ui.label(egui::RichText::new(label.as_str()).color(theme::TEXT_DIM));
                 ui.add_space(6.0);
-                if widgets::pill(ui, "➕  Nova playlist", false).clicked() {
-                    action = Some(DialogAction::NewPlaylistWith(vec![track.video_id.clone()]));
+                let search = ui.add(
+                    egui::TextEdit::singleline(filter).hint_text(ADD_FILTER_HINT).desired_width(f32::INFINITY).char_limit(80),
+                );
+                if !ui.memory(|m| m.focused().is_some()) {
+                    search.request_focus();
                 }
                 ui.add_space(6.0);
-                if playlists.is_empty() {
-                    ui.label(egui::RichText::new("Nenhuma playlist na biblioteca.").color(theme::TEXT_DIM));
+                if widgets::pill(ui, NEW_PLAYLIST, false).clicked() {
+                    action = Some(DialogAction::NewPlaylistWith(video_ids.clone()));
                 }
-                egui::ScrollArea::vertical().max_height(320.0).show_rows(ui, 34.0, playlists.len(), |ui, range| {
-                    for (id, name) in &playlists[range] {
+                ui.add_space(6.0);
+                let shown = filter_playlists(playlists, filter);
+                if loading && playlists.is_empty() {
+                    ui.add(egui::Spinner::new().size(18.0));
+                } else if shown.is_empty() {
+                    let msg = if playlists.is_empty() { "Nenhuma playlist na biblioteca." } else { "Nenhuma playlist com esse nome." };
+                    ui.label(egui::RichText::new(msg).color(theme::TEXT_DIM));
+                }
+                egui::ScrollArea::vertical().max_height(320.0).show_rows(ui, 34.0, shown.len(), |ui, range| {
+                    for (id, name) in &shown[range] {
                         let btn = egui::Button::new(name.as_str()).min_size(vec2(ui.available_width(), 30.0)).frame(false);
                         if ui.add_enabled(!*busy, btn).clicked() {
-                            action = Some(DialogAction::AddTo { playlist_id: id.clone(), track: track.clone() });
+                            action = Some(DialogAction::AddTo { playlist_id: id.clone(), video_ids: video_ids.clone() });
                         }
                     }
                 });
+                // Enter com um único resultado adiciona direto.
+                if search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && shown.len() == 1 && !*busy {
+                    action = Some(DialogAction::AddTo { playlist_id: shown[0].0.clone(), video_ids: video_ids.clone() });
+                }
                 let (_, cancel) = footer(ui, *busy, error, "Fechar", false);
                 if cancel {
                     action = Some(DialogAction::Close);

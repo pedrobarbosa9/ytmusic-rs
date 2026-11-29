@@ -35,6 +35,9 @@ pub const ACCENT: Color32 = Color32::from_rgb(255, 0, 51);
 pub const SELECTION: Color32 = Color32::from_rgb(90, 20, 30);
 pub const ERROR: Color32 = Color32::from_rgb(255, 120, 120);
 pub const DANGER: Color32 = Color32::from_rgb(200, 40, 50);
+/// Faixa de aviso (sessão expirada) e o ícone dela.
+pub const WARNING_BG: Color32 = Color32::from_rgb(66, 48, 10);
+pub const WARNING: Color32 = Color32::from_rgb(255, 196, 0);
 pub const AVATAR: Color32 = Color32::from_rgb(0, 121, 107);
 
 // ---- camadas translúcidas (pré-multiplicadas) ------------------------------------

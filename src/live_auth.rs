@@ -42,6 +42,8 @@ async fn live_auth_home_and_library() {
         let items: usize = p.sections.iter().map(|s| s.items.len()).sum();
         println!("Biblioteca/{:<17} {:>4} faixas, {:>4} itens", tab.label(), p.tracks.len(), items);
     }
+    // Fase 4: sessão válida responde `logged_in=1` e não dispara o aviso de expiração.
+    assert!(!api.session_expired(), "sessão válida marcada como expirada");
 }
 
 async fn like_status(api: &InnerTube) -> Option<LikeStatus> {

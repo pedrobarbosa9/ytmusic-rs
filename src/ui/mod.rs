@@ -6,6 +6,8 @@ mod dialogs;
 mod login;
 mod pages;
 mod panel;
+#[cfg(test)]
+mod phase4_tests;
 mod player_bar;
 mod queue;
 mod router;
@@ -18,6 +20,12 @@ mod widgets;
 
 pub use app::StartOptions;
 
+/// Cor de destaque (RGB) para o ícone da bandeja/janela.
+pub fn accent_rgb() -> [u8; 3] {
+    let c = theme::ACCENT;
+    [c.r(), c.g(), c.b()]
+}
+
 pub fn run(opts: StartOptions) -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -29,7 +37,8 @@ pub fn run(opts: StartOptions) -> anyhow::Result<()> {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("YT Music")
             .with_inner_size([1200.0, 740.0])
-            .with_min_inner_size([900.0, 560.0]),
+            .with_min_inner_size([900.0, 560.0])
+            .with_icon(eframe::egui::IconData { rgba: crate::os::window::icon_rgba(64), width: 64, height: 64 }),
         renderer: eframe::Renderer::Glow,
         vsync: true,
         multisampling: 0,

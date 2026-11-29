@@ -2,6 +2,10 @@
 
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
+pub const YTM_WEB: &str = "https://music.youtube.com";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ItemKind {
     Song,
@@ -63,6 +67,33 @@ pub struct MediaItem {
     pub explicit: bool,
     /// Cor da faixa lateral (botões de humor/gênero), ARGB.
     pub color: Option<u32>,
+    /// Artistas com página (para "Ir para o artista").
+    pub artist_refs: Vec<ArtistRef>,
+    /// Álbum da música (`MPREb_…`), quando o subtítulo traz o link.
+    pub album_id: Option<String>,
+}
+
+/// Artista citado num item/faixa; `id` = `browseId` do canal (`UC…`), se houver.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ArtistRef {
+    pub name: String,
+    pub id: Option<String>,
+}
+
+/// Link público de uma música.
+pub fn watch_url(video_id: &str) -> String {
+    format!("{YTM_WEB}/watch?v={video_id}")
+}
+
+/// Link público de uma página (`VL…` = playlist, `MPREb_…` = álbum, `UC…` = artista).
+pub fn browse_url(browse_id: &str) -> String {
+    if let Some(list) = browse_id.strip_prefix("VL") {
+        format!("{YTM_WEB}/playlist?list={list}")
+    } else if browse_id.starts_with("UC") {
+        format!("{YTM_WEB}/channel/{browse_id}")
+    } else {
+        format!("{YTM_WEB}/browse/{browse_id}")
+    }
 }
 
 impl MediaItem {
@@ -198,7 +229,8 @@ pub struct Suggestions {
     pub items: Vec<MediaItem>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Track {
     pub video_id: String,
     pub title: String,
@@ -212,6 +244,10 @@ pub struct Track {
     pub is_video: bool,
     /// Versão vinculada (Música ↔ Vídeo) informada pelo `next`.
     pub counterpart: Option<Box<Counterpart>>,
+    /// Artistas com link (o `artist` acima é o texto exibido).
+    pub artists: Vec<ArtistRef>,
+    /// `browseId` do álbum (`MPREb_…`).
+    pub album_id: Option<String>,
 }
 
 impl Track {
@@ -224,8 +260,26 @@ impl Track {
             artist,
             thumbnail: item.thumbnail.clone(),
             is_video: item.kind == ItemKind::Video,
+            artists: item.artist_refs.clone(),
+            album_id: item.album_id.clone(),
             ..Default::default()
         })
+    }
+
+    pub fn link(&self) -> String {
+        watch_url(&self.video_id)
+    }
+
+    /// Artistas com página própria (os sem `id` caem para a busca).
+    pub fn linked_artists(&self) -> Vec<ArtistRef> {
+        if !self.artists.is_empty() {
+            return self.artists.clone();
+        }
+        self.artist
+            .split(", ")
+            .filter(|n| !n.trim().is_empty())
+            .map(|n| ArtistRef { name: n.trim().to_owned(), id: None })
+            .collect()
     }
 
     /// Troca esta faixa pela versão vinculada, mantendo o caminho de volta.
@@ -243,7 +297,7 @@ impl Track {
 }
 
 /// Trecho equivalente entre a faixa e a versão vinculada (`segmentMap`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Segment {
     pub primary_ms: u64,
     pub counterpart_ms: u64,
@@ -256,7 +310,7 @@ impl Segment {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Counterpart {
     pub track: Track,
     pub segments: Vec<Segment>,
@@ -418,12 +472,97 @@ pub struct Settings {
     pub report_history: bool,
     /// Teto do modo offline em MB.
     pub offline_limit_mb: u64,
+    /// Fechar (X) esconde na bandeja em vez de sair.
+    pub tray_on_close: bool,
+    /// Minimizar esconde na bandeja.
+    pub tray_on_minimize: bool,
+    /// Atalhos globais (funcionam com o app em segundo plano).
+    pub global_hotkeys: bool,
+    pub hotkeys: Hotkeys,
+    /// Discord Rich Presence (desligado por padrão).
+    pub discord_rpc: bool,
+    /// Application ID do Discord (portal de desenvolvedores) usado pelo Rich Presence.
+    pub discord_app_id: String,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { quality: AudioQuality::Medium, normalize: true, report_history: true, offline_limit_mb: 4096 }
+        Self {
+            quality: AudioQuality::Medium,
+            normalize: true,
+            report_history: true,
+            offline_limit_mb: 4096,
+            tray_on_close: true,
+            tray_on_minimize: false,
+            global_hotkeys: false,
+            hotkeys: Hotkeys::default(),
+            discord_rpc: false,
+            discord_app_id: String::new(),
+        }
     }
+}
+
+/// Combinações dos atalhos globais no formato do `global-hotkey` (`ctrl+shift+Space`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hotkeys {
+    pub play_pause: String,
+    pub next: String,
+    pub prev: String,
+    pub like: String,
+    pub show: String,
+}
+
+impl Default for Hotkeys {
+    fn default() -> Self {
+        Self {
+            // Letras: Ctrl+Alt+Espaço costuma estar ocupado e Ctrl+Alt+setas
+            // giram a tela em alguns drivers Intel.
+            play_pause: "ctrl+alt+KeyP".into(),
+            next: "ctrl+alt+KeyN".into(),
+            prev: "ctrl+alt+KeyB".into(),
+            like: "ctrl+alt+KeyL".into(),
+            show: "ctrl+alt+KeyY".into(),
+        }
+    }
+}
+
+impl Hotkeys {
+    /// (chave no banco, rótulo, valor) de cada atalho.
+    pub fn entries(&self) -> [(&'static str, &'static str, &String); 5] {
+        [
+            ("hotkey_play_pause", "Reproduzir/pausar", &self.play_pause),
+            ("hotkey_next", "Próxima", &self.next),
+            ("hotkey_prev", "Anterior", &self.prev),
+            ("hotkey_like", "Curtir faixa atual", &self.like),
+            ("hotkey_show", "Mostrar/ocultar janela", &self.show),
+        ]
+    }
+
+    pub fn entries_mut(&mut self) -> [(&'static str, &mut String); 5] {
+        [
+            ("Reproduzir/pausar", &mut self.play_pause),
+            ("Próxima", &mut self.next),
+            ("Anterior", &mut self.prev),
+            ("Curtir faixa atual", &mut self.like),
+            ("Mostrar/ocultar janela", &mut self.show),
+        ]
+    }
+}
+
+/// Estado do player salvo ao fechar e restaurado ao abrir (pausado).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedPlayer {
+    pub tracks: Vec<Track>,
+    pub index: Option<usize>,
+    pub position_secs: f64,
+    pub volume: f32,
+    pub muted: bool,
+    /// Ordem original quando o aleatório estava ligado.
+    pub unshuffled: Option<Vec<Track>>,
+    /// 0 = desligado, 1 = fila, 2 = faixa.
+    pub repeat: u8,
+    pub playlist_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]

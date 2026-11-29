@@ -171,7 +171,7 @@ impl ThumbCache {
                 tracing::debug!("miniatura falhou: {}", crate::util::redact::error(e));
             }
             let _ = tx.send((task_key, img.ok()));
-            ctx.request_repaint();
+            crate::os::window::request_repaint(&ctx);
         });
         self.entries.insert(key, Entry::Loading(handle.abort_handle()));
         None

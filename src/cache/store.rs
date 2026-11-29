@@ -12,7 +12,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use sha1::{Digest, Sha1};
 
 use super::url_cache::now_unix;
-use crate::models::{AudioQuality, Settings, Track};
+use crate::models::{AudioQuality, Hotkeys, SavedPlayer, Settings, Track};
 
 /// Teto do cache de capas em disco; a limpeza desce até `COVERS_TARGET`.
 pub const COVERS_MAX_BYTES: u64 = 250 * 1024 * 1024;
@@ -265,11 +265,24 @@ impl Store {
         };
         let d = Settings::default();
         let flag = |k: &str, def: bool| get(k).map_or(def, |v| v == "1");
+        let text = |k: &str, def: &str| get(k).unwrap_or_else(|| def.to_owned());
         Settings {
             quality: get("quality").map_or(d.quality, |v| AudioQuality::from_key(&v)),
             normalize: flag("normalize", d.normalize),
             report_history: flag("report_history", d.report_history),
             offline_limit_mb: get("offline_limit_mb").and_then(|v| v.parse().ok()).unwrap_or(d.offline_limit_mb),
+            tray_on_close: flag("tray_on_close", d.tray_on_close),
+            tray_on_minimize: flag("tray_on_minimize", d.tray_on_minimize),
+            global_hotkeys: flag("global_hotkeys", d.global_hotkeys),
+            hotkeys: Hotkeys {
+                play_pause: text("hotkey_play_pause", &d.hotkeys.play_pause),
+                next: text("hotkey_next", &d.hotkeys.next),
+                prev: text("hotkey_prev", &d.hotkeys.prev),
+                like: text("hotkey_like", &d.hotkeys.like),
+                show: text("hotkey_show", &d.hotkeys.show),
+            },
+            discord_rpc: flag("discord_rpc", d.discord_rpc),
+            discord_app_id: text("discord_app_id", &d.discord_app_id),
         }
     }
 
@@ -277,14 +290,46 @@ impl Store {
         let conn = self.conn();
         let b = |v: bool| if v { "1" } else { "0" };
         let limit = s.offline_limit_mb.to_string();
-        for (k, v) in [
+        let mut pairs: Vec<(&str, &str)> = vec![
             ("quality", s.quality.key()),
             ("normalize", b(s.normalize)),
             ("report_history", b(s.report_history)),
             ("offline_limit_mb", limit.as_str()),
-        ] {
+            ("tray_on_close", b(s.tray_on_close)),
+            ("tray_on_minimize", b(s.tray_on_minimize)),
+            ("global_hotkeys", b(s.global_hotkeys)),
+            ("discord_rpc", b(s.discord_rpc)),
+            ("discord_app_id", s.discord_app_id.as_str()),
+        ];
+        for (k, _, v) in s.hotkeys.entries() {
+            pairs.push((k, v.as_str()));
+        }
+        for (k, v) in pairs {
             let _ = conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,?2)", params![k, v]);
         }
+    }
+
+    // ---- estado do player (fila/posição/volume) ----------------------------------
+
+    /// Grava a fila atual (JSON numa linha; sobrescreve a anterior).
+    pub fn save_player(&self, p: &SavedPlayer) {
+        match serde_json::to_string(p) {
+            Ok(json) => {
+                let _ = self
+                    .conn()
+                    .execute("INSERT OR REPLACE INTO settings(key,value) VALUES('player_state',?1)", params![json]);
+            }
+            Err(e) => tracing::warn!("estado do player não serializado: {e}"),
+        }
+    }
+
+    pub fn load_player(&self) -> Option<SavedPlayer> {
+        let json: String = self
+            .conn()
+            .query_row("SELECT value FROM settings WHERE key='player_state'", [], |r| r.get(0))
+            .optional()
+            .ok()??;
+        serde_json::from_str(&json).ok()
     }
 
     // ---- modo offline ---------------------------------------------------------
@@ -469,9 +514,43 @@ mod tests {
     fn settings_roundtrip() {
         let store = Store::in_memory(1).unwrap();
         assert_eq!(store.settings(), Settings::default());
-        let s = Settings { quality: AudioQuality::Low, normalize: false, report_history: false, offline_limit_mb: 512 };
+        let hotkeys = Hotkeys { like: "ctrl+shift+KeyK".into(), ..Default::default() };
+        let s = Settings {
+            quality: AudioQuality::Low,
+            normalize: false,
+            report_history: false,
+            offline_limit_mb: 512,
+            tray_on_close: false,
+            tray_on_minimize: true,
+            global_hotkeys: true,
+            hotkeys,
+            discord_rpc: true,
+            discord_app_id: "1234567890123456789".into(),
+        };
         store.save_settings(&s);
         assert_eq!(store.settings(), s);
+    }
+
+    #[test]
+    fn player_state_roundtrip() {
+        let store = Store::in_memory(1).unwrap();
+        assert!(store.load_player().is_none());
+        let t = |id: &str| Track { video_id: id.into(), title: id.into(), ..Default::default() };
+        let p = SavedPlayer {
+            tracks: vec![t("aaaaaaaaaaa"), t("bbbbbbbbbbb")],
+            index: Some(1),
+            position_secs: 42.5,
+            volume: 0.6,
+            muted: true,
+            unshuffled: Some(vec![t("bbbbbbbbbbb"), t("aaaaaaaaaaa")]),
+            repeat: 2,
+            playlist_id: Some("RDAMVMaaaaaaaaaaa".into()),
+        };
+        store.save_player(&p);
+        assert_eq!(store.load_player(), Some(p));
+        // Sem campos novos (versão antiga do JSON): padrões.
+        store.conn().execute("UPDATE settings SET value='{\"index\":0}' WHERE key='player_state'", []).unwrap();
+        assert_eq!(store.load_player().unwrap().index, Some(0));
     }
 
     #[test]

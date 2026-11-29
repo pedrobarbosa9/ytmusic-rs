@@ -6,7 +6,8 @@ use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Rect, 
 use super::actions::Action;
 use super::theme;
 use super::thumbs::{Shape, ThumbCache};
-use crate::models::{fmt_duration, Chip, ItemKind, LikeStatus, MediaItem, PlayTarget, Section, SectionLayout, Track};
+use super::actions::CollectionOp;
+use crate::models::{browse_url, fmt_duration, BrowseTarget, Chip, ItemKind, MediaItem, PlayTarget, Section, SectionLayout, Track};
 
 pub const CARD: f32 = 176.0;
 const CARD_TEXT_H: f32 = 48.0;
@@ -102,34 +103,82 @@ pub fn item_radio(item: &MediaItem) -> Option<PlayTarget> {
     Some(PlayTarget { video_id: None, playlist_id: Some(radio), params: None })
 }
 
-/// Menu de contexto (clique direito) para músicas.
-pub fn song_context_menu(resp: &Response, track: Option<Track>, extra: RowExtra<'_>, out: &mut Vec<Action>) {
-    let Some(track) = track else { return };
-    resp.context_menu(|ui| song_menu_items(ui, &track, extra, out));
-}
-
 fn menu_item(ui: &mut Ui, label: &str, action: impl FnOnce() -> Action, out: &mut Vec<Action>) {
     if ui.button(label).clicked() {
         out.push(action());
-        ui.close_menu();
+        close_menus(ui);
     }
 }
 
+/// Fecha o menu de contexto e o popup do "⋮" (que não fecha sozinho ao
+/// clicar dentro, para os submenus funcionarem).
+pub fn close_menus(ui: &mut Ui) {
+    ui.close_menu();
+    ui.memory_mut(|m| m.close_popup());
+}
+
+/// Rótulos do menu de música (os testes de UI clicam por eles).
+pub mod labels {
+    pub const RADIO: &str = "📻  Iniciar rádio";
+    pub const PLAY_NEXT: &str = "▶  Tocar a seguir";
+    pub const ENQUEUE: &str = "☰  Adicionar à fila";
+    pub const ADD_TO_PLAYLIST: &str = "➕  Adicionar à playlist…";
+    pub const GO_ALBUM: &str = "💿  Ir para o álbum";
+    pub const GO_ARTIST: &str = "👤  Ir para o artista";
+    pub const DOWNLOAD: &str = "⬇  Baixar offline";
+    pub const COPY_LINK: &str = "🔗  Copiar link";
+    pub const PLAY: &str = "▶  Reproduzir";
+    pub const MORE: &str = "Mais opções";
+}
+
+/// "Ir para o artista": página do canal ou, sem link, a busca pelo nome.
+pub fn artist_action(name: &str, id: Option<&str>) -> Action {
+    match id {
+        Some(id) => Action::Browse(BrowseTarget::new(id)),
+        None => Action::Search { query: name.to_owned(), params: None },
+    }
+}
+
+/// Itens "Ir para o artista" (submenu quando a faixa tem vários artistas).
+fn artist_items(ui: &mut Ui, artists: &[crate::models::ArtistRef], out: &mut Vec<Action>) {
+    match artists {
+        [] => {}
+        [a] => menu_item(ui, labels::GO_ARTIST, || artist_action(&a.name, a.id.as_deref()), out),
+        many => {
+            ui.menu_button(labels::GO_ARTIST, |ui| {
+                for a in many {
+                    menu_item(ui, &a.name, || artist_action(&a.name, a.id.as_deref()), out);
+                }
+            });
+        }
+    }
+}
+
+/// Menu único de música (clique direito e "⋮" em linhas, cards, fila e player).
 pub fn song_menu_items(ui: &mut Ui, track: &Track, extra: RowExtra<'_>, out: &mut Vec<Action>) {
     let vid = track.video_id.clone();
-    menu_item(ui, "📻  Iniciar rádio", || Action::PlayTarget(song_radio(&track.video_id)), out);
-    menu_item(ui, "▶  Tocar a seguir", || Action::PlayNext(Box::new(track.clone())), out);
-    menu_item(ui, "☰  Adicionar à fila", || Action::Enqueue(Box::new(track.clone())), out);
-    menu_item(ui, "➕  Adicionar à playlist…", || Action::OpenAddToPlaylist(Box::new(track.clone())), out);
+    menu_item(ui, labels::RADIO, || Action::PlayTarget(song_radio(&track.video_id)), out);
+    menu_item(ui, labels::PLAY_NEXT, || Action::PlayNext(Box::new(track.clone())), out);
+    menu_item(ui, labels::ENQUEUE, || Action::Enqueue(Box::new(track.clone())), out);
+    menu_item(ui, labels::ADD_TO_PLAYLIST, || Action::add_to_playlist(track), out);
     ui.separator();
-    menu_item(ui, "👍  Gostei", || Action::SetLike { video_id: vid.clone(), status: LikeStatus::Like }, out);
-    menu_item(ui, "👎  Não gostei", || Action::SetLike { video_id: vid.clone(), status: LikeStatus::Dislike }, out);
+    match (&track.album_id, &track.album) {
+        (Some(id), _) => menu_item(ui, labels::GO_ALBUM, || Action::Browse(BrowseTarget::new(id.clone())), out),
+        (None, Some(name)) if !name.is_empty() => menu_item(
+            ui,
+            labels::GO_ALBUM,
+            || Action::Search { query: format!("{name} {}", track.artist), params: None },
+            out,
+        ),
+        _ => {}
+    }
+    artist_items(ui, &track.linked_artists(), out);
     ui.separator();
     match extra {
         RowExtra::Downloaded => {
             menu_item(ui, "🗑  Remover download", || Action::RemoveDownload(vid.clone()), out);
         }
-        _ => menu_item(ui, "⬇  Baixar (offline)", || Action::Download(vec![track.clone()]), out),
+        _ => menu_item(ui, labels::DOWNLOAD, || Action::Download(vec![track.clone()]), out),
     }
     if let RowExtra::OwnedPlaylist(pid) = extra {
         menu_item(
@@ -139,17 +188,89 @@ pub fn song_menu_items(ui: &mut Ui, track: &Track, extra: RowExtra<'_>, out: &mu
             out,
         );
     }
+    menu_item(ui, labels::COPY_LINK, || Action::CopyLink(track.link()), out);
 }
 
-/// Menu de álbum/playlist/artista: rádio a partir do card.
-fn collection_context_menu(resp: &Response, item: &MediaItem, out: &mut Vec<Action>) {
-    let Some(radio) = item_radio(item) else { return };
-    resp.context_menu(|ui| {
-        menu_item(ui, "📻  Iniciar rádio", || Action::PlayTarget(radio.clone()), out);
-        if let Some(play) = item.play.clone() {
-            menu_item(ui, "▶  Reproduzir", || Action::PlayTarget(play.clone()), out);
+/// Menu de álbum/playlist/artista (clique direito e "⋮" do card).
+pub fn collection_menu_items(ui: &mut Ui, item: &MediaItem, out: &mut Vec<Action>) {
+    if let Some(play) = item.play.clone().filter(PlayTarget::is_some) {
+        menu_item(ui, labels::PLAY, || Action::PlayTarget(play.clone()), out);
+    }
+    if let Some(radio) = item_radio(item) {
+        menu_item(ui, labels::RADIO, || Action::PlayTarget(radio.clone()), out);
+    }
+    let collection = matches!(item.kind, ItemKind::Album | ItemKind::Playlist);
+    if let (true, Some(browse)) = (collection, &item.browse) {
+        let op = |op: CollectionOp| {
+            let (browse, title) = (browse.clone(), item.title.clone());
+            move || Action::CollectionTracks { browse, title, op }
+        };
+        menu_item(ui, labels::PLAY_NEXT, op(CollectionOp::PlayNext), out);
+        menu_item(ui, labels::ENQUEUE, op(CollectionOp::Enqueue), out);
+        menu_item(ui, labels::ADD_TO_PLAYLIST, op(CollectionOp::AddToPlaylist), out);
+    }
+    if item.kind != ItemKind::Artist && !item.artist_refs.is_empty() {
+        ui.separator();
+        artist_items(ui, &item.artist_refs, out);
+    }
+    let playlist_id = item
+        .play
+        .as_ref()
+        .and_then(|p| p.playlist_id.as_deref())
+        .map(|p| p.strip_prefix("VL").unwrap_or(p).to_owned())
+        .filter(|p| !p.starts_with("RD"));
+    if let (true, Some(browse), Some(pid)) = (collection, &item.browse, playlist_id) {
+        ui.separator();
+        menu_item(
+            ui,
+            labels::DOWNLOAD,
+            || Action::PinOffline { playlist_id: pid.clone(), title: item.title.clone(), browse: browse.clone() },
+            out,
+        );
+    }
+    if let Some(b) = &item.browse {
+        menu_item(ui, labels::COPY_LINK, || Action::CopyLink(browse_url(&b.browse_id)), out);
+    }
+}
+
+/// O card/linha tem algo no menu?
+fn has_menu(item: &MediaItem) -> bool {
+    matches!(item.kind, ItemKind::Song | ItemKind::Video) && Track::from_item(item).is_some()
+        || item.browse.is_some()
+        || item_radio(item).is_some()
+}
+
+/// Menu do item (música ou coleção).
+fn item_menu_items(ui: &mut Ui, item: &MediaItem, out: &mut Vec<Action>) {
+    match (item.kind, Track::from_item(item)) {
+        (ItemKind::Song | ItemKind::Video, Some(t)) => song_menu_items(ui, &t, RowExtra::None, out),
+        _ => collection_menu_items(ui, item, out),
+    }
+}
+
+/// Botão "⋮" (aparece com o mouse em cima do card/linha) com um menu.
+pub fn kebab(ui: &mut Ui, rect: Rect, id: egui::Id, show: bool, add: impl FnOnce(&mut Ui)) -> Response {
+    let resp = ui.interact(rect, id, Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, labels::MORE));
+    let popup = id.with("popup");
+    let open = ui.memory(|m| m.is_popup_open(popup));
+    if show || resp.hovered() || open {
+        if resp.hovered() || open {
+            ui.painter().circle_filled(rect.center(), rect.width() / 2.0, theme::SCRIM_STRONG);
         }
+        // Três pontos desenhados (a fonte padrão não tem o glifo "⋮").
+        for dy in [-5.0, 0.0, 5.0] {
+            ui.painter().circle_filled(rect.center() + vec2(0.0, dy), 1.8, theme::TEXT);
+        }
+    }
+    egui::popup::popup_below_widget(ui, popup, &resp, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
+        ui.set_min_width(220.0);
+        add(ui);
     });
+    if resp.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(popup));
+    }
+    hover_cursor(resp)
 }
 
 pub fn card(ui: &mut Ui, item: &MediaItem, thumbs: &mut ThumbCache, playing: Option<&str>, out: &mut Vec<Action>) {
@@ -181,13 +302,16 @@ pub fn card(ui: &mut Ui, item: &MediaItem, thumbs: &mut ThumbCache, playing: Opt
         p.distance(img.right_bottom() - vec2(32.0, 32.0)) < 24.0
     });
     let resp = hover_cursor(resp).on_hover_text(&item.title);
+    let hovered = resp.hovered();
     if resp.clicked() {
         out.push(if on_play && item.is_playable() { Action::PlayItem(Box::new(item.clone())) } else { item_action(item) });
     }
-    if matches!(item.kind, ItemKind::Song | ItemKind::Video) {
-        song_context_menu(&resp, Track::from_item(item), RowExtra::None, out);
-    } else {
-        collection_context_menu(&resp, item, out);
+    if has_menu(item) {
+        resp.context_menu(|ui| item_menu_items(ui, item, out));
+        let k = Rect::from_center_size(img.right_top() + vec2(-20.0, 20.0), vec2(30.0, 30.0));
+        kebab(ui, k, ui.id().with(("card-menu", &item.title, &item.video_id, &item.browse)), hovered, |ui| {
+            item_menu_items(ui, item, out)
+        });
     }
 }
 
@@ -229,18 +353,21 @@ pub fn list_row(ui: &mut Ui, item: &MediaItem, thumbs: &mut ThumbCache, playing:
         ui.painter().text(img.center(), Align2::CENTER_CENTER, "🔊", theme::font(18.0), theme::ON_DARK);
     }
     let x = img.right() + 14.0;
-    let w = rect.right() - x - 8.0;
+    let w = rect.right() - x - 40.0;
     let color = if is_playing { theme::ACCENT } else { theme::TEXT };
     text_line(ui, pos2(x, rect.top() + 11.0), &item.title, theme::font_bold(15.0), color, w);
     text_line(ui, pos2(x, rect.top() + 32.0), &subtitle(item), theme::font(13.0), theme::TEXT_DIM, w);
     let resp = hover_cursor(resp);
+    let hovered = resp.hovered();
     if resp.clicked() {
         out.push(item_action(item));
     }
-    if matches!(item.kind, ItemKind::Song | ItemKind::Video) {
-        song_context_menu(&resp, Track::from_item(item), RowExtra::None, out);
-    } else {
-        collection_context_menu(&resp, item, out);
+    if has_menu(item) {
+        resp.context_menu(|ui| item_menu_items(ui, item, out));
+        let k = Rect::from_center_size(pos2(rect.right() - 20.0, rect.center().y), vec2(30.0, 30.0));
+        kebab(ui, k, ui.id().with(("row-menu", &item.title, &item.video_id, &item.browse)), hovered, |ui| {
+            item_menu_items(ui, item, out)
+        });
     }
 }
 
@@ -288,23 +415,8 @@ pub fn track_row(
 
     // Botão "⋮" com o mesmo menu do clique direito.
     let menu_rect = Rect::from_center_size(pos2(rect.right() - menu_w / 2.0, cy), vec2(32.0, 32.0));
-    let menu_resp = ui.interact(menu_rect, ui.id().with(("track-menu", idx)), Sense::click());
-    if resp.hovered() || menu_resp.hovered() {
-        ui.painter().text(menu_rect.center(), Align2::CENTER_CENTER, "⋮", theme::font(18.0), theme::TEXT);
-    }
-    egui::popup::popup_below_widget(
-        ui,
-        ui.id().with(("track-popup", idx)),
-        &menu_resp,
-        egui::PopupCloseBehavior::CloseOnClick,
-        |ui| {
-            ui.set_min_width(200.0);
-            song_menu_items(ui, t, extra, &mut out);
-        },
-    );
-    if menu_resp.clicked() {
-        ui.memory_mut(|m| m.toggle_popup(ui.id().with(("track-popup", idx))));
-    }
+    let hovered = resp.hovered();
+    kebab(ui, menu_rect, ui.id().with(("track-menu", idx)), hovered, |ui| song_menu_items(ui, t, extra, &mut out));
     resp.context_menu(|ui| song_menu_items(ui, t, extra, &mut out));
     (hover_cursor(resp), out)
 }

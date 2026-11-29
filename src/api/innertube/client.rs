@@ -1,6 +1,7 @@
 //! Cliente HTTP do InnerTube `WEB_REMIX`: leitura (browse/search/next) e
 //! mutações da conta (playlists, curtidas, biblioteca, inscrições).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -27,6 +28,9 @@ pub struct InnerTube {
     cfg: RwLock<ClientConfig>,
     /// `signatureTimestamp` do player JS atual (o endpoint `player` exige).
     sts: tokio::sync::Mutex<Option<u32>>,
+    /// Há sessão, mas o YouTube passou a tratar os pedidos como visitante
+    /// (`logged_in=0`) ou recusou a autenticação (HTTP 401): cookies expirados.
+    session_expired: AtomicBool,
 }
 
 /// Cliente usado num request. O móvel só serve para letras com tempo.
@@ -46,6 +50,18 @@ impl InnerTube {
             session: RwLock::new(None),
             cfg: RwLock::new(ClientConfig::new(hl, gl)),
             sts: tokio::sync::Mutex::new(None),
+            session_expired: AtomicBool::new(false),
+        }
+    }
+
+    /// A sessão salva deixou de valer (a UI oferece renovar o login).
+    pub fn session_expired(&self) -> bool {
+        self.session_expired.load(Ordering::Acquire) && self.logged_in()
+    }
+
+    fn mark_expired(&self, endpoint: &str) {
+        if self.logged_in() && !self.session_expired.swap(true, Ordering::AcqRel) {
+            tracing::warn!("sessão expirada detectada em /{endpoint}");
         }
     }
 
@@ -55,6 +71,7 @@ impl InnerTube {
 
     pub fn set_session(&self, session: Option<Arc<Session>>) {
         *self.session.write().unwrap() = session;
+        self.session_expired.store(false, Ordering::Release);
         // visitorData pertence à identidade anterior.
         self.cfg.write().unwrap().visitor_data = None;
     }
@@ -194,6 +211,9 @@ impl InnerTube {
         let resp = req.send().await.map_err(|e| e.without_url()).with_context(|| format!("falha de rede em /{endpoint}"))?;
         let status = resp.status();
         let text = resp.text().await.map_err(|e| e.without_url())?;
+        if status == reqwest::StatusCode::UNAUTHORIZED && client == ClientKind::WebRemix {
+            self.mark_expired(endpoint);
+        }
         if !status.is_success() {
             // Só a mensagem do servidor (nunca o corpo inteiro).
             let msg = serde_json::from_str::<Value>(&text)
@@ -202,7 +222,11 @@ impl InnerTube {
                 .unwrap_or_default();
             bail!("InnerTube /{endpoint} respondeu HTTP {}: {msg}", status.as_u16());
         }
-        serde_json::from_str(&text).with_context(|| format!("JSON inválido em /{endpoint}"))
+        let v: Value = serde_json::from_str(&text).with_context(|| format!("JSON inválido em /{endpoint}"))?;
+        if client == ClientKind::WebRemix && self.logged_in() && parser::logged_in_flag(&v) == Some(false) {
+            self.mark_expired(endpoint);
+        }
+        Ok(v)
     }
 
     fn require_auth(&self) -> Result<()> {
@@ -418,7 +442,10 @@ impl InnerTube {
 
     pub async fn account_info(&self) -> Result<AccountInfo> {
         let v = self.post("account/account_menu", json!({}), &[]).await?;
-        parser::parse_account(&v).ok_or_else(|| anyhow!("sessão não reconhecida pelo YouTube Music"))
+        parser::parse_account(&v).ok_or_else(|| {
+            self.mark_expired("account/account_menu");
+            anyhow!("sessão não reconhecida pelo YouTube Music")
+        })
     }
 
     // ---- mutações (sincronizadas com a conta) ---------------------------------
@@ -680,6 +707,32 @@ mod live_tests {
         let api = InnerTube::new(crate::api::build_http_client().unwrap(), "pt", "BR");
         api.bootstrap().await.expect("bootstrap");
         api
+    }
+
+    /// Cookies falsos: o YouTube responde 200 como visitante (`logged_in=0`) e o
+    /// cliente marca a sessão como expirada. `cargo test live_expired -- --ignored`
+    #[tokio::test]
+    #[ignore]
+    async fn live_expired_session_detected() {
+        use crate::auth::session::{SessionSource, StoredCookie};
+        let api = api().await;
+        let cookie = |name: &str| StoredCookie {
+            name: name.into(),
+            value: "invalido".into(),
+            domain: ".youtube.com".into(),
+            path: "/".into(),
+            secure: true,
+            http_only: false,
+            expires: None,
+        };
+        let fake = Session::new(vec![cookie("SAPISID"), cookie("SID")], SessionSource::CookiesFile).unwrap();
+        api.set_session(Some(Arc::new(fake)));
+        assert!(!api.session_expired());
+        let home = api.home(None).await.expect("home responde mesmo assim");
+        assert!(!home.sections.is_empty(), "conteúdo de visitante continua chegando");
+        assert!(api.session_expired(), "logged_in=0 com sessão = expirada");
+        api.set_session(None);
+        assert!(!api.session_expired(), "sem sessão não há aviso");
     }
 
     #[tokio::test]

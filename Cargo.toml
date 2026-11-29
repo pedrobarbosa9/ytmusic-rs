@@ -35,9 +35,22 @@ symphonia = { version = "0.5", default-features = false, features = ["aac", "iso
 # Janela de login efêmera (processo filho isolado)
 wry = "0.50"
 tao = "0.32"
+discord-rich-presence = "1"
+mimalloc = { version = "0.1", optional = true }
+raw-window-handle = "0.6"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_Memory"] }
+global-hotkey = "0.7"
+souvlaki = "0.9"
+tray-icon = "0.21"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_Memory", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Dwm"] }
+
+[features]
+# Alocador global opcional sob o contador do soak. Avaliado na fase 4 e deixado
+# DESLIGADO: no --soak elevou o privado de ~120 MB para ~200 MB (arenas por thread)
+# sem ganho no heap do Rust. Reproduzir: cargo build --release --features mimalloc
+default = []
+mimalloc = ["dep:mimalloc"]
 
 [dev-dependencies]
 # Testes de UI headless (cliques simulados por rótulo, sem janela nem mouse)

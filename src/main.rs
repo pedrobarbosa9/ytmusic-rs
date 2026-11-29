@@ -11,6 +11,7 @@ mod cache;
 mod ext;
 mod models;
 mod offline;
+mod os;
 mod ui;
 #[cfg(test)]
 mod live_auth;

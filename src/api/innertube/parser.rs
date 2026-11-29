@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use super::nav::{best_thumbnail, first_entry, nav, nav_arr, nav_str, page_type, text_of};
 use crate::models::{
-    parse_duration, AccountInfo, BrowseTarget, Chip, Continuation, Counterpart, ItemKind, LikeStatus, LyricLine, Lyrics,
+    parse_duration, AccountInfo, ArtistRef, BrowseTarget, Chip, Continuation, Counterpart, ItemKind, LikeStatus, LyricLine, Lyrics,
     MediaItem, Page, PageChunk, PageHeader, PageKind, PlayTarget, PlayerMeta, QueueChip, Related, SearchResults, Section,
     SectionLayout, Segment, Suggestions, TopResult, Track, WatchInfo, WatchQueue,
 };
@@ -91,9 +91,18 @@ fn parse_two_column(v: &Value) -> Page {
     }
     if page.kind == PageKind::Album {
         // Faixas de álbum não trazem capa própria.
+        let artist_ref = header.strapline.as_ref().map(|name| ArtistRef {
+            name: name.clone(),
+            id: header.strapline_target.as_ref().map(|t| t.browse_id.clone()),
+        });
         for t in &mut page.tracks {
             if t.album.is_none() {
                 t.album = Some(header.title.clone());
+            }
+            if t.artists.is_empty() {
+                if let Some(a) = &artist_ref {
+                    t.artists.push(a.clone());
+                }
             }
         }
     }
@@ -362,6 +371,26 @@ fn artists_from_runs(runs: &[Value]) -> String {
         .join(", ")
 }
 
+/// Artistas com link (`browseId` do canal) a partir dos `runs`.
+fn artist_refs_from_runs(runs: &[Value]) -> Vec<ArtistRef> {
+    runs.iter()
+        .filter(|r| is_artist_run(r))
+        .filter_map(|r| {
+            let name = r.get("text").and_then(Value::as_str)?.to_owned();
+            let id = nav_str(r, &["navigationEndpoint", "browseEndpoint", "browseId"]).map(str::to_owned);
+            Some(ArtistRef { name, id })
+        })
+        .collect()
+}
+
+/// (título, `browseId`) do álbum citado nos `runs`.
+fn album_from_runs(runs: &[Value]) -> Option<(String, Option<String>)> {
+    let run = runs.iter().find(|run| page_type(run) == Some("MUSIC_PAGE_TYPE_ALBUM"))?;
+    let title = run.get("text").and_then(Value::as_str)?.to_owned();
+    let id = nav_str(run, &["navigationEndpoint", "browseEndpoint", "browseId"]).map(str::to_owned);
+    Some((title, id))
+}
+
 fn runs_joined(runs: &[Value]) -> String {
     runs.iter().filter_map(|r| r.get("text").and_then(Value::as_str)).collect()
 }
@@ -406,6 +435,8 @@ fn parse_two_row(r: &Value) -> Option<MediaItem> {
         play,
         explicit: nav(r, &["subtitleBadges"]).is_some(),
         color: None,
+        artist_refs: artist_refs_from_runs(sub_runs),
+        album_id: album_from_runs(sub_runs).and_then(|a| a.1),
     })
 }
 
@@ -430,11 +461,18 @@ fn parse_responsive(r: &Value) -> Option<MediaItem> {
 
     let mut sub_parts = Vec::new();
     let mut artists = String::new();
+    let mut artist_refs = Vec::new();
+    let mut album_id = None;
     let cols = nav_arr(r, &["flexColumns"]).len();
     for i in 1..cols {
         if let Some(c) = flex_column(r, i) {
+            let runs = nav_arr(c, &["runs"]);
             if artists.is_empty() {
-                artists = artists_from_runs(nav_arr(c, &["runs"]));
+                artists = artists_from_runs(runs);
+                artist_refs = artist_refs_from_runs(runs);
+            }
+            if album_id.is_none() {
+                album_id = album_from_runs(runs).and_then(|a| a.1);
             }
             if let Some(t) = text_of(c) {
                 sub_parts.push(t);
@@ -465,6 +503,8 @@ fn parse_responsive(r: &Value) -> Option<MediaItem> {
         browse,
         explicit: nav(r, &["badges"]).is_some(),
         color: None,
+        artist_refs,
+        album_id,
     })
 }
 
@@ -484,6 +524,8 @@ fn parse_multi_row(r: &Value) -> Option<MediaItem> {
         browse: None,
         explicit: false,
         color: None,
+        artist_refs: Vec::new(),
+        album_id: None,
     })
 }
 
@@ -501,7 +543,20 @@ fn parse_nav_button(r: &Value) -> Option<MediaItem> {
         play: None,
         explicit: false,
         color: nav(r, &["solid", "leftStripeColor"]).and_then(Value::as_u64).map(|c| c as u32),
+        artist_refs: Vec::new(),
+        album_id: None,
     })
+}
+
+/// `logged_in` que o YouTube devolve em `serviceTrackingParams` (GFEEDBACK):
+/// `Some(false)` com cookies enviados = sessão expirada/inválida.
+pub fn logged_in_flag(v: &Value) -> Option<bool> {
+    nav_arr(v, &["responseContext", "serviceTrackingParams"])
+        .iter()
+        .flat_map(|s| nav_arr(s, &["params"]))
+        .find(|p| nav_str(p, &["key"]) == Some("logged_in"))
+        .and_then(|p| nav_str(p, &["value"]))
+        .map(|v| v == "1")
 }
 
 /// Linhas de faixas de álbum/playlist/histórico.
@@ -533,20 +588,22 @@ fn parse_track(r: &Value, fallback_artist: Option<&str>, fallback_thumb: Option<
 
     let cols = nav_arr(r, &["flexColumns"]).len();
     let mut artist = String::new();
+    let mut artists = Vec::new();
     let mut album = None;
+    let mut album_id = None;
     let mut plain_second = None;
     for i in 1..cols {
         let Some(c) = flex_column(r, i) else { continue };
         let runs = nav_arr(c, &["runs"]);
         if artist.is_empty() {
             artist = artists_from_runs(runs);
+            artists = artist_refs_from_runs(runs);
         }
         if album.is_none() {
-            album = runs
-                .iter()
-                .find(|run| page_type(run) == Some("MUSIC_PAGE_TYPE_ALBUM"))
-                .and_then(|run| run.get("text").and_then(Value::as_str))
-                .map(str::to_owned);
+            if let Some((title, id)) = album_from_runs(runs) {
+                album = Some(title);
+                album_id = id;
+            }
         }
         if i == 1 && plain_second.is_none() {
             plain_second = text_of(c).filter(|t| !t.trim().is_empty());
@@ -570,6 +627,8 @@ fn parse_track(r: &Value, fallback_artist: Option<&str>, fallback_thumb: Option<
         set_video_id: nav_str(r, &["playlistItemData", "playlistSetVideoId"]).map(str::to_owned),
         is_video: kind_from_watch(watch) == ItemKind::Video,
         counterpart: None,
+        artists,
+        album_id,
     })
 }
 
@@ -681,6 +740,8 @@ fn parse_top_result(card: &Value) -> Option<TopResult> {
         browse,
         explicit: false,
         color: None,
+        artist_refs: artist_refs_from_runs(sub_runs),
+        album_id: album_from_runs(sub_runs).and_then(|a| a.1),
     };
     let extra = nav_arr(card, &["contents"]).iter().filter_map(parse_item).collect();
     Some(TopResult { item, extra })
@@ -820,16 +881,14 @@ fn parse_panel_video(r: &Value) -> Option<Track> {
             .or_else(|| byline.first().and_then(|b| b.get("text")).and_then(Value::as_str).map(str::to_owned))
             .unwrap_or_default();
     }
-    let album = byline
-        .iter()
-        .find(|run| page_type(run) == Some("MUSIC_PAGE_TYPE_ALBUM"))
-        .and_then(|run| run.get("text").and_then(Value::as_str))
-        .map(str::to_owned);
+    let album = album_from_runs(byline);
     Some(Track {
         video_id: video_id.to_owned(),
         title: r.get("title").and_then(text_of).unwrap_or_default(),
         artist,
-        album,
+        artists: artist_refs_from_runs(byline),
+        album_id: album.as_ref().and_then(|a| a.1.clone()),
+        album: album.map(|a| a.0),
         duration: r.get("lengthText").and_then(text_of).and_then(|t| parse_duration(&t)),
         thumbnail: best_thumbnail(nav_arr(r, &["thumbnail", "thumbnails"])),
         set_video_id: None,
@@ -1050,6 +1109,34 @@ mod tests {
         assert!(top.more.is_some(), "ver tudo");
         assert!(p.sections.iter().any(|s| s.items.iter().any(|i| i.kind == ItemKind::Album)));
         assert!(p.sections.iter().any(|s| s.items.iter().any(|i| i.kind == ItemKind::Artist)), "semelhantes");
+    }
+
+    #[test]
+    fn logged_in_flag_from_tracking_params() {
+        let v = |val: &str| {
+            serde_json::json!({"responseContext": {"serviceTrackingParams": [
+                {"service": "CSI", "params": [{"key": "c", "value": "WEB_REMIX"}]},
+                {"service": "GFEEDBACK", "params": [{"key": "logged_in", "value": val}]}
+            ]}})
+        };
+        assert_eq!(logged_in_flag(&v("0")), Some(false));
+        assert_eq!(logged_in_flag(&v("1")), Some(true));
+        assert_eq!(logged_in_flag(&serde_json::json!({})), None, "sem o parâmetro: não decide");
+    }
+
+    #[test]
+    fn songs_carry_artist_and_album_links() {
+        let s = parse_search(&fixture("search_songs")).unwrap();
+        let song = s.items.iter().find(|i| i.kind == ItemKind::Song && !i.artist_refs.is_empty()).expect("música com artista");
+        assert!(song.artist_refs.iter().any(|a| a.id.as_deref().is_some_and(|id| id.starts_with("UC"))), "{:?}", song.artist_refs);
+        assert!(s.items.iter().any(|i| i.album_id.as_deref().is_some_and(|a| a.starts_with("MPREb_"))), "álbum com browseId");
+        let t = Track::from_item(song).unwrap();
+        assert_eq!(t.linked_artists(), song.artist_refs);
+        let q = parse_watch_queue(&fixture("next_radio"));
+        assert!(q.tracks.iter().any(|t| !t.artists.is_empty() && t.artists[0].id.is_some()), "fila com artistas linkados");
+        assert!(q.tracks.iter().any(|t| t.album_id.is_some()), "fila com álbum linkado");
+        let album = parse_page(&fixture("album")).unwrap();
+        assert!(album.tracks.iter().all(|t| !t.artists.is_empty()), "faixas do álbum herdam o artista do cabeçalho");
     }
 
     #[test]

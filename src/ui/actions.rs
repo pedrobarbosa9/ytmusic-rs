@@ -3,8 +3,17 @@
 
 use std::time::Duration;
 
+use crate::audio::controller::SleepTimer;
 use crate::models::{BrowseTarget, LibrarySort, LibraryTab, LikeStatus, MediaItem, PlayTarget, Track};
 use crate::ui::router::Route;
+
+/// O que fazer com todas as faixas de um álbum/playlist (menu do card).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CollectionOp {
+    PlayNext,
+    Enqueue,
+    AddToPlaylist,
+}
 
 #[derive(Debug, Clone)]
 pub enum Action {
@@ -44,7 +53,11 @@ pub enum Action {
     OpenCreatePlaylist { video_ids: Vec<String> },
     OpenEditPlaylist { playlist_id: String, title: String, description: String },
     OpenDeletePlaylist { playlist_id: String, title: String },
-    OpenAddToPlaylist(Box<Track>),
+    /// Modal "Adicionar à playlist" (`label` = o que será adicionado).
+    OpenAddToPlaylist { label: String, video_ids: Vec<String> },
+    /// Carrega as faixas de um álbum/playlist e aplica `op`.
+    CollectionTracks { browse: BrowseTarget, title: String, op: CollectionOp },
+    CopyLink(String),
     RemoveFromPlaylist { playlist_id: String, track: Box<Track> },
     // Modo offline
     Download(Vec<Track>),
@@ -56,5 +69,15 @@ pub enum Action {
     PlayOffline(String),
     OpenSettings,
     OpenLogin,
+    /// Sessão expirada: abre o login do Google direto.
+    RenewLogin,
     Logout,
+    Sleep(Option<SleepTimer>),
+    ToggleMini,
+}
+
+impl Action {
+    pub fn add_to_playlist(t: &Track) -> Action {
+        Action::OpenAddToPlaylist { label: format!("{} — {}", t.title, t.artist), video_ids: vec![t.video_id.clone()] }
+    }
 }

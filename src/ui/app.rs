@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, pos2, vec2, Align2, CursorIcon, Key, Sense};
 use tokio::task::AbortHandle;
 
-use super::actions::Action;
+use super::actions::{Action, CollectionOp};
 use super::dialogs::{self, Dialog, DialogAction};
 use super::login::{self, LoginAction, LoginUi};
 use super::pages;
@@ -22,7 +22,7 @@ use super::thumbs::ThumbCache;
 use super::widgets;
 use super::theme;
 use crate::api::innertube::InnerTube;
-use crate::audio::controller::{PlayerCmd, PlayerHandle};
+use crate::audio::controller::{PlayerCmd, PlayerHandle, SleepTimer};
 use crate::audio::resolver::Resolver;
 use crate::audio::PlaybackState;
 use crate::auth::{self, Session};
@@ -33,6 +33,7 @@ use crate::models::{
     PageKind, Privacy, Related, SearchResults, Section, SectionLayout, Settings, Suggestions, Track, WatchInfo,
 };
 use crate::offline::Offline;
+use crate::os::{self, window, OsCmd, OsHandle, UiNotice};
 use crate::util::redact;
 
 enum Loaded {
@@ -64,7 +65,13 @@ enum AppMsg {
     Related { video_id: String, result: anyhow::Result<Related> },
     /// Todas as faixas de uma playlist/álbum para fixar offline.
     PinTracks { playlist_id: String, title: String, result: anyhow::Result<Vec<Track>> },
+    /// Faixas de um álbum/playlist pedidas pelo menu do card.
+    CollectionTracks { title: String, op: CollectionOp, result: anyhow::Result<Vec<Track>> },
 }
+
+/// Tamanho do mini-player (pontos lógicos).
+const MINI_SIZE: [f32; 2] = [420.0, 132.0];
+const FULL_MIN: [f32; 2] = [900.0, 560.0];
 
 /// Opções de inicialização (linha de comando).
 #[derive(Default)]
@@ -105,6 +112,22 @@ pub struct YtmApp {
     was_minimized: bool,
     soak: Option<Soak>,
     soak_seen: soak::Seen,
+
+    os: OsHandle,
+    notices: Receiver<UiNotice>,
+    #[cfg(windows)]
+    hotkeys: Option<os::tray::GlobalHotkeys>,
+    /// Mini-player ativo: tamanho da janela completa para restaurar.
+    mini: Option<Option<egui::Vec2>>,
+    mini_on_top: bool,
+    playlists_loading: bool,
+    /// Aviso de sessão expirada fechado pelo usuário (até o próximo login).
+    expired_dismissed: bool,
+    /// Grava/restaura a fila (desligado no `--soak` para não sobrescrever a do usuário).
+    persist: bool,
+    tray_tooltip: String,
+    /// Medição do período oculto na bandeja (`--soak`).
+    soak_tray: Arc<std::sync::Mutex<Option<soak::TrayStats>>>,
 }
 
 impl YtmApp {
@@ -127,8 +150,18 @@ impl YtmApp {
         let api = Arc::new(InnerTube::new(http.clone(), "pt", "BR"));
         let resolver = Arc::new(Resolver::new(store.clone()));
         let settings = store.settings();
+        // HWND da janela: SMTC, bandeja e ocultar/mostrar pelo Win32.
+        {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(h) = cc.window_handle() {
+                if let RawWindowHandle::Win32(w) = h.as_raw() {
+                    window::set_hwnd(w.hwnd.get());
+                }
+            }
+        }
         let repaint_ctx = ctx.clone();
-        let repaint: crate::audio::controller::Repaint = Arc::new(move || repaint_ctx.request_repaint());
+        // Oculto na bandeja = nenhum repaint (o player segue tocando sem desenhar).
+        let repaint: crate::audio::controller::Repaint = Arc::new(move || window::request_repaint(&repaint_ctx));
         let offline =
             Offline::new(store.clone(), paths::offline_dir(), api.clone(), resolver.clone(), handle.clone(), repaint.clone());
         let player =
@@ -139,6 +172,24 @@ impl YtmApp {
         );
         let thumbs = ThumbCache::new(http, handle.clone(), store.clone());
         let (tx, rx) = channel();
+        let persist = opts.soak_cycles.is_none();
+        let (os_handle, notices) = os::spawn(os::OsCtx {
+            player: player.clone(),
+            api: api.clone(),
+            rt: handle.clone(),
+            store: store.clone(),
+            egui: ctx.clone(),
+            settings: settings.clone(),
+            persist,
+        });
+        #[cfg(windows)]
+        {
+            let (p, s) = (player.clone(), store.clone());
+            let quit: Arc<dyn Fn() + Send + Sync> = Arc::new(move || os::shutdown(&p, &s, persist));
+            if let Err(e) = os::tray::install(os_handle.clone(), quit) {
+                tracing::warn!("ícone da bandeja indisponível: {e:#}");
+            }
+        }
 
         let mut app = Self {
             rt: Some(rt),
@@ -171,12 +222,32 @@ impl YtmApp {
             was_minimized: false,
             soak: opts.soak_cycles.map(Soak::new),
             soak_seen: soak::Seen::default(),
+            os: os_handle,
+            notices,
+            #[cfg(windows)]
+            hotkeys: None,
+            mini: None,
+            mini_on_top: true,
+            playlists_loading: false,
+            expired_dismissed: false,
+            persist,
+            tray_tooltip: String::new(),
+            soak_tray: Arc::default(),
         };
         if app.soak.is_some() {
             // O soak toca faixas de verdade para exercitar fila/letras/relacionados: sem som.
             app.player_ui.volume = 0.0;
+        } else if let Some(saved) = app.store.load_player() {
+            // Fila, faixa, posição (pausada), volume, aleatório e repetir da última sessão.
+            app.player_ui.volume = saved.volume.clamp(0.0, 1.0);
+            app.player_ui.muted = saved.muted;
+            if !saved.tracks.is_empty() {
+                tracing::info!("restaurando fila salva ({} faixa(s))", saved.tracks.len());
+                app.player.send(PlayerCmd::Restore(Box::new(saved)));
+            }
         }
-        app.player.engine().set_volume(app.player_ui.effective_volume());
+        app.set_volume(app.player_ui.effective_volume());
+        app.apply_hotkeys();
         if app.resolver.ytdlp_path().is_none() {
             app.toast("yt-dlp não encontrado: instale com `winget install yt-dlp.yt-dlp` para reproduzir");
         }
@@ -202,15 +273,99 @@ impl YtmApp {
             .spawn(async move {
                 let msg = fut.await;
                 let _ = tx.send(msg);
-                ctx.request_repaint();
+                window::request_repaint(&ctx);
             })
             .abort_handle()
+    }
+
+    /// Volume do motor + espelho na fila (gravado ao fechar).
+    fn set_volume(&mut self, v: f32) {
+        self.player.engine().set_volume(v);
+        let mut view = self.player.view();
+        view.volume = self.player_ui.volume;
+        view.muted = self.player_ui.muted;
+    }
+
+    /// (Re)registra os atalhos globais conforme as Configurações.
+    fn apply_hotkeys(&mut self) {
+        #[cfg(windows)]
+        {
+            if !self.settings.global_hotkeys && self.hotkeys.is_none() {
+                return;
+            }
+            if self.hotkeys.is_none() {
+                match os::tray::GlobalHotkeys::new(self.os.clone()) {
+                    Ok(h) => self.hotkeys = Some(h),
+                    Err(e) => {
+                        self.toast(format!("Atalhos globais indisponíveis: {e}"));
+                        return;
+                    }
+                }
+            }
+            let (enabled, cfg) = (self.settings.global_hotkeys, self.settings.hotkeys.clone());
+            let warnings = self.hotkeys.as_mut().map(|h| h.apply(enabled, &cfg)).unwrap_or_default();
+            for w in warnings {
+                self.toast(w);
+            }
+        }
+    }
+
+    /// Esconde na bandeja: libera texturas e working set; o egui para de desenhar.
+    fn hide_to_tray(&mut self) {
+        tracing::info!("janela oculta na bandeja");
+        self.thumbs.clear();
+        window::hide();
+        trim_working_set();
+        if self.persist {
+            self.store.save_player(&self.player.snapshot());
+        }
+    }
+
+    fn set_mini(&mut self, ctx: &egui::Context, on: bool) {
+        if on == self.mini.is_some() {
+            return;
+        }
+        if on {
+            let full = ctx.input(|i| i.viewport().inner_rect.map(|r| r.size()));
+            self.mini = Some(full);
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(vec2(320.0, 112.0)));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(MINI_SIZE.into()));
+            if self.mini_on_top {
+                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+            }
+            self.thumbs.cancel_pending();
+        } else {
+            let full = self.mini.take().flatten().unwrap_or(vec2(1200.0, 740.0));
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(FULL_MIN.into()));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(full.max(FULL_MIN.into())));
+        }
+    }
+
+    fn on_notice(&mut self, ctx: &egui::Context, n: UiNotice) {
+        match n {
+            UiNotice::Liked(video_id) => {
+                if self.panel.video_id.as_deref() == Some(video_id.as_str()) {
+                    if let Load::Ready(info) = &mut self.panel.info {
+                        info.like_status = Some(LikeStatus::Like);
+                    }
+                }
+                self.toast("Adicionada às músicas curtidas");
+            }
+            UiNotice::Toast(msg) => self.toast(msg),
+            UiNotice::Hide => self.hide_to_tray(),
+            UiNotice::ToggleMini => {
+                let on = self.mini.is_none();
+                self.set_mini(ctx, on);
+            }
+        }
     }
 
     // ---- sessão --------------------------------------------------------------
 
     fn apply_session(&mut self, session: Option<Session>, bootstrap: bool) {
         self.logged_in = session.is_some();
+        self.expired_dismissed = false;
         self.account = None;
         self.playlists.clear();
         self.api.set_session(session.map(Arc::new));
@@ -235,10 +390,11 @@ impl YtmApp {
         }
     }
 
-    fn refresh_playlists(&self) {
+    fn refresh_playlists(&mut self) {
         if !self.logged_in {
             return;
         }
+        self.playlists_loading = true;
         let api = self.api.clone();
         self.spawn(async move {
             let res = api.library(LibraryTab::Playlists, LibrarySort::RecentlyAdded).await.map(|p| {
@@ -285,6 +441,8 @@ impl YtmApp {
                 play: None,
                 explicit: false,
                 color: None,
+                artist_refs: Vec::new(),
+                album_id: None,
             })
             .collect();
         page.sections =
@@ -423,8 +581,14 @@ impl YtmApp {
                     tracing::warn!("conta: {}", redact::error(&e));
                     self.toast("Não foi possível confirmar a conta — a sessão pode ter expirado");
                 }
-                AppMsg::Playlists(Ok(list)) => self.playlists = list,
-                AppMsg::Playlists(Err(e)) => tracing::warn!("playlists: {}", redact::error(&e)),
+                AppMsg::Playlists(Ok(list)) => {
+                    self.playlists = list;
+                    self.playlists_loading = false;
+                }
+                AppMsg::Playlists(Err(e)) => {
+                    self.playlists_loading = false;
+                    tracing::warn!("playlists: {}", redact::error(&e));
+                }
                 AppMsg::Suggestions { query, result } => match result {
                     Ok(s) => {
                         self.search.suggestions = s;
@@ -475,11 +639,46 @@ impl YtmApp {
                     Ok(_) => self.toast("Nada para baixar nesta playlist"),
                     Err(e) => self.toast(format!("Não foi possível fixar: {}", redact::error(&e))),
                 },
+                AppMsg::CollectionTracks { title, op, result } => match result {
+                    Ok(tracks) if !tracks.is_empty() => self.apply_collection(title, op, tracks),
+                    Ok(_) => self.toast(format!("\"{title}\" não tem faixas")),
+                    Err(e) => self.toast(format!("Não foi possível carregar \"{title}\": {}", redact::error(&e))),
+                },
             }
         }
         for notice in self.offline.take_notices() {
             self.toast(notice);
             self.refresh_downloads_view();
+        }
+    }
+
+    fn apply_collection(&mut self, title: String, op: CollectionOp, tracks: Vec<Track>) {
+        let n = tracks.len();
+        match op {
+            CollectionOp::PlayNext => {
+                // Inseridas de trás para frente logo após a atual: mantém a ordem do álbum.
+                for t in tracks.into_iter().rev() {
+                    self.player.send(PlayerCmd::PlayNext(Box::new(t)));
+                }
+                self.toast(format!("{n} faixa(s) de \"{title}\" vão tocar a seguir"));
+            }
+            CollectionOp::Enqueue => {
+                for t in tracks {
+                    self.player.send(PlayerCmd::Enqueue(Box::new(t)));
+                }
+                self.toast(format!("{n} faixa(s) de \"{title}\" adicionadas à fila"));
+            }
+            CollectionOp::AddToPlaylist => {
+                let video_ids = tracks.into_iter().map(|t| t.video_id).collect();
+                self.open_add_to(format!("{title} ({n} faixas)"), video_ids);
+            }
+        }
+    }
+
+    fn open_add_to(&mut self, label: String, video_ids: Vec<String>) {
+        if self.require_login() {
+            self.refresh_playlists();
+            self.dialog = Some(Dialog::AddTo { label, video_ids, filter: String::new(), busy: false, error: None });
         }
     }
 
@@ -800,11 +999,40 @@ impl YtmApp {
             Action::OpenDeletePlaylist { playlist_id, title } => {
                 self.dialog = Some(Dialog::Delete { playlist_id, title, busy: false, error: None });
             }
-            Action::OpenAddToPlaylist(track) => {
-                if self.require_login() {
-                    self.refresh_playlists();
-                    self.dialog = Some(Dialog::AddTo { track, busy: false, error: None });
+            Action::OpenAddToPlaylist { label, video_ids } => self.open_add_to(label, video_ids),
+            Action::CollectionTracks { browse, title, op } => {
+                if op == CollectionOp::AddToPlaylist && !self.require_login() {
+                    return;
                 }
+                self.toast(format!("Carregando \"{title}\"…"));
+                self.spawn(async move {
+                    let result = all_tracks(&api, &browse).await;
+                    AppMsg::CollectionTracks { title, op, result }
+                });
+            }
+            Action::CopyLink(url) => {
+                self.ctx.copy_text(url);
+                self.toast("Link copiado");
+            }
+            Action::RenewLogin => {
+                self.login.open = true;
+                self.handle_login(LoginAction::Webview);
+            }
+            Action::Sleep(t) => {
+                self.player.send(PlayerCmd::Sleep(t));
+                self.toast(match t {
+                    None => "Timer de desligamento desligado".to_owned(),
+                    Some(SleepTimer::EndOfTrack) => "A reprodução vai pausar ao fim desta faixa".to_owned(),
+                    Some(SleepTimer::At(at)) => {
+                        let mins = at.saturating_duration_since(Instant::now()).as_secs().div_ceil(60);
+                        format!("A reprodução vai pausar em {mins} minutos")
+                    }
+                });
+            }
+            Action::ToggleMini => {
+                let on = self.mini.is_none();
+                let ctx = self.ctx.clone();
+                self.set_mini(&ctx, on);
             }
             Action::RemoveFromPlaylist { playlist_id, track } => {
                 let Some(set) = track.set_video_id.clone() else {
@@ -848,8 +1076,13 @@ impl YtmApp {
                     self.store.save_settings(&s);
                     self.offline.set_settings(s.clone());
                     self.player.send(PlayerCmd::Settings(s.clone()));
+                    self.os.send(OsCmd::Settings(Box::new(s.clone())));
+                    let hotkeys_changed = s.global_hotkeys != self.settings.global_hotkeys || s.hotkeys != self.settings.hotkeys;
                     self.settings = s;
-                    self.toast("Configurações salvas (valem a partir da próxima faixa)");
+                    if hotkeys_changed {
+                        self.apply_hotkeys();
+                    }
+                    self.toast("Configurações salvas");
                 }
             }
             DialogAction::Create { title, description, privacy, video_ids } => self.mutate(async move {
@@ -861,8 +1094,8 @@ impl YtmApp {
             DialogAction::Delete { playlist_id } => self.mutate(async move {
                 api.delete_playlist(&playlist_id).await.map(|_| Mutation::Deleted(playlist_id))
             }),
-            DialogAction::AddTo { playlist_id, track } => self.mutate(async move {
-                api.add_to_playlist(&playlist_id, std::slice::from_ref(&track.video_id)).await.map(|_| Mutation::Added)
+            DialogAction::AddTo { playlist_id, video_ids } => self.mutate(async move {
+                api.add_to_playlist(&playlist_id, &video_ids).await.map(|_| Mutation::Added)
             }),
             DialogAction::NewPlaylistWith(video_ids) => {
                 self.dialog = Some(Dialog::Create {
@@ -988,6 +1221,11 @@ impl YtmApp {
                         if gear.clicked() {
                             out.push(Action::OpenSettings);
                         }
+                        let mini = widgets::icon_button(ui, "🗕", 18.0, true).on_hover_text("Mini-player (Ctrl+M)");
+                        mini.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Mini-player"));
+                        if mini.clicked() {
+                            out.push(Action::ToggleMini);
+                        }
                         ui.add_space(4.0);
                         if self.logged_in {
                             let name = self.account.as_ref().map(|a| a.name.as_str()).unwrap_or("Conta Google");
@@ -1048,18 +1286,10 @@ impl YtmApp {
         ctx.request_repaint_after(next_expiry + Duration::from_millis(20));
     }
 
-    fn on_player_action(&mut self, action: PlayerAction, state: PlaybackState) {
+    fn on_player_action(&mut self, action: PlayerAction) {
         match action {
-            PlayerAction::TogglePause => {
-                if state == PlaybackState::Stopped {
-                    let idx = self.player.view().index();
-                    if let Some(i) = idx {
-                        self.player.send(PlayerCmd::PlayIndex(i));
-                    }
-                } else {
-                    self.player.engine().toggle_pause();
-                }
-            }
+            // Parado = retoma a faixa atual (inclusive a fila restaurada, na posição salva).
+            PlayerAction::TogglePause => self.player.send(PlayerCmd::TogglePause),
             PlayerAction::SetLike(status) => {
                 let vid = self.player.view().current().map(|t| t.video_id.clone());
                 if let Some(video_id) = vid {
@@ -1072,8 +1302,165 @@ impl YtmApp {
             PlayerAction::Next => self.player.send(PlayerCmd::Next),
             PlayerAction::Prev => self.player.send(PlayerCmd::Prev),
             PlayerAction::Seek(pos) => self.player.engine().seek(pos),
-            PlayerAction::Volume(v) => self.player.engine().set_volume(v),
+            PlayerAction::Volume(v) => self.set_volume(v),
             PlayerAction::TogglePanel => self.panel.open = !self.panel.open,
+            PlayerAction::Song(a) => self.handle_action(a),
+            PlayerAction::Sleep(t) => self.handle_action(Action::Sleep(t)),
+            PlayerAction::ToggleMini => self.handle_action(Action::ToggleMini),
+        }
+    }
+
+    /// Atalhos dentro do app (fora de campos de texto).
+    fn keyboard(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        let k = ctx.input(Shortcuts::read);
+        if k.toggle {
+            self.on_player_action(PlayerAction::TogglePause);
+        }
+        if let Some(ms) = k.seek_ms {
+            self.player.send(PlayerCmd::SeekBy(ms));
+        }
+        if k.next {
+            self.player.send(PlayerCmd::Next);
+        }
+        if k.prev {
+            self.player.send(PlayerCmd::Prev);
+        }
+        if k.back {
+            actions.push(Action::Back);
+        }
+        if k.forward {
+            actions.push(Action::Forward);
+        }
+        if k.search && self.mini.is_none() {
+            self.search.focus();
+        }
+        if k.like {
+            let liked = self.panel.info.ready().and_then(|i| i.like_status) == Some(LikeStatus::Like);
+            let status = if liked { LikeStatus::Indifferent } else { LikeStatus::Like };
+            self.on_player_action(PlayerAction::SetLike(status));
+        }
+        if k.mute {
+            self.player_ui.muted = !self.player_ui.muted;
+            let v = self.player_ui.effective_volume();
+            self.set_volume(v);
+            self.toast(if self.player_ui.muted { "Som desligado" } else { "Som ligado" });
+        }
+        if k.mini {
+            actions.push(Action::ToggleMini);
+        }
+    }
+
+    /// Faixa de aviso: a sessão salva expirou (a reprodução local segue normal).
+    fn expired_banner(&mut self, ctx: &egui::Context, out: &mut Vec<Action>) {
+        if !self.api.session_expired() || self.expired_dismissed || self.login.busy.is_some() {
+            return;
+        }
+        egui::TopBottomPanel::top("session-expired")
+            .frame(egui::Frame::new().fill(theme::WARNING_BG).inner_margin(egui::Margin::symmetric(16, 8)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("⚠").font(theme::font(16.0)).color(theme::WARNING));
+                    ui.label(
+                        egui::RichText::new(SESSION_EXPIRED)
+                            .font(theme::font(14.0))
+                            .color(theme::TEXT),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if widgets::icon_button(ui, "✖", 13.0, true).on_hover_text("Dispensar").clicked() {
+                            self.expired_dismissed = true;
+                        }
+                        if widgets::pill(ui, RENEW_LOGIN, true).clicked() {
+                            out.push(Action::RenewLogin);
+                        }
+                    });
+                });
+            });
+    }
+
+    /// Janela compacta: capa, título, artista, controles, curtir e "sempre no topo".
+    fn mini_ui(&mut self, ctx: &egui::Context, current: Option<&Track>, status: &crate::audio::engine::Status, loading: bool) {
+        let mut player_action = None;
+        let mut toggle_top = false;
+        let mut expand = false;
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(theme::PLAYER).inner_margin(egui::Margin::same(10)))
+            .show(ctx, |ui| {
+                let full = ui.max_rect();
+                let img = egui::Rect::from_min_size(full.min, vec2(full.height() - 6.0, full.height() - 6.0));
+                widgets::thumb(ui, &mut self.thumbs, current.and_then(|t| t.thumbnail.as_deref()), img, 4);
+                let x = img.right() + 12.0;
+                let w = full.right() - x;
+                if let Some(t) = current {
+                    widgets::text_line(ui, pos2(x, full.top() + 2.0), &t.title, theme::font_bold(15.0), theme::TEXT, w);
+                    widgets::text_line(ui, pos2(x, full.top() + 22.0), &t.artist, theme::font(13.0), theme::TEXT_DIM, w);
+                } else {
+                    widgets::text_line(ui, pos2(x, full.top() + 10.0), "Nada tocando", theme::font(14.0), theme::TEXT_DIM, w);
+                }
+                let controls = egui::Rect::from_min_max(pos2(x - 4.0, full.top() + 44.0), pos2(full.right(), full.bottom() - 8.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(controls), |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        let has = current.is_some();
+                        if widgets::icon_button(ui, "⏮", 18.0, has).on_hover_text("Anterior").clicked() {
+                            player_action = Some(PlayerAction::Prev);
+                        }
+                        let playing = matches!(status.state, PlaybackState::Playing | PlaybackState::Buffering);
+                        if loading || status.state == PlaybackState::Loading {
+                            ui.add(egui::Spinner::new().size(22.0).color(theme::TEXT));
+                        } else {
+                            let r = widgets::icon_button(ui, if playing { "⏸" } else { "▶" }, 22.0, has);
+                            r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Reproduzir/pausar"));
+                            if r.clicked() {
+                                player_action = Some(PlayerAction::TogglePause);
+                            }
+                        }
+                        if widgets::icon_button(ui, "⏭", 18.0, has).on_hover_text("Próxima").clicked() {
+                            player_action = Some(PlayerAction::Next);
+                        }
+                        let liked = self.panel.info.ready().and_then(|i| i.like_status) == Some(LikeStatus::Like);
+                        let r = widgets::icon_button(ui, if liked { "💖" } else { "👍" }, 16.0, has)
+                            .on_hover_text(if liked { "Remover Gostei" } else { "Gostei" });
+                        if r.clicked() {
+                            player_action = Some(PlayerAction::SetLike(if liked { LikeStatus::Indifferent } else { LikeStatus::Like }));
+                        }
+                        let pin = if self.mini_on_top { "📌" } else { "📍" };
+                        let r = widgets::icon_button(ui, pin, 15.0, true).on_hover_text(if self.mini_on_top {
+                            "Sempre no topo: ligado"
+                        } else {
+                            "Sempre no topo: desligado"
+                        });
+                        r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Sempre no topo"));
+                        toggle_top = r.clicked();
+                        let r = widgets::icon_button(ui, "🗖", 15.0, true).on_hover_text("Voltar à janela completa (Ctrl+M)");
+                        r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Janela completa"));
+                        expand = r.clicked();
+                    });
+                });
+                // Progresso fino no rodapé (clique para pular).
+                let dur = status.duration.or(current.and_then(|t| t.duration)).unwrap_or_default();
+                let bar = egui::Rect::from_min_size(pos2(x, full.bottom() - 4.0), vec2(w, 3.0));
+                let frac = if dur.is_zero() { 0.0 } else { (status.position.as_secs_f32() / dur.as_secs_f32()).clamp(0.0, 1.0) };
+                ui.painter().rect_filled(bar, 1, theme::PROGRESS_TRACK);
+                ui.painter().rect_filled(egui::Rect::from_min_size(bar.min, vec2(w * frac, 3.0)), 1, theme::ACCENT);
+                let hit = ui.interact(bar.expand2(vec2(0.0, 5.0)), ui.id().with("mini-seek"), Sense::click());
+                if let (true, Some(p)) = (hit.clicked() && !dur.is_zero(), hit.interact_pointer_pos()) {
+                    let f = ((p.x - bar.left()) / bar.width()).clamp(0.0, 1.0);
+                    player_action = Some(PlayerAction::Seek(dur.mul_f32(f)));
+                }
+            });
+        if let Some(a) = player_action {
+            self.on_player_action(a);
+        }
+        if toggle_top {
+            self.mini_on_top = !self.mini_on_top;
+            let level = if self.mini_on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
+        }
+        if expand {
+            self.set_mini(ctx, false);
         }
     }
 
@@ -1109,6 +1496,10 @@ impl YtmApp {
             }
             seen.downloads |= matches!(st.route, Route::Library(t) if t.is_local()) && st.content.is_some();
             seen.settings |= matches!(self.dialog, Some(Dialog::Settings { .. }));
+            seen.mini |= self.mini.is_some();
+            if let Some(t) = self.soak_tray.lock().ok().and_then(|mut s| s.take()) {
+                seen.tray = Some(t);
+            }
         }
         let seen = self.soak_seen;
         let mut sampled = false;
@@ -1175,6 +1566,37 @@ impl YtmApp {
                 self.nav.current_mut().scroll_to = Some(y);
                 None
             }
+            Step::Mini(on) => (on != self.mini.is_some()).then_some(Action::ToggleMini),
+            Step::Tray => {
+                // Oculta com a música tocando; uma thread mede e reabre a janela
+                // (o egui não roda enquanto oculta — é justamente o que se mede).
+                let frames0 = window::frames();
+                let cpu0 = crate::util::sysinfo::process_cpu_time();
+                let pos0 = self.player.engine().status().position;
+                self.hide_to_tray();
+                let (player, ctx, slot) = (self.player.clone(), self.ctx.clone(), self.soak_tray.clone());
+                let _ = std::thread::Builder::new().name("ytm-soak-tray".into()).spawn(move || {
+                    let t0 = Instant::now();
+                    std::thread::sleep(soak::TRAY_HIDDEN);
+                    let secs = t0.elapsed().as_secs_f32();
+                    let cpu = crate::util::sysinfo::process_cpu_time().saturating_sub(cpu0).as_secs_f32();
+                    let mem = crate::util::sysinfo::process_memory();
+                    let stats = soak::TrayStats {
+                        hidden_secs: secs,
+                        frames: window::frames() - frames0,
+                        cpu_pct: cpu / secs * 100.0,
+                        played_secs: player.engine().status().position.saturating_sub(pos0).as_secs_f32(),
+                        ws_hidden: mem.working_set,
+                        private_hidden: mem.private,
+                    };
+                    tracing::info!("soak/bandeja: {stats:?}");
+                    if let Ok(mut s) = slot.lock() {
+                        *s = Some(stats);
+                    }
+                    window::show_window(&ctx, false);
+                });
+                None
+            }
         }
     }
 }
@@ -1228,6 +1650,50 @@ async fn all_tracks(api: &InnerTube, browse: &BrowseTarget) -> anyhow::Result<Ve
     Ok(tracks)
 }
 
+pub const SESSION_EXPIRED: &str =
+    "Sua sessão do YouTube Music expirou. A reprodução continua; renove o login para voltar a sincronizar a biblioteca.";
+pub const RENEW_LOGIN: &str = "Renovar login";
+
+/// Teclas do frame (decididas à parte para os testes).
+#[derive(Default, Debug, PartialEq)]
+pub struct Shortcuts {
+    pub toggle: bool,
+    pub seek_ms: Option<i64>,
+    pub next: bool,
+    pub prev: bool,
+    pub back: bool,
+    pub forward: bool,
+    pub search: bool,
+    pub like: bool,
+    pub mute: bool,
+    pub mini: bool,
+}
+
+impl Shortcuts {
+    pub fn read(i: &egui::InputState) -> Self {
+        let m = i.modifiers;
+        let plain = !m.alt && !m.ctrl && !m.command && !m.shift;
+        let mut s = Shortcuts {
+            toggle: plain && i.key_pressed(Key::Space),
+            next: m.shift && !m.ctrl && i.key_pressed(Key::N),
+            prev: m.shift && !m.ctrl && i.key_pressed(Key::P),
+            back: m.alt && i.key_pressed(Key::ArrowLeft),
+            forward: m.alt && i.key_pressed(Key::ArrowRight),
+            search: (m.command && (i.key_pressed(Key::F) || i.key_pressed(Key::L))) || (plain && i.key_pressed(Key::Slash)),
+            like: plain && i.key_pressed(Key::L),
+            mute: plain && i.key_pressed(Key::M),
+            mini: m.command && i.key_pressed(Key::M),
+            seek_ms: None,
+        };
+        if plain && i.key_pressed(Key::ArrowLeft) {
+            s.seek_ms = Some(-5_000);
+        } else if plain && i.key_pressed(Key::ArrowRight) {
+            s.seek_ms = Some(5_000);
+        }
+        s
+    }
+}
+
 /// Esvazia o working set do processo (as páginas voltam sob demanda).
 fn trim_working_set() {
     #[cfg(windows)]
@@ -1242,14 +1708,42 @@ fn trim_working_set() {
 
 impl eframe::App for YtmApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Oculta na bandeja: frame vazio, sem pedir outro (0% de GPU). Só
+        // acontece se o SO mandar algum evento à janela invisível.
+        // Conta todo frame, inclusive os que chegassem com a janela oculta.
+        window::count_frame();
+        if window::is_hidden() {
+            return;
+        }
+        while let Ok(n) = self.notices.try_recv() {
+            self.on_notice(ctx, n);
+        }
+        if window::is_hidden() {
+            return;
+        }
+        // Fechar (X): bandeja em vez de sair, se configurado.
+        if ctx.input(|i| i.viewport().close_requested()) && self.settings.tray_on_close && self.soak.is_none() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.hide_to_tray();
+            return;
+        }
         self.pump_messages();
         self.thumbs.begin_frame(ctx);
         self.ensure_loaded();
 
         let status = self.player.engine().status();
-        let (current, loading, error, shuffle, repeat, queue_playlist) = {
+        let (current, loading, error, shuffle, repeat, queue_playlist, sleep, resume_at) = {
             let v = self.player.view();
-            (v.current().cloned(), v.loading, v.error.clone(), v.queue.shuffled(), v.queue.repeat, v.playlist_id.clone())
+            (
+                v.current().cloned(),
+                v.loading,
+                v.error.clone(),
+                v.queue.shuffled(),
+                v.queue.repeat,
+                v.playlist_id.clone(),
+                v.sleep,
+                v.resume_at,
+            )
         };
         self.on_track_changed(current.as_ref(), queue_playlist);
         self.load_panel_data(current.as_ref());
@@ -1260,36 +1754,40 @@ impl eframe::App for YtmApp {
             }
         }
         self.update_title(ctx, current.as_ref().map(|t| (t.title.clone(), t.artist.clone())));
+        #[cfg(windows)]
+        {
+            let tip = current.as_ref().map_or_else(|| "YT Music".to_owned(), os::track_label);
+            if tip != self.tray_tooltip {
+                os::tray::set_tooltip(&tip);
+                self.tray_tooltip = tip;
+            }
+        }
 
         let mut actions: Vec<Action> = Vec::new();
         if let Some(a) = self.soak_tick(ctx) {
             actions.push(a);
         }
+        self.keyboard(ctx, &mut actions);
 
-        // Atalhos: espaço (play/pause), Alt+←/→ (navegação), Ctrl+L ou / (busca).
-        if !ctx.wants_keyboard_input() {
-            let (space, back, fwd, focus) = ctx.input(|i| {
-                (
-                    i.key_pressed(Key::Space),
-                    i.modifiers.alt && i.key_pressed(Key::ArrowLeft),
-                    i.modifiers.alt && i.key_pressed(Key::ArrowRight),
-                    (i.modifiers.command && i.key_pressed(Key::L)) || i.key_pressed(Key::Slash),
-                )
-            });
-            if space {
-                self.on_player_action(PlayerAction::TogglePause, status.state);
+        if self.mini.is_some() {
+            self.mini_ui(ctx, current.as_ref(), &status, loading);
+            let dialog_action = match &mut self.dialog {
+                Some(d) => dialogs::show(ctx, d, &self.playlists, self.playlists_loading),
+                None => None,
+            };
+            self.draw_toasts(ctx);
+            for a in actions {
+                self.handle_action(a);
             }
-            if back {
-                actions.push(Action::Back);
+            if let Some(a) = dialog_action {
+                self.handle_dialog(a);
             }
-            if fwd {
-                actions.push(Action::Forward);
-            }
-            if focus {
-                self.search.focus();
-            }
+            self.thumbs.end_frame();
+            self.schedule_repaint(ctx, &status);
+            return;
         }
 
+        self.expired_banner(ctx, &mut actions);
         self.top_bar(ctx, &mut actions);
 
         let mut player_action = None;
@@ -1304,6 +1802,8 @@ impl eframe::App for YtmApp {
                     repeat,
                     like: self.panel.info.ready().and_then(|i| i.like_status),
                     panel_open: self.panel.open,
+                    sleep,
+                    resume_at,
                 };
                 player_action = player_bar::show(ui, &bar, &status, &mut self.player_ui, &mut self.thumbs);
             });
@@ -1340,14 +1840,14 @@ impl eframe::App for YtmApp {
 
         let login_action = login::show(ctx, &mut self.login, self.resolver.ytdlp_path().is_some());
         let dialog_action = match &mut self.dialog {
-            Some(d) => dialogs::show(ctx, d, &self.playlists),
+            Some(d) => dialogs::show(ctx, d, &self.playlists, self.playlists_loading),
             None => None,
         };
         self.draw_toasts(ctx);
 
         // --- ações (depois de desenhar, sem conflitos de empréstimo) ---
         if let Some(a) = player_action {
-            self.on_player_action(a, status.state);
+            self.on_player_action(a);
         }
         for a in actions {
             self.handle_action(a);
@@ -1360,17 +1860,41 @@ impl eframe::App for YtmApp {
         }
 
         self.thumbs.end_frame();
+        self.schedule_repaint(ctx, &status);
+    }
 
-        // Repaint reativo: a barra de progresso só atualiza enquanto toca e a
-        // janela está visível. Minimizado = nenhum frame (0% GPU).
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        os::shutdown(&self.player, &self.store, self.persist);
+        #[cfg(windows)]
+        os::tray::remove();
+        if let Some(rt) = self.rt.take() {
+            rt.shutdown_background();
+        }
+    }
+}
+
+impl YtmApp {
+    /// Repaint reativo: a barra de progresso só atualiza enquanto toca e a
+    /// janela está visível. Minimizado/oculto = nenhum frame (0% GPU).
+    fn schedule_repaint(&mut self, ctx: &egui::Context, status: &crate::audio::engine::Status) {
         let minimized = ctx.input(|i| i.viewport().minimized).unwrap_or(false);
         if minimized && !self.was_minimized {
+            if self.settings.tray_on_minimize && self.soak.is_none() {
+                self.hide_to_tray();
+                self.was_minimized = false;
+                return;
+            }
             self.thumbs.clear();
             trim_working_set();
         }
         self.was_minimized = minimized;
-        if !minimized && status.state == PlaybackState::Playing {
-            let every = if self.player_ui.seek_preview.is_some() {
+        if minimized || window::is_hidden() {
+            return;
+        }
+        if status.state == PlaybackState::Playing {
+            let every = if self.mini.is_some() {
+                1000
+            } else if self.player_ui.seek_preview.is_some() {
                 16
             } else if self.panel.animating_lyrics() {
                 // Destaque do verso atual acompanha a música.
@@ -1380,16 +1904,11 @@ impl eframe::App for YtmApp {
             };
             ctx.request_repaint_after(Duration::from_millis(every));
         }
-        if self.offline.status().active.is_some() && !minimized {
+        if let Some(SleepTimer::At(_)) = self.player.view().sleep {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+        if self.offline.status().active.is_some() {
             ctx.request_repaint_after(Duration::from_millis(1000));
         }
-    }
-
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.player.engine().stop();
-        if let Some(rt) = self.rt.take() {
-            rt.shutdown_background();
-        }
-        paths::clean_audio_tmp();
     }
 }

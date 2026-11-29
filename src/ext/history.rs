@@ -39,7 +39,7 @@ mod tests {
         let store = Arc::new(Store::in_memory(1).unwrap());
         let mut ext = LocalHistory::new(store.clone());
         let t = Track { video_id: "dQw4w9WgXcQ".into(), title: "t".into(), artist: "a".into(), ..Default::default() };
-        ext.on_player_event(&PlayerEvent::TrackChanged(t));
+        ext.on_player_event(&PlayerEvent::TrackChanged(Box::new(t)));
         ext.on_player_event(&PlayerEvent::Stopped);
         assert_eq!(store.play_count(), 1);
     }

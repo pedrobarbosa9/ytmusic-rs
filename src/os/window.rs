@@ -1,0 +1,204 @@
+//! Janela principal vista pelo SO: ocultar/mostrar (bandeja), sempre no topo e
+//! o "portão" de repaint que deixa o loop do egui totalmente parado enquanto a
+//! janela está oculta (0% de GPU: nenhum frame é desenhado).
+//!
+//! Mostrar é feito direto pelo Win32 (de qualquer thread), porque com a janela
+//! oculta o `update` do eframe não roda — não dá para depender de um
+//! `ViewportCommand`. Ocultar acontece na thread da UI (libera as texturas antes).
+//! "Oculta" = minimizada + cloaked (DWM) + tool window; ver [`hide`].
+
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+
+use eframe::egui;
+
+/// Janela oculta na bandeja: nenhum repaint deve acordar o egui.
+static HIDDEN: AtomicBool = AtomicBool::new(false);
+/// HWND da janela principal (0 = ainda desconhecido / testes).
+static HWND: AtomicIsize = AtomicIsize::new(0);
+/// Frames desenhados (o `--soak` confere que fica parado com a janela oculta).
+static FRAMES: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_hwnd(hwnd: isize) {
+    HWND.store(hwnd, Ordering::Release);
+}
+
+pub fn hwnd() -> Option<isize> {
+    let h = HWND.load(Ordering::Acquire);
+    (h != 0).then_some(h)
+}
+
+pub fn is_hidden() -> bool {
+    HIDDEN.load(Ordering::Acquire)
+}
+
+pub fn count_frame() {
+    FRAMES.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn frames() -> u64 {
+    FRAMES.load(Ordering::Relaxed)
+}
+
+/// `request_repaint` que respeita a bandeja: com a janela oculta não faz nada
+/// (o trabalho em segundo plano continua; a UI se atualiza ao reaparecer).
+pub fn request_repaint(ctx: &egui::Context) {
+    if !is_hidden() {
+        ctx.request_repaint();
+    }
+}
+
+/// Oculta a janela (chamar na thread da UI, depois de liberar texturas).
+///
+/// Não usa `SW_HIDE`: janela oculta não recebe `WM_PAINT`, e o eframe 0.31
+/// fica preso em `ControlFlow::Poll` (100% de um núcleo) no primeiro redraw
+/// pedido depois disso. Em vez disso a janela fica minimizada (devolve o foco e
+/// o eframe não desenha), "cloaked" pelo DWM (invisível, sem animação) e como
+/// tool window (sem botão na barra de tarefas nem no Alt+Tab).
+pub fn hide() {
+    HIDDEN.store(true, Ordering::Release);
+    #[cfg(windows)]
+    if let Some(h) = hwnd() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetWindowLongPtrW, SetWindowLongPtrW, ShowWindow, GWL_EXSTYLE, SW_HIDE, SW_SHOWMINNOACTIVE, WS_EX_APPWINDOW,
+            WS_EX_TOOLWINDOW,
+        };
+        // SAFETY: HWND da nossa janela (viva enquanto o processo roda); o
+        // atributo do DWM é um BOOL de 4 bytes lido durante a chamada.
+        unsafe {
+            set_cloak(h, true);
+            ShowWindow(h as _, SW_HIDE);
+            let ex = GetWindowLongPtrW(h as _, GWL_EXSTYLE);
+            SetWindowLongPtrW(h as _, GWL_EXSTYLE, (ex | WS_EX_TOOLWINDOW as isize) & !(WS_EX_APPWINDOW as isize));
+            ShowWindow(h as _, SW_SHOWMINNOACTIVE);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn set_cloak(h: isize, on: bool) {
+    use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
+    let v: i32 = on.into();
+    // SAFETY: ponteiro para um i32 local válido durante a chamada; tamanho correto.
+    unsafe { DwmSetWindowAttribute(h as _, DWMWA_CLOAK as _, (&v as *const i32).cast(), 4) };
+}
+
+/// Mostra e traz para frente (de qualquer thread). Minimizada = restaura.
+pub fn show(ctx: &egui::Context) {
+    show_window(ctx, true);
+}
+
+/// `activate = false`: reaparece sem tirar o foco de outro programa (`--soak`).
+pub fn show_window(ctx: &egui::Context, activate: bool) {
+    let was_hidden = HIDDEN.swap(false, Ordering::AcqRel);
+    #[cfg(windows)]
+    if let Some(h) = hwnd() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetWindowLongPtrW, IsIconic, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, GWL_EXSTYLE, SW_HIDE,
+            SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WS_EX_TOOLWINDOW,
+        };
+        // SAFETY: HWND da nossa janela; chamadas sem ponteiros.
+        unsafe {
+            if was_hidden {
+                // Volta a ser janela normal (botão na barra de tarefas) e visível.
+                ShowWindow(h as _, SW_HIDE);
+                let ex = GetWindowLongPtrW(h as _, GWL_EXSTYLE);
+                SetWindowLongPtrW(h as _, GWL_EXSTYLE, ex & !(WS_EX_TOOLWINDOW as isize));
+                set_cloak(h, false);
+            }
+            let cmd = match (IsIconic(h as _) != 0, activate) {
+                (true, true) => SW_RESTORE,
+                (_, false) => SW_SHOWNOACTIVATE,
+                (false, true) => SW_SHOW,
+            };
+            ShowWindow(h as _, cmd);
+            if activate {
+                SetForegroundWindow(h as _);
+            }
+        }
+    }
+    ctx.request_repaint();
+}
+
+/// Minimizada (ícone na barra de tarefas)?
+pub fn is_minimized() -> bool {
+    #[cfg(windows)]
+    if let Some(h) = hwnd() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::IsIconic;
+        // SAFETY: HWND da nossa janela.
+        return unsafe { IsIconic(h as _) != 0 };
+    }
+    false
+}
+
+/// Desenho do ícone (bandeja e janela): círculo vermelho com "play" branco, RGBA.
+pub fn icon_rgba(size: u32) -> Vec<u8> {
+    let mut px = vec![0u8; (size * size * 4) as usize];
+    let s = size as f32;
+    let (cx, cy, r) = (s / 2.0, s / 2.0, s / 2.0 - 0.5);
+    // Triângulo do "play" (levemente deslocado para a direita, como no logotipo).
+    let (ax, ay) = (s * 0.40, s * 0.30);
+    let (bx, by) = (s * 0.40, s * 0.70);
+    let (tx, ty) = (s * 0.72, s * 0.50);
+    let edge = |x0: f32, y0: f32, x1: f32, y1: f32, x: f32, y: f32| (x1 - x0) * (y - y0) - (y1 - y0) * (x - x0);
+    for y in 0..size {
+        for x in 0..size {
+            // 4×4 subamostras: borda suave sem depender de biblioteca de desenho.
+            let (mut circle, mut tri) = (0u32, 0u32);
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let fx = x as f32 + (sx as f32 + 0.5) / 4.0;
+                    let fy = y as f32 + (sy as f32 + 0.5) / 4.0;
+                    if (fx - cx).powi(2) + (fy - cy).powi(2) <= r * r {
+                        circle += 1;
+                        let e1 = edge(ax, ay, tx, ty, fx, fy);
+                        let e2 = edge(tx, ty, bx, by, fx, fy);
+                        let e3 = edge(bx, by, ax, ay, fx, fy);
+                        if (e1 >= 0.0 && e2 >= 0.0 && e3 >= 0.0) || (e1 <= 0.0 && e2 <= 0.0 && e3 <= 0.0) {
+                            tri += 1;
+                        }
+                    }
+                }
+            }
+            let i = ((y * size + x) * 4) as usize;
+            let c = crate::ui::accent_rgb();
+            let t = tri as f32 / 16.0;
+            let a = circle as f32 / 16.0;
+            // Mistura vermelho → branco dentro do triângulo.
+            let mix = |base: u8| (base as f32 * (1.0 - t / a.max(1e-6)) + 255.0 * (t / a.max(1e-6))).round() as u8;
+            if circle > 0 {
+                px[i] = mix(c[0]);
+                px[i + 1] = mix(c[1]);
+                px[i + 2] = mix(c[2]);
+                px[i + 3] = (a * 255.0).round() as u8;
+            }
+        }
+    }
+    px
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icon_is_round_and_has_a_white_play_mark() {
+        let s = 32;
+        let px = icon_rgba(s);
+        let at = |x: u32, y: u32| &px[((y * s + x) * 4) as usize..((y * s + x) * 4 + 4) as usize];
+        assert_eq!(at(0, 0)[3], 0, "canto transparente");
+        assert_eq!(at(16, 16), &[255, 255, 255, 255], "centro = play branco");
+        assert_eq!(at(16, 3)[3], 255, "borda superior opaca");
+        assert!(at(16, 3)[0] > 200 && at(16, 3)[1] < 60, "vermelho do tema");
+    }
+
+    #[test]
+    fn hidden_window_never_requests_repaint() {
+        let ctx = egui::Context::default();
+        HIDDEN.store(true, Ordering::Release);
+        request_repaint(&ctx);
+        assert!(!ctx.has_requested_repaint(), "oculta: nada acorda o egui");
+        HIDDEN.store(false, Ordering::Release);
+        request_repaint(&ctx);
+        assert!(ctx.has_requested_repaint());
+    }
+}

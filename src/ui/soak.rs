@@ -35,6 +35,27 @@ pub enum Step {
     CloseDialog,
     /// Para a reprodução no fim do ciclo.
     Stop,
+    /// Esconde na bandeja com a música tocando e mede frames/CPU (fase 4).
+    Tray,
+    /// Liga e desliga o mini-player.
+    Mini(bool),
+}
+
+/// Tempo oculto na bandeja em cada ciclo.
+pub const TRAY_HIDDEN: Duration = Duration::from_secs(15);
+
+/// Medição de um período oculto na bandeja.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TrayStats {
+    pub hidden_secs: f32,
+    /// Frames desenhados enquanto oculta (esperado: 0).
+    pub frames: u64,
+    /// CPU do processo (% de um núcleo) enquanto oculta.
+    pub cpu_pct: f32,
+    /// Quanto a música andou (prova que continuou tocando).
+    pub played_secs: f32,
+    pub ws_hidden: u64,
+    pub private_hidden: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -61,6 +82,9 @@ const CYCLE: &[Step] = &[
     Step::QueueChip,
     Step::Panel(SoakTab::Lyrics),
     Step::Panel(SoakTab::Related),
+    Step::Tray,
+    Step::Mini(true),
+    Step::Mini(false),
     Step::Scroll(2500.0),
     Step::FilterAlbums,
     Step::SearchAll,
@@ -113,6 +137,8 @@ pub struct Seen {
     pub related_sections: usize,
     pub downloads: bool,
     pub settings: bool,
+    pub mini: bool,
+    pub tray: Option<TrayStats>,
 }
 
 pub struct Soak {
@@ -135,7 +161,12 @@ impl Soak {
             issued_at: None,
             ready_since: None,
             samples: Vec::new(),
-            lines: vec![format!("soak: {} ciclos de {} passos", cycles.max(2), CYCLE.len())],
+            lines: vec![format!(
+                "soak: {} ciclos de {} passos | alocador {}",
+                cycles.max(2),
+                CYCLE.len(),
+                crate::util::sysinfo::ALLOCATOR
+            )],
             finished: false,
         }
     }
@@ -197,6 +228,18 @@ impl Soak {
             "          tocou {} | fila {} | chips {} (aplicado {}) | letra {} (sincronizada {}) | relacionados {} seções | downloads {} | configurações {}",
             v.played, v.queue_len, v.chips, v.chip_applied, v.lyrics, v.lyrics_synced, v.related_sections, v.downloads, v.settings
         ));
+        if let Some(t) = v.tray {
+            self.lines.push(format!(
+                "          bandeja: {:.1} s oculta | frames {} | CPU {:.2}% | música andou {:.1} s | WS oculto {:.1} MB | privado {:.1} MB | mini-player {}",
+                t.hidden_secs,
+                t.frames,
+                t.cpu_pct,
+                t.played_secs,
+                t.ws_hidden as f64 / 1048576.0,
+                t.private_hidden as f64 / 1048576.0,
+                v.mini
+            ));
+        }
         tracing::info!("{}", self.lines.last().expect("linha"));
         self.samples.push(s);
         if self.cycle >= self.cycles {

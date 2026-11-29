@@ -4,35 +4,46 @@
 //! separa vazamento nas estruturas do app de fragmentação/memória nativa
 //! (driver de vídeo, WASAPI, WebView), que só aparecem nos bytes privados.
 
-use std::alloc::{GlobalAlloc, Layout, System};
+use std::alloc::{GlobalAlloc, Layout};
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Alocador real por baixo do contador: o heap do sistema (padrão) ou mimalloc
+/// (recurso `mimalloc`, opcional). No `--soak` da fase 4 o mimalloc elevou o
+/// privado estável de ~120 MB para ~200 MB, então ficou fora do padrão.
+#[cfg(feature = "mimalloc")]
+const INNER: mimalloc::MiMalloc = mimalloc::MiMalloc;
+#[cfg(not(feature = "mimalloc"))]
+const INNER: std::alloc::System = std::alloc::System;
+
+/// Nome do alocador em uso (vai no relatório do soak).
+pub const ALLOCATOR: &str = if cfg!(feature = "mimalloc") { "mimalloc" } else { "sistema (HeapAlloc)" };
 
 pub struct CountingAlloc;
 
 static LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
 
-// SAFETY: delega tudo ao alocador do sistema; só contabiliza tamanhos.
+// SAFETY: delega tudo ao alocador interno; só contabiliza tamanhos.
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let p = unsafe { System.alloc(layout) };
+        let p = unsafe { INNER.alloc(layout) };
         if !p.is_null() {
             LIVE_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
         }
         p
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) };
+        unsafe { INNER.dealloc(ptr, layout) };
         LIVE_BYTES.fetch_sub(layout.size(), Ordering::Relaxed);
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let p = unsafe { System.alloc_zeroed(layout) };
+        let p = unsafe { INNER.alloc_zeroed(layout) };
         if !p.is_null() {
             LIVE_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
         }
         p
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        let p = unsafe { System.realloc(ptr, layout, new_size) };
+        let p = unsafe { INNER.realloc(ptr, layout, new_size) };
         if !p.is_null() {
             LIVE_BYTES.fetch_sub(layout.size(), Ordering::Relaxed);
             LIVE_BYTES.fetch_add(new_size, Ordering::Relaxed);
@@ -93,4 +104,27 @@ pub fn process_memory() -> ProcessMemory {
 #[cfg(not(windows))]
 pub fn process_memory() -> ProcessMemory {
     ProcessMemory::default()
+}
+
+/// Tempo de CPU (usuário + kernel) consumido pelo processo até agora.
+#[cfg(windows)]
+pub fn process_cpu_time() -> std::time::Duration {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let ft = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
+    // SAFETY: quatro FILETIME de saída válidos; pseudo-handle do próprio processo.
+    unsafe {
+        let z = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut c, mut e, mut k, mut u) = (z, z, z, z);
+        if GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) == 0 {
+            return std::time::Duration::ZERO;
+        }
+        // Unidades de 100 ns.
+        std::time::Duration::from_nanos((ft(k) + ft(u)) * 100)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn process_cpu_time() -> std::time::Duration {
+    std::time::Duration::ZERO
 }
