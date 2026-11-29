@@ -118,6 +118,37 @@ fn set_current(p: Palette) {
     *CURRENT.write().unwrap_or_else(|p| p.into_inner()) = p;
 }
 
+/// Luminância relativa (WCAG 2.x) de uma cor sRGB opaca.
+fn luminance(c: Color32) -> f32 {
+    let ch = |v: u8| {
+        let s = v as f32 / 255.0;
+        if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
+}
+
+/// Razão de contraste WCAG entre duas cores (1..21).
+pub fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+    let (la, lb) = (luminance(a), luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// Texto/ícone sobre a cor de destaque da paleta: claro enquanto tiver
+/// contraste de componente (≥ 3:1, o vermelho padrão continua com texto branco),
+/// senão escuro (amarelo do Alto Contraste, azul da Meia-Noite, âmbar).
+pub fn on_accent_for(p: &Palette) -> Color32 {
+    if contrast_ratio(p.on_dark, p.accent) >= 3.0 || contrast_ratio(p.on_dark, p.accent) >= contrast_ratio(p.on_light, p.accent) {
+        p.on_dark
+    } else {
+        p.on_light
+    }
+}
+
+/// [`on_accent_for`] da paleta ativa.
+pub fn on_accent() -> Color32 {
+    on_accent_for(&current())
+}
+
 // ---- presets ----------------------------------------------------------------------
 
 pub const DEFAULT_THEME: &str = "ytm-dark";
@@ -218,6 +249,33 @@ pub struct ThemeEntry {
 const MAX_FILE_BYTES: u64 = 64 * 1024;
 const MAX_FILES: usize = 50;
 const MAX_NAME: usize = 40;
+/// Entradas olhadas na pasta (uma pasta enorme não trava a abertura das Configurações).
+const MAX_DIR_ENTRIES: usize = 1000;
+/// Nome do arquivo vira parte do id salvo nas preferências.
+const MAX_STEM: usize = 64;
+const MAX_WARNINGS: usize = 10;
+
+/// Lê um tema com teto de tamanho: só arquivo comum (atalho/link simbólico é
+/// recusado: poderia apontar para um caminho de rede ou um dispositivo), no
+/// máximo [`MAX_FILE_BYTES`] mesmo que cresça durante a leitura, UTF-8 com ou
+/// sem BOM (o Bloco de Notas antigo grava BOM).
+fn read_theme_file(path: &Path) -> anyhow::Result<String> {
+    use std::io::Read;
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.file_type().is_file() {
+        anyhow::bail!("não é um arquivo comum");
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        anyhow::bail!("grande demais (máx. {} KB)", MAX_FILE_BYTES / 1024);
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    std::fs::File::open(path)?.take(MAX_FILE_BYTES + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_FILE_BYTES {
+        anyhow::bail!("grande demais (máx. {} KB)", MAX_FILE_BYTES / 1024);
+    }
+    let text = String::from_utf8(buf).map_err(|_| anyhow::anyhow!("não está em UTF-8"))?;
+    Ok(text.strip_prefix('\u{feff}').map(str::to_owned).unwrap_or(text))
+}
 
 #[derive(serde::Deserialize)]
 struct ThemeFile {
@@ -247,14 +305,22 @@ fn preset(id: &str) -> Option<Palette> {
 
 /// Lê um tema JSON. Erros de chave/cor viram avisos (a cor fica a da base).
 pub fn parse_theme(json: &str, fallback_name: &str) -> anyhow::Result<(String, Palette, Vec<String>)> {
+    let json = json.strip_prefix('\u{feff}').unwrap_or(json);
     let f: ThemeFile = serde_json::from_str(json)?;
     let mut pal = preset(f.base.trim()).unwrap_or(Palette::DEFAULT);
     let mut warnings = Vec::new();
+    let clean = |s: &str| s.chars().filter(|c| !c.is_control()).take(40).collect::<String>();
     for (key, value) in &f.colors {
-        match (pal.slot(key.trim()), parse_hex(value)) {
-            (Some(slot), Some(c)) => *slot = c,
-            (None, _) => warnings.push(format!("chave desconhecida: {}", key.chars().take(40).collect::<String>())),
-            (Some(_), None) => warnings.push(format!("cor inválida em {key}")),
+        let w = match (pal.slot(key.trim()), parse_hex(value)) {
+            (Some(slot), Some(c)) => {
+                *slot = c;
+                continue;
+            }
+            (None, _) => format!("chave desconhecida: {}", clean(key)),
+            (Some(_), None) => format!("cor inválida em {}", clean(key)),
+        };
+        if warnings.len() < MAX_WARNINGS {
+            warnings.push(w);
         }
     }
     let name: String = f.name.trim().chars().filter(|c| !c.is_control()).take(MAX_NAME).collect();
@@ -271,17 +337,18 @@ pub fn available(dir: &Path) -> Vec<ThemeEntry> {
     let Ok(rd) = std::fs::read_dir(dir) else { return out };
     let mut files: Vec<_> = rd
         .flatten()
+        .take(MAX_DIR_ENTRIES)
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("json")))
         .collect();
     files.sort();
     for path in files.into_iter().take(MAX_FILES) {
         let Some(stem) = path.file_stem().map(|s| s.to_string_lossy().into_owned()) else { continue };
-        if std::fs::metadata(&path).map_or(true, |m| m.len() > MAX_FILE_BYTES) {
-            tracing::warn!("tema ignorado (grande demais): {stem}");
+        if stem.chars().count() > MAX_STEM || stem.chars().any(char::is_control) {
+            tracing::warn!("tema ignorado (nome de arquivo longo demais)");
             continue;
         }
-        let parsed = std::fs::read_to_string(&path).map_err(anyhow::Error::from).and_then(|j| parse_theme(&j, &stem));
+        let parsed = read_theme_file(&path).and_then(|j| parse_theme(&j, &stem));
         match parsed {
             Ok((name, palette, warnings)) => {
                 for w in warnings {
@@ -441,6 +508,17 @@ mod tests {
         assert_eq!(presets()[0].0, DEFAULT_THEME);
         let ids: Vec<_> = presets().iter().map(|p| p.0).collect();
         assert_eq!(ids, ["ytm-dark", "oled", "midnight", "high-contrast"]);
+        // Texto sobre o destaque: branco no vermelho do padrão (igual à v1.0),
+        // escuro nos destaques claros; contraste de componente (≥ 3:1) em todos os presets.
+        assert_eq!(on_accent_for(&d), Color32::WHITE);
+        for (id, _, p) in presets() {
+            let c = contrast_ratio(on_accent_for(&p), p.accent);
+            assert!(c >= 3.0, "{id}: texto sobre o destaque com contraste {c:.2}");
+        }
+        assert_eq!(on_accent_for(&presets()[3].2), presets()[3].2.on_light, "amarelo do Alto Contraste = texto escuro");
+        assert_eq!(on_accent_for(&presets()[2].2), presets()[2].2.on_light, "azul claro da Meia-Noite = texto escuro");
+        let (_, amber, _) = parse_theme(EXAMPLE_THEME, "x").unwrap();
+        assert_eq!(on_accent_for(&amber), amber.on_light);
     }
 
     #[test]
@@ -484,6 +562,46 @@ mod tests {
         assert_eq!(resolve("file:b-meu", &dir).accent, Color32::from_rgb(0x12, 0x34, 0x56));
         assert_eq!(resolve("file:sumiu", &dir), Palette::DEFAULT);
         assert_eq!(resolve("midnight", &dir), preset("midnight").unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Arquivos hostis/corrompidos: nunca pânico nem travamento; o que é
+    /// aproveitável vira tema, o resto é ignorado com aviso limitado.
+    #[test]
+    fn hostile_theme_files_are_contained() {
+        // Aninhamento profundo (limite de recursão do serde_json), tipos errados, números enormes.
+        let deep = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
+        assert!(parse_theme(&deep, "x").is_err());
+        assert!(parse_theme(r#"{"colors": {"accent": 123}}"#, "x").is_err());
+        assert!(parse_theme(r#"{"colors": [1e999999]}"#, "x").is_err());
+        assert!(parse_theme("\u{0}\u{1}lixo", "x").is_err());
+        // Nome com controles/enorme é limpo e cortado; muitas chaves ruins = no máximo 10 avisos.
+        let many: String = (0..5000).map(|i| format!("\"k{i}\":\"#000000\"")).collect::<Vec<_>>().join(",");
+        let (name, pal, warn) = parse_theme(&format!("{{\"name\":\"a\\u0007b{}\",\"colors\":{{{many}}}}}", "x".repeat(500)), "f").unwrap();
+        assert!(name.starts_with("ab") && name.chars().count() == MAX_NAME, "{name}");
+        assert_eq!(pal, Palette::DEFAULT);
+        assert_eq!(warn.len(), MAX_WARNINGS);
+        // BOM do Bloco de Notas é aceito.
+        let (n, p, _) = parse_theme("\u{feff}{\"name\":\"Com BOM\",\"colors\":{\"accent\":\"#010203\"}}", "x").unwrap();
+        assert_eq!((n.as_str(), p.accent), ("Com BOM", Color32::from_rgb(1, 2, 3)));
+
+        let dir = std::env::temp_dir().join(format!("ytm-themes-hostile-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("bom.json"), b"\xEF\xBB\xBF{\"name\":\"BOM\"}").unwrap();
+        std::fs::write(dir.join("latin1.json"), b"{\"name\":\"Cora\xE7\xE3o\"}").unwrap();
+        std::fs::write(dir.join(format!("{}.json", "n".repeat(MAX_STEM + 1))), "{}").unwrap();
+        std::fs::create_dir_all(dir.join("pasta.json")).unwrap();
+        std::fs::write(dir.join("limite.json"), format!("{{\"name\":\"L\"}}{}", " ".repeat(MAX_FILE_BYTES as usize - 12))).unwrap();
+        // Link simbólico (exige modo desenvolvedor no Windows; sem permissão o caso é pulado).
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(dir.join("bom.json"), dir.join("link.json")).is_ok();
+        #[cfg(not(windows))]
+        let linked = false;
+        let names: Vec<String> = available(&dir).into_iter().skip(4).map(|e| e.name).collect();
+        assert_eq!(names, ["BOM", "L"], "só os arquivos comuns, UTF-8 e dentro do limite");
+        if linked {
+            println!("link simbólico recusado");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

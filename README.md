@@ -6,7 +6,7 @@ Cliente desktop nativo e leve para o YouTube Music no Windows, escrito em Rust. 
 
 ## Instalação (Windows 10/11 x64)
 
-1. Baixe `ytmusic-rs-v1.1.0-windows-x64.zip` na página de [Releases](https://github.com/pedrobarbosa9/ytmusic-rs/releases) (e, se quiser, confira o `.sha256`).
+1. Baixe `ytmusic-rs-v1.1.1-windows-x64.zip` na página de [Releases](https://github.com/pedrobarbosa9/ytmusic-rs/releases) (e, se quiser, confira o `.sha256`).
 2. Extraia numa pasta qualquer (ex.: `C:\Programas\ytmusic-rs`).
 3. Abra o `ytmusic-rs.exe`. Pronto: nada para instalar.
 
@@ -63,6 +63,15 @@ Os programas são procurados nesta ordem: a pasta do `ytmusic-rs.exe`, o `PATH` 
 
 Com o modo ligado, o app consulta a fila do Nightbot a cada 6 s (ajustável de 5 a 30 s, com espera progressiva se a rede falhar): os pedidos tocam logo depois da música atual, na ordem do chat, e a fila e o player mostram **Pedido por @usuario**. Quando um pedido termina, ou quando você clica em Próxima, ele sai da fila do Nightbot. Sem pedidos, a fila/rádio do YouTube Music continua, ou a playlist reserva do Nightbot, se você escolher. Remover um pedido da fila do app também o remove do Nightbot. Feche o player do Nightbot no navegador para não tocar em dobro.
 
+#### Pool comunitário (quando a fila do chat acaba)
+
+Na aba **A seguir** (e em **Configurações › Nightbot Song Request**) há o interruptor **Repetir pedidos concluídos aleatoriamente quando a fila acabar**, desligado por padrão. Funciona assim:
+
+- Todo pedido do chat que **toca até o fim** entra no pool (uma vez por música, com quem pediu por último). Pedido pulado, seja por **Próxima**, tecla de mídia, atalho global, menu da bandeja ou outra faixa escolhida, **não** entra.
+- Com o Modo Nightbot e o interruptor ligados, quando a fila do Nightbot fica vazia o app sorteia do pool, sem repetir até passar por todas as músicas. A faixa aparece como **Pool Nightbot • Pedido antes por @usuario**.
+- Assim que entra um pedido novo no chat, ele toma o lugar do sorteado e toca logo depois da música atual.
+- Ao lado do interruptor aparece quantas músicas há no pool; **Gerenciar** abre a lista para tirar músicas uma a uma, e **Limpar pool** apaga tudo (pede confirmação).
+
 Para overlays (OBS → Texto de arquivo), ligue **Gravar a faixa atual em now_playing.txt**: o arquivo `%APPDATA%\ytmusic-rs\now_playing.txt` passa a conter `Música - Artista (Pedido por @usuario)`.
 
 ### Temas
@@ -73,7 +82,7 @@ Para overlays (OBS → Texto de arquivo), ligue **Gravar a faixa atual em now_pl
 { "name": "Meu tema", "base": "midnight", "colors": { "accent": "#ff8800", "row_hover": "#ffffff14" } }
 ```
 
-`base` é um dos presets (`ytm-dark`, `oled`, `midnight`, `high-contrast`); as cores aceitam `#RRGGBB` ou `#RRGGBBAA`, e as que você não citar vêm da base. As chaves disponíveis são `bg`, `sidebar`, `player`, `popup`, `surface`, `hover`, `pressed`, `window`, `window_stroke`, `faint`, `separator`, `toast`, `placeholder`, `text`, `text_dim`, `on_light`, `on_dark`, `disabled`, `outline`, `accent`, `selection`, `error`, `danger`, `warning_bg`, `warning`, `avatar`, `offline`, `row_hover`, `row_active`, `nav_hover`, `nav_selected`, `menu_hover`, `icon_hover`, `progress_track`, `toggle_on`, `scrim`, `scrim_strong`, `play_badge` e `banner_shade`.
+`base` é um dos presets (`ytm-dark`, `oled`, `midnight`, `high-contrast`); as cores aceitam `#RRGGBB` ou `#RRGGBBAA`, e as que você não citar vêm da base. Cada arquivo pode ter até 64 KB (UTF-8, com ou sem BOM); atalhos/links simbólicos e arquivos corrompidos são ignorados, com o motivo no log. As chaves disponíveis são `bg`, `sidebar`, `player`, `popup`, `surface`, `hover`, `pressed`, `window`, `window_stroke`, `faint`, `separator`, `toast`, `placeholder`, `text`, `text_dim`, `on_light`, `on_dark`, `disabled`, `outline`, `accent`, `selection`, `error`, `danger`, `warning_bg`, `warning`, `avatar`, `offline`, `row_hover`, `row_active`, `nav_hover`, `nav_selected`, `menu_hover`, `icon_hover`, `progress_track`, `toggle_on`, `scrim`, `scrim_strong`, `play_badge` e `banner_shade`.
 
 ### Atalhos
 
@@ -92,7 +101,8 @@ Para overlays (OBS → Texto de arquivo), ligue **Gravar a faixa atual em now_pl
 ## Privacidade e segurança
 
 - A sessão fica só em `%APPDATA%\ytmusic-rs\session.dat`, criptografada com DPAPI e com permissão de acesso apenas para o seu usuário. Um `session.dat` gravado por uma versão antiga recebe essa permissão automaticamente ao abrir o app, sem novo login. Nada de cookies em logs ou mensagens de erro.
-- O token do Nightbot (e o Client Secret) ficam só em `nightbot.dat`, com DPAPI e a mesma permissão restrita. "Desconectar" revoga o token no Nightbot e apaga o arquivo.
+- O token do Nightbot (e o Client Secret) ficam só em `nightbot.dat`, com DPAPI e a mesma permissão restrita. "Desconectar" revoga o token no Nightbot e apaga o arquivo. A autorização usa um `state` aleatório conferido antes da troca do código; a API do Nightbot não documenta PKCE e exige o Client Secret.
+- O pool comunitário guarda no banco local só título, artista, duração e o nome de exibição de quem pediu; nada disso sai do computador.
 - O yt-dlp roda sem cookies. Só quando uma faixa exige conta é que os cookies vão pelo **stdin** do processo, nunca em arquivo ou na linha de comando.
 - Conexões apenas por HTTPS (rustls) e só para domínios do YouTube/Google, do LRCLIB (letras) e, se você conectar, da API do Nightbot. As miniaturas vêm apenas dos CDNs de imagem do Google.
 - O histórico de reprodução vai para a sua conta só se "Registrar histórico" estiver ligado nas Configurações.
@@ -108,6 +118,7 @@ Para overlays (OBS → Texto de arquivo), ligue **Gravar a faixa atual em now_pl
 | "Sem conexão com a internet" | As músicas baixadas continuam tocando em **Biblioteca › Downloads**. |
 | Janela de login não abre | Instale o WebView2 Runtime da Microsoft. |
 | Pedidos do Nightbot não aparecem | Confira em **A seguir** se o Modo Nightbot está ligado e se há erro ao lado do botão; "Sessão do Nightbot expirou" = conecte de novo nas Configurações. |
+| O pool não toca quando a fila esvazia | O interruptor do pool precisa estar ligado junto com o Modo Nightbot, e o pool precisa ter músicas (só entram pedidos que tocaram até o fim). |
 | Logs para relatar um problema | `%LOCALAPPDATA%\ytmusic-rs\ytmusic-rs.log` (sem cookies nem tokens). |
 
 ## Consumo de recursos (release, Ryzen 7 5700X, RTX 5060 Ti, Windows 11)

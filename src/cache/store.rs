@@ -12,7 +12,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use sha1::{Digest, Sha1};
 
 use super::url_cache::now_unix;
-use crate::models::{AudioQuality, Hotkeys, Lyrics, NightbotFallback, SavedPlayer, Settings, Track};
+use crate::models::{AudioQuality, Hotkeys, Lyrics, NightbotFallback, PoolEntry, SavedPlayer, Settings, Track};
 
 /// Teto do cache de capas em disco; a limpeza desce até `COVERS_TARGET`.
 pub const COVERS_MAX_BYTES: u64 = 250 * 1024 * 1024;
@@ -20,6 +20,8 @@ const COVERS_TARGET_BYTES: u64 = 200 * 1024 * 1024;
 const SEARCH_HISTORY_MAX: i64 = 200;
 /// "Sem letra" confirmado vale 7 dias (a letra pode ser publicada depois).
 pub const LYRICS_MISS_TTL: i64 = 7 * 24 * 3600;
+/// Teto do pool de pedidos do Nightbot (os concluídos há mais tempo saem primeiro).
+pub const POOL_MAX: i64 = 2000;
 
 pub struct Store {
     conn: Mutex<Connection>,
@@ -89,7 +91,11 @@ impl Store {
              -- Letras já buscadas (JSON de `Lyrics`; NULL = confirmado sem letra).
              CREATE TABLE IF NOT EXISTS lyrics(
                  video_id TEXT PRIMARY KEY, json TEXT, synced INTEGER NOT NULL DEFAULT 0,
-                 source TEXT NOT NULL DEFAULT '', fetched_at INTEGER NOT NULL);",
+                 source TEXT NOT NULL DEFAULT '', fetched_at INTEGER NOT NULL);
+             -- Pedidos do Nightbot que tocaram até o fim (pool comunitário).
+             CREATE TABLE IF NOT EXISTS nightbot_request_pool(
+                 video_id TEXT PRIMARY KEY, title TEXT NOT NULL, artist TEXT NOT NULL,
+                 duration_ms INTEGER, requested_by TEXT, added_at INTEGER NOT NULL);",
         )?;
         let now = now_unix() as i64;
         conn.execute("DELETE FROM stream_urls WHERE expires_at <= ?1", [now])?;
@@ -308,6 +314,72 @@ impl Store {
         self.conn().query_row("SELECT COUNT(*) FROM lyrics", [], |r| r.get(0)).unwrap_or(0)
     }
 
+    // ---- pool de pedidos do Nightbot -------------------------------------------
+
+    /// Pedido que tocou até o fim: entra no pool (mesmo videoId = uma linha só,
+    /// com quem pediu por último). Textos já vêm limpos do parser do Nightbot.
+    pub fn pool_add(&self, t: &Track, requested_by: Option<&str>) {
+        if !crate::util::validate::is_video_id(&t.video_id) {
+            return;
+        }
+        let at = self.stamp();
+        let conn = self.conn();
+        let _ = conn.execute(
+            "INSERT INTO nightbot_request_pool(video_id,title,artist,duration_ms,requested_by,added_at)
+             VALUES(?1,?2,?3,?4,?5,?6)
+             ON CONFLICT(video_id) DO UPDATE SET title=excluded.title, artist=excluded.artist,
+               duration_ms=COALESCE(excluded.duration_ms, duration_ms),
+               requested_by=COALESCE(excluded.requested_by, requested_by), added_at=excluded.added_at",
+            params![
+                t.video_id,
+                t.title.chars().filter(|c| !c.is_control()).take(200).collect::<String>(),
+                t.artist.chars().filter(|c| !c.is_control()).take(120).collect::<String>(),
+                t.duration.map(|d| d.as_millis() as i64),
+                requested_by.map(|u| u.chars().filter(|c| !c.is_control()).take(40).collect::<String>()),
+                at
+            ],
+        );
+        let _ = conn.execute(
+            "DELETE FROM nightbot_request_pool WHERE video_id IN
+               (SELECT video_id FROM nightbot_request_pool ORDER BY added_at DESC LIMIT -1 OFFSET ?1)",
+            [POOL_MAX],
+        );
+    }
+
+    /// Pool completo, concluídos mais recentes primeiro (`added_at` em ms).
+    pub fn pool_list(&self) -> Vec<PoolEntry> {
+        let conn = self.conn();
+        let Ok(mut st) = conn.prepare(
+            "SELECT video_id,title,artist,duration_ms,requested_by,added_at FROM nightbot_request_pool ORDER BY added_at DESC",
+        ) else {
+            return Vec::new();
+        };
+        st.query_map([], |r| {
+            Ok(PoolEntry {
+                video_id: r.get(0)?,
+                title: r.get(1)?,
+                artist: r.get(2)?,
+                duration: r.get::<_, Option<i64>>(3)?.filter(|ms| *ms > 0).map(|ms| std::time::Duration::from_millis(ms as u64)),
+                requested_by: r.get(4)?,
+                added_at: r.get(5)?,
+            })
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    pub fn pool_count(&self) -> usize {
+        self.conn().query_row("SELECT COUNT(*) FROM nightbot_request_pool", [], |r| r.get::<_, i64>(0)).unwrap_or(0) as usize
+    }
+
+    pub fn pool_remove(&self, video_id: &str) {
+        let _ = self.conn().execute("DELETE FROM nightbot_request_pool WHERE video_id=?1", [video_id]);
+    }
+
+    pub fn pool_clear(&self) {
+        let _ = self.conn().execute("DELETE FROM nightbot_request_pool", []);
+    }
+
     // ---- preferências ---------------------------------------------------------
 
     pub fn settings(&self) -> Settings {
@@ -341,6 +413,7 @@ impl Store {
                 .and_then(|v| v.parse().ok())
                 .map_or(d.nightbot_poll_secs, |v: u64| v.clamp(5, 30)),
             nightbot_fallback: get("nightbot_fallback").map_or(d.nightbot_fallback, |v| NightbotFallback::from_key(&v)),
+            nightbot_pool: flag("nightbot_pool", d.nightbot_pool),
             nightbot_client_id: text("nightbot_client_id", &d.nightbot_client_id),
             nightbot_redirect: text("nightbot_redirect", &d.nightbot_redirect),
             now_playing_file: flag("now_playing_file", d.now_playing_file),
@@ -366,6 +439,7 @@ impl Store {
             ("nightbot_mode", b(s.nightbot_mode)),
             ("nightbot_poll_secs", poll.as_str()),
             ("nightbot_fallback", s.nightbot_fallback.key()),
+            ("nightbot_pool", b(s.nightbot_pool)),
             ("nightbot_client_id", s.nightbot_client_id.as_str()),
             ("nightbot_redirect", s.nightbot_redirect.as_str()),
             ("now_playing_file", b(s.now_playing_file)),
@@ -599,12 +673,40 @@ mod tests {
             nightbot_mode: true,
             nightbot_poll_secs: 12,
             nightbot_fallback: crate::models::NightbotFallback::Playlist,
+            nightbot_pool: true,
             nightbot_client_id: "abc123".into(),
             nightbot_redirect: "http://localhost:9999/cb".into(),
             now_playing_file: true,
         };
         store.save_settings(&s);
         assert_eq!(store.settings(), s);
+    }
+
+    #[test]
+    fn nightbot_pool_dedupes_orders_and_caps() {
+        let store = Store::in_memory(1).unwrap();
+        let t = |id: &str, title: &str| Track { video_id: id.into(), title: title.into(), artist: "A".into(), ..Default::default() };
+        assert_eq!(store.pool_count(), 0);
+        store.pool_add(&t("aaaaaaaaaaa", "Um"), Some("Fulano"));
+        store.pool_add(&t("bbbbbbbbbbb", "Dois\u{7}"), None);
+        // Mesma música de novo: uma linha só, com quem pediu por último e no topo.
+        store.pool_add(&Track { duration: Some(std::time::Duration::from_secs(200)), ..t("aaaaaaaaaaa", "Um (de novo)") }, Some("Ciclano"));
+        store.pool_add(&t("../../etc", "inválido"), Some("x"));
+        let list = store.pool_list();
+        assert_eq!(list.len(), 2, "{list:?}");
+        assert_eq!(list[0].video_id, "aaaaaaaaaaa");
+        assert_eq!((list[0].title.as_str(), list[0].requested_by.as_deref()), ("Um (de novo)", Some("Ciclano")));
+        assert_eq!(list[0].duration, Some(std::time::Duration::from_secs(200)));
+        assert_eq!((list[1].title.as_str(), list[1].requested_by.as_deref()), ("Dois", None), "sem caracteres de controle");
+        store.pool_remove("bbbbbbbbbbb");
+        assert_eq!(store.pool_count(), 1);
+        for i in 0..(POOL_MAX + 5) {
+            store.pool_add(&t(&format!("x{i:010}"), "t"), None);
+        }
+        assert_eq!(store.pool_count() as i64, POOL_MAX, "teto respeitado");
+        assert!(!store.pool_list().iter().any(|e| e.video_id == "aaaaaaaaaaa"), "o mais antigo saiu");
+        store.pool_clear();
+        assert_eq!(store.pool_count(), 0);
     }
 
     #[test]

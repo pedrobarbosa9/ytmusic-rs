@@ -262,6 +262,9 @@ pub enum RequestSource {
     Queue,
     /// Playlist reserva (nada a remover lá).
     Playlist,
+    /// Pool comunitário: pedido antigo que tocou até o fim, sorteado com a fila vazia
+    /// (nada a remover no Nightbot; `user` = quem pediu da última vez).
+    Pool,
 }
 
 /// Pedido de música do chat (Nightbot).
@@ -276,9 +279,51 @@ pub struct SongRequest {
 }
 
 impl SongRequest {
-    /// "Pedido por @fulano" (nada para a playlist reserva).
+    /// "Pedido por @fulano" (nada para a playlist reserva); do pool comunitário,
+    /// "Pool Nightbot • Pedido antes por @fulano".
     pub fn label(&self) -> Option<String> {
-        self.user.as_deref().filter(|u| !u.is_empty()).map(|u| format!("Pedido por @{u}"))
+        let user = self.user.as_deref().filter(|u| !u.is_empty());
+        match (self.source, user) {
+            (RequestSource::Pool, Some(u)) => Some(format!("{POOL_LABEL}  •  Pedido antes por @{u}")),
+            (RequestSource::Pool, None) => Some(POOL_LABEL.to_owned()),
+            (_, u) => u.map(|u| format!("Pedido por @{u}")),
+        }
+    }
+}
+
+/// Selo das faixas sorteadas do pool comunitário.
+pub const POOL_LABEL: &str = "Pool Nightbot";
+
+/// Pedido do chat que tocou até o fim (tabela `nightbot_request_pool`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PoolEntry {
+    pub video_id: String,
+    pub title: String,
+    pub artist: String,
+    pub duration: Option<Duration>,
+    /// Quem pediu (a última vez que tocou inteira).
+    pub requested_by: Option<String>,
+    /// Carimbo (ms desde a época Unix) da última conclusão.
+    pub added_at: i64,
+}
+
+impl PoolEntry {
+    /// Faixa tocável com o selo do pool (`seq` deixa o id do pedido único por sorteio).
+    pub fn to_track(&self, seq: u64) -> Track {
+        Track {
+            video_id: self.video_id.clone(),
+            title: self.title.clone(),
+            artist: self.artist.clone(),
+            duration: self.duration,
+            thumbnail: Some(format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", self.video_id)),
+            is_video: true,
+            request: Some(SongRequest {
+                id: format!("pool.{}.{seq}", self.video_id),
+                user: self.requested_by.clone(),
+                source: RequestSource::Pool,
+            }),
+            ..Default::default()
+        }
     }
 }
 
@@ -537,6 +582,8 @@ pub struct Settings {
     pub nightbot_poll_secs: u64,
     /// Sem pedidos: continua a fila/rádio do YouTube Music ou toca a playlist reserva do Nightbot.
     pub nightbot_fallback: NightbotFallback,
+    /// Fila do Nightbot vazia: sorteia pedidos antigos que tocaram até o fim (pool comunitário).
+    pub nightbot_pool: bool,
     /// Client ID do app do Nightbot (o segredo fica só no arquivo DPAPI).
     pub nightbot_client_id: String,
     /// Redirect URI cadastrado no app do Nightbot.
@@ -592,6 +639,7 @@ impl Default for Settings {
             nightbot_mode: false,
             nightbot_poll_secs: 6,
             nightbot_fallback: NightbotFallback::Radio,
+            nightbot_pool: false,
             nightbot_client_id: String::new(),
             nightbot_redirect: NIGHTBOT_REDIRECT.into(),
             now_playing_file: false,

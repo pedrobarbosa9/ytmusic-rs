@@ -80,6 +80,10 @@ pub enum Action {
     OpenUrl(&'static str),
     /// Liga/desliga o Modo Nightbot (aba A seguir).
     NightbotMode(bool),
+    /// "Repetir pedidos concluídos aleatoriamente quando a fila acabar" (aba A seguir).
+    NightbotPool(bool),
+    /// Lista do pool comunitário (remover músicas / limpar).
+    OpenNightbotPool,
 }
 
 impl Action {

@@ -37,6 +37,14 @@ const AUTH_MARKERS: &[&str] = &[
     "\"access_token\":\"",
     "\"refresh_token\":\"",
     "\"client_secret\":\"",
+    // JSON formatado (espaço depois dos dois-pontos).
+    "\"access_token\": \"",
+    "\"refresh_token\": \"",
+    "\"client_secret\": \"",
+    // Código de autorização do OAuth na query/form (só com separador: "status code=500" fica).
+    "?code=",
+    "&code=",
+    "\"code\":\"",
 ];
 
 const MASK: &str = "[oculto]";
@@ -152,6 +160,11 @@ mod tests {
         assert!(!r.contains("R3fr") && !r.contains("S3cr"), "{r}");
         let r = redact(r#"{"access_token":"tok123","refresh_token":"ref456","expires_in":10}"#);
         assert!(!r.contains("tok123") && !r.contains("ref456") && r.contains("expires_in"), "{r}");
+        let r = redact("{\n  \"access_token\": \"tok789\",\n  \"client_secret\": \"sec000\"\n}");
+        assert!(!r.contains("tok789") && !r.contains("sec000"), "{r}");
+        let r = redact("redirect sem host: callback?code=C0D3&state=abc; form grant_type=x&code=C0D4");
+        assert!(!r.contains("C0D3") && !r.contains("C0D4") && r.contains("state=abc"), "{r}");
+        assert_eq!(redact("status code=500"), "status code=500");
     }
 
     #[test]

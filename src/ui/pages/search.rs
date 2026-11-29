@@ -85,7 +85,8 @@ pub fn show(
 
 fn top_card(ui: &mut Ui, top: &crate::models::TopResult, cx: &mut Ctx, out: &mut Vec<Action>) {
     let width = ui.available_width();
-    let card_w = (width * 0.45).clamp(320.0, 520.0);
+    // Nunca mais largo que a coluna (900×560 com o painel aberto deixa ~250 px).
+    let card_w = (width * 0.45).clamp(320.0, 520.0).min(width);
     let h = 200.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(card_w, h), Sense::click());
     ui.painter().rect_filled(rect, 10, if resp.hovered() { theme::hover() } else { theme::surface() });

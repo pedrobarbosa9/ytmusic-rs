@@ -331,6 +331,28 @@ mod tests {
         }
     }
 
+    /// Sorteado do pool tocando e outro sorteado pendente: um pedido ao vivo
+    /// substitui o pendente e fica logo depois da atual.
+    #[test]
+    fn live_request_replaces_pending_pool_track() {
+        let pool = |id: &str, rid: &str| Track {
+            request: Some(crate::models::SongRequest {
+                id: rid.into(),
+                user: Some("antigo".into()),
+                source: crate::models::RequestSource::Pool,
+            }),
+            ..t(id)
+        };
+        let mut q = queue(3, 0);
+        q.set_requests(vec![pool("p1", "pool.p1.1")]);
+        q.index = Some(1); // o sorteado começou
+        assert!(q.set_requests(vec![pool("p2", "pool.p2.2")]));
+        assert_eq!(ids(&q), ["v0", "p1", "p2", "v1", "v2"]);
+        assert!(q.set_requests(vec![req("r1", "live1")]));
+        assert_eq!(ids(&q), ["v0", "p1", "r1", "v1", "v2"], "pedido do chat logo depois da atual, sem o sorteado pendente");
+        assert_eq!(q.auto_next(), Some(2));
+    }
+
     #[test]
     fn nightbot_requests_go_right_after_current() {
         let mut q = queue(4, 1);

@@ -53,7 +53,12 @@ fn main() -> anyhow::Result<()> {
         // Teste de estresse de navegação/memória: `--soak 5`.
         Some("--soak") => {
             let cycles = args.next().and_then(|n| n.parse().ok()).unwrap_or(5);
-            run_app(ui::StartOptions { soak_cycles: Some(cycles) })
+            run_app(ui::StartOptions { soak_cycles: Some(cycles), ..Default::default() })
+        }
+        // Auditoria visual: percorre telas/tamanhos/temas e sinaliza cada captura em `<pasta>\ready.txt`.
+        Some("--shots") => {
+            let dir = args.next().map(PathBuf::from).ok_or_else(|| anyhow::anyhow!("pasta das capturas ausente"))?;
+            run_app(ui::StartOptions { shots_dir: Some(dir), ..Default::default() })
         }
         _ => run_app(ui::StartOptions::default()),
     }

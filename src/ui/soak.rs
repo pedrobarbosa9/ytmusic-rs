@@ -39,6 +39,18 @@ pub enum Step {
     Tray,
     /// Liga e desliga o mini-player.
     Mini(bool),
+    /// v1.1.1: pedidos sintéticos do Nightbot (4 faixas da fila com "Pedido por @soak").
+    NightbotRequests,
+    /// v1.1.1: 6× "Próxima" sem pausa no meio dos pedidos (skip rápido).
+    RapidSkip,
+    /// v1.1.1: grava 3 faixas no pool comunitário e abre o diálogo do pool.
+    NightbotPool,
+    /// v1.1.1: tira os pedidos pendentes e esvazia o pool.
+    NightbotClear,
+    /// v1.1.1: aplica o preset `i` (0 = padrão, 1 = OLED, 2 = Meia-Noite, 3 = Alto Contraste).
+    Theme(usize),
+    /// v1.1.1: 12 trocas de tema no mesmo frame e volta ao tema salvo.
+    ThemeBurst,
 }
 
 /// Tempo oculto na bandeja em cada ciclo.
@@ -80,6 +92,15 @@ const CYCLE: &[Step] = &[
     Step::PlaySong,
     Step::Panel(SoakTab::Queue),
     Step::QueueChip,
+    Step::NightbotRequests,
+    Step::RapidSkip,
+    Step::NightbotPool,
+    Step::CloseDialog,
+    Step::NightbotClear,
+    Step::Theme(1),
+    Step::Theme(2),
+    Step::Theme(3),
+    Step::ThemeBurst,
     Step::Panel(SoakTab::Lyrics),
     Step::Panel(SoakTab::Related),
     Step::Tray,
@@ -139,6 +160,15 @@ pub struct Seen {
     pub settings: bool,
     pub mini: bool,
     pub tray: Option<TrayStats>,
+    /// Máximo de pedidos do Nightbot na fila ao mesmo tempo.
+    pub nb_requests: usize,
+    /// "Próxima" disparados no skip rápido.
+    pub nb_skips: u32,
+    /// Músicas vistas no pool antes da limpeza / pool vazio depois.
+    pub pool_seen: usize,
+    pub pool_cleared: bool,
+    /// Trocas de tema.
+    pub themes: u32,
 }
 
 pub struct Soak {
@@ -227,6 +257,10 @@ impl Soak {
         self.lines.push(format!(
             "          tocou {} | fila {} | chips {} (aplicado {}) | letra {} (sincronizada {}) | relacionados {} seções | downloads {} | configurações {}",
             v.played, v.queue_len, v.chips, v.chip_applied, v.lyrics, v.lyrics_synced, v.related_sections, v.downloads, v.settings
+        ));
+        self.lines.push(format!(
+            "          nightbot: pedidos na fila {} | skips rápidos {} | pool {} → limpo {} | trocas de tema {}",
+            v.nb_requests, v.nb_skips, v.pool_seen, v.pool_cleared, v.themes
         ));
         if let Some(t) = v.tray {
             self.lines.push(format!(

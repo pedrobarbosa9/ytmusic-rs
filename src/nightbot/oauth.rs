@@ -9,7 +9,7 @@
 //! tokens com o `client_secret` e grava tudo com DPAPI. O perfil temporário do
 //! WebView2 (cookies da Twitch/YouTube) tem ACL só do usuário e é apagado ao fim.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -17,12 +17,44 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use zeroize::Zeroize;
 
-use super::api::{authorize_url, NightbotApi};
+use super::api::{authorize_url, NightbotApi, AUTHORIZE_URL};
 use super::token::NightbotAuth;
 use crate::util::validate::is_safe_token;
 
 pub const NIGHTBOT_ARG: &str = "--nightbot-webview";
 const OUTPUT_MARKER: &str = "YTM_NIGHTBOT:";
+/// Só em builds de depuração (testes E2E): página de autorização num servidor
+/// local `http://127.0.0.1:<porta>/…`. O executável de release ignora a variável.
+pub const TEST_AUTHORIZE_ENV: &str = "YTMUSIC_TEST_NIGHTBOT_AUTHORIZE";
+
+/// Mesmo esquema, host, porta e caminho, e nada de credenciais/fragmento.
+fn same_endpoint(url: &reqwest::Url, base: &reqwest::Url) -> bool {
+    url.scheme() == base.scheme()
+        && url.host_str() == base.host_str()
+        && url.port_or_known_default() == base.port_or_known_default()
+        && url.path() == base.path()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+}
+
+/// O filho só abre a página de autorização do Nightbot (ou, em depuração, a do
+/// servidor de teste local indicado pelo pai).
+pub fn authorize_allowed(url: &str) -> bool {
+    let Ok(u) = reqwest::Url::parse(url) else { return false };
+    if same_endpoint(&u, &reqwest::Url::parse(AUTHORIZE_URL).expect("URL fixa")) {
+        return true;
+    }
+    #[cfg(debug_assertions)]
+    if let Some(base) = std::env::var(TEST_AUTHORIZE_ENV).ok().and_then(|b| reqwest::Url::parse(&b).ok()) {
+        return base.scheme() == "http" && base.host_str() == Some("127.0.0.1") && same_endpoint(&u, &base);
+    }
+    false
+}
+
+fn test_mode() -> bool {
+    cfg!(debug_assertions) && std::env::var_os(TEST_AUTHORIZE_ENV).is_some()
+}
 
 /// Redirect URI aceito: `http://localhost`/`127.0.0.1` (qualquer porta) ou HTTPS,
 /// sem credenciais nem fragmento.
@@ -124,13 +156,17 @@ pub fn run_auth_window(profile_dir: PathBuf, url: String, redirect: String) -> R
     use tao::window::WindowBuilder;
     use wry::{WebContext, WebViewBuilder};
 
-    if !url.starts_with(super::api::AUTHORIZE_URL) || validate_redirect(&redirect).is_err() {
+    if !authorize_allowed(&url) || validate_redirect(&redirect).is_err() {
         bail!("argumentos inválidos");
     }
+    // Teste E2E (só depuração): janela invisível e sem foco, para não atrapalhar quem usa o PC.
+    let quiet = test_mode();
     let event_loop = EventLoop::new();
     let window = WindowBuilder::new()
         .with_title("Conectar Nightbot — YT Music")
         .with_inner_size(LogicalSize::new(560.0, 760.0))
+        .with_visible(!quiet)
+        .with_focused(!quiet)
         .build(&event_loop)
         .context("não foi possível criar a janela do Nightbot")?;
 
@@ -142,9 +178,10 @@ pub fn run_auth_window(profile_dir: PathBuf, url: String, redirect: String) -> R
         .with_url(&url)
         .with_user_agent(crate::api::USER_AGENT)
         // Chegou ao Redirect URI: guarda a query e cancela a navegação (nada sai para a porta local).
-        .with_navigation_handler(move |uri: String| {
+        .with_navigation_handler(move |mut uri: String| {
             if is_redirect(&uri, &target) {
                 let query = reqwest::Url::parse(&uri).ok().and_then(|u| u.query().map(str::to_owned)).unwrap_or_default();
+                uri.zeroize(); // tem o código de autorização
                 if let Ok(mut c) = sink.lock() {
                     *c = Some(query);
                 }
@@ -154,7 +191,9 @@ pub fn run_auth_window(profile_dir: PathBuf, url: String, redirect: String) -> R
         })
         .build(&window)
         .context("não foi possível iniciar o WebView2 (o runtime está instalado?)")?;
-    window.set_focus();
+    if !quiet {
+        window.set_focus();
+    }
 
     let poll = Duration::from_millis(200);
     event_loop.run(move |event, _, control_flow| {
@@ -186,26 +225,41 @@ pub fn run_auth_window(profile_dir: PathBuf, url: String, redirect: String) -> R
 
 /// Abre a janela de autorização e devolve as credenciais prontas para salvar.
 pub async fn connect(api: &NightbotApi, client_id: &str, client_secret: &str, redirect_uri: &str) -> Result<NightbotAuth> {
+    let exe = std::env::current_exe().context("caminho do executável")?;
+    connect_via(api, &exe, AUTHORIZE_URL, client_id, client_secret, redirect_uri).await
+}
+
+/// [`connect`] com o executável do filho e a página de autorização escolhidos
+/// (o teste E2E usa o binário de depuração e um servidor OAuth local).
+pub(crate) async fn connect_via(
+    api: &NightbotApi,
+    exe: &Path,
+    authorize: &str,
+    client_id: &str,
+    client_secret: &str,
+    redirect_uri: &str,
+) -> Result<NightbotAuth> {
     validate_client(client_id, client_secret)?;
     let redirect = validate_redirect(redirect_uri)?;
     let client_id = client_id.trim();
     let state = random_state();
-    let url = authorize_url(client_id, &redirect, &state);
+    let url = authorize_url(authorize, client_id, &redirect, &state);
 
-    let exe = std::env::current_exe().context("caminho do executável")?;
     let profile = crate::auth::webview::temp_profile("nb")?;
-    let mut output = tokio::process::Command::new(exe)
-        .arg(NIGHTBOT_ARG)
+    let mut cmd = tokio::process::Command::new(exe);
+    cmd.arg(NIGHTBOT_ARG)
         .arg(profile.path())
         .arg(&url)
         .arg(&redirect)
+        .env_remove(TEST_AUTHORIZE_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .output()
-        .await
-        .context("falha ao abrir a janela do Nightbot")?;
+        .kill_on_drop(true);
+    if authorize != AUTHORIZE_URL {
+        cmd.env(TEST_AUTHORIZE_ENV, authorize);
+    }
+    let mut output = cmd.output().await.context("falha ao abrir a janela do Nightbot")?;
     let query = output
         .stdout
         .split(|&b| b == b'\n')
@@ -268,6 +322,24 @@ mod tests {
         assert!(parse_callback("error=access_denied&state=s1", "s1").unwrap_err().to_string().contains("negada"));
         assert!(parse_callback("state=s1", "s1").is_err(), "sem código");
         assert!(parse_callback("code=a%20b&state=s1", "s1").is_err(), "espaço no código");
+    }
+
+    #[test]
+    fn child_only_opens_the_nightbot_authorize_page() {
+        assert!(authorize_allowed("https://api.nightbot.tv/oauth2/authorize?response_type=code&client_id=x"));
+        for bad in [
+            "https://api.nightbot.tv/oauth2/authorize/../../1/me?x",
+            "https://api.nightbot.tv.evil.com/oauth2/authorize?x",
+            "http://api.nightbot.tv/oauth2/authorize?x",
+            "https://user@api.nightbot.tv/oauth2/authorize?x",
+            "https://api.nightbot.tv/oauth2/authorizeX?x",
+            "https://api.nightbot.tv:444/oauth2/authorize?x",
+            "file:///C:/Windows/win.ini",
+            "http://127.0.0.1:9/oauth2/authorize?x",
+            "",
+        ] {
+            assert!(!authorize_allowed(bad), "{bad}");
+        }
     }
 
     #[test]

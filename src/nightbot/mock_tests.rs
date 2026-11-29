@@ -1,5 +1,7 @@
 //! Modo Nightbot de ponta a ponta contra um servidor HTTP local que imita a API
-//! v1 (fila com `_currentSong`, skip, delete, playlist, OAuth com renovação).
+//! v1 e o OAuth 2 (fila com `_currentSong`, skip, delete, playlist, autorização
+//! com redirect, troca de código e refresh de uso único), com falhas injetadas
+//! (500, 429 com `Retry-After`, JSON quebrado, conexão derrubada).
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -13,21 +15,80 @@ use super::api::{ClientCreds, NightbotApi};
 use super::sync::{NbCmd, NightbotHandle};
 use super::token::NightbotAuth;
 use crate::audio::controller::PlayerEvent;
+use crate::cache::store::Store;
 use crate::cache::url_cache::now_unix;
 use crate::models::{NightbotFallback, RequestSource, Settings, Track};
 
-#[derive(Default)]
+/// Falha forçada na próxima consulta à fila.
+#[derive(Debug, Clone, Copy)]
+enum Fail {
+    Status(u16),
+    /// 200 com corpo que não é JSON.
+    Malformed,
+    /// Fecha a conexão sem responder.
+    Drop,
+}
+
+/// Comportamento de `GET /oauth2/authorize`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+enum Authorize {
+    #[default]
+    Grant,
+    WrongState,
+    Denied,
+}
+
 struct Mock {
     current: Option<Value>,
     queue: Vec<Value>,
     playlist: Vec<Value>,
     /// "MÉTODO caminho" de cada pedido.
     log: Vec<String>,
+    /// Instante de cada pedido (mesma ordem do `log`).
+    times: Vec<Instant>,
     valid_token: String,
-    /// Próximas respostas forçadas para a fila (500/429...).
-    fail_queue: Vec<u16>,
+    /// Refresh token que vale agora (uso único: o servidor gira a cada renovação).
+    valid_refresh: String,
+    rotations: u32,
+    /// Refresh já usado reapresentado: o servidor revoga tudo (detecção de reuso).
+    reuse_detected: bool,
+    /// Próximas respostas forçadas para a fila (pop = a próxima).
+    fail_queue: Vec<Fail>,
     /// Corpos recebidos em /oauth2/token.
     token_bodies: Vec<String>,
+    /// Atraso de cada `GET /queue` (para sobrepor eventos à consulta).
+    queue_delay: Duration,
+    authorize: Authorize,
+    /// Query recebida em /oauth2/authorize.
+    authorize_queries: Vec<String>,
+}
+
+impl Mock {
+    fn new() -> Self {
+        Mock {
+            current: None,
+            queue: Vec::new(),
+            playlist: Vec::new(),
+            log: Vec::new(),
+            times: Vec::new(),
+            valid_token: "tok1".into(),
+            valid_refresh: "ref1".into(),
+            rotations: 0,
+            reuse_detected: false,
+            fail_queue: Vec::new(),
+            token_bodies: Vec::new(),
+            queue_delay: Duration::ZERO,
+            authorize: Authorize::Grant,
+            authorize_queries: Vec::new(),
+        }
+    }
+}
+
+enum Reply {
+    Json(u16, Value),
+    Raw(u16, &'static str),
+    Redirect(String),
+    Drop,
 }
 
 fn item(id: &str, video: &str, user: Option<&str>) -> Value {
@@ -36,6 +97,10 @@ fn item(id: &str, video: &str, user: Option<&str>) -> Value {
         v["user"] = json!({"name": u.to_lowercase(), "displayName": u, "provider": "twitch", "providerId": "1"});
     }
     v
+}
+
+fn form_value(body: &str, key: &str) -> Option<String> {
+    reqwest::Url::parse(&format!("http://x/?{body}")).ok()?.query_pairs().find(|(k, _)| k == key).map(|(_, v)| v.into_owned())
 }
 
 fn serve(state: Arc<Mutex<Mock>>) -> String {
@@ -47,7 +112,8 @@ fn serve(state: Arc<Mutex<Mock>>) -> String {
             std::thread::spawn(move || {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut line = String::new();
-                if reader.read_line(&mut line).is_err() {
+                // Conexão aberta e fechada sem pedido (pré-conexão especulativa do WebView2).
+                if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
                     return;
                 }
                 let mut parts = line.split_whitespace();
@@ -69,14 +135,23 @@ fn serve(state: Arc<Mutex<Mock>>) -> String {
                 let mut body = vec![0u8; len];
                 let _ = reader.read_exact(&mut body);
                 let body = String::from_utf8_lossy(&body).into_owned();
-                let (status, resp) = route(&mut state.lock().unwrap(), &method, &path, &auth, &body);
-                let text = resp.to_string();
+                let delay = {
+                    let m = state.lock().unwrap();
+                    if path.starts_with("/1/song_requests/queue") && method == "GET" { m.queue_delay } else { Duration::ZERO }
+                };
+                std::thread::sleep(delay);
+                let reply = route(&mut state.lock().unwrap(), &method, &path, &auth, &body);
                 let mut out = stream;
+                let (status, text, extra) = match reply {
+                    Reply::Drop => return, // conexão fechada sem resposta
+                    Reply::Redirect(loc) => (302, String::new(), format!("Location: {loc}\r\n")),
+                    Reply::Raw(s, t) => (s, t.to_owned(), String::new()),
+                    Reply::Json(s, v) => (s, v.to_string(), if s == 429 { "Retry-After: 2\r\n".into() } else { String::new() }),
+                };
                 let _ = write!(
                     out,
-                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n{text}",
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{extra}\r\n{text}",
                     text.len(),
-                    if status == 429 { "Retry-After: 2\r\n" } else { "" }
                 );
             });
         }
@@ -84,51 +159,87 @@ fn serve(state: Arc<Mutex<Mock>>) -> String {
     base
 }
 
-fn route(m: &mut Mock, method: &str, path: &str, auth: &str, body: &str) -> (u16, Value) {
-    m.log.push(format!("{method} {}", path.split('?').next().unwrap_or(path)));
-    if path.starts_with("/oauth2/token") {
+fn route(m: &mut Mock, method: &str, path: &str, auth: &str, body: &str) -> Reply {
+    let bare = path.split('?').next().unwrap_or(path).to_owned();
+    m.log.push(format!("{method} {bare}"));
+    m.times.push(Instant::now());
+    if bare == "/oauth2/authorize" {
+        let query = path.split_once('?').map(|(_, q)| q.to_owned()).unwrap_or_default();
+        m.authorize_queries.push(query.clone());
+        let redirect = form_value(&query, "redirect_uri").unwrap_or_default();
+        let state = form_value(&query, "state").unwrap_or_default();
+        return Reply::Redirect(match m.authorize {
+            Authorize::Grant => format!("{redirect}?code=code1&state={state}"),
+            Authorize::WrongState => format!("{redirect}?code=code1&state=forjado"),
+            Authorize::Denied => format!("{redirect}?error=access_denied&state={state}"),
+        });
+    }
+    if bare.starts_with("/oauth2/token") {
         assert!(auth.is_empty(), "o endpoint de token não recebe Bearer");
         m.token_bodies.push(body.to_owned());
-        if path.ends_with("/revoke") {
-            return (200, json!({"status": 200}));
+        if bare.ends_with("/revoke") {
+            return Reply::Json(200, json!({"status": 200}));
         }
-        return if body.contains("grant_type=refresh_token") && body.contains("refresh_token=ref1") {
-            m.valid_token = "tok2".into();
-            (200, json!({"access_token": "tok2", "refresh_token": "ref2", "token_type": "bearer", "expires_in": 2_592_000, "scope": "song_requests_queue"}))
-        } else if body.contains("grant_type=authorization_code") && body.contains("code=code1") {
+        let grant = form_value(body, "grant_type").unwrap_or_default();
+        if grant == "refresh_token" {
+            let presented = form_value(body, "refresh_token").unwrap_or_default();
+            if !m.valid_refresh.is_empty() && presented == m.valid_refresh {
+                // Uso único: o refresh apresentado deixa de valer.
+                m.rotations += 1;
+                let n = m.rotations + 1;
+                m.valid_token = format!("tok{n}");
+                m.valid_refresh = format!("ref{n}");
+                return Reply::Json(
+                    200,
+                    json!({"access_token": m.valid_token, "refresh_token": m.valid_refresh, "token_type": "bearer", "expires_in": 2_592_000}),
+                );
+            }
+            if presented.starts_with("ref") {
+                // Refresh velho reapresentado (corrida entre duas renovações): revoga a família.
+                m.reuse_detected = true;
+                m.valid_token.clear();
+                m.valid_refresh.clear();
+            }
+            return Reply::Json(400, json!({"status": 400, "message": "invalid_grant"}));
+        }
+        return if grant == "authorization_code" && form_value(body, "code").as_deref() == Some("code1") {
             m.valid_token = "tok1".into();
-            (200, json!({"access_token": "tok1", "refresh_token": "ref1", "token_type": "bearer", "expires_in": 2_592_000}))
+            m.valid_refresh = "ref1".into();
+            Reply::Json(200, json!({"access_token": "tok1", "refresh_token": "ref1", "token_type": "bearer", "expires_in": 2_592_000}))
         } else {
-            (400, json!({"status": 400, "message": "invalid_grant"}))
+            Reply::Json(400, json!({"status": 400, "message": "invalid_grant"}))
         };
     }
-    if auth != format!("Bearer {}", m.valid_token) {
-        return (401, json!({"status": 401, "message": "Unauthorized"}));
+    if m.valid_token.is_empty() || auth != format!("Bearer {}", m.valid_token) {
+        return Reply::Json(401, json!({"status": 401, "message": "Unauthorized"}));
     }
-    match (method, path.split('?').next().unwrap_or(path)) {
-        ("GET", "/1/song_requests/queue") => {
-            if let Some(code) = m.fail_queue.pop() {
-                return (code, json!({"status": code, "message": "falha simulada"}));
-            }
-            (200, json!({"_total": m.queue.len(), "_currentSong": m.current, "_requestsEnabled": true, "status": 200, "queue": m.queue}))
-        }
+    match (method, bare.as_str()) {
+        ("GET", "/1/song_requests/queue") => match m.fail_queue.pop() {
+            Some(Fail::Status(code)) => Reply::Json(code, json!({"status": code, "message": "falha simulada"})),
+            Some(Fail::Malformed) => Reply::Raw(200, "{\"_total\": 2, \"queue\": [{\"_id\": "),
+            Some(Fail::Drop) => Reply::Drop,
+            None => Reply::Json(
+                200,
+                json!({"_total": m.queue.len(), "_currentSong": m.current, "_requestsEnabled": true, "status": 200, "queue": m.queue}),
+            ),
+        },
         ("POST", "/1/song_requests/queue/skip") => {
             m.current = if m.queue.is_empty() { None } else { Some(m.queue.remove(0)) };
-            (200, json!({"status": 200, "item": m.current}))
+            Reply::Json(200, json!({"status": 200, "item": m.current}))
         }
         ("DELETE", p) if p.starts_with("/1/song_requests/queue/") => {
             let id = &p["/1/song_requests/queue/".len()..];
             let before = m.queue.len();
             m.queue.retain(|i| i["_id"] != id);
             if m.queue.len() < before {
-                (200, json!({"status": 200}))
+                Reply::Json(200, json!({"status": 200}))
             } else {
-                (404, json!({"status": 404, "message": "not found"}))
+                Reply::Json(404, json!({"status": 404, "message": "not found"}))
             }
         }
-        ("GET", "/1/song_requests/playlist") => (200, json!({"status": 200, "playlist": m.playlist})),
-        ("GET", "/1/me") => (200, json!({"status": 200, "user": {"displayName": "MeuCanal", "name": "meucanal"}})),
-        _ => (404, json!({"status": 404, "message": "rota desconhecida"})),
+        ("GET", "/1/song_requests/playlist") => Reply::Json(200, json!({"status": 200, "playlist": m.playlist})),
+        ("GET", "/1/me") => Reply::Json(200, json!({"status": 200, "user": {"displayName": "MeuCanal", "name": "meucanal"}})),
+        _ => Reply::Json(404, json!({"status": 404, "message": "rota desconhecida"})),
     }
 }
 
@@ -138,6 +249,7 @@ struct Rig {
     events: broadcast::Sender<PlayerEvent>,
     sent: Arc<Mutex<Vec<Vec<Track>>>>,
     saved: Arc<Mutex<Vec<(String, String)>>>,
+    pool: Arc<Store>,
     _rt: tokio::runtime::Runtime,
 }
 
@@ -153,16 +265,20 @@ fn auth(access: &str, refresh: &str) -> NightbotAuth {
     }
 }
 
-fn rig(mock: Mock, a: NightbotAuth, fallback: NightbotFallback) -> Rig {
+fn settings(fallback: NightbotFallback, pool: bool) -> Settings {
+    Settings { nightbot_mode: true, nightbot_fallback: fallback, nightbot_pool: pool, nightbot_poll_secs: 5, ..Default::default() }
+}
+
+fn rig(mock: Mock, a: NightbotAuth, settings: Settings) -> Rig {
     let mock = Arc::new(Mutex::new(mock));
     let base = serve(mock.clone());
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     let api = NightbotApi::new(reqwest::Client::new(), base);
-    let (events, rx) = broadcast::channel(16);
+    let (events, rx) = broadcast::channel(64);
     let sent: Arc<Mutex<Vec<Vec<Track>>>> = Arc::default();
     let saved: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
     let (s1, s2) = (sent.clone(), saved.clone());
-    let settings = Settings { nightbot_mode: true, nightbot_fallback: fallback, ..Default::default() };
+    let pool = Arc::new(Store::in_memory(1).unwrap());
     let handle = NightbotHandle::spawn(
         rt.handle(),
         api,
@@ -171,43 +287,64 @@ fn rig(mock: Mock, a: NightbotAuth, fallback: NightbotFallback) -> Rig {
         Box::new(move |a| s2.lock().unwrap().push((a.access_token.clone(), a.refresh_token.clone()))),
         &settings,
         Some(a),
+        pool.clone(),
         Arc::new(|| {}),
     );
-    Rig { mock, handle, events, sent, saved, _rt: rt }
+    Rig { mock, handle, events, sent, saved, pool, _rt: rt }
 }
 
 impl Rig {
     fn wait(&self, what: &str, cond: impl Fn(&Rig) -> bool) {
         let t0 = Instant::now();
         while !cond(self) {
-            assert!(t0.elapsed() < Duration::from_secs(8), "{what}; log = {:?}", self.mock.lock().unwrap().log);
+            assert!(
+                t0.elapsed() < Duration::from_secs(9),
+                "{what}; log = {:?}; enviado = {:?}; status = {:?}",
+                self.mock.lock().unwrap().log,
+                self.last_sent(),
+                self.handle.status()
+            );
             std::thread::sleep(Duration::from_millis(25));
         }
     }
     fn last_sent(&self) -> Option<Vec<String>> {
         self.sent.lock().unwrap().last().map(|v| v.iter().map(|t| t.video_id.clone()).collect())
     }
+    fn last_tracks(&self) -> Vec<Track> {
+        self.sent.lock().unwrap().last().cloned().unwrap_or_default()
+    }
     fn log_has(&self, entry: &str) -> bool {
         self.mock.lock().unwrap().log.iter().any(|l| l == entry)
+    }
+    fn count(&self, suffix: &str) -> usize {
+        self.mock.lock().unwrap().log.iter().filter(|l| l.ends_with(suffix)).count()
     }
     fn play(&self, t: Track) {
         self.events.send(PlayerEvent::TrackChanged(Box::new(t))).unwrap();
     }
+    /// A faixa tocou até o fim (o controlador manda antes da próxima começar).
+    fn finish(&self, t: &Track) {
+        self.events.send(PlayerEvent::Finished(Box::new(t.clone()))).unwrap();
+    }
+    fn pool_ids(&self) -> Vec<String> {
+        self.pool.pool_list().into_iter().map(|e| e.video_id).collect()
+    }
+}
+
+fn plain(video: &str) -> Track {
+    Track { video_id: video.into(), ..Default::default() }
 }
 
 /// Pedido atual + fila: tocam em ordem; trocar de faixa avança o Nightbot com
 /// `skip` (era o `_currentSong`), e a fila vazia esvazia os pedidos do app.
 #[test]
 fn nightbot_queue_plays_in_order_and_skips_when_done() {
-    let mock = Mock {
-        current: Some(item("a1", "dQw4w9WgXcQ", Some("Fulano"))),
-        queue: vec![item("b2", "fJ9rUzIMcZQ", Some("Ciclano"))],
-        valid_token: "tok1".into(),
-        ..Default::default()
-    };
-    let r = rig(mock, auth("tok1", "ref1"), NightbotFallback::Radio);
+    let mut mock = Mock::new();
+    mock.current = Some(item("a1", "dQw4w9WgXcQ", Some("Fulano")));
+    mock.queue = vec![item("b2", "fJ9rUzIMcZQ", Some("Ciclano"))];
+    let r = rig(mock, auth("tok1", "ref1"), settings(NightbotFallback::Radio, false));
     r.wait("pedidos entregues ao player", |r| r.last_sent() == Some(vec!["dQw4w9WgXcQ".into(), "fJ9rUzIMcZQ".into()]));
-    let first = r.sent.lock().unwrap().last().unwrap().clone();
+    let first = r.last_tracks();
     assert_eq!(first[0].request.as_ref().unwrap().source, RequestSource::Current);
     assert_eq!(first[1].request.as_ref().unwrap().label().as_deref(), Some("Pedido por @Ciclano"));
     let st = r.handle.status();
@@ -219,24 +356,22 @@ fn nightbot_queue_plays_in_order_and_skips_when_done() {
     r.wait("skip do _currentSong", |r| r.log_has("POST /1/song_requests/queue/skip"));
     r.wait("fila atualizada: só o 2º pedido", |r| r.last_sent() == Some(vec!["fJ9rUzIMcZQ".into()]));
     // O 2º terminou e entrou uma faixa normal da fila do app.
-    r.play(Track { video_id: "pMt0tVdInfc".into(), ..Default::default() });
-    r.wait("2º skip", |r| r.mock.lock().unwrap().log.iter().filter(|l| l.ends_with("/skip")).count() == 2);
+    r.play(plain("pMt0tVdInfc"));
+    r.wait("2º skip", |r| r.count("/skip") == 2);
     r.wait("sem pedidos: lista vazia", |r| r.last_sent() == Some(Vec::new()));
     assert!(r.mock.lock().unwrap().current.is_none());
     assert!(!r.mock.lock().unwrap().log.iter().any(|l| l.starts_with("DELETE")), "nada removido por engano");
+    assert!(r.pool_ids().is_empty(), "nada terminou sozinho: pool vazio");
 }
 
 /// Pedido removido na fila do app sai do Nightbot (DELETE); desligar o modo
 /// tira os pendentes; 401 renova o token (refresh de uso único salvo em DPAPI).
 #[test]
 fn nightbot_remove_refresh_and_mode_off() {
-    let mock = Mock {
-        current: None,
-        queue: vec![item("c3", "kJQP7kiw5Fk", Some("Beltrano")), item("d4", "9bZkp7q19f0", Some("Fulano"))],
-        valid_token: "tok2".into(), // o token salvo ("expirado") é recusado
-        ..Default::default()
-    };
-    let r = rig(mock, auth("expirado", "ref1"), NightbotFallback::Radio);
+    let mut mock = Mock::new();
+    mock.queue = vec![item("c3", "kJQP7kiw5Fk", Some("Beltrano")), item("d4", "9bZkp7q19f0", Some("Fulano"))];
+    mock.valid_token = "tok-velho".into(); // o token salvo ("expirado") é recusado
+    let r = rig(mock, auth("expirado", "ref1"), settings(NightbotFallback::Radio, false));
     r.wait("renovou e entregou", |r| r.last_sent().is_some_and(|v| v.len() == 2));
     assert_eq!(r.saved.lock().unwrap().as_slice(), [("tok2".to_owned(), "ref2".to_owned())], "tokens novos gravados");
     let bodies = r.mock.lock().unwrap().token_bodies.clone();
@@ -248,36 +383,38 @@ fn nightbot_remove_refresh_and_mode_off() {
 
     r.handle.send(NbCmd::Settings(Box::new(Settings { nightbot_mode: false, ..Default::default() })));
     r.wait("modo desligado limpa", |r| r.last_sent() == Some(Vec::new()) && !r.handle.status().mode);
-    let polls = r.mock.lock().unwrap().log.iter().filter(|l| l.ends_with("/queue")).count();
+    let polls = r.count("/queue");
     std::thread::sleep(Duration::from_millis(1500));
-    assert_eq!(r.mock.lock().unwrap().log.iter().filter(|l| l.ends_with("/queue")).count(), polls, "sem polling com o modo desligado");
+    assert_eq!(r.count("/queue"), polls, "sem polling com o modo desligado");
 }
 
 /// Fila vazia + playlist reserva: um item aleatório da playlist vira o próximo.
 /// Erro do servidor aparece no status (backoff) sem derrubar a tarefa.
 #[test]
 fn nightbot_playlist_fallback_and_errors() {
-    let mock = Mock {
-        playlist: vec![item("p9", "OPf0YbXqDm0", None)],
-        valid_token: "tok1".into(),
-        fail_queue: vec![500],
-        ..Default::default()
-    };
-    let r = rig(mock, auth("tok1", "ref1"), NightbotFallback::Playlist);
+    let mut mock = Mock::new();
+    mock.playlist = vec![item("p9", "OPf0YbXqDm0", None)];
+    mock.fail_queue = vec![Fail::Status(500)];
+    let r = rig(mock, auth("tok1", "ref1"), settings(NightbotFallback::Playlist, false));
     r.wait("erro 500 no status", |r| r.handle.status().error.is_some_and(|e| e.contains("500")));
     // Backoff mínimo = intervalo (5 s): a 2ª consulta já vem com a playlist.
     r.wait("reserva entregue", |r| r.last_sent() == Some(vec!["OPf0YbXqDm0".into()]));
-    let reserve = r.sent.lock().unwrap().last().unwrap()[0].clone();
+    let reserve = r.last_tracks()[0].clone();
     let req = reserve.request.as_ref().unwrap();
     assert_eq!(req.source, RequestSource::Playlist);
     assert!(req.id.starts_with("pl.p9.") && req.user.is_none() && req.label().is_none());
     assert!(r.handle.status().error.is_none(), "erro some depois de uma consulta boa");
+    // Reserva tirada da fila do app não volta na consulta seguinte.
+    r.handle.send(NbCmd::Remove(req.id.clone()));
+    r.finish(&reserve); // terminar sozinha não põe a reserva no pool
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(r.pool_ids().is_empty());
 }
 
 /// Troca do código de autorização: segredo só no corpo (form), nunca na URL.
 #[test]
 fn nightbot_code_exchange_and_me() {
-    let mock = Arc::new(Mutex::new(Mock::default()));
+    let mock = Arc::new(Mutex::new(Mock::new()));
     let base = serve(mock.clone());
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let api = NightbotApi::new(reqwest::Client::new(), base);
@@ -290,4 +427,245 @@ fn nightbot_code_exchange_and_me() {
     let m = mock.lock().unwrap();
     assert!(m.log.iter().all(|l| !l.contains("segredo") && !l.contains("code1")), "{:?}", m.log);
     assert!(m.token_bodies[0].contains("redirect_uri=http%3A%2F%2Flocalhost%3A53682%2Fcallback"));
+}
+
+/// Pool comunitário: só o pedido que terminou sozinho entra; o pulado não.
+/// Com a fila do chat vazia o pool sorteia (selo "Pool Nightbot • Pedido antes
+/// por @…"), sem chamar a API para concluir; um pedido novo fura o pool.
+#[test]
+fn nightbot_pool_finished_vs_skipped_and_live_priority() {
+    let mut mock = Mock::new();
+    mock.current = Some(item("a1", "dQw4w9WgXcQ", Some("Fulano")));
+    mock.queue = vec![item("b2", "fJ9rUzIMcZQ", Some("Ciclano"))];
+    let r = rig(mock, auth("tok1", "ref1"), settings(NightbotFallback::Radio, true));
+    r.wait("pedidos entregues", |r| r.last_sent() == Some(vec!["dQw4w9WgXcQ".into(), "fJ9rUzIMcZQ".into()]));
+    let reqs = r.last_tracks();
+    assert_eq!(r.handle.status().pool, 0);
+
+    // a1 tocou até o fim (Finished antes do TrackChanged seguinte).
+    r.play(reqs[0].clone());
+    r.finish(&reqs[0]);
+    r.play(reqs[1].clone());
+    r.wait("a1 concluído no Nightbot", |r| r.count("/skip") == 1);
+    r.wait("a1 no pool", |r| r.handle.status().pool == 1);
+    let entry = r.pool.pool_list().remove(0);
+    assert_eq!((entry.video_id.as_str(), entry.requested_by.as_deref()), ("dQw4w9WgXcQ", Some("Fulano")));
+
+    // b2 foi pulado ("Próxima"/tecla de mídia/atalho/bandeja = outra faixa sem Finished).
+    r.play(plain("pMt0tVdInfc"));
+    r.wait("b2 removido do Nightbot", |r| r.count("/skip") == 2);
+    // Fila do chat vazia: o pool entra como próximo.
+    r.wait("pool sorteado", |r| r.last_tracks().first().and_then(|t| t.request.as_ref()).is_some_and(|q| q.source == RequestSource::Pool));
+    assert_eq!(r.pool_ids(), ["dQw4w9WgXcQ"], "pulado não entra no pool");
+    let drawn = r.last_tracks().remove(0);
+    let req = drawn.request.clone().unwrap();
+    assert_eq!(drawn.video_id, "dQw4w9WgXcQ");
+    assert_eq!(req.label().as_deref(), Some("Pool Nightbot  •  Pedido antes por @Fulano"));
+    let st = r.handle.status();
+    assert!(st.pool_active && st.pool_on && st.pending == 0, "{st:?}");
+
+    // O sorteado começa e termina: nada é chamado no Nightbot e o pool não duplica.
+    let calls = r.mock.lock().unwrap().log.len();
+    r.play(drawn.clone());
+    r.wait("novo sorteio depois de consumir", |r| {
+        r.last_tracks().first().and_then(|t| t.request.as_ref()).is_some_and(|q| q.source == RequestSource::Pool && q.id != req.id)
+    });
+    r.finish(&drawn);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(r.pool.pool_count(), 1);
+    assert!(
+        r.mock.lock().unwrap().log[calls..].iter().all(|l| l == "GET /1/song_requests/queue"),
+        "pool não chama skip/DELETE: {:?}",
+        &r.mock.lock().unwrap().log[calls..]
+    );
+
+    // Pedido novo do chat: substitui o sorteado pendente.
+    r.mock.lock().unwrap().queue.push(item("c3", "kJQP7kiw5Fk", Some("Beltrano")));
+    r.wait("pedido ao vivo fura o pool", |r| r.last_sent() == Some(vec!["kJQP7kiw5Fk".into()]));
+    assert!(!r.handle.status().pool_active);
+
+    // Desligar o pool com a fila vazia: nada de sorteio.
+    let live = r.last_tracks().remove(0);
+    r.play(live.clone());
+    r.finish(&live);
+    r.handle.send(NbCmd::Settings(Box::new(settings(NightbotFallback::Radio, false))));
+    r.play(plain("pMt0tVdInfc"));
+    r.wait("c3 concluído", |r| r.count("/skip") == 3 || r.log_has("DELETE /1/song_requests/queue/c3"));
+    r.wait("pool desligado: fila vazia", |r| r.last_sent() == Some(Vec::new()));
+    assert_eq!(r.pool.pool_count(), 2, "c3 terminou sozinho: entra mesmo com o sorteio desligado");
+
+    // Limpar/remover pelo app.
+    r.handle.send(NbCmd::PoolRemove("kJQP7kiw5Fk".into()));
+    r.wait("removido do pool", |r| r.handle.status().pool == 1);
+    r.handle.send(NbCmd::PoolClear);
+    r.wait("pool limpo", |r| r.handle.status().pool == 0);
+}
+
+/// Refresh de uso único sob carga: eventos e comandos chegando juntos de várias
+/// threads enquanto a consulta está lenta nunca disparam duas renovações com o
+/// mesmo refresh (o servidor revogaria tudo), nem marcam a sessão como quebrada.
+#[test]
+fn nightbot_refresh_rotation_is_single_flight() {
+    let mut mock = Mock::new();
+    mock.valid_token = "tok-do-servidor".into(); // o token salvo já não vale: 401 → refresh
+    mock.queue = vec![item("c3", "kJQP7kiw5Fk", Some("Beltrano")), item("d4", "9bZkp7q19f0", Some("Fulano"))];
+    mock.queue_delay = Duration::from_millis(120);
+    let r = Arc::new(rig(mock, auth("expirado", "ref1"), settings(NightbotFallback::Radio, false)));
+    let flood = |r: &Arc<Rig>| {
+        let threads: Vec<_> = (0..4)
+            .map(|k| {
+                let r = r.clone();
+                std::thread::spawn(move || {
+                    for i in 0..5 {
+                        let id = if (k + i) % 2 == 0 { "c3" } else { "d4" };
+                        let mut t = plain(if id == "c3" { "kJQP7kiw5Fk" } else { "9bZkp7q19f0" });
+                        t.request = Some(crate::models::SongRequest { id: id.into(), user: Some("X".into()), source: RequestSource::Queue });
+                        r.play(t);
+                        r.play(plain("pMt0tVdInfc"));
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+    };
+    flood(&r);
+    r.wait("1ª renovação", |r| r.saved.lock().unwrap().len() == 1);
+    r.wait("fila esvaziada pelas conclusões", |r| r.mock.lock().unwrap().queue.is_empty());
+
+    // O servidor invalida o access token no meio (revogado/expirado antes da hora).
+    r.mock.lock().unwrap().valid_token = "outro".into();
+    r.mock.lock().unwrap().queue.push(item("e5", "OPf0YbXqDm0", Some("Ciclano")));
+    flood(&r);
+    r.wait("2ª renovação", |r| r.saved.lock().unwrap().len() == 2);
+    r.wait("pedido novo entregue com o token novo", |r| r.last_sent() == Some(vec!["OPf0YbXqDm0".into()]));
+
+    let m = r.mock.lock().unwrap();
+    assert!(!m.reuse_detected, "refresh reapresentado (corrida): {:?}", m.token_bodies);
+    let used = |tok: &str| m.token_bodies.iter().filter(|b| b.contains(&format!("refresh_token={tok}"))).count();
+    assert_eq!((used("ref1"), used("ref2"), m.rotations), (1, 1, 2), "{:?}", m.token_bodies);
+    assert_eq!(
+        r.saved.lock().unwrap().as_slice(),
+        [("tok2".to_owned(), "ref2".to_owned()), ("tok3".to_owned(), "ref3".to_owned())],
+        "cada par novo gravado (DPAPI no app)"
+    );
+    drop(m);
+    assert!(r.handle.status().error.is_none(), "{:?}", r.handle.status());
+}
+
+/// 429 com `Retry-After`: nada sai antes do prazo (nem consulta, nem conclusão).
+/// JSON quebrado não vira "fila vazia" (os pedidos ficam no app) e conexão
+/// derrubada ao concluir é refeita no ciclo seguinte. Nada disso derruba a tarefa.
+#[test]
+fn nightbot_rate_limit_malformed_json_and_dropped_connection() {
+    let mut mock = Mock::new();
+    mock.current = Some(item("a1", "dQw4w9WgXcQ", Some("Fulano")));
+    // pop: 1ª consulta = 429; 2ª = JSON quebrado; depois normal.
+    mock.fail_queue = vec![Fail::Malformed, Fail::Status(429)];
+    let r = rig(mock, auth("tok1", "ref1"), settings(NightbotFallback::Radio, false));
+    r.wait("2 consultas (429 e JSON quebrado)", |r| r.count("/queue") >= 2);
+    {
+        let m = r.mock.lock().unwrap();
+        let gap = m.times[1] - m.times[0];
+        assert!(gap >= Duration::from_millis(1900), "consultou {gap:?} depois do 429 (Retry-After: 2)");
+    }
+    r.wait("erro de resposta inválida", |r| r.handle.status().error.is_some_and(|e| e.contains("inválida")));
+    assert!(r.sent.lock().unwrap().iter().all(|v| !v.is_empty()) , "JSON quebrado não limpa a fila do app");
+    r.wait("recupera e entrega", |r| r.last_sent() == Some(vec!["dQw4w9WgXcQ".into()]));
+    let a1 = r.last_tracks().remove(0);
+
+    // Concluir sob 429: adiado até o fim do prazo.
+    r.mock.lock().unwrap().fail_queue = vec![Fail::Status(429)];
+    let calls = r.mock.lock().unwrap().log.len();
+    r.play(a1.clone());
+    r.play(plain("pMt0tVdInfc"));
+    r.wait("skip depois do prazo", |r| r.count("/skip") == 1);
+    {
+        let m = r.mock.lock().unwrap();
+        let t429 = m.times[calls];
+        let after: Vec<_> = m.times[calls + 1..].iter().map(|t| *t - t429).collect();
+        assert!(after.iter().all(|d| *d >= Duration::from_millis(1900)), "chamada dentro do Retry-After: {after:?}");
+    }
+
+    // Conexão derrubada ao concluir: refeita no ciclo seguinte.
+    r.mock.lock().unwrap().current = Some(item("b2", "fJ9rUzIMcZQ", Some("Ciclano")));
+    r.wait("b2 entregue", |r| r.last_sent() == Some(vec!["fJ9rUzIMcZQ".into()]));
+    let b2 = r.last_tracks().remove(0);
+    r.mock.lock().unwrap().fail_queue = vec![Fail::Drop];
+    r.play(b2);
+    r.play(plain("pMt0tVdInfc"));
+    r.wait("skip refeito depois da queda", |r| r.count("/skip") == 2);
+    assert!(r.mock.lock().unwrap().current.is_none());
+    r.wait("sem erro no fim", |r| r.handle.status().error.is_none());
+}
+
+/// Processo filho real (`--nightbot-webview`, WebView2 invisível) contra o OAuth
+/// local: o redirect é interceptado, o `state` confere, o código vira tokens, a
+/// gravação DPAPI não tem texto puro e o perfil temporário some. `state` forjado
+/// e autorização negada falham sem trocar código.
+///
+/// Precisa do binário de depuração: `cargo build`, depois
+/// `cargo test e2e_nightbot_oauth -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn e2e_nightbot_oauth_webview_child() {
+    let exe = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/debug/ytmusic-rs.exe");
+    assert!(exe.exists(), "rode `cargo build` antes (falta {})", exe.display());
+    let mock = Arc::new(Mutex::new(Mock::new()));
+    mock.lock().unwrap().valid_token.clear();
+    let base = serve(mock.clone());
+    let authorize = format!("{base}/oauth2/authorize");
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let api = NightbotApi::new(reqwest::Client::new(), base.clone());
+    let redirect = "http://localhost:53682/callback"; // ninguém escuta: a navegação é cancelada no filho
+    let profile = std::env::temp_dir().join(format!("ytmusic-rs-login-nb{}", std::process::id()));
+
+    let t0 = Instant::now();
+    let a = rt.block_on(super::oauth::connect_via(&api, &exe, &authorize, "cid", "segredo-123", redirect)).unwrap();
+    println!("autorizado em {:?}", t0.elapsed());
+    assert_eq!((a.access_token.as_str(), a.refresh_token.as_str(), a.user.as_str()), ("tok1", "ref1", "MeuCanal"));
+    assert_eq!((a.client_id.as_str(), a.client_secret.as_str(), a.redirect_uri.as_str()), ("cid", "segredo-123", redirect));
+    {
+        let m = mock.lock().unwrap();
+        let q = &m.authorize_queries[0];
+        let state = form_value(q, "state").unwrap();
+        assert!(state.len() == 32 && state.bytes().all(|b| b.is_ascii_hexdigit()), "state {state}");
+        assert_eq!(form_value(q, "scope").as_deref(), Some(super::api::SCOPES));
+        assert!(!q.contains("segredo"), "segredo nunca vai para a URL de autorização");
+        assert_eq!(m.token_bodies.len(), 1);
+        assert!(m.token_bodies[0].contains("code=code1") && m.token_bodies[0].contains("client_secret=segredo-123"));
+        let log: Vec<&String> = m.log.iter().filter(|l| !l.contains("favicon")).collect();
+        assert_eq!(log, ["GET /oauth2/authorize", "POST /oauth2/token", "GET /1/me"]);
+    }
+    // Perfil do WebView2 apagado (em outra thread, com novas tentativas).
+    let t = Instant::now();
+    while profile.exists() && t.elapsed() < Duration::from_secs(15) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(!profile.exists(), "perfil temporário do WebView2 ficou em {}", profile.display());
+
+    // Gravação DPAPI do resultado.
+    let dir = std::env::temp_dir().join(format!("ytm-nb-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(super::token::FILE_NAME);
+    super::token::save_to(&file, &a).unwrap();
+    let raw = std::fs::read(&file).unwrap();
+    for secret in ["segredo-123", "tok1", "ref1"] {
+        assert!(!raw.windows(secret.len()).any(|w| w == secret.as_bytes()), "{secret} em texto no disco");
+    }
+    assert!(crate::auth::secure_store::is_owner_only(&file).unwrap());
+    assert_eq!(super::token::load_from(&file).as_ref(), Some(&a));
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    // `state` forjado e negação: nada de troca de código.
+    for (mode, expect) in [(Authorize::WrongState, "state"), (Authorize::Denied, "negada")] {
+        mock.lock().unwrap().authorize = mode;
+        let err = rt.block_on(super::oauth::connect_via(&api, &exe, &authorize, "cid", "segredo-123", redirect)).unwrap_err();
+        assert!(err.to_string().contains(expect), "{mode:?}: {err}");
+    }
+    assert_eq!(mock.lock().unwrap().token_bodies.len(), 1, "nenhuma troca de código depois da 1ª");
+    // Página fora da allowlist: o filho recusa (sem variável de teste não abre nem o servidor local).
+    let bad = rt.block_on(super::oauth::connect_via(&api, &exe, "https://exemplo.com/oauth2/authorize", "cid", "s", redirect));
+    assert!(bad.is_err());
 }

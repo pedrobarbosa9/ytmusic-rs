@@ -1,0 +1,217 @@
+//! Modo `--shots <pasta>`: auditoria visual com capturas reais da janela.
+//!
+//! O app percorre sozinho telas × tamanhos de janela × temas (Início, Explorar,
+//! Busca, A seguir com pedidos do Nightbot e selo do pool, Letras sincronizadas,
+//! Configurações e mini-player) e, a cada tela estável, grava `<pasta>\ready.txt`
+//! com o nome da captura. Um script externo tira a captura só da janela
+//! (`PrintWindow` com `PW_RENDERFULLCONTENT`), salva `<nome>.png` e apaga o
+//! `ready.txt`; o app então segue. No fim grava `done.txt` e fecha.
+//! Como no `--soak`: sem sessão, sem token do Nightbot (o status do Nightbot é
+//! fictício, só para desenhar), sem gravar a fila e com volume 0.
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ShotStep {
+    /// Tamanho interno da janela (pontos; a 100% de escala = pixels).
+    Size(f32, f32),
+    /// Preset de tema (0 = padrão, 1 = OLED, 2 = Meia-Noite, 3 = Alto Contraste).
+    Theme(usize),
+    Home,
+    Explore,
+    Search(&'static str),
+    /// Toca a 1ª música da busca, vai para `secs` e pausa (letra parada no mesmo verso).
+    PlayFirstAndPark(u64),
+    /// Pedidos fictícios do chat + um do pool logo depois da atual.
+    Requests,
+    /// Painel lateral: `None` fecha; senão abre na aba.
+    Panel(Option<super::soak::SoakTab>),
+    /// Abre as Configurações (`true` = rolada até a seção do Nightbot).
+    Settings(bool),
+    CloseDialog,
+    Mini(bool),
+    Capture(String),
+}
+
+pub const RESOLUTIONS: [(f32, f32); 4] = [(900.0, 560.0), (1280.0, 720.0), (1920.0, 1080.0), (2560.0, 1440.0)];
+pub const THEME_NAMES: [&str; 4] = ["padrao", "oled", "meia-noite", "alto-contraste"];
+
+/// Roteiro completo: todas as telas em 4 tamanhos (tema padrão), as telas
+/// principais nos outros 3 temas a 1280×720 e o mini-player nos 4 temas.
+pub fn script() -> Vec<ShotStep> {
+    use super::soak::SoakTab;
+    use ShotStep::*;
+    let mut s = vec![
+        Size(1280.0, 720.0),
+        Theme(0),
+        Search("queen bohemian rhapsody"),
+        PlayFirstAndPark(62),
+        Requests,
+    ];
+    for (w, h) in RESOLUTIONS {
+        let tag = format!("{}x{}", w as u32, h as u32);
+        s.extend([
+            Size(w, h),
+            Panel(None),
+            Home,
+            Capture(format!("{tag}-inicio")),
+            Explore,
+            Capture(format!("{tag}-explorar")),
+            Search("queen"),
+            Capture(format!("{tag}-busca")),
+            Panel(Some(SoakTab::Queue)),
+            Capture(format!("{tag}-a-seguir")),
+            Panel(Some(SoakTab::Lyrics)),
+            Capture(format!("{tag}-letras")),
+            Panel(None),
+            Settings(false),
+            Capture(format!("{tag}-config")),
+            CloseDialog,
+            Settings(true),
+            Capture(format!("{tag}-config-nightbot")),
+            CloseDialog,
+        ]);
+    }
+    s.push(Size(1280.0, 720.0));
+    for (t, name) in THEME_NAMES.iter().enumerate().skip(1) {
+        s.extend([
+            Theme(t),
+            Home,
+            Capture(format!("tema-{name}-inicio")),
+            Panel(Some(SoakTab::Queue)),
+            Capture(format!("tema-{name}-a-seguir")),
+            Panel(Some(SoakTab::Lyrics)),
+            Capture(format!("tema-{name}-letras")),
+            Panel(None),
+            Settings(true),
+            Capture(format!("tema-{name}-config-nightbot")),
+            CloseDialog,
+        ]);
+    }
+    for (t, name) in THEME_NAMES.iter().enumerate() {
+        s.extend([Theme(t), Mini(true), Capture(format!("mini-{name}")), Mini(false)]);
+    }
+    s.push(Theme(0));
+    s
+}
+
+/// Espera mínima com a tela pronta antes da captura (capas e animações).
+const SETTLE: Duration = Duration::from_millis(2000);
+const CAPTURE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Tempo entre passos que não capturam (layout do novo tamanho/tema).
+const STEP_GAP: Duration = Duration::from_millis(400);
+
+pub struct Shots {
+    pub dir: PathBuf,
+    steps: Vec<ShotStep>,
+    next: usize,
+    last_step: Instant,
+    /// Captura aguardando a tela estabilizar.
+    waiting: Option<(String, Instant)>,
+    ready_since: Option<Instant>,
+    /// Passo bloqueante em andamento (tocar/estacionar a faixa).
+    pub busy_until: Option<Instant>,
+    pub finished: bool,
+    pub taken: Vec<String>,
+}
+
+impl Shots {
+    pub fn new(dir: PathBuf) -> Self {
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::remove_file(dir.join("ready.txt"));
+        let _ = std::fs::remove_file(dir.join("done.txt"));
+        Self {
+            dir,
+            steps: script(),
+            next: 0,
+            last_step: Instant::now(),
+            waiting: None,
+            ready_since: None,
+            busy_until: None,
+            finished: false,
+            taken: Vec::new(),
+        }
+    }
+
+    fn ready_file(&self) -> PathBuf {
+        self.dir.join("ready.txt")
+    }
+
+    /// Próximo passo a executar (`None` = esperando). `stable` = tela pronta
+    /// (página carregada, capas baixadas, nada carregando).
+    pub fn tick(&mut self, stable: bool) -> Option<ShotStep> {
+        if self.finished || self.ready_file().exists() {
+            return None; // captura em andamento no script externo
+        }
+        let now = Instant::now();
+        if let Some(until) = self.busy_until {
+            if now < until {
+                return None;
+            }
+            self.busy_until = None;
+        }
+        if let Some((name, since)) = self.waiting.clone() {
+            let ok = if stable { now.duration_since(*self.ready_since.get_or_insert(now)) >= SETTLE } else {
+                self.ready_since = None;
+                false
+            };
+            if ok || now.duration_since(since) > CAPTURE_TIMEOUT {
+                if !ok {
+                    tracing::warn!("shots: {name} capturada sem estabilizar");
+                }
+                let _ = std::fs::write(self.ready_file(), &name);
+                self.taken.push(name);
+                self.waiting = None;
+                self.ready_since = None;
+                self.last_step = now;
+            }
+            return None;
+        }
+        // Todo passo espera a tela anterior assentar (ex.: tocar a 1ª da busca
+        // só depois de a busca carregar).
+        if now.duration_since(self.last_step) < STEP_GAP || (!stable && now.duration_since(self.last_step) < CAPTURE_TIMEOUT) {
+            return None;
+        }
+        let Some(step) = self.steps.get(self.next).cloned() else {
+            let _ = std::fs::write(self.dir.join("done.txt"), self.taken.join("\n"));
+            self.finished = true;
+            return None;
+        };
+        self.next += 1;
+        self.last_step = now;
+        if let ShotStep::Capture(name) = step {
+            self.waiting = Some((name, now));
+            self.ready_since = None;
+            return None;
+        }
+        Some(step)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn script_covers_every_screen_size_and_theme() {
+        let caps: Vec<String> = script()
+            .into_iter()
+            .filter_map(|s| if let ShotStep::Capture(n) = s { Some(n) } else { None })
+            .collect();
+        assert_eq!(caps.len(), 4 * 7 + 3 * 4 + 4);
+        for (w, h) in RESOLUTIONS {
+            for screen in ["inicio", "explorar", "busca", "a-seguir", "letras", "config", "config-nightbot"] {
+                let n = format!("{}x{}-{screen}", w as u32, h as u32);
+                assert!(caps.contains(&n), "{n}");
+            }
+        }
+        for t in THEME_NAMES {
+            assert!(caps.contains(&format!("mini-{t}")));
+        }
+        let mut uniq = caps.clone();
+        uniq.sort();
+        uniq.dedup();
+        assert_eq!(uniq.len(), caps.len(), "nomes repetidos");
+    }
+}

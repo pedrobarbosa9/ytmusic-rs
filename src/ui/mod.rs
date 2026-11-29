@@ -14,6 +14,7 @@ mod player_bar;
 mod queue;
 mod router;
 mod search_bar;
+mod shots;
 mod sidebar;
 mod soak;
 mod theme;
@@ -35,12 +36,18 @@ pub fn run(opts: StartOptions) -> anyhow::Result<()> {
         .enable_all()
         .build()?;
 
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_title("YT Music")
+        .with_inner_size([1200.0, 740.0])
+        .with_min_inner_size([900.0, 560.0])
+        .with_icon(eframe::egui::IconData { rgba: crate::os::window::icon_rgba(64), width: 64, height: 64 });
+    if opts.shots_dir.is_some() {
+        // Capturas em 2560×1440 num monitor menor: o Windows limita o tamanho
+        // máximo da janela à tela, a menos que o app informe um máximo.
+        viewport = viewport.with_max_inner_size([4096.0, 4096.0]);
+    }
     let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("YT Music")
-            .with_inner_size([1200.0, 740.0])
-            .with_min_inner_size([900.0, 560.0])
-            .with_icon(eframe::egui::IconData { rgba: crate::os::window::icon_rgba(64), width: 64, height: 64 }),
+        viewport,
         renderer: eframe::Renderer::Glow,
         vsync: true,
         multisampling: 0,

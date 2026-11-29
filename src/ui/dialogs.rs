@@ -5,7 +5,7 @@ use eframe::egui::{self, vec2};
 
 use super::theme;
 use super::widgets;
-use crate::models::{AudioQuality, NightbotFallback, Privacy, Settings};
+use crate::models::{fmt_duration, AudioQuality, NightbotFallback, PoolEntry, Privacy, Settings};
 
 // Um diálogo aberto por vez (`Option<Dialog>` no app): o tamanho do maior não pesa.
 #[allow(clippy::large_enum_variant)]
@@ -18,6 +18,8 @@ pub enum Dialog {
     /// Preferências de reprodução e modo offline (`used_mb` = espaço já ocupado).
     /// `themes` = (id, nome) dos temas disponíveis (presets + pasta do usuário).
     Settings { draft: Settings, used_mb: u64, ytdlp: YtdlpPanel, nightbot: NightbotPanel, themes: Vec<(String, String)> },
+    /// Pool comunitário do Nightbot (pedidos que tocaram até o fim).
+    NightbotPool { entries: Vec<PoolEntry>, confirm_clear: bool },
 }
 
 /// Seção "Nightbot Song Request" das Configurações.
@@ -30,11 +32,15 @@ pub struct NightbotPanel {
     /// Janela de autorização aberta.
     pub busy: bool,
     pub error: Option<String>,
+    /// Músicas no pool comunitário (atualizado a cada frame).
+    pub pool: usize,
+    /// "Limpar pool" clicado uma vez: o botão vira a confirmação.
+    pub confirm_clear: bool,
 }
 
 impl NightbotPanel {
-    pub fn new(user: Option<String>) -> Self {
-        Self { user, secret: String::new(), busy: false, error: None }
+    pub fn new(user: Option<String>, pool: usize) -> Self {
+        Self { user, secret: String::new(), busy: false, error: None, pool, confirm_clear: false }
     }
 }
 
@@ -48,6 +54,19 @@ impl Drop for NightbotPanel {
 pub const NIGHTBOT_CONNECT: &str = "Conectar Nightbot";
 pub const NIGHTBOT_DISCONNECT: &str = "Desconectar";
 pub const THEMES_FOLDER: &str = "Abrir pasta de temas";
+/// Interruptor do pool comunitário (A seguir e Configurações).
+pub const POOL_TOGGLE: &str = "Repetir pedidos concluídos aleatoriamente quando a fila acabar";
+pub const POOL_CLEAR: &str = "Limpar pool";
+pub const POOL_TITLE: &str = "Pool do Nightbot";
+
+/// "Nenhuma música no pool" / "1 música no pool" / "N músicas no pool".
+pub fn pool_count_label(n: usize) -> String {
+    match n {
+        0 => "Nenhuma música no pool".into(),
+        1 => "1 música no pool".into(),
+        n => format!("{n} músicas no pool"),
+    }
+}
 
 /// Seção "yt-dlp" das Configurações: versão encontrada e atualização em um clique.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -70,7 +89,7 @@ impl Dialog {
             | Dialog::Edit { busy, .. }
             | Dialog::Delete { busy, .. }
             | Dialog::AddTo { busy, .. } => *busy = b,
-            Dialog::Settings { .. } => {}
+            Dialog::Settings { .. } | Dialog::NightbotPool { .. } => {}
         }
     }
 
@@ -81,7 +100,7 @@ impl Dialog {
             | Dialog::Edit { error, .. }
             | Dialog::Delete { error, .. }
             | Dialog::AddTo { error, .. } => *error = e,
-            Dialog::Settings { .. } => {}
+            Dialog::Settings { .. } | Dialog::NightbotPool { .. } => {}
         }
     }
 }
@@ -104,6 +123,9 @@ pub enum DialogAction {
     NightbotDisconnect,
     /// Página de apps do Nightbot (criar Client ID/Secret).
     OpenNightbotApps,
+    /// Tira uma música (videoId) do pool comunitário.
+    NightbotPoolRemove(String),
+    NightbotPoolClear,
 }
 
 pub const SETTINGS_SAVE: &str = "Salvar";
@@ -151,9 +173,17 @@ fn settings_form(
     let mut hotkey_error = None;
     let mut update = false;
     let mut extra = None;
-    egui::ScrollArea::vertical().max_height(470.0).auto_shrink([false, true]).show(ui, |ui| {
+    // Cabeçalho + rodapé + margens do modal ≈ 190 px: em janelas baixas (900×560)
+    // a rolagem encolhe para o diálogo inteiro caber na tela.
+    let max_h = (ui.ctx().screen_rect().height() - 190.0).clamp(200.0, 470.0);
+    // `--shots`: Configurações roladas até a seção do Nightbot.
+    let to_nightbot = ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::new(super::app::SHOTS_SETTINGS_SCROLL))).unwrap_or(false);
+    egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
         extra = theme_section(ui, draft, themes);
         hotkey_error = settings_body(ui, draft, used_mb);
+        if to_nightbot {
+            ui.scroll_to_cursor(Some(egui::Align::TOP));
+        }
         if let Some(a) = nightbot_section(ui, draft, nightbot) {
             extra = Some(a);
         }
@@ -306,7 +336,13 @@ fn nightbot_section(ui: &mut egui::Ui, draft: &mut Settings, nb: &mut NightbotPa
                 ui.add(egui::TextEdit::singleline(&mut draft.nightbot_client_id).desired_width(240.0).char_limit(128));
                 ui.end_row();
                 ui.label("Client Secret");
-                ui.add(egui::TextEdit::singleline(&mut nb.secret).password(true).desired_width(240.0).char_limit(256));
+                let id = egui::Id::new("nightbot-client-secret");
+                ui.add(egui::TextEdit::singleline(&mut nb.secret).id(id).password(true).desired_width(240.0).char_limit(256));
+                // O histórico de desfazer do egui guarda o texto sem máscara: zera a cada frame.
+                if let Some(mut st) = egui::text_edit::TextEditState::load(ui.ctx(), id) {
+                    st.clear_undoer();
+                    st.store(ui.ctx(), id);
+                }
                 ui.end_row();
                 ui.label("Redirect URI");
                 ui.add(egui::TextEdit::singleline(&mut draft.nightbot_redirect).desired_width(240.0).char_limit(300));
@@ -353,6 +389,24 @@ fn nightbot_section(ui: &mut egui::Ui, draft: &mut Settings, nb: &mut NightbotPa
                 }
             });
         });
+        ui.checkbox(&mut draft.nightbot_pool, POOL_TOGGLE);
+        hint(ui, format!("{} (pedidos que tocaram até o fim; pulados não entram)", pool_count_label(nb.pool)));
+        if nb.pool > 0 {
+            let (text, fill, color) = if nb.confirm_clear {
+                (format!("Apagar {} do pool", nb.pool), theme::danger(), theme::on_dark())
+            } else {
+                (POOL_CLEAR.to_owned(), theme::surface(), theme::text())
+            };
+            let btn = egui::Button::new(egui::RichText::new(text).font(theme::font(13.0)).color(color)).fill(fill);
+            if ui.add(btn).clicked() {
+                if nb.confirm_clear {
+                    nb.confirm_clear = false;
+                    action = Some(DialogAction::NightbotPoolClear);
+                } else {
+                    nb.confirm_clear = true;
+                }
+            }
+        }
     });
     ui.checkbox(&mut draft.now_playing_file, "Gravar a faixa atual em now_playing.txt (overlays do OBS)");
     hint(ui, "%APPDATA%\\ytmusic-rs\\now_playing.txt: \"Música - Artista (Pedido por @usuario)\". Feche o player do Nightbot no navegador para não tocar em dobro.");
@@ -415,6 +469,61 @@ fn footer(ui: &mut egui::Ui, busy: bool, error: &Option<String>, confirm: &str, 
         }
     });
     (ok, cancel)
+}
+
+/// Lista do pool comunitário: remover músicas uma a uma ou limpar tudo (com confirmação).
+fn pool_dialog(ui: &mut egui::Ui, entries: &[PoolEntry], confirm_clear: &mut bool) -> Option<DialogAction> {
+    header(ui, POOL_TITLE);
+    hint(ui, "Pedidos do chat que tocaram até o fim. Com a fila do Nightbot vazia, o app sorteia daqui sem repetir até passar por todas.");
+    ui.add_space(6.0);
+    ui.label(egui::RichText::new(pool_count_label(entries.len())).font(theme::font(13.0)));
+    ui.add_space(4.0);
+    let mut action = None;
+    if entries.is_empty() {
+        ui.label(egui::RichText::new("Os pedidos entram aqui depois de tocarem inteiros.").color(theme::text_dim()));
+    }
+    let row_h = 44.0;
+    egui::ScrollArea::vertical().max_height(320.0).auto_shrink([false, true]).show_rows(ui, row_h, entries.len(), |ui, range| {
+        for e in &entries[range] {
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), row_h), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let remove = ui.add(egui::Button::new(egui::RichText::new("✖").font(theme::font(13.0))).frame(false)).on_hover_text("Tirar do pool");
+                remove.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Tirar {} do pool", e.title)));
+                if remove.clicked() {
+                    action = Some(DialogAction::NightbotPoolRemove(e.video_id.clone()));
+                }
+                if let Some(d) = e.duration {
+                    ui.label(egui::RichText::new(fmt_duration(d)).font(theme::font(12.0)).color(theme::text_dim()));
+                }
+                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.add(egui::Label::new(egui::RichText::new(&e.title).font(theme::font(14.0))).truncate());
+                    let by = e.requested_by.as_deref().map(|u| format!("@{u}  •  {}", e.artist)).unwrap_or_else(|| e.artist.clone());
+                    ui.add(egui::Label::new(egui::RichText::new(by).font(theme::font(12.0)).color(theme::text_dim())).truncate());
+                });
+            });
+        }
+    });
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        if ui.add(egui::Button::new("Fechar").min_size(vec2(90.0, 32.0))).clicked() {
+            action = Some(DialogAction::Close);
+        }
+        if !entries.is_empty() {
+            let (text, fill, color) = if *confirm_clear {
+                (format!("Apagar {} do pool", entries.len()), theme::danger(), theme::on_dark())
+            } else {
+                (POOL_CLEAR.to_owned(), theme::surface(), theme::text())
+            };
+            if ui.add(egui::Button::new(egui::RichText::new(text).color(color)).fill(fill).min_size(vec2(110.0, 32.0))).clicked() {
+                if *confirm_clear {
+                    *confirm_clear = false;
+                    action = Some(DialogAction::NightbotPoolClear);
+                } else {
+                    *confirm_clear = true;
+                }
+            }
+        }
+    });
+    action
 }
 
 /// Desenha o diálogo aberto. `playlists` = (id, título) da biblioteca do usuário
@@ -522,6 +631,7 @@ pub fn show(ctx: &egui::Context, dialog: &mut Dialog, playlists: &[(String, Stri
             Dialog::Settings { draft, used_mb, ytdlp, nightbot, themes } => {
                 action = settings_form(ui, draft, *used_mb, ytdlp, nightbot, themes)
             }
+            Dialog::NightbotPool { entries, confirm_clear } => action = pool_dialog(ui, entries, confirm_clear),
         }
     });
     if modal.should_close() && action.is_none() {

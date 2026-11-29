@@ -4,6 +4,7 @@
 use eframe::egui::{self, pos2, vec2, CursorIcon, Rect, Sense, Ui};
 
 use super::actions::Action;
+use super::dialogs::{pool_count_label, POOL_TOGGLE};
 use super::theme;
 use super::thumbs::ThumbCache;
 use super::widgets::{song_menu_items, text_line, thumb, RowExtra};
@@ -36,7 +37,7 @@ pub fn subtitle(t: &Track) -> String {
 /// Cabeçalho do Nightbot: alterna o modo e mostra pedidos/erros.
 fn nightbot_header(ui: &mut Ui, nb: &NbStatus, out: &mut Vec<Action>) {
     ui.horizontal(|ui| {
-        let (fill, color) = if nb.mode { (theme::accent(), theme::on_dark()) } else { (theme::surface(), theme::text()) };
+        let (fill, color) = if nb.mode { (theme::accent(), theme::on_accent()) } else { (theme::surface(), theme::text()) };
         let btn = egui::Button::new(egui::RichText::new(NIGHTBOT_MODE).color(color).font(theme::font(13.0)))
             .fill(fill)
             .corner_radius(8)
@@ -53,6 +54,7 @@ fn nightbot_header(ui: &mut Ui, nb: &NbStatus, out: &mut Vec<Action>) {
         let (text, color) = match &nb.error {
             Some(e) => (e.clone(), theme::error()),
             None if !nb.mode => (String::new(), theme::text_dim()),
+            None if nb.pending == 0 && nb.pool_active => ("Fila vazia: sorteando do pool".into(), theme::text_dim()),
             None if nb.pending == 0 && !nb.requests_enabled => ("Pedidos fechados no Nightbot".into(), theme::text_dim()),
             None if nb.pending == 0 => ("Aguardando pedidos".into(), theme::text_dim()),
             None if nb.pending == 1 => ("1 pedido".into(), theme::text_dim()),
@@ -62,8 +64,25 @@ fn nightbot_header(ui: &mut Ui, nb: &NbStatus, out: &mut Vec<Action>) {
             ui.add(egui::Label::new(egui::RichText::new(text).font(theme::font(12.0)).color(color)).truncate());
         }
     });
+    // Pool comunitário: interruptor à vista + contagem e "Gerenciar" discreto.
+    ui.add_space(4.0);
+    let mut on = nb.pool_on;
+    let toggle = ui.checkbox(&mut on, egui::RichText::new(POOL_TOGGLE).font(theme::font(13.0)));
+    if toggle.on_hover_text("Pedidos que tocaram até o fim voltam sorteados quando o chat não tem pedidos; pulados não entram").changed() {
+        out.push(Action::NightbotPool(on));
+    }
+    ui.horizontal(|ui| {
+        ui.add_space(ui.spacing().icon_width + ui.spacing().icon_spacing);
+        ui.label(egui::RichText::new(pool_count_label(nb.pool)).font(theme::font(12.0)).color(theme::text_dim()));
+        let manage = egui::Button::new(egui::RichText::new(POOL_MANAGE).font(theme::font(12.0)).color(theme::text_dim()).underline()).frame(false);
+        if ui.add(manage).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+            out.push(Action::OpenNightbotPool);
+        }
+    });
     ui.add_space(8.0);
 }
+
+pub const POOL_MANAGE: &str = "Gerenciar";
 
 pub fn show(ui: &mut Ui, view: &PlayerView, st: &mut QueueUi, thumbs: &mut ThumbCache, nb: Option<&NbStatus>, out: &mut Vec<Action>) {
     let q = &view.queue;

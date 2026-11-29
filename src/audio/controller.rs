@@ -94,7 +94,12 @@ pub enum PlayerCmd {
 /// Eventos públicos do player (ponto de extensão).
 #[derive(Debug, Clone)]
 pub enum PlayerEvent {
+    /// Faixa começou (inclusive repetir e Música ↔ Vídeo).
     TrackChanged(Box<Track>),
+    /// A faixa tocou até o fim sozinha (transição gapless, fim natural, timer
+    /// "fim da faixa"). Nunca sai para "Próxima"/outra faixa escolhida/erro/Stop.
+    /// Sempre chega antes do `TrackChanged`/`Stopped` seguinte.
+    Finished(Box<Track>),
     Stopped,
 }
 
@@ -701,6 +706,13 @@ impl Ctl {
         }
     }
 
+    /// A faixa `idx` terminou sozinha (ver [`PlayerEvent::Finished`]).
+    fn announce_finished(&self, idx: usize) {
+        if let Some(t) = self.view().queue.items.get(idx).cloned() {
+            let _ = self.events.send(PlayerEvent::Finished(Box::new(t)));
+        }
+    }
+
     fn announce(&mut self, idx: usize) {
         if let Some(t) = self.view().queue.items.get(idx).cloned() {
             let _ = self.events.send(PlayerEvent::TrackChanged(Box::new(t)));
@@ -1114,6 +1126,7 @@ impl Ctl {
                     self.end_telemetry(prev_secs, true);
                     if let Some(old) = self.current {
                         self.metas.remove(&old.id);
+                        self.announce_finished(old.idx);
                     }
                     self.preload = None;
                     self.current = Some(Slot { id, idx });
@@ -1135,6 +1148,7 @@ impl Ctl {
                 if let Some(c) = self.current.filter(|c| c.id == id) {
                     let secs = self.engine.status().duration.map_or(0.0, |d| d.as_secs_f64());
                     self.end_telemetry(secs, true);
+                    self.announce_finished(c.idx);
                     let next = self.view().queue.auto_next();
                     if self.sleep == Some(SleepTimer::EndOfTrack) {
                         // Para ao fim da faixa; o próximo play começa a seguinte.
@@ -1304,13 +1318,28 @@ mod live_tests {
         Track { video_id: id.into(), title: id.into(), ..Default::default() }
     }
 
+    /// Eventos já emitidos, como "Finished:<id>" / "TrackChanged:<id>" / "Stopped".
+    fn drain(rx: &mut broadcast::Receiver<PlayerEvent>) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            out.push(match e {
+                PlayerEvent::Finished(t) => format!("Finished:{}", t.video_id),
+                PlayerEvent::TrackChanged(t) => format!("TrackChanged:{}", t.video_id),
+                PlayerEvent::Stopped => "Stopped".into(),
+            });
+        }
+        out
+    }
+
     /// Fila restaurada pausada (nada toca) e o play retoma na posição salva;
-    /// a pré-carga só começa a 20 s do fim e a troca é gapless.
+    /// a pré-carga só começa a 20 s do fim e a troca é gapless (com `Finished`
+    /// da anterior antes do `TrackChanged` da próxima).
     #[test]
     #[ignore]
     fn live_controller_restore_and_late_preload() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (p, dir) = player(&rt);
+        let mut events = p.subscribe();
         let saved = SavedPlayer {
             tracks: vec![t("dQw4w9WgXcQ"), t("jNQXAC9IVRw")],
             index: Some(0),
@@ -1358,6 +1387,12 @@ mod live_tests {
         wait("próxima tocando", 5, &|| p.engine().status().state == PlaybackState::Playing);
         println!("troca para a próxima: {:.0} ms fora de Playing", gap.as_secs_f32() * 1000.0);
         assert!(gap < Duration::from_millis(300), "troca não foi gapless ({gap:?})");
+        let evs = drain(&mut events);
+        println!("eventos: {evs:?}");
+        let fin = evs.iter().position(|e| e == "Finished:dQw4w9WgXcQ").expect("Finished da 1ª no fim natural");
+        let next = evs.iter().position(|e| e == "TrackChanged:jNQXAC9IVRw").expect("TrackChanged da 2ª");
+        assert!(fin < next, "Finished antes do TrackChanged seguinte");
+        assert_eq!(evs.iter().filter(|e| e.starts_with("Finished")).count(), 1);
         p.engine().stop();
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1369,6 +1404,7 @@ mod live_tests {
     fn live_controller_sleep_timers() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (p, dir) = player(&rt);
+        let mut events = p.subscribe();
         let tracks = vec![t("jNQXAC9IVRw"), t("dQw4w9WgXcQ")];
         p.send(PlayerCmd::PlayTracks { tracks, start: 0, shuffle: false, playlist_id: None });
         wait("tocando", 40, &|| p.engine().status().state == PlaybackState::Playing);
@@ -1380,6 +1416,8 @@ mod live_tests {
         assert_eq!(p.engine().status().state, PlaybackState::Stopped, "não seguiu para a próxima");
         assert_eq!(p.view().index(), Some(1), "o próximo play começa a seguinte");
         assert!(p.view().sleep.is_none(), "timer consumido");
+        let evs = drain(&mut events);
+        assert!(evs.ends_with(&["Finished:jNQXAC9IVRw".to_owned(), "Stopped".to_owned()]), "fim da faixa pelo timer: {evs:?}");
         p.send(PlayerCmd::TogglePause);
         wait("tocando a seguinte", 40, &|| p.engine().status().state == PlaybackState::Playing);
         p.send(PlayerCmd::Sleep(Some(SleepTimer::At(Instant::now() + Duration::from_secs(2)))));
@@ -1452,6 +1490,7 @@ mod live_qa {
         let tracks = radio(&r, 12);
         let ids: Vec<String> = tracks.iter().map(|t| t.video_id.clone()).collect();
         let before = ytdlp_processes();
+        let mut events = r.p.subscribe();
         r.p.send(PlayerCmd::PlayTracks { tracks, start: 0, shuffle: false, playlist_id: None });
         for _ in 0..10 {
             r.p.send(PlayerCmd::Next);
@@ -1465,6 +1504,10 @@ mod live_qa {
         });
         assert_eq!(r.p.view().current().map(|t| t.video_id.clone()), Some(ids[10].clone()));
         assert!(r.p.view().error.is_none(), "nenhum erro: {:?}", r.p.view().error);
+        // "Próxima" nunca conta como fim natural (pedido pulado não vai para o pool).
+        while let Ok(e) = events.try_recv() {
+            assert!(!matches!(e, PlayerEvent::Finished(_)), "Finished num pulo: {e:?}");
+        }
 
         // Tempestade de seek durante o download progressivo.
         let dur = r.p.engine().status().duration.unwrap_or(Duration::from_secs(150)).as_secs().max(80);

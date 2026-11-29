@@ -202,12 +202,21 @@ async fn check(resp: reqwest::Response) -> Result<Value, NbError> {
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u64>().ok())
         .map(|s| Duration::from_secs(s.clamp(1, 600)));
-    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    // Corpo 2xx que não é JSON (proxy/captive portal/resposta cortada) é erro:
+    // tratá-lo como fila vazia tiraria os pedidos do app.
+    let bytes = resp.bytes().await.map_err(net)?;
+    let parsed = if bytes.iter().all(u8::is_ascii_whitespace) { Ok(Value::Null) } else { serde_json::from_slice::<Value>(&bytes) };
+    let body = match parsed {
+        Ok(v) => v,
+        Err(_) if (200..300).contains(&status) => return Err(NbError::Status(status, "resposta inválida do Nightbot".into())),
+        Err(_) => Value::Null,
+    };
     match status {
         200..=299 => Ok(body),
         401 | 403 => Err(NbError::Unauthorized),
         429 => Err(NbError::RateLimited(retry.unwrap_or(Duration::from_secs(30)))),
-        _ => Err(NbError::Status(status, text(body.get("message"), 160))),
+        // A mensagem vem do servidor: passa pela remoção de segredos antes de ir para log/toast.
+        _ => Err(NbError::Status(status, crate::util::redact::redact(&text(body.get("message"), 160)))),
     }
 }
 
@@ -229,8 +238,13 @@ impl NightbotApi {
         check(resp).await
     }
 
+    /// A resposta precisa ter `queue` como lista (senão é erro, não "fila vazia").
     pub async fn queue(&self, token: &str) -> Result<QueueState, NbError> {
-        Ok(parse_queue(&self.call(reqwest::Method::GET, "/1/song_requests/queue", token).await?))
+        let v = self.call(reqwest::Method::GET, "/1/song_requests/queue", token).await?;
+        if !v.get("queue").is_some_and(Value::is_array) {
+            return Err(NbError::Status(200, "resposta inválida da fila".into()));
+        }
+        Ok(parse_queue(&v))
     }
 
     /// Pula o `_currentSong` (o Nightbot promove o próximo da fila).
@@ -271,10 +285,14 @@ impl NightbotApi {
         let status = resp.status().as_u16();
         if !(200..300).contains(&status) {
             let body: Value = resp.json().await.unwrap_or(Value::Null);
-            let msg = text(body.get("message").or(body.get("error_description")).or(body.get("error")), 160);
+            let msg = crate::util::redact::redact(&text(body.get("message").or(body.get("error_description")).or(body.get("error")), 160));
             return Err(if status == 401 { NbError::Unauthorized } else { NbError::Status(status, msg) });
         }
-        let t: TokenSet = resp.json().await.map_err(net)?;
+        // O corpo tem os tokens: a cópia em `Vec` é zerada depois do parse.
+        let mut raw = resp.bytes().await.map_err(net)?.to_vec();
+        let parsed = serde_json::from_slice::<TokenSet>(&raw);
+        raw.zeroize();
+        let t = parsed.map_err(|_| NbError::Status(status, "resposta de token inválida".into()))?;
         if t.access_token.is_empty() {
             return Err(NbError::Status(status, "resposta sem access_token".into()));
         }
@@ -315,8 +333,9 @@ impl NightbotApi {
 }
 
 /// URL de autorização (escopos de pedidos de música + `state` anti-CSRF).
-pub fn authorize_url(client_id: &str, redirect_uri: &str, state: &str) -> String {
-    let mut u = reqwest::Url::parse(AUTHORIZE_URL).expect("URL fixa");
+/// `base` = [`AUTHORIZE_URL`] (o teste E2E usa um servidor local).
+pub fn authorize_url(base: &str, client_id: &str, redirect_uri: &str, state: &str) -> String {
+    let mut u = reqwest::Url::parse(base).unwrap_or_else(|_| reqwest::Url::parse(AUTHORIZE_URL).expect("URL fixa"));
     u.query_pairs_mut()
         .append_pair("response_type", "code")
         .append_pair("client_id", client_id)
@@ -379,7 +398,7 @@ mod tests {
 
     #[test]
     fn authorize_url_is_encoded() {
-        let u = authorize_url("abc", "http://localhost:53682/callback", "st4te");
+        let u = authorize_url(AUTHORIZE_URL, "abc", "http://localhost:53682/callback", "st4te");
         assert!(u.starts_with("https://api.nightbot.tv/oauth2/authorize?response_type=code&client_id=abc&redirect_uri=http%3A%2F%2Flocalhost%3A53682%2Fcallback"));
         assert!(u.contains("scope=song_requests+song_requests_queue+song_requests_playlist"));
         assert!(u.ends_with("state=st4te"));

@@ -37,7 +37,7 @@ fn settings(user: Option<&str>) -> Harness<'static, DialogState> {
         draft: Settings::default(),
         used_mb: 0,
         ytdlp: Default::default(),
-        nightbot: NightbotPanel::new(user.map(str::to_owned)),
+        nightbot: NightbotPanel::new(user.map(str::to_owned), 0),
         themes,
     };
     Harness::builder().with_size(vec2(900.0, 900.0)).build_state(
@@ -183,7 +183,7 @@ fn queue_nightbot_header_toggles_and_shows_requester() {
     let mut view = PlayerView::default();
     let normal = Track { video_id: "pMt0tVdInfc".into(), title: "Faixa atual".into(), artist: "Artista".into(), ..Default::default() };
     view.queue.set(vec![normal, request("dQw4w9WgXcQ", "Pedido um", "fulano"), request("fJ9rUzIMcZQ", "Pedido dois", "ciclano")], Some(0));
-    let nb = NbStatus { user: Some("MeuCanal".into()), mode: true, pending: 2, requests_enabled: true, error: None };
+    let nb = NbStatus { user: Some("MeuCanal".into()), mode: true, pending: 2, requests_enabled: true, pool: 3, ..Default::default() };
     let rt = Box::leak(Box::new(tokio::runtime::Builder::new_current_thread().build().unwrap()));
     let store = std::sync::Arc::new(crate::cache::store::Store::in_memory(1).unwrap());
     let thumbs = ThumbCache::new(reqwest::Client::new(), rt.handle().clone(), store);
@@ -206,6 +206,19 @@ fn queue_nightbot_header_toggles_and_shows_requester() {
     h.get_by_label(NIGHTBOT_MODE).click();
     h.run_steps(1);
     assert!(h.state().out.iter().any(|a| matches!(a, Action::NightbotMode(false))));
+    // Pool comunitário: interruptor visível, contagem e "Gerenciar".
+    h.get_by_label("3 músicas no pool");
+    h.get_by_label(dialogs::POOL_TOGGLE).click();
+    h.run_steps(1);
+    assert!(h.state().out.iter().any(|a| matches!(a, Action::NightbotPool(true))));
+    h.get_by_label(queue::POOL_MANAGE).click();
+    h.run_steps(1);
+    assert!(h.state().out.iter().any(|a| matches!(a, Action::OpenNightbotPool)));
+    // Fila do chat vazia sorteando do pool: o cabeçalho avisa.
+    h.state_mut().nb.pending = 0;
+    h.state_mut().nb.pool_active = true;
+    h.run_steps(2);
+    h.get_by_label("Fila vazia: sorteando do pool");
     // Erro do Nightbot aparece no cabeçalho; desconectado = sem cabeçalho.
     h.state_mut().nb.error = Some("Sessão do Nightbot expirou — reconecte em Configurações".into());
     h.run_steps(2);
@@ -214,4 +227,76 @@ fn queue_nightbot_header_toggles_and_shows_requester() {
     h.run_steps(2);
     assert!(h.query_by_label(NIGHTBOT_MODE).is_none());
     assert_eq!(queue::subtitle(&request("dQw4w9WgXcQ", "x", "fulano")), "Pedido por @fulano  •  Canal");
+    let mut pooled = request("dQw4w9WgXcQ", "x", "fulano");
+    pooled.request.as_mut().unwrap().source = RequestSource::Pool;
+    assert_eq!(queue::subtitle(&pooled), "Pool Nightbot  •  Pedido antes por @fulano  •  Canal");
+}
+
+/// Configurações: o interruptor do pool espelha o da aba A seguir e "Limpar pool"
+/// pede confirmação (o 1º clique só arma o botão).
+#[test]
+fn settings_nightbot_pool_toggle_and_clear_confirmation() {
+    let mut h = settings(Some("MeuCanal"));
+    if let Dialog::Settings { nightbot, .. } = &mut h.state_mut().dialog {
+        nightbot.pool = 12;
+    }
+    h.run();
+    scroll_down(&mut h);
+    h.get_by_label_contains("12 músicas no pool");
+    h.get_by_label(dialogs::POOL_TOGGLE).click();
+    h.run();
+    h.get_by_label(dialogs::POOL_CLEAR).click();
+    h.run();
+    assert!(h.state().action.is_none(), "1º clique só pede confirmação");
+    h.get_by_label("Apagar 12 do pool").click();
+    h.run();
+    assert!(matches!(h.state().action, Some(DialogAction::NightbotPoolClear)));
+    h.state_mut().action = None;
+    h.get_by_label(dialogs::SETTINGS_SAVE).click();
+    h.run();
+    assert!(matches!(&h.state().action, Some(DialogAction::SaveSettings(s)) if s.nightbot_pool));
+}
+
+/// Diálogo do pool: lista com quem pediu, remover uma música e limpar tudo.
+#[test]
+fn nightbot_pool_dialog_lists_removes_and_clears() {
+    let entry = |id: &str, title: &str, by: Option<&str>| crate::models::PoolEntry {
+        video_id: id.into(),
+        title: title.into(),
+        artist: "Artista".into(),
+        duration: Some(Duration::from_secs(215)),
+        requested_by: by.map(str::to_owned),
+        added_at: 0,
+    };
+    let dialog = Dialog::NightbotPool {
+        entries: vec![entry("dQw4w9WgXcQ", "Primeira", Some("fulano")), entry("fJ9rUzIMcZQ", "Segunda", None)],
+        confirm_clear: false,
+    };
+    let mut h = Harness::builder().with_size(vec2(900.0, 700.0)).build_state(
+        |ctx, s: &mut DialogState| {
+            if !themed(ctx) {
+                return;
+            }
+            if let Some(a) = dialogs::show(ctx, &mut s.dialog, &[], false) {
+                s.action = Some(a);
+            }
+        },
+        DialogState { dialog, action: None },
+    );
+    h.run();
+    h.run();
+    h.get_by_label(dialogs::POOL_TITLE);
+    h.get_by_label("2 músicas no pool");
+    h.get_by_label("@fulano  •  Artista");
+    assert_eq!(h.get_all_by_label("3:35").count(), 2);
+    h.get_by_label("Tirar Segunda do pool").click();
+    h.run();
+    assert!(matches!(&h.state().action, Some(DialogAction::NightbotPoolRemove(id)) if id == "fJ9rUzIMcZQ"));
+    h.state_mut().action = None;
+    h.get_by_label(dialogs::POOL_CLEAR).click();
+    h.run();
+    assert!(h.state().action.is_none());
+    h.get_by_label("Apagar 2 do pool").click();
+    h.run();
+    assert!(matches!(h.state().action, Some(DialogAction::NightbotPoolClear)));
 }
