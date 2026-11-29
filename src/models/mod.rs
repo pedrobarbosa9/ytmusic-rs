@@ -248,9 +248,50 @@ pub struct Track {
     pub artists: Vec<ArtistRef>,
     /// `browseId` do álbum (`MPREb_…`).
     pub album_id: Option<String>,
+    /// Pedido do chat (Nightbot Song Request): quem pediu e o id na fila de lá.
+    pub request: Option<SongRequest>,
+}
+
+/// Origem de uma faixa vinda do Nightbot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum RequestSource {
+    /// `_currentSong` do Nightbot (avança com `queue/skip`).
+    Current,
+    /// Item da fila (sai com `DELETE queue/:id`).
+    #[default]
+    Queue,
+    /// Playlist reserva (nada a remover lá).
+    Playlist,
+}
+
+/// Pedido de música do chat (Nightbot).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SongRequest {
+    /// `_id` do item no Nightbot.
+    pub id: String,
+    /// `user.displayName` de quem pediu (`None` = playlist reserva).
+    pub user: Option<String>,
+    pub source: RequestSource,
+}
+
+impl SongRequest {
+    /// "Pedido por @fulano" (nada para a playlist reserva).
+    pub fn label(&self) -> Option<String> {
+        self.user.as_deref().filter(|u| !u.is_empty()).map(|u| format!("Pedido por @{u}"))
+    }
 }
 
 impl Track {
+    /// Linha do `now_playing.txt`/overlays: "Música - Artista (Pedido por @usuario)".
+    pub fn now_playing_line(&self) -> String {
+        let mut s = if self.artist.trim().is_empty() { self.title.clone() } else { format!("{} - {}", self.title, self.artist) };
+        if let Some(by) = self.request.as_ref().and_then(SongRequest::label) {
+            s.push_str(&format!(" ({by})"));
+        }
+        s
+    }
+
     pub fn from_item(item: &MediaItem) -> Option<Track> {
         let video_id = item.video_id.clone().or_else(|| item.play.as_ref().and_then(|p| p.video_id.clone()))?;
         let artist = if item.artists.is_empty() { item.subtitle.clone() } else { item.artists.clone() };
@@ -288,6 +329,8 @@ impl Track {
         let mut back = self.clone();
         back.counterpart = None;
         let mut other = cp.track.clone();
+        // Pedido do Nightbot continua o mesmo pedido na outra versão (Música ↔ Vídeo).
+        other.request = self.request.clone();
         other.counterpart = Some(Box::new(Counterpart {
             track: back,
             segments: cp.segments.iter().map(Segment::inverted).collect(),
@@ -381,13 +424,13 @@ pub struct WatchInfo {
     pub counterpart: Option<Box<Counterpart>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LyricLine {
     pub start_ms: Option<u64>,
     pub text: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lyrics {
     pub lines: Vec<LyricLine>,
     /// Todas as linhas têm tempo (rolagem e clique para pular).
@@ -428,7 +471,7 @@ pub struct PlayerMeta {
     pub watchtime_url: Option<String>,
 }
 
-/// Qualidade de áudio (todas em AAC/M4A, decodificáveis pelo symphonia).
+/// Qualidade de áudio (Alta/Média em AAC/M4A; Economia em Opus/WebM com o recurso `opus`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub enum AudioQuality {
     /// 256 kbps (itag 141, contas Premium) com fallback para 128 kbps.
@@ -436,7 +479,8 @@ pub enum AudioQuality {
     /// 128 kbps AAC-LC (itag 140).
     #[default]
     Medium,
-    /// Menor AAC-LC disponível (HE-AAC/itag 139 evitado: o symphonia ignora o SBR).
+    /// Opus 250/249 (recurso `opus`); sem ele, menor AAC-LC disponível
+    /// (HE-AAC/itag 139 evitado: o symphonia ignora o SBR).
     Low,
 }
 
@@ -485,7 +529,51 @@ pub struct Settings {
     pub discord_rpc: bool,
     /// Application ID do Discord (portal de desenvolvedores) usado pelo Rich Presence.
     pub discord_app_id: String,
+    /// Tema da interface (`ui::theme`: preset ou `file:<nome>`).
+    pub theme: String,
+    /// Modo Nightbot: pedidos do chat têm prioridade na fila.
+    pub nightbot_mode: bool,
+    /// Intervalo da consulta à fila do Nightbot (5–30 s).
+    pub nightbot_poll_secs: u64,
+    /// Sem pedidos: continua a fila/rádio do YouTube Music ou toca a playlist reserva do Nightbot.
+    pub nightbot_fallback: NightbotFallback,
+    /// Client ID do app do Nightbot (o segredo fica só no arquivo DPAPI).
+    pub nightbot_client_id: String,
+    /// Redirect URI cadastrado no app do Nightbot.
+    pub nightbot_redirect: String,
+    /// Grava a faixa atual em `%APPDATA%\ytmusic-rs\now_playing.txt` (overlays).
+    pub now_playing_file: bool,
 }
+
+/// O que tocar quando a fila de pedidos do Nightbot está vazia.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NightbotFallback {
+    /// Segue a fila/rádio normal do app.
+    #[default]
+    Radio,
+    /// Playlist reserva do Nightbot (`song_requests/playlist`).
+    Playlist,
+}
+
+impl NightbotFallback {
+    pub fn key(self) -> &'static str {
+        match self {
+            NightbotFallback::Radio => "radio",
+            NightbotFallback::Playlist => "playlist",
+        }
+    }
+    pub fn from_key(s: &str) -> Self {
+        if s == "playlist" {
+            NightbotFallback::Playlist
+        } else {
+            NightbotFallback::Radio
+        }
+    }
+}
+
+/// Redirect URI padrão sugerido ao criar o app no Nightbot (a navegação para ele é
+/// interceptada pela janela de login; não precisa haver servidor na porta).
+pub const NIGHTBOT_REDIRECT: &str = "http://localhost:53682/callback";
 
 impl Default for Settings {
     fn default() -> Self {
@@ -500,6 +588,13 @@ impl Default for Settings {
             hotkeys: Hotkeys::default(),
             discord_rpc: false,
             discord_app_id: String::new(),
+            theme: "ytm-dark".into(),
+            nightbot_mode: false,
+            nightbot_poll_secs: 6,
+            nightbot_fallback: NightbotFallback::Radio,
+            nightbot_client_id: String::new(),
+            nightbot_redirect: NIGHTBOT_REDIRECT.into(),
+            now_playing_file: false,
         }
     }
 }

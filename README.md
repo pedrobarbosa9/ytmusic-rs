@@ -6,7 +6,7 @@ Cliente desktop nativo e leve para o YouTube Music no Windows, escrito em Rust. 
 
 ## Instalação (Windows 10/11 x64)
 
-1. Baixe `ytmusic-rs-v1.0.0-windows-x64.zip` na página de [Releases](https://github.com/pedrobarbosa9/ytmusic-rs/releases) (e, se quiser, confira o `.sha256`).
+1. Baixe `ytmusic-rs-v1.1.0-windows-x64.zip` na página de [Releases](https://github.com/pedrobarbosa9/ytmusic-rs/releases) (e, se quiser, confira o `.sha256`).
 2. Extraia numa pasta qualquer (ex.: `C:\Programas\ytmusic-rs`).
 3. Abra o `ytmusic-rs.exe`. Pronto: nada para instalar.
 
@@ -44,14 +44,36 @@ Os programas são procurados nesta ordem: a pasta do `ytmusic-rs.exe`, o `PATH` 
 - Início com chips de humor e rolagem infinita, Explorar, páginas de artista, álbum e playlist, busca com autocomplete, histórico, melhor resultado e filtros.
 - Biblioteca da conta (playlists, curtidas, álbuns, artistas, histórico) e edição de playlists.
 - Player igual ao site: uma música avulsa vira rádio infinito, automix ao fim de álbuns, chips da fila ("Descobrir", "Em alta"...), arrastar para reordenar, aleatório, repetir (fila ou faixa), Gostei/Não gostei e alternância Música ↔ Vídeo mantendo a posição.
-- Painel com **A seguir**, **Letras** (oficial do YouTube Music ou LRCLIB, sincronizada com clique para pular) e **Relacionados**.
+- Painel com **A seguir**, **Letras** (oficial do YouTube Music ou LRCLIB, sincronizada com clique para pular) e **Relacionados**. As letras ficam guardadas no banco local: abrem na hora da segunda vez e funcionam sem internet (as faixas baixadas levam a letra junto). Títulos de videoclipe como "Artista - Música (Official Video) [HD] ft. Fulano" são limpos numa segunda busca no LRCLIB.
 - **Modo offline**: baixe faixas ou fixe álbuns e playlists inteiros. O player mostra **⬇ Offline** quando toca do disco e **Streaming** quando toca pela internet.
-- Reprodução gapless (a próxima faixa é preparada ~20 s antes do fim), normalização de volume e qualidade Alta/Média/Economia (AAC).
+- Reprodução gapless (a próxima faixa é preparada ~20 s antes do fim), normalização de volume e qualidade Alta (AAC 256 kbps, Premium) / Média (AAC 128 kbps) / **Economia (Opus ~70 kbps, metade dos dados, 48 kHz em banda cheia)**.
+- **Nightbot Song Request**: o app vira o player dos pedidos do chat (sem o player do Nightbot aberto no navegador). Veja abaixo.
+- **Temas**: YouTube Music Dark (padrão), OLED Preto Puro, Meia-Noite, Alto Contraste e temas próprios em JSON, com troca instantânea.
 - **Integração com o Windows**: controles de mídia do sistema (overlay e teclas físicas), ícone na bandeja, fechar ou minimizar para a bandeja (a interface hiberna e a música continua) e mini-player sempre no topo.
 - Menu completo (clique direito ou ⋮) em músicas e cards: rádio, tocar a seguir, fila, adicionar à playlist, ir para o álbum ou artista, baixar e copiar link.
 - A fila, a posição, o volume, o aleatório e o repetir voltam como estavam ao reabrir o app.
 - Timer de desligamento, atalhos globais configuráveis e Discord Rich Presence (opcionais, desligados por padrão).
 - Abrir o app de novo traz a janela que já está aberta (instância única).
+
+### Nightbot Song Request (pedidos do chat)
+
+1. Em [nightbot.tv/account/applications](https://nightbot.tv/account/applications), crie um aplicativo com o Redirect URI `http://localhost:53682/callback` e gere um Client Secret.
+2. No app: **Configurações › Nightbot Song Request**, cole o Client ID e o Client Secret e clique em **Conectar Nightbot**. Uma janela segura abre a autorização do Nightbot e fecha sozinha ao terminar (nenhum servidor local é aberto; o token fica criptografado com DPAPI em `%APPDATA%\ytmusic-rs\nightbot.dat` e é renovado automaticamente).
+3. Ligue o **Modo Nightbot** (nas Configurações ou no botão da aba **A seguir**).
+
+Com o modo ligado, o app consulta a fila do Nightbot a cada 6 s (ajustável de 5 a 30 s, com espera progressiva se a rede falhar): os pedidos tocam logo depois da música atual, na ordem do chat, e a fila e o player mostram **Pedido por @usuario**. Quando um pedido termina, ou quando você clica em Próxima, ele sai da fila do Nightbot. Sem pedidos, a fila/rádio do YouTube Music continua, ou a playlist reserva do Nightbot, se você escolher. Remover um pedido da fila do app também o remove do Nightbot. Feche o player do Nightbot no navegador para não tocar em dobro.
+
+Para overlays (OBS → Texto de arquivo), ligue **Gravar a faixa atual em now_playing.txt**: o arquivo `%APPDATA%\ytmusic-rs\now_playing.txt` passa a conter `Música - Artista (Pedido por @usuario)`.
+
+### Temas
+
+**Configurações › Aparência › Tema** troca na hora (Cancelar volta ao anterior). Para criar um tema, use **Abrir pasta de temas** (`%APPDATA%\ytmusic-rs\themes`) e crie um `.json` como o `exemplo-ambar.json` que já vem lá:
+
+```json
+{ "name": "Meu tema", "base": "midnight", "colors": { "accent": "#ff8800", "row_hover": "#ffffff14" } }
+```
+
+`base` é um dos presets (`ytm-dark`, `oled`, `midnight`, `high-contrast`); as cores aceitam `#RRGGBB` ou `#RRGGBBAA`, e as que você não citar vêm da base. As chaves disponíveis são `bg`, `sidebar`, `player`, `popup`, `surface`, `hover`, `pressed`, `window`, `window_stroke`, `faint`, `separator`, `toast`, `placeholder`, `text`, `text_dim`, `on_light`, `on_dark`, `disabled`, `outline`, `accent`, `selection`, `error`, `danger`, `warning_bg`, `warning`, `avatar`, `offline`, `row_hover`, `row_active`, `nav_hover`, `nav_selected`, `menu_hover`, `icon_hover`, `progress_track`, `toggle_on`, `scrim`, `scrim_strong`, `play_badge` e `banner_shade`.
 
 ### Atalhos
 
@@ -69,9 +91,10 @@ Os programas são procurados nesta ordem: a pasta do `ytmusic-rs.exe`, o `PATH` 
 
 ## Privacidade e segurança
 
-- A sessão fica só em `%APPDATA%\ytmusic-rs\session.dat`, criptografada com DPAPI e com permissão de acesso apenas para o seu usuário. Nada de cookies em logs ou mensagens de erro.
+- A sessão fica só em `%APPDATA%\ytmusic-rs\session.dat`, criptografada com DPAPI e com permissão de acesso apenas para o seu usuário. Um `session.dat` gravado por uma versão antiga recebe essa permissão automaticamente ao abrir o app, sem novo login. Nada de cookies em logs ou mensagens de erro.
+- O token do Nightbot (e o Client Secret) ficam só em `nightbot.dat`, com DPAPI e a mesma permissão restrita. "Desconectar" revoga o token no Nightbot e apaga o arquivo.
 - O yt-dlp roda sem cookies. Só quando uma faixa exige conta é que os cookies vão pelo **stdin** do processo, nunca em arquivo ou na linha de comando.
-- Conexões apenas por HTTPS (rustls) e só para domínios do YouTube/Google e do LRCLIB (letras). As miniaturas vêm apenas dos CDNs de imagem do Google.
+- Conexões apenas por HTTPS (rustls) e só para domínios do YouTube/Google, do LRCLIB (letras) e, se você conectar, da API do Nightbot. As miniaturas vêm apenas dos CDNs de imagem do Google.
 - O histórico de reprodução vai para a sua conta só se "Registrar histórico" estiver ligado nas Configurações.
 - Dados locais: `%LOCALAPPDATA%\ytmusic-rs` (banco, cache de capas, downloads offline, log).
 
@@ -84,6 +107,7 @@ Os programas são procurados nesta ordem: a pasta do `ytmusic-rs.exe`, o `PATH` 
 | Parou de tocar tudo de repente | O YouTube muda com frequência: **Configurações › Atualizar yt-dlp**. (Instalado pelo winget? `winget upgrade yt-dlp.yt-dlp`.) |
 | "Sem conexão com a internet" | As músicas baixadas continuam tocando em **Biblioteca › Downloads**. |
 | Janela de login não abre | Instale o WebView2 Runtime da Microsoft. |
+| Pedidos do Nightbot não aparecem | Confira em **A seguir** se o Modo Nightbot está ligado e se há erro ao lado do botão; "Sessão do Nightbot expirou" = conecte de novo nas Configurações. |
 | Logs para relatar um problema | `%LOCALAPPDATA%\ytmusic-rs\ytmusic-rs.log` (sem cookies nem tokens). |
 
 ## Consumo de recursos (release, Ryzen 7 5700X, RTX 5060 Ti, Windows 11)
@@ -99,7 +123,7 @@ CPU em % do total da máquina (16 threads, como no Gerenciador de Tarefas). Entr
 
 ## Compilar do código-fonte
 
-Requisitos: Rust estável (MSVC) e o Visual Studio Build Tools (C++, com o Windows SDK, que fornece o `rc.exe` para o ícone). O `.cargo/config.toml` liga o CRT estático.
+Requisitos: Rust estável (MSVC) e o Visual Studio Build Tools (C++, com o Windows SDK, que fornece o `rc.exe` para o ícone, e as "Ferramentas do CMake", que compilam o libopus da qualidade Economia). O `.cargo/config.toml` liga o CRT estático e aponta o cmake do VS Build Tools 2022. Com outra edição do Visual Studio, defina `CMAKE` com o caminho do `cmake.exe`, ou compile sem Opus com `cargo build --release --no-default-features` (nesse caso a Economia volta ao AAC).
 
 ```powershell
 cargo build --release          # target\release\ytmusic-rs.exe
@@ -112,7 +136,7 @@ A arquitetura, os contratos internos e as decisões técnicas estão em [`CLAUDE
 
 ## Limitações
 
-- Só AAC-LC/M4A (o decodificador não tem Opus nem o SBR do HE-AAC).
+- Alta/Média tocam AAC-LC/M4A; a Economia usa Opus/WebM. O HE-AAC (itag 139) não é usado, porque o decodificador não tem SBR. Os downloads offline são sempre AAC/M4A.
 - A alternância Música ↔ Vídeo depende de o YouTube Music oferecer a versão vinculada para a conta/região.
 - O Discord Rich Presence exige um Application ID criado pelo próprio usuário no portal de desenvolvedores do Discord.
 - Os itens do menu da bandeja são fixos (o rótulo "Reproduzir/Pausar" não muda com o estado).

@@ -38,7 +38,7 @@ pub fn show(
         ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
         for chip in &chips {
             let sel = chip.selected;
-            let (fill, color) = if sel { (theme::TEXT, theme::ON_LIGHT) } else { (theme::SURFACE, theme::TEXT) };
+            let (fill, color) = if sel { (theme::text(), theme::on_light()) } else { (theme::surface(), theme::text()) };
             let btn = egui::Button::new(egui::RichText::new(&chip.label).color(color).size(14.0))
                 .fill(fill)
                 .corner_radius(8)
@@ -88,14 +88,14 @@ fn top_card(ui: &mut Ui, top: &crate::models::TopResult, cx: &mut Ctx, out: &mut
     let card_w = (width * 0.45).clamp(320.0, 520.0);
     let h = 200.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(card_w, h), Sense::click());
-    ui.painter().rect_filled(rect, 10, if resp.hovered() { theme::HOVER } else { theme::SURFACE });
+    ui.painter().rect_filled(rect, 10, if resp.hovered() { theme::hover() } else { theme::surface() });
     let item = &top.item;
     let round = item.kind == ItemKind::Artist;
     let img = Rect::from_min_size(rect.min + vec2(20.0, 20.0), vec2(96.0, 96.0));
     thumb(ui, cx.thumbs, item.thumbnail.as_deref(), img, if round { 48 } else { 6 });
     let x = img.right() + 20.0;
-    text_line(ui, pos2(x, img.top() + 18.0), &item.title, theme::font_bold(26.0), theme::TEXT, rect.right() - x - 16.0);
-    text_line(ui, pos2(x, img.top() + 56.0), &item.subtitle, theme::font(14.0), theme::TEXT_DIM, rect.right() - x - 16.0);
+    text_line(ui, pos2(x, img.top() + 18.0), &item.title, theme::font_bold(26.0), theme::text(), rect.right() - x - 16.0);
+    text_line(ui, pos2(x, img.top() + 56.0), &item.subtitle, theme::font(14.0), theme::text_dim(), rect.right() - x - 16.0);
     let btn_rect = Rect::from_min_size(pos2(rect.left() + 20.0, rect.bottom() - 56.0), vec2(card_w - 40.0, 40.0));
     let mut clicked_button = false;
     ui.scope_builder(egui::UiBuilder::new().max_rect(btn_rect), |ui| {

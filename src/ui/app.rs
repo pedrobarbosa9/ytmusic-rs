@@ -1,6 +1,7 @@
 //! Aplicativo egui: serviços, roteamento, carregamento de telas, mutações e
 //! layout (barra superior, lateral, player, fila, conteúdo).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -32,6 +33,7 @@ use crate::models::{
     AccountInfo, BrowseTarget, ItemKind, LibrarySort, LibraryTab, LikeStatus, Lyrics, MediaItem, Page, PageChunk,
     PageKind, Privacy, Related, SearchResults, Section, SectionLayout, Settings, Suggestions, Track, WatchInfo,
 };
+use crate::nightbot::{self, NbCmd, NightbotHandle};
 use crate::offline::Offline;
 use crate::os::{self, window, OsCmd, OsHandle, UiNotice};
 use crate::util::redact;
@@ -71,6 +73,8 @@ enum AppMsg {
     YtdlpUpdated(anyhow::Result<String>),
     /// Faixas de um álbum/playlist pedidas pelo menu do card.
     CollectionTracks { title: String, op: CollectionOp, result: anyhow::Result<Vec<Track>> },
+    /// Fim do "Conectar Nightbot" (janela de autorização + troca do código).
+    Nightbot(anyhow::Result<nightbot::token::NightbotAuth>),
 }
 
 /// Tamanho do mini-player (pontos lógicos).
@@ -140,6 +144,12 @@ pub struct YtmApp {
     tray_tooltip: String,
     /// Medição do período oculto na bandeja (`--soak`).
     soak_tray: Arc<std::sync::Mutex<Option<soak::TrayStats>>>,
+    /// Modo Nightbot (tarefa de sincronização dos pedidos do chat).
+    nightbot: NightbotHandle,
+    nightbot_api: nightbot::api::NightbotApi,
+    nightbot_task: Option<AbortHandle>,
+    /// Liga/desliga a extensão `now_playing.txt` sem reiniciar.
+    now_playing: Arc<AtomicBool>,
 }
 
 impl YtmApp {
@@ -177,10 +187,37 @@ impl YtmApp {
         let offline =
             Offline::new(store.clone(), paths::offline_dir(), api.clone(), resolver.clone(), handle.clone(), repaint.clone());
         let player =
-            PlayerHandle::spawn(&handle, api.clone(), resolver.clone(), offline.clone(), settings.clone(), repaint);
+            PlayerHandle::spawn(&handle, api.clone(), resolver.clone(), offline.clone(), settings.clone(), repaint.clone());
+        let now_playing = Arc::new(AtomicBool::new(settings.now_playing_file));
         crate::ext::spawn_host(
             player.subscribe(),
-            vec![Box::new(crate::ext::history::LocalHistory::new(store.clone()))],
+            vec![
+                Box::new(crate::ext::history::LocalHistory::new(store.clone())),
+                Box::new(crate::ext::now_playing::NowPlayingFile::new(
+                    now_playing.clone(),
+                    crate::ext::now_playing::NowPlayingFile::default_path(),
+                )),
+            ],
+        );
+        // Tema salvo (presets ou JSON do usuário), aplicado antes do 1º frame.
+        theme::apply(&ctx, theme::resolve(&settings.theme, &theme::themes_dir()));
+        // Nightbot: token DPAPI salvo (nunca no --soak) e tarefa de sincronização.
+        let nightbot_api = nightbot::api::NightbotApi::new(http.clone(), nightbot::api::API_BASE);
+        let nb_auth = if opts.soak_cycles.is_some() { None } else { nightbot::token::load() };
+        let nb_player = player.clone();
+        let nightbot = NightbotHandle::spawn(
+            &handle,
+            nightbot_api.clone(),
+            player.subscribe(),
+            Box::new(move |reqs| nb_player.send(PlayerCmd::Requests(reqs))),
+            Box::new(|auth| {
+                if let Err(e) = nightbot::token::save(auth) {
+                    tracing::warn!("token do Nightbot não salvo: {}", redact::error(&e));
+                }
+            }),
+            &settings,
+            nb_auth,
+            repaint,
         );
         let thumbs = ThumbCache::new(http, handle.clone(), store.clone());
         let (tx, rx) = channel();
@@ -250,6 +287,10 @@ impl YtmApp {
             persist,
             tray_tooltip: String::new(),
             soak_tray: Arc::default(),
+            nightbot,
+            nightbot_api,
+            nightbot_task: None,
+            now_playing,
         };
         if app.soak.is_some() {
             // O soak toca faixas de verdade para exercitar fila/letras/relacionados: sem som.
@@ -675,6 +716,7 @@ impl YtmApp {
                     Ok(_) => self.toast("Nada para baixar nesta playlist"),
                     Err(e) => self.toast(format!("Não foi possível fixar: {}", redact::error(&e))),
                 },
+                AppMsg::Nightbot(result) => self.on_nightbot_connected(result),
                 AppMsg::CollectionTracks { title, op, result } => match result {
                     Ok(tracks) if !tracks.is_empty() => self.apply_collection(title, op, tracks),
                     Ok(_) => self.toast(format!("\"{title}\" não tem faixas")),
@@ -686,6 +728,54 @@ impl YtmApp {
             self.toast(notice);
             self.refresh_downloads_view();
         }
+    }
+
+    fn on_nightbot_connected(&mut self, result: anyhow::Result<nightbot::token::NightbotAuth>) {
+        self.nightbot_task = None;
+        match result {
+            Ok(auth) => {
+                if let Err(e) = nightbot::token::save(&auth) {
+                    self.toast(format!("Nightbot conectado, mas o token não foi salvo: {}", redact::error(&e)));
+                }
+                if let Some(Dialog::Settings { nightbot: p, draft, .. }) = &mut self.dialog {
+                    draft.nightbot_client_id = auth.client_id.clone();
+                    draft.nightbot_redirect = auth.redirect_uri.clone();
+                    p.busy = false;
+                    p.error = None;
+                    p.user = Some(auth.user.clone());
+                    zeroize::Zeroize::zeroize(&mut p.secret);
+                }
+                self.settings.nightbot_client_id = auth.client_id.clone();
+                self.settings.nightbot_redirect = auth.redirect_uri.clone();
+                self.store.save_settings(&self.settings);
+                self.toast(format!("Nightbot conectado: {}", auth.user));
+                self.nightbot.send(NbCmd::Connected(Box::new(auth)));
+            }
+            Err(e) => {
+                let msg = redact::error(&e);
+                tracing::warn!("conectar Nightbot: {msg}");
+                match &mut self.dialog {
+                    Some(Dialog::Settings { nightbot: p, .. }) => {
+                        p.busy = false;
+                        p.error = Some(msg);
+                    }
+                    _ => self.toast(format!("Nightbot: {msg}")),
+                }
+            }
+        }
+    }
+
+    /// Liga/desliga o Modo Nightbot (aba A seguir ou Configurações).
+    fn set_nightbot_mode(&mut self, on: bool) {
+        if on && self.nightbot.status().user.is_none() {
+            self.toast("Conecte o Nightbot em Configurações primeiro");
+            self.handle_action(Action::OpenSettings);
+            return;
+        }
+        self.settings.nightbot_mode = on;
+        self.store.save_settings(&self.settings);
+        self.nightbot.send(NbCmd::Settings(Box::new(self.settings.clone())));
+        self.toast(if on { "Modo Nightbot ligado: pedidos do chat tocam primeiro" } else { "Modo Nightbot desligado" });
     }
 
     fn apply_collection(&mut self, title: String, op: CollectionOp, tracks: Vec<Track>) {
@@ -764,14 +854,19 @@ impl YtmApp {
     fn load_panel_data(&mut self, track: Option<&Track>) {
         let Some(track) = track.cloned() else { return };
         if self.panel.wants_lyrics() {
-            self.panel.lyrics = Load::Loading;
-            let lyrics_id = self.panel.info.ready().and_then(|i| i.lyrics_id.clone());
-            let api = self.api.clone();
-            self.spawn(async move {
-                let video_id = track.video_id.clone();
-                let result = fetch_lyrics(&api, lyrics_id.as_deref(), &track).await;
-                AppMsg::Lyrics { video_id, result }
-            });
+            // Cache local (SQLite): instantâneo e sem rede; senão busca e grava.
+            if let Some(hit) = self.store.lyrics_get(&track.video_id) {
+                self.panel.lyrics = Load::Ready(hit);
+            } else {
+                self.panel.lyrics = Load::Loading;
+                let lyrics_id = self.panel.info.ready().and_then(|i| i.lyrics_id.clone());
+                let (api, store) = (self.api.clone(), self.store.clone());
+                self.spawn(async move {
+                    let video_id = track.video_id.clone();
+                    let result = crate::api::lyrics::cached(&api, &store, lyrics_id.as_deref(), &track).await;
+                    AppMsg::Lyrics { video_id, result }
+                });
+            }
         }
         if self.panel.wants_related() {
             self.panel.related = Load::Loading;
@@ -916,7 +1011,15 @@ impl YtmApp {
                 self.player.send(PlayerCmd::PlayTracks { tracks, start, shuffle, playlist_id })
             }
             Action::PlayIndex(i) => self.player.send(PlayerCmd::PlayIndex(i)),
-            Action::QueueRemove(i) => self.player.send(PlayerCmd::Remove(i)),
+            Action::QueueRemove(i) => {
+                // Pedido do chat removido aqui sai da fila do Nightbot também.
+                let req = self.player.view().queue.items.get(i).and_then(|t| t.request.clone());
+                if let Some(r) = req.filter(|r| r.source != crate::models::RequestSource::Playlist) {
+                    self.nightbot.send(NbCmd::Remove(r.id));
+                }
+                self.player.send(PlayerCmd::Remove(i));
+            }
+            Action::NightbotMode(on) => self.set_nightbot_mode(on),
             Action::QueueMove { from, to } => self.player.send(PlayerCmd::Move { from, to }),
             Action::QueueChip(i) => self.player.send(PlayerCmd::QueueChip(i)),
             Action::SeekTo(pos) => self.player.engine().seek(pos),
@@ -1017,7 +1120,9 @@ impl YtmApp {
                 let used_mb = self.offline.status().used_bytes / (1024 * 1024);
                 let path = self.resolver.ytdlp_path();
                 let ytdlp = dialogs::YtdlpPanel { path: path.as_ref().map(|p| p.display().to_string()), ..Default::default() };
-                self.dialog = Some(Dialog::Settings { draft: self.settings.clone(), used_mb, ytdlp });
+                let nightbot = dialogs::NightbotPanel::new(self.nightbot.status().user);
+                let themes = theme::available(&theme::themes_dir()).into_iter().map(|e| (e.id, e.name)).collect();
+                self.dialog = Some(Dialog::Settings { draft: self.settings.clone(), used_mb, ytdlp, nightbot, themes });
                 if path.is_some() {
                     let resolver = self.resolver.clone();
                     self.spawn(async move { AppMsg::YtdlpVersion(resolver.ytdlp_version().await) });
@@ -1122,7 +1227,44 @@ impl YtmApp {
     fn handle_dialog(&mut self, action: DialogAction) {
         let api = self.api.clone();
         match action {
-            DialogAction::Close => self.dialog = None,
+            DialogAction::Close => {
+                // Cancelar as Configurações desfaz a prévia do tema.
+                if matches!(&self.dialog, Some(Dialog::Settings { draft, .. }) if draft.theme != self.settings.theme) {
+                    theme::apply(&self.ctx, theme::resolve(&self.settings.theme, &theme::themes_dir()));
+                }
+                self.dialog = None;
+            }
+            DialogAction::PreviewTheme(id) => theme::apply(&self.ctx, theme::resolve(&id, &theme::themes_dir())),
+            DialogAction::OpenThemesFolder => open_folder(&theme::themes_dir()),
+            DialogAction::OpenNightbotApps => self.ctx.open_url(egui::OpenUrl::new_tab(nightbot::APPS_URL)),
+            DialogAction::NightbotConnect { client_id, client_secret, redirect } => {
+                if let Some(Dialog::Settings { nightbot, .. }) = &mut self.dialog {
+                    nightbot.busy = true;
+                    nightbot.error = None;
+                }
+                let api = self.nightbot_api.clone();
+                if let Some(t) = self.nightbot_task.take() {
+                    t.abort();
+                }
+                self.nightbot_task = Some(self.spawn(async move {
+                    let mut secret = client_secret;
+                    let r = nightbot::oauth::connect(&api, &client_id, &secret, &redirect).await;
+                    zeroize::Zeroize::zeroize(&mut secret);
+                    AppMsg::Nightbot(r)
+                }));
+            }
+            DialogAction::NightbotDisconnect => {
+                self.nightbot.send(NbCmd::Disconnect);
+                nightbot::token::delete();
+                if let Some(Dialog::Settings { nightbot, draft, .. }) = &mut self.dialog {
+                    nightbot.user = None;
+                    draft.nightbot_mode = false;
+                }
+                self.settings.nightbot_mode = false;
+                self.store.save_settings(&self.settings);
+                self.nightbot.send(NbCmd::Settings(Box::new(self.settings.clone())));
+                self.toast("Nightbot desconectado (token revogado e apagado)");
+            }
             DialogAction::UpdateYtdlp => {
                 if let Some(Dialog::Settings { ytdlp, .. }) = &mut self.dialog {
                     ytdlp.updating = true;
@@ -1138,6 +1280,17 @@ impl YtmApp {
                     self.offline.set_settings(s.clone());
                     self.player.send(PlayerCmd::Settings(s.clone()));
                     self.os.send(OsCmd::Settings(Box::new(s.clone())));
+                    self.nightbot.send(NbCmd::Settings(Box::new(s.clone())));
+                    if s.theme != self.settings.theme {
+                        theme::apply(&self.ctx, theme::resolve(&s.theme, &theme::themes_dir()));
+                    }
+                    self.now_playing.store(s.now_playing_file, Ordering::Relaxed);
+                    if s.now_playing_file && !self.settings.now_playing_file {
+                        let line = self.player.view().current().map(Track::now_playing_line).unwrap_or_default();
+                        crate::ext::now_playing::write_atomic(&crate::ext::now_playing::NowPlayingFile::default_path(), &line);
+                    } else if !s.now_playing_file {
+                        let _ = std::fs::remove_file(crate::ext::now_playing::NowPlayingFile::default_path());
+                    }
                     let hotkeys_changed = s.global_hotkeys != self.settings.global_hotkeys || s.hotkeys != self.settings.hotkeys;
                     self.settings = s;
                     if hotkeys_changed {
@@ -1253,7 +1406,7 @@ impl YtmApp {
     fn top_bar_inner(&mut self, ctx: &egui::Context, out: &mut Vec<Action>) {
         egui::TopBottomPanel::top("top")
             .exact_height(64.0)
-            .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(16, 0)))
+            .frame(egui::Frame::new().fill(theme::bg()).inner_margin(egui::Margin::symmetric(16, 0)))
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     if widgets::icon_button(ui, "☰", 18.0, true).on_hover_text("Menu").clicked() {
@@ -1268,9 +1421,9 @@ impl YtmApp {
                     ui.add_space(6.0);
                     let (r, resp) = ui.allocate_exact_size(vec2(118.0, 30.0), Sense::click());
                     let c = pos2(r.left() + 15.0, r.center().y);
-                    ui.painter().circle_filled(c, 13.0, theme::ACCENT);
-                    ui.painter().text(c + vec2(1.0, 0.0), Align2::CENTER_CENTER, "▶", theme::font(13.0), theme::ON_DARK);
-                    ui.painter().text(pos2(c.x + 20.0, c.y), Align2::LEFT_CENTER, "Music", theme::font_bold(20.0), theme::TEXT);
+                    ui.painter().circle_filled(c, 13.0, theme::accent());
+                    ui.painter().text(c + vec2(1.0, 0.0), Align2::CENTER_CENTER, "▶", theme::font(13.0), theme::on_dark());
+                    ui.painter().text(pos2(c.x + 20.0, c.y), Align2::LEFT_CENTER, "Music", theme::font_bold(20.0), theme::text());
                     if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                         out.push(Action::Navigate(Route::Home));
                     }
@@ -1300,8 +1453,8 @@ impl YtmApp {
                             if photo.is_some() {
                                 widgets::thumb(ui, &mut self.thumbs, photo.as_deref(), r, 17);
                             } else {
-                                ui.painter().circle_filled(r.center(), 17.0, theme::AVATAR);
-                                ui.painter().text(r.center(), Align2::CENTER_CENTER, initial, theme::font_bold(16.0), theme::ON_DARK);
+                                ui.painter().circle_filled(r.center(), 17.0, theme::avatar());
+                                ui.painter().text(r.center(), Align2::CENTER_CENTER, initial, theme::font_bold(16.0), theme::on_dark());
                             }
                             let handle = self.account.as_ref().and_then(|a| a.handle.clone()).unwrap_or_default();
                             resp.on_hover_text(format!("{name}\n{handle}"));
@@ -1337,7 +1490,7 @@ impl YtmApp {
             .show(ctx, |ui| {
                 for (msg, _) in &self.toasts {
                     egui::Frame::new()
-                        .fill(theme::TOAST)
+                        .fill(theme::toast())
                         .corner_radius(6)
                         .inner_margin(egui::Margin::symmetric(14, 10))
                         .show(ui, |ui| {
@@ -1458,7 +1611,7 @@ impl YtmApp {
         let mut toggle_top = false;
         let mut expand = false;
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::PLAYER).inner_margin(egui::Margin::same(10)))
+            .frame(egui::Frame::new().fill(theme::player()).inner_margin(egui::Margin::same(10)))
             .show(ctx, |ui| {
                 let full = ui.max_rect();
                 let img = egui::Rect::from_min_size(full.min, vec2(full.height() - 6.0, full.height() - 6.0));
@@ -1466,10 +1619,10 @@ impl YtmApp {
                 let x = img.right() + 12.0;
                 let w = full.right() - x;
                 if let Some(t) = current {
-                    widgets::text_line(ui, pos2(x, full.top() + 2.0), &t.title, theme::font_bold(15.0), theme::TEXT, w);
-                    widgets::text_line(ui, pos2(x, full.top() + 22.0), &t.artist, theme::font(13.0), theme::TEXT_DIM, w);
+                    widgets::text_line(ui, pos2(x, full.top() + 2.0), &t.title, theme::font_bold(15.0), theme::text(), w);
+                    widgets::text_line(ui, pos2(x, full.top() + 22.0), &t.artist, theme::font(13.0), theme::text_dim(), w);
                 } else {
-                    widgets::text_line(ui, pos2(x, full.top() + 10.0), "Nada tocando", theme::font(14.0), theme::TEXT_DIM, w);
+                    widgets::text_line(ui, pos2(x, full.top() + 10.0), "Nada tocando", theme::font(14.0), theme::text_dim(), w);
                 }
                 let controls = egui::Rect::from_min_max(pos2(x - 4.0, full.top() + 44.0), pos2(full.right(), full.bottom() - 8.0));
                 ui.scope_builder(egui::UiBuilder::new().max_rect(controls), |ui| {
@@ -1481,7 +1634,7 @@ impl YtmApp {
                         }
                         let playing = matches!(status.state, PlaybackState::Playing | PlaybackState::Buffering);
                         if loading || status.state == PlaybackState::Loading {
-                            ui.add(egui::Spinner::new().size(22.0).color(theme::TEXT));
+                            ui.add(egui::Spinner::new().size(22.0).color(theme::text()));
                         } else {
                             let r = widgets::icon_button(ui, if playing { "⏸" } else { "▶" }, 22.0, has);
                             r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Reproduzir/pausar"));
@@ -1515,8 +1668,8 @@ impl YtmApp {
                 let dur = status.duration.or(current.and_then(|t| t.duration)).unwrap_or_default();
                 let bar = egui::Rect::from_min_size(pos2(x, full.bottom() - 4.0), vec2(w, 3.0));
                 let frac = if dur.is_zero() { 0.0 } else { (status.position.as_secs_f32() / dur.as_secs_f32()).clamp(0.0, 1.0) };
-                ui.painter().rect_filled(bar, 1, theme::PROGRESS_TRACK);
-                ui.painter().rect_filled(egui::Rect::from_min_size(bar.min, vec2(w * frac, 3.0)), 1, theme::ACCENT);
+                ui.painter().rect_filled(bar, 1, theme::progress_track());
+                ui.painter().rect_filled(egui::Rect::from_min_size(bar.min, vec2(w * frac, 3.0)), 1, theme::accent());
                 let hit = ui.interact(bar.expand2(vec2(0.0, 5.0)), ui.id().with("mini-seek"), Sense::click());
                 if let (true, Some(p)) = (hit.clicked() && !dur.is_zero(), hit.interact_pointer_pos()) {
                     let f = ((p.x - bar.left()) / bar.width()).clamp(0.0, 1.0);
@@ -1673,34 +1826,12 @@ impl YtmApp {
     }
 }
 
-/// Letra oficial do YouTube Music primeiro; se não houver ou não for
-/// sincronizada, LRCLIB (sincronizada). Sem nenhuma sincronizada, a oficial em texto.
-async fn fetch_lyrics(api: &InnerTube, lyrics_id: Option<&str>, track: &Track) -> anyhow::Result<Option<Lyrics>> {
-    let official = match lyrics_id {
-        Some(id) => match api.lyrics(id).await {
-            Ok(l) => l,
-            Err(e) => {
-                tracing::debug!("letra oficial: {}", redact::error(&e));
-                None
-            }
-        },
-        None => None,
-    };
-    if official.as_ref().is_some_and(|l| l.synced) {
-        return Ok(official);
+/// Abre uma pasta do app no Explorer (caminho absoluto, sem shell).
+fn open_folder(path: &std::path::Path) {
+    let windir = std::env::var_os("WINDIR").map(std::path::PathBuf::from).unwrap_or_else(|| "C:\\Windows".into());
+    if let Err(e) = std::process::Command::new(windir.join("explorer.exe")).arg(path).spawn() {
+        tracing::warn!("abrir pasta: {e}");
     }
-    let lrclib = match crate::api::lrclib::fetch(api.http(), track).await {
-        Ok(l) => l,
-        Err(e) => {
-            tracing::debug!("lrclib: {}", redact::error(&e));
-            None
-        }
-    };
-    Ok(match (official, lrclib) {
-        (_, Some(l)) if l.synced => Some(l),
-        (Some(o), _) => Some(o),
-        (None, l) => l,
-    })
 }
 
 /// Todas as faixas de uma playlist/álbum (segue as continuações; teto de 2000).
@@ -1760,20 +1891,20 @@ pub enum BannerClick {
 pub fn banner(ctx: &egui::Context, id: &str, text: &str, buttons: &[&str], dismissible: bool) -> Option<BannerClick> {
     let mut click = None;
     a11y_group(ctx, "banner", || egui::TopBottomPanel::top(id.to_owned())
-        .frame(egui::Frame::new().fill(theme::WARNING_BG).inner_margin(egui::Margin::symmetric(16, 8)))
+        .frame(egui::Frame::new().fill(theme::warning_bg()).inner_margin(egui::Margin::symmetric(16, 8)))
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 // Largura dos botões medida pelo texto (o resto fica para a mensagem).
                 let btn_w: f32 = buttons
                     .iter()
-                    .map(|b| ui.fonts(|f| f.layout_no_wrap((*b).to_owned(), theme::font(14.0), theme::TEXT).size().x) + 44.0)
+                    .map(|b| ui.fonts(|f| f.layout_no_wrap((*b).to_owned(), theme::font(14.0), theme::text()).size().x) + 44.0)
                     .sum::<f32>()
                     + if dismissible { 34.0 } else { 0.0 };
-                ui.label(egui::RichText::new("⚠").font(theme::font(16.0)).color(theme::WARNING));
+                ui.label(egui::RichText::new("⚠").font(theme::font(16.0)).color(theme::warning()));
                 let text_w = (ui.available_width() - btn_w - 12.0).max(160.0);
                 ui.allocate_ui_with_layout(vec2(text_w, 0.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.set_max_width(text_w);
-                    ui.add(egui::Label::new(egui::RichText::new(text).font(theme::font(14.0)).color(theme::TEXT)).wrap());
+                    ui.add(egui::Label::new(egui::RichText::new(text).font(theme::font(14.0)).color(theme::text())).wrap());
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if dismissible && widgets::icon_button(ui, "✖", 13.0, true).on_hover_text("Dispensar").clicked() {
@@ -1939,7 +2070,7 @@ impl eframe::App for YtmApp {
         let mut player_action = None;
         a11y_group(ctx, "player-bar", || egui::TopBottomPanel::bottom("player")
             .exact_height(player_bar::BAR_HEIGHT)
-            .frame(egui::Frame::new().fill(theme::PLAYER))
+            .frame(egui::Frame::new().fill(theme::player()))
             .show(ctx, |ui| {
                 let bar = BarState {
                     track: current.as_ref(),
@@ -1959,7 +2090,7 @@ impl eframe::App for YtmApp {
         egui::SidePanel::left("sidebar")
             .resizable(false)
             .exact_width(if self.sidebar_open { sidebar::WIDTH_OPEN } else { sidebar::WIDTH_COLLAPSED })
-            .frame(egui::Frame::new().fill(theme::SIDEBAR).inner_margin(egui::Margin::symmetric(8, 0)))
+            .frame(egui::Frame::new().fill(theme::sidebar()).inner_margin(egui::Margin::symmetric(8, 0)))
             .show(ctx, |ui| {
                 sidebar::show(ui, self.sidebar_open, self.logged_in, sidebar_idx, &self.playlists, &mut actions)
             });
@@ -1968,16 +2099,17 @@ impl eframe::App for YtmApp {
             egui::SidePanel::right("player-panel")
                 .resizable(false)
                 .exact_width(panel::WIDTH)
-                .frame(egui::Frame::new().fill(theme::SIDEBAR).inner_margin(egui::Margin::symmetric(12, 0)))
+                .frame(egui::Frame::new().fill(theme::sidebar()).inner_margin(egui::Margin::symmetric(12, 0)))
                 .show(ctx, |ui| {
                     let view = self.player.view().clone();
                     let playing = current.as_ref().map(|t| t.video_id.as_str());
+                    self.panel.nightbot = Some(self.nightbot.status());
                     panel::show(ui, &mut self.panel, &view, status.position, &mut self.thumbs, playing, &mut actions);
                 });
         }
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin { left: 32, right: 16, top: 0, bottom: 0 }))
+            .frame(egui::Frame::new().fill(theme::bg()).inner_margin(egui::Margin { left: 32, right: 16, top: 0, bottom: 0 }))
             .show(ctx, |ui| {
                 let playing = current.as_ref().map(|t| t.video_id.as_str());
                 let mut cx =

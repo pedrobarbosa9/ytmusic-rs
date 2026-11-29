@@ -1,0 +1,217 @@
+//! UI headless (kittest) da v1.1: seção Nightbot das Configurações (conectar,
+//! desconectar, modo), seletor de temas com prévia e cabeçalho/rótulos do Modo
+//! Nightbot na aba A seguir.
+
+use std::time::Duration;
+
+use eframe::egui::{self, vec2};
+use egui_kittest::kittest::Queryable;
+use egui_kittest::Harness;
+
+use super::actions::Action;
+use super::dialogs::{self, Dialog, DialogAction, NightbotPanel};
+use super::queue::{self, QueueUi, NIGHTBOT_MODE};
+use super::thumbs::ThumbCache;
+use crate::audio::controller::PlayerView;
+use crate::models::{RequestSource, Settings, SongRequest, Track};
+use crate::nightbot::NbStatus;
+
+fn themed(ctx: &egui::Context) -> bool {
+    let id = egui::Id::new("v11-themed");
+    if ctx.data(|d| d.get_temp::<bool>(id).unwrap_or(false)) {
+        return true;
+    }
+    super::theme::install(ctx);
+    ctx.data_mut(|d| d.insert_temp(id, true));
+    false
+}
+
+struct DialogState {
+    dialog: Dialog,
+    action: Option<DialogAction>,
+}
+
+fn settings(user: Option<&str>) -> Harness<'static, DialogState> {
+    let themes = super::theme::presets().iter().map(|(id, n, _)| (id.to_string(), n.to_string())).collect();
+    let dialog = Dialog::Settings {
+        draft: Settings::default(),
+        used_mb: 0,
+        ytdlp: Default::default(),
+        nightbot: NightbotPanel::new(user.map(str::to_owned)),
+        themes,
+    };
+    Harness::builder().with_size(vec2(900.0, 900.0)).build_state(
+        |ctx, s: &mut DialogState| {
+            if !themed(ctx) {
+                return;
+            }
+            if let Some(a) = dialogs::show(ctx, &mut s.dialog, &[], false) {
+                s.action = Some(a);
+            }
+        },
+        DialogState { dialog, action: None },
+    )
+}
+
+/// Rola o diálogo até o fim (a seção Nightbot fica abaixo da dobra).
+fn scroll_down(h: &mut Harness<'_, DialogState>) {
+    for _ in 0..6 {
+        h.input_mut().events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -400.0),
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run();
+    }
+}
+
+#[test]
+fn settings_nightbot_connect_requires_credentials() {
+    let mut h = settings(None);
+    h.run();
+    h.get_by_label("Nightbot Song Request");
+    scroll_down(&mut h);
+    h.get_by_label(dialogs::NIGHTBOT_CONNECT).click();
+    h.run();
+    assert!(h.state().action.is_none(), "sem Client ID/Secret o botão fica desabilitado");
+    if let Dialog::Settings { draft, nightbot, .. } = &mut h.state_mut().dialog {
+        draft.nightbot_client_id = " meu-app ".into();
+        nightbot.secret = "segredo".into();
+    }
+    h.run();
+    h.get_by_label(dialogs::NIGHTBOT_CONNECT).click();
+    h.run();
+    match &h.state().action {
+        Some(DialogAction::NightbotConnect { client_id, client_secret, redirect }) => {
+            assert_eq!((client_id.as_str(), client_secret.as_str()), ("meu-app", "segredo"));
+            assert_eq!(redirect, crate::models::NIGHTBOT_REDIRECT);
+        }
+        _ => panic!("esperava NightbotConnect"),
+    }
+    // Autorizando: spinner no lugar do botão; erro aparece na seção.
+    h.state_mut().action = None;
+    if let Dialog::Settings { nightbot, .. } = &mut h.state_mut().dialog {
+        nightbot.busy = true;
+    }
+    h.run_steps(2);
+    assert!(h.query_by_label(dialogs::NIGHTBOT_CONNECT).is_none());
+    h.get_by_label_contains("Autorize na janela do Nightbot");
+    if let Dialog::Settings { nightbot, .. } = &mut h.state_mut().dialog {
+        nightbot.busy = false;
+        nightbot.error = Some("autorização negada no Nightbot".into());
+    }
+    h.run_steps(2);
+    h.get_by_label_contains("autorização negada");
+}
+
+#[test]
+fn settings_nightbot_connected_mode_and_disconnect() {
+    let mut h = settings(Some("MeuCanal"));
+    h.run();
+    scroll_down(&mut h);
+    h.get_by_label_contains("Conectado como MeuCanal");
+    assert!(h.query_by_label(dialogs::NIGHTBOT_CONNECT).is_none());
+    h.get_by_label("Modo Nightbot: pedidos do chat tocam antes da fila").click();
+    h.get_by_label("Gravar a faixa atual em now_playing.txt (overlays do OBS)").click();
+    h.run();
+    h.get_by_label(dialogs::SETTINGS_SAVE).click();
+    h.run();
+    assert!(matches!(&h.state().action, Some(DialogAction::SaveSettings(s)) if s.nightbot_mode && s.now_playing_file));
+    h.state_mut().action = None;
+    h.get_by_label(dialogs::NIGHTBOT_DISCONNECT).click();
+    h.run();
+    assert!(matches!(h.state().action, Some(DialogAction::NightbotDisconnect)));
+}
+
+#[test]
+fn settings_theme_picker_previews() {
+    let mut h = settings(None);
+    h.run();
+    // 1º ComboBox do diálogo = tema (seção Aparência, no topo).
+    h.get_all_by_role(egui::accesskit::Role::ComboBox).next().expect("seletor de tema").click();
+    h.run();
+    h.get_by_label("Meia-Noite").click();
+    h.run();
+    assert!(matches!(&h.state().action, Some(DialogAction::PreviewTheme(id)) if id == "midnight"));
+    h.state_mut().action = None;
+    h.get_by_label(dialogs::THEMES_FOLDER).click();
+    h.run();
+    assert!(matches!(h.state().action, Some(DialogAction::OpenThemesFolder)));
+    h.state_mut().action = None;
+    h.get_by_label(dialogs::SETTINGS_SAVE).click();
+    h.run();
+    assert!(matches!(&h.state().action, Some(DialogAction::SaveSettings(s)) if s.theme == "midnight"));
+}
+
+struct QueueState {
+    view: PlayerView,
+    nb: NbStatus,
+    st: QueueUi,
+    thumbs: Option<ThumbCache>,
+    out: Vec<Action>,
+}
+
+fn request(id: &str, title: &str, user: &str) -> Track {
+    Track {
+        video_id: id.into(),
+        title: title.into(),
+        artist: "Canal".into(),
+        duration: Some(Duration::from_secs(200)),
+        request: Some(SongRequest { id: format!("req-{id}"), user: Some(user.into()), source: RequestSource::Queue }),
+        ..Default::default()
+    }
+}
+
+/// Textos desenhados à mão (linhas da fila usam o painter, fora do accesskit).
+fn painted_texts<S>(h: &Harness<'_, S>) -> Vec<String> {
+    fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for cs in &h.output().shapes {
+        walk(&cs.shape, &mut out);
+    }
+    out
+}
+
+#[test]
+fn queue_nightbot_header_toggles_and_shows_requester() {
+    let mut view = PlayerView::default();
+    let normal = Track { video_id: "pMt0tVdInfc".into(), title: "Faixa atual".into(), artist: "Artista".into(), ..Default::default() };
+    view.queue.set(vec![normal, request("dQw4w9WgXcQ", "Pedido um", "fulano"), request("fJ9rUzIMcZQ", "Pedido dois", "ciclano")], Some(0));
+    let nb = NbStatus { user: Some("MeuCanal".into()), mode: true, pending: 2, requests_enabled: true, error: None };
+    let rt = Box::leak(Box::new(tokio::runtime::Builder::new_current_thread().build().unwrap()));
+    let store = std::sync::Arc::new(crate::cache::store::Store::in_memory(1).unwrap());
+    let thumbs = ThumbCache::new(reqwest::Client::new(), rt.handle().clone(), store);
+    let state = QueueState { view, nb, st: QueueUi::default(), thumbs: Some(thumbs), out: Vec::new() };
+    let mut h = Harness::builder().with_size(vec2(380.0, 700.0)).build_state(
+        |ctx, s: &mut QueueState| {
+            if !themed(ctx) {
+                return;
+            }
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let thumbs = s.thumbs.as_mut().unwrap();
+                queue::show(ui, &s.view, &mut s.st, thumbs, Some(&s.nb), &mut s.out);
+            });
+        },
+        state,
+    );
+    h.run_steps(2);
+    h.get_by_label("2 pedidos");
+    assert!(painted_texts(&h).iter().any(|t| t.contains("Pedido por @fulano")), "rótulo de quem pediu na linha");
+    h.get_by_label(NIGHTBOT_MODE).click();
+    h.run_steps(1);
+    assert!(h.state().out.iter().any(|a| matches!(a, Action::NightbotMode(false))));
+    // Erro do Nightbot aparece no cabeçalho; desconectado = sem cabeçalho.
+    h.state_mut().nb.error = Some("Sessão do Nightbot expirou — reconecte em Configurações".into());
+    h.run_steps(2);
+    h.get_by_label_contains("Sessão do Nightbot expirou");
+    h.state_mut().nb.user = None;
+    h.run_steps(2);
+    assert!(h.query_by_label(NIGHTBOT_MODE).is_none());
+    assert_eq!(queue::subtitle(&request("dQw4w9WgXcQ", "x", "fulano")), "Pedido por @fulano  •  Canal");
+}

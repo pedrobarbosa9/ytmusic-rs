@@ -6,6 +6,7 @@
 //! implementar o trait e registrá-la em [`spawn_host`] na inicialização da UI.
 
 pub mod history;
+pub mod now_playing;
 
 use tokio::sync::broadcast::{self, error::RecvError};
 

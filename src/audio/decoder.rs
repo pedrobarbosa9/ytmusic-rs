@@ -257,6 +257,18 @@ impl DecoderThread {
     }
 }
 
+/// Codecs do symphonia + Opus (libopus estático, recurso `opus`).
+pub(crate) fn codecs() -> &'static symphonia::core::codecs::CodecRegistry {
+    static REG: std::sync::OnceLock<symphonia::core::codecs::CodecRegistry> = std::sync::OnceLock::new();
+    REG.get_or_init(|| {
+        let mut reg = symphonia::core::codecs::CodecRegistry::new();
+        symphonia::default::register_enabled_codecs(&mut reg);
+        #[cfg(feature = "opus")]
+        reg.register_all::<symphonia_adapter_libopus::OpusDecoder>();
+        reg
+    })
+}
+
 fn open_track(
     id: u64,
     stream: Arc<StreamFile>,
@@ -279,9 +291,9 @@ fn open_track(
         .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
         .ok_or_else(|| anyhow!("nenhuma trilha de áudio decodificável"))?;
     let params = track.codec_params.clone();
-    let decoder = symphonia::default::get_codecs()
+    let decoder = codecs()
         .make(&params, &DecoderOptions::default())
-        .context("codec não suportado (apenas AAC/M4A nesta versão)")?;
+        .context("codec não suportado (AAC/M4A ou Opus/WebM)")?;
 
     let rate = params.sample_rate.unwrap_or(44_100);
     let channels = params.channels.map(|c| c.count() as u16).unwrap_or(2);
@@ -515,10 +527,18 @@ mod live_tests {
     #[test]
     #[ignore]
     fn live_resolve_decode_seek() {
+        // Média = AAC/M4A (seek nativo fMP4); Economia = Opus/WebM com o recurso `opus` (seek por Cues).
+        for q in [crate::models::AudioQuality::Medium, crate::models::AudioQuality::Low] {
+            resolve_decode_seek(q);
+        }
+    }
+
+    fn resolve_decode_seek(q: crate::models::AudioQuality) {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let resolver = crate::audio::resolver::Resolver::new(Arc::new(crate::cache::store::Store::in_memory(1).unwrap()));
-        let r = rt.block_on(resolver.resolve("dQw4w9WgXcQ", crate::models::AudioQuality::Medium, None)).expect("resolve");
-        println!("ext={} dur={:?}", r.ext, r.duration);
+        let r = rt.block_on(resolver.resolve("dQw4w9WgXcQ", q, None)).expect("resolve");
+        let itag = r.url.split(['?', '&']).find_map(|kv| kv.strip_prefix("itag=")).unwrap_or("?").to_owned();
+        println!("{}: itag {itag} ext={} dur={:?}", q.label(), r.ext, r.duration);
         let shared = Arc::new(Shared {
             gen: AtomicU64::new(0),
             epoch: AtomicU64::new(0),

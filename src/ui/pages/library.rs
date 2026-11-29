@@ -20,7 +20,7 @@ fn tab_chips(ui: &mut Ui, st: &PageState, tab: LibraryTab, cx: &Ctx, out: &mut V
                 continue;
             }
             let sel = t == tab;
-            let (fill, color) = if sel { (theme::TEXT, theme::ON_LIGHT) } else { (theme::SURFACE, theme::TEXT) };
+            let (fill, color) = if sel { (theme::text(), theme::on_light()) } else { (theme::surface(), theme::text()) };
             let btn = egui::Button::new(egui::RichText::new(t.label()).color(color).size(14.0))
                 .fill(fill)
                 .corner_radius(8)
@@ -59,9 +59,9 @@ fn downloads(ui: &mut Ui, st: &PageState, cx: &mut Ctx, out: &mut Vec<Action>) {
         line.push_str(&format!("  •  baixando “{a}” ({} na fila)", status.queued.saturating_sub(1)));
     }
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(line).color(theme::TEXT_DIM));
+        ui.label(egui::RichText::new(line).color(theme::text_dim()));
         if status.active.is_some() {
-            ui.add(egui::Spinner::new().size(14.0).color(theme::TEXT_DIM));
+            ui.add(egui::Spinner::new().size(14.0).color(theme::text_dim()));
         }
     });
     ui.add_space(12.0);
@@ -76,7 +76,7 @@ fn downloads(ui: &mut Ui, st: &PageState, cx: &mut Ctx, out: &mut Vec<Action>) {
                         out.push(Action::Browse(b.clone()));
                     }
                 }
-                ui.label(egui::RichText::new(&item.subtitle).color(theme::TEXT_DIM));
+                ui.label(egui::RichText::new(&item.subtitle).color(theme::text_dim()));
                 let id = item.browse.as_ref().map(|b| b.browse_id.trim_start_matches("VL").to_owned());
                 if let Some(id) = id {
                     if ui.small_button("▶ Tocar offline").clicked() {
@@ -116,7 +116,7 @@ pub fn show(ui: &mut Ui, st: &PageState, tab: LibraryTab, cx: &mut Ctx, out: &mu
         return;
     }
     if !cx.logged_in {
-        ui.label(egui::RichText::new("Faça login para ver suas playlists, músicas curtidas, álbuns e artistas.").color(theme::TEXT_DIM));
+        ui.label(egui::RichText::new("Faça login para ver suas playlists, músicas curtidas, álbuns e artistas.").color(theme::text_dim()));
         ui.add_space(12.0);
         if widgets::pill(ui, "Fazer login", true).clicked() {
             out.push(Action::OpenLogin);

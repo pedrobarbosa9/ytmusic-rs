@@ -39,9 +39,9 @@ pub fn show(
     ui.separator();
     ui.add_space(10.0);
     if !logged_in {
-        ui.label(egui::RichText::new("Entre para ver suas playlists, curtidas e recomendações.").color(theme::TEXT_DIM));
+        ui.label(egui::RichText::new("Entre para ver suas playlists, curtidas e recomendações.").color(theme::text_dim()));
         ui.add_space(6.0);
-        let btn = egui::Button::new(egui::RichText::new("Fazer login").color(theme::ON_LIGHT)).fill(theme::TEXT).corner_radius(18);
+        let btn = egui::Button::new(egui::RichText::new("Fazer login").color(theme::on_light())).fill(theme::text()).corner_radius(18);
         if ui.add_sized([WIDTH_OPEN - 32.0, 34.0], btn).clicked() {
             out.push(Action::OpenLogin);
         }
@@ -62,9 +62,9 @@ pub fn show(
             for (id, title) in &playlists[range] {
                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
                 if resp.hovered() {
-                    ui.painter().rect_filled(rect, 6, theme::NAV_HOVER);
+                    ui.painter().rect_filled(rect, 6, theme::nav_hover());
                 }
-                text_line(ui, pos2(rect.left() + 12.0, rect.center().y - 9.0), title, theme::font(14.0), theme::TEXT, rect.width() - 20.0);
+                text_line(ui, pos2(rect.left() + 12.0, rect.center().y - 9.0), title, theme::font(14.0), theme::text(), rect.width() - 20.0);
                 if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                     out.push(Action::Navigate(Route::Browse(BrowseTarget::new(format!("VL{id}")))));
                 }
@@ -83,14 +83,14 @@ fn nav_item(ui: &mut Ui, icon: &str, label: &str, open: bool, selected: bool) ->
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
     let p = ui.painter();
     if selected || resp.hovered() {
-        p.rect_filled(rect.shrink2(vec2(2.0, 2.0)), 8, if selected { theme::NAV_SELECTED } else { theme::NAV_HOVER });
+        p.rect_filled(rect.shrink2(vec2(2.0, 2.0)), 8, if selected { theme::nav_selected() } else { theme::nav_hover() });
     }
     if open {
-        p.text(pos2(rect.left() + 18.0, rect.center().y), Align2::LEFT_CENTER, icon, theme::font(20.0), theme::TEXT);
-        p.text(pos2(rect.left() + 58.0, rect.center().y), Align2::LEFT_CENTER, label, theme::font(15.0), theme::TEXT);
+        p.text(pos2(rect.left() + 18.0, rect.center().y), Align2::LEFT_CENTER, icon, theme::font(20.0), theme::text());
+        p.text(pos2(rect.left() + 58.0, rect.center().y), Align2::LEFT_CENTER, label, theme::font(15.0), theme::text());
     } else {
-        p.text(rect.center() - vec2(0.0, 10.0), Align2::CENTER_CENTER, icon, theme::font(22.0), theme::TEXT);
-        p.text(rect.center() + vec2(0.0, 16.0), Align2::CENTER_CENTER, label, theme::font(10.5), theme::TEXT);
+        p.text(rect.center() - vec2(0.0, 10.0), Align2::CENTER_CENTER, icon, theme::font(22.0), theme::text());
+        p.text(rect.center() + vec2(0.0, 16.0), Align2::CENTER_CENTER, label, theme::font(10.5), theme::text());
     }
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }

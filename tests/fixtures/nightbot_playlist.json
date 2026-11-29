@@ -1,0 +1,30 @@
+{
+  "_sort": { "random": "asc" },
+  "_limit": 10,
+  "_offset": 0,
+  "_total": 3,
+  "status": 200,
+  "playlist": [
+    {
+      "_id": "5d1f0e7c8bc4c0c84fca9e01",
+      "createdAt": "2026-11-01T12:00:00.000Z",
+      "updatedAt": "2026-11-01T12:00:00.000Z",
+      "track": {
+        "providerId": "9bZkp7q19f0",
+        "provider": "youtube",
+        "duration": 253,
+        "title": "Música da playlist reserva",
+        "artist": "Artista",
+        "url": "https://youtu.be/9bZkp7q19f0"
+      }
+    },
+    {
+      "_id": "5d1f0e7c8bc4c0c84fca9e02",
+      "track": { "providerId": "OPf0YbXqDm0", "provider": "youtube", "duration": 270, "title": "Outra reserva" }
+    },
+    {
+      "_id": "5d1f0e7c8bc4c0c84fca9e03",
+      "track": { "providerId": "987", "provider": "soundcloud", "duration": 200, "title": "Não tocável" }
+    }
+  ]
+}

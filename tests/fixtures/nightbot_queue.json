@@ -1,0 +1,65 @@
+{
+  "_total": 4,
+  "_currentSong": {
+    "_id": "56f2e6a18bc4c0c84fca9dd1",
+    "createdAt": "2026-11-29T18:00:00.000Z",
+    "updatedAt": "2026-11-29T18:00:00.000Z",
+    "track": {
+      "providerId": "dQw4w9WgXcQ",
+      "provider": "youtube",
+      "duration": 213,
+      "title": "Never Gonna Give You Up",
+      "artist": "Rick Astley",
+      "url": "https://youtu.be/dQw4w9WgXcQ"
+    },
+    "user": {
+      "name": "espectador1",
+      "displayName": "Espectador1",
+      "providerId": "100000001",
+      "provider": "twitch"
+    }
+  },
+  "_requestsEnabled": true,
+  "_searchProvider": "youtube",
+  "_providers": ["youtube", "soundcloud"],
+  "status": 200,
+  "queue": [
+    {
+      "_id": "56f2e6c08bc4c0c84fca9dd2",
+      "createdAt": "2026-11-29T18:01:00.000Z",
+      "updatedAt": "2026-11-29T18:01:00.000Z",
+      "track": {
+        "providerId": "fJ9rUzIMcZQ",
+        "provider": "youtube",
+        "duration": 355,
+        "title": "Queen – Bohemian Rhapsody (Official Video Remastered)",
+        "artist": "Queen Official",
+        "url": "https://youtu.be/fJ9rUzIMcZQ"
+      },
+      "user": { "name": "fulano_123", "providerId": "100000002", "provider": "twitch" },
+      "_position": 1
+    },
+    {
+      "_id": "56f2e6c08bc4c0c84fca9dd3",
+      "track": {
+        "providerId": "123456789",
+        "provider": "soundcloud",
+        "duration": 180,
+        "title": "Faixa do SoundCloud",
+        "url": "https://soundcloud.com/exemplo/faixa"
+      },
+      "user": { "name": "ciclano", "displayName": "Ciclano", "providerId": "100000003", "provider": "youtube" },
+      "_position": 2
+    },
+    {
+      "_id": "bad/id",
+      "track": { "providerId": "dQw4w9WgXcQ", "provider": "youtube", "duration": 10, "title": "id inválido" },
+      "_position": 3
+    },
+    {
+      "_id": "56f2e6c08bc4c0c84fca9dd4",
+      "track": { "providerId": "kJQP7kiw5Fk", "provider": "youtube", "duration": 282 },
+      "_position": 4
+    }
+  ]
+}

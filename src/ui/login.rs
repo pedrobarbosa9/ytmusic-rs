@@ -53,7 +53,7 @@ pub fn show(ctx: &egui::Context, st: &mut LoginUi, ytdlp_available: bool) -> Opt
             return;
         }
         if let Some(err) = &st.error {
-            ui.colored_label(theme::ERROR, err);
+            ui.colored_label(theme::error(), err);
         }
 
         ui.label(
@@ -62,10 +62,10 @@ pub fn show(ctx: &egui::Context, st: &mut LoginUi, ytdlp_available: bool) -> Opt
                  ela é fechada e a WebView é liberada da memória; só os cookies da sessão ficam salvos, \
                  criptografados com DPAPI.",
             )
-            .color(theme::TEXT_DIM),
+            .color(theme::text_dim()),
         );
-        let btn = egui::Button::new(egui::RichText::new(GOOGLE_BUTTON).color(theme::ON_LIGHT).size(15.0))
-            .fill(theme::TEXT)
+        let btn = egui::Button::new(egui::RichText::new(GOOGLE_BUTTON).color(theme::on_light()).size(15.0))
+            .fill(theme::text())
             .corner_radius(18)
             .min_size(egui::vec2(ui.available_width(), 40.0));
         if ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
@@ -97,7 +97,7 @@ pub fn show(ctx: &egui::Context, st: &mut LoginUi, ytdlp_available: bool) -> Opt
                  (sem cópias em disco); Chrome/Edge recentes usam criptografia por app e podem falhar.",
             )
             .size(12.0)
-            .color(theme::TEXT_DIM),
+            .color(theme::text_dim()),
         );
         if ui.button("Importar arquivo cookies.txt…").clicked() {
             action = Some(LoginAction::CookiesFile);

@@ -8,6 +8,8 @@ mod pages;
 mod panel;
 #[cfg(test)]
 mod phase4_tests;
+#[cfg(test)]
+mod v11_tests;
 mod player_bar;
 mod queue;
 mod router;
@@ -22,7 +24,7 @@ pub use app::StartOptions;
 
 /// Cor de destaque (RGB) para o ícone da bandeja/janela.
 pub fn accent_rgb() -> [u8; 3] {
-    let c = theme::ACCENT;
+    let c = theme::accent();
     [c.r(), c.g(), c.b()]
 }
 

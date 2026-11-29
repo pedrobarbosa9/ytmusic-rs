@@ -42,20 +42,20 @@ pub fn thumb_shaped(ui: &Ui, thumbs: &mut ThumbCache, url: Option<&str>, rect: R
             img.paint_at(ui, rect);
         }
         None => {
-            ui.painter().rect_filled(rect, radius, theme::PLACEHOLDER);
+            ui.painter().rect_filled(rect, radius, theme::placeholder());
         }
     }
 }
 
 fn play_overlay(ui: &Ui, rect: Rect, radius: u8, big: bool) {
     let p = ui.painter();
-    p.rect_filled(rect, radius, theme::SCRIM);
+    p.rect_filled(rect, radius, theme::scrim());
     let r = if big { 22.0 } else { 14.0 };
     let c = if big { rect.right_bottom() - vec2(r + 10.0, r + 10.0) } else { rect.center() };
     if big {
-        p.circle_filled(c, r, theme::PLAY_BADGE);
+        p.circle_filled(c, r, theme::play_badge());
     }
-    p.text(c + vec2(1.5, 0.0), Align2::CENTER_CENTER, "▶", theme::font(if big { 20.0 } else { 18.0 }), theme::ON_DARK);
+    p.text(c + vec2(1.5, 0.0), Align2::CENTER_CENTER, "▶", theme::font(if big { 20.0 } else { 18.0 }), theme::on_dark());
 }
 
 pub fn subtitle(item: &MediaItem) -> String {
@@ -256,11 +256,11 @@ pub fn kebab(ui: &mut Ui, rect: Rect, id: egui::Id, show: bool, add: impl FnOnce
     let open = ui.memory(|m| m.is_popup_open(popup));
     if show || resp.hovered() || open {
         if resp.hovered() || open {
-            ui.painter().circle_filled(rect.center(), rect.width() / 2.0, theme::SCRIM_STRONG);
+            ui.painter().circle_filled(rect.center(), rect.width() / 2.0, theme::scrim_strong());
         }
         // Três pontos desenhados (a fonte padrão não tem o glifo "⋮").
         for dy in [-5.0, 0.0, 5.0] {
-            ui.painter().circle_filled(rect.center() + vec2(0.0, dy), 1.8, theme::TEXT);
+            ui.painter().circle_filled(rect.center() + vec2(0.0, dy), 1.8, theme::text());
         }
     }
     // Na metade de baixo da janela (barra do player, fim das listas) o menu abre
@@ -294,12 +294,12 @@ pub fn card(ui: &mut Ui, item: &MediaItem, thumbs: &mut ThumbCache, playing: Opt
     if resp.hovered() && item.is_playable() {
         play_overlay(ui, img, radius, true);
     } else if is_playing {
-        ui.painter().rect_filled(img, radius, theme::SCRIM_STRONG);
-        ui.painter().text(img.center(), Align2::CENTER_CENTER, "🔊", theme::font(30.0), theme::ON_DARK);
+        ui.painter().rect_filled(img, radius, theme::scrim_strong());
+        ui.painter().text(img.center(), Align2::CENTER_CENTER, "🔊", theme::font(30.0), theme::on_dark());
     }
-    let title_color = if is_playing { theme::ACCENT } else { theme::TEXT };
+    let title_color = if is_playing { theme::accent() } else { theme::text() };
     let tr = text_line(ui, pos2(rect.left(), img.bottom() + 8.0), &item.title, theme::font_bold(15.0), title_color, CARD);
-    text_line(ui, pos2(rect.left(), tr.bottom() + 2.0), &subtitle(item), theme::font(13.0), theme::TEXT_DIM, CARD);
+    text_line(ui, pos2(rect.left(), tr.bottom() + 2.0), &subtitle(item), theme::font(13.0), theme::text_dim(), CARD);
 
     // Clique no "play" do canto toca direto; no resto do card, abre a página.
     let on_play = resp.interact_pointer_pos().is_some_and(|p| {
@@ -325,13 +325,13 @@ pub fn category_button(ui: &mut Ui, item: &MediaItem, out: &mut Vec<Action>) {
     if !ui.is_rect_visible(rect) {
         return;
     }
-    let fill = if resp.hovered() { theme::HOVER } else { theme::SURFACE };
+    let fill = if resp.hovered() { theme::hover() } else { theme::surface() };
     ui.painter().rect_filled(rect, 6, fill);
     if let Some(argb) = item.color {
         let c = Color32::from_rgb((argb >> 16) as u8, (argb >> 8) as u8, argb as u8);
         ui.painter().rect_filled(Rect::from_min_size(rect.min, vec2(6.0, rect.height())), 3, c);
     }
-    text_line(ui, pos2(rect.left() + 18.0, rect.center().y - 9.0), &item.title, theme::font_bold(14.5), theme::TEXT, rect.width() - 26.0);
+    text_line(ui, pos2(rect.left() + 18.0, rect.center().y - 9.0), &item.title, theme::font_bold(14.5), theme::text(), rect.width() - 26.0);
     if hover_cursor(resp).clicked() {
         out.push(item_action(item));
     }
@@ -344,7 +344,7 @@ pub fn list_row(ui: &mut Ui, item: &MediaItem, thumbs: &mut ThumbCache, playing:
         return;
     }
     if resp.hovered() {
-        ui.painter().rect_filled(rect, 4, theme::ROW_HOVER);
+        ui.painter().rect_filled(rect, 4, theme::row_hover());
     }
     let img = Rect::from_min_size(rect.min + vec2(4.0, 6.0), vec2(48.0, 48.0));
     let radius = if item.kind == ItemKind::Artist { 24 } else { 3 };
@@ -353,14 +353,14 @@ pub fn list_row(ui: &mut Ui, item: &MediaItem, thumbs: &mut ThumbCache, playing:
     if resp.hovered() && item.is_playable() {
         play_overlay(ui, img, radius, false);
     } else if is_playing {
-        ui.painter().rect_filled(img, radius, theme::SCRIM_STRONG);
-        ui.painter().text(img.center(), Align2::CENTER_CENTER, "🔊", theme::font(18.0), theme::ON_DARK);
+        ui.painter().rect_filled(img, radius, theme::scrim_strong());
+        ui.painter().text(img.center(), Align2::CENTER_CENTER, "🔊", theme::font(18.0), theme::on_dark());
     }
     let x = img.right() + 14.0;
     let w = rect.right() - x - 40.0;
-    let color = if is_playing { theme::ACCENT } else { theme::TEXT };
+    let color = if is_playing { theme::accent() } else { theme::text() };
     text_line(ui, pos2(x, rect.top() + 11.0), &item.title, theme::font_bold(15.0), color, w);
-    text_line(ui, pos2(x, rect.top() + 32.0), &subtitle(item), theme::font(13.0), theme::TEXT_DIM, w);
+    text_line(ui, pos2(x, rect.top() + 32.0), &subtitle(item), theme::font(13.0), theme::text_dim(), w);
     let resp = hover_cursor(resp);
     let hovered = resp.hovered();
     if resp.clicked() {
@@ -390,12 +390,12 @@ pub fn track_row(
     let mut out = Vec::new();
     let resp = ui.interact(rect, ui.id().with(("track", idx)), Sense::click());
     if resp.hovered() || playing {
-        ui.painter().rect_filled(rect, 4, if playing { theme::ROW_ACTIVE } else { theme::ROW_HOVER });
+        ui.painter().rect_filled(rect, 4, if playing { theme::row_active() } else { theme::row_hover() });
     }
     let mut x = rect.left() + 8.0;
     let cy = rect.center().y;
     let idx_label = if playing { "🔊".to_owned() } else { (idx + 1).to_string() };
-    ui.painter().text(pos2(x + 14.0, cy), Align2::CENTER_CENTER, idx_label, theme::font(13.0), theme::TEXT_DIM);
+    ui.painter().text(pos2(x + 14.0, cy), Align2::CENTER_CENTER, idx_label, theme::font(13.0), theme::text_dim());
     x += 36.0;
     if show_thumb {
         let img = Rect::from_center_size(pos2(x + 20.0, cy), vec2(40.0, 40.0));
@@ -408,14 +408,14 @@ pub fn track_row(
     let title_w = avail * 0.42;
     let artist_w = avail * 0.30;
     let album_w = avail - title_w - artist_w;
-    let color = if playing { theme::ACCENT } else { theme::TEXT };
+    let color = if playing { theme::accent() } else { theme::text() };
     text_line(ui, pos2(x, cy - 9.0), &t.title, theme::font_bold(14.5), color, title_w - 12.0);
-    text_line(ui, pos2(x + title_w, cy - 9.0), &t.artist, theme::font(14.0), theme::TEXT_DIM, artist_w - 12.0);
+    text_line(ui, pos2(x + title_w, cy - 9.0), &t.artist, theme::font(14.0), theme::text_dim(), artist_w - 12.0);
     if let Some(a) = &t.album {
-        text_line(ui, pos2(x + title_w + artist_w, cy - 9.0), a, theme::font(14.0), theme::TEXT_DIM, album_w - 12.0);
+        text_line(ui, pos2(x + title_w + artist_w, cy - 9.0), a, theme::font(14.0), theme::text_dim(), album_w - 12.0);
     }
     let dur = t.duration.map(fmt_duration).unwrap_or_default();
-    ui.painter().text(pos2(rect.right() - menu_w - 8.0, cy), Align2::RIGHT_CENTER, dur, theme::font(13.0), theme::TEXT_DIM);
+    ui.painter().text(pos2(rect.right() - menu_w - 8.0, cy), Align2::RIGHT_CENTER, dur, theme::font(13.0), theme::text_dim());
 
     // Botão "⋮" com o mesmo menu do clique direito.
     let menu_rect = Rect::from_center_size(pos2(rect.right() - menu_w / 2.0, cy), vec2(32.0, 32.0));
@@ -450,7 +450,7 @@ pub fn chips_row(ui: &mut Ui, chips: &[Chip], selected: Option<&str>) -> Option<
         ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
         for chip in chips {
             let is_sel = chip.selected || (chip.params.as_deref() == selected && selected.is_some());
-            let (fill, text) = if is_sel { (theme::TEXT, theme::ON_LIGHT) } else { (theme::SURFACE, theme::TEXT) };
+            let (fill, text) = if is_sel { (theme::text(), theme::on_light()) } else { (theme::surface(), theme::text()) };
             let btn = egui::Button::new(egui::RichText::new(&chip.label).color(text).size(14.0))
                 .fill(fill)
                 .corner_radius(8)
@@ -517,13 +517,13 @@ fn section_header(ui: &mut Ui, sec: &Section, out: &mut Vec<Action>) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H), Sense::hover());
     let mut y = rect.top() + 4.0;
     if let Some(strap) = &sec.strapline {
-        text_line(ui, pos2(rect.left(), y), &strap.to_uppercase(), theme::font(12.0), theme::TEXT_DIM, rect.width());
+        text_line(ui, pos2(rect.left(), y), &strap.to_uppercase(), theme::font(12.0), theme::text_dim(), rect.width());
         y += 16.0;
     } else {
         y += 10.0;
     }
     let title_w = rect.width() - 110.0;
-    text_line(ui, pos2(rect.left(), y), &sec.title, theme::font_bold(24.0), theme::TEXT, title_w);
+    text_line(ui, pos2(rect.left(), y), &sec.title, theme::font_bold(24.0), theme::text(), title_w);
     if let Some(more) = &sec.more {
         let btn_rect = Rect::from_min_size(pos2(rect.right() - 100.0, y), vec2(92.0, 30.0));
         let resp = ui.put(btn_rect, egui::Button::new("Mais").corner_radius(15));
@@ -598,9 +598,9 @@ pub fn icon_button(ui: &mut Ui, icon: &str, size: f32, enabled: bool) -> Respons
     let side = size + 16.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(side, side), if enabled { Sense::click() } else { Sense::hover() });
     if enabled && resp.hovered() {
-        ui.painter().circle_filled(rect.center(), side / 2.0, theme::ICON_HOVER);
+        ui.painter().circle_filled(rect.center(), side / 2.0, theme::icon_hover());
     }
-    let color = if enabled { theme::TEXT } else { theme::DISABLED };
+    let color = if enabled { theme::text() } else { theme::disabled() };
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon, theme::font(size), color);
     if enabled {
         hover_cursor(resp)
@@ -612,9 +612,9 @@ pub fn icon_button(ui: &mut Ui, icon: &str, size: f32, enabled: bool) -> Respons
 /// Botão principal (branco) e secundário (contorno), como no site.
 pub fn pill(ui: &mut Ui, label: &str, primary: bool) -> Response {
     let (fill, color, stroke) = if primary {
-        (theme::TEXT, theme::ON_LIGHT, egui::Stroke::NONE)
+        (theme::text(), theme::on_light(), egui::Stroke::NONE)
     } else {
-        (Color32::TRANSPARENT, theme::TEXT, egui::Stroke::new(1.0_f32, theme::OUTLINE))
+        (Color32::TRANSPARENT, theme::text(), egui::Stroke::new(1.0_f32, theme::outline()))
     };
     let btn = egui::Button::new(egui::RichText::new(label).color(color).size(15.0))
         .fill(fill)
@@ -627,7 +627,7 @@ pub fn pill(ui: &mut Ui, label: &str, primary: bool) -> Response {
 pub fn spinner_centered(ui: &mut Ui, top: f32) {
     ui.vertical_centered(|ui| {
         ui.add_space(top);
-        ui.add(egui::Spinner::new().size(36.0).color(theme::TEXT_DIM));
+        ui.add(egui::Spinner::new().size(36.0).color(theme::text_dim()));
     });
 }
 
@@ -650,7 +650,7 @@ pub fn error_box(ui: &mut Ui, title: &str, err: &str, out: &mut Vec<Action>) {
     let offline = is_network_error(err);
     ui.vertical_centered(|ui| {
         ui.add_space(90.0);
-        ui.label(egui::RichText::new(if offline { "📶" } else { "⚠" }).font(theme::font(34.0)).color(theme::TEXT_DIM));
+        ui.label(egui::RichText::new(if offline { "📶" } else { "⚠" }).font(theme::font(34.0)).color(theme::text_dim()));
         ui.add_space(8.0);
         ui.label(egui::RichText::new(if offline { OFFLINE_TITLE } else { title }).font(theme::font_bold(18.0)));
         ui.add_space(6.0);
@@ -659,7 +659,7 @@ pub fn error_box(ui: &mut Ui, title: &str, err: &str, out: &mut Vec<Action>) {
         } else {
             err.to_owned()
         };
-        ui.add(egui::Label::new(egui::RichText::new(detail).color(theme::TEXT_DIM)).wrap());
+        ui.add(egui::Label::new(egui::RichText::new(detail).color(theme::text_dim())).wrap());
         ui.add_space(14.0);
         ui.horizontal(|ui| {
             let w = if offline { 300.0 } else { 150.0 };
@@ -678,11 +678,11 @@ pub fn error_box(ui: &mut Ui, title: &str, err: &str, out: &mut Vec<Action>) {
 pub fn empty_state(ui: &mut Ui, icon: &str, title: &str, hint: &str, button: Option<(&str, Action)>, out: &mut Vec<Action>) {
     ui.vertical_centered(|ui| {
         ui.add_space(48.0);
-        ui.label(egui::RichText::new(icon).font(theme::font(34.0)).color(theme::TEXT_DIM));
+        ui.label(egui::RichText::new(icon).font(theme::font(34.0)).color(theme::text_dim()));
         ui.add_space(8.0);
         ui.label(egui::RichText::new(title).font(theme::font_bold(18.0)));
         ui.add_space(4.0);
-        ui.add(egui::Label::new(egui::RichText::new(hint).color(theme::TEXT_DIM)).wrap());
+        ui.add(egui::Label::new(egui::RichText::new(hint).color(theme::text_dim())).wrap());
         if let Some((label, action)) = button {
             ui.add_space(12.0);
             if pill(ui, label, true).clicked() {

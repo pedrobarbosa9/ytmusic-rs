@@ -5,8 +5,10 @@ use eframe::egui::{self, vec2};
 
 use super::theme;
 use super::widgets;
-use crate::models::{AudioQuality, Privacy, Settings};
+use crate::models::{AudioQuality, NightbotFallback, Privacy, Settings};
 
+// Um diálogo aberto por vez (`Option<Dialog>` no app): o tamanho do maior não pesa.
+#[allow(clippy::large_enum_variant)]
 pub enum Dialog {
     Create { title: String, description: String, privacy: Privacy, video_ids: Vec<String>, busy: bool, error: Option<String> },
     Edit { playlist_id: String, title: String, description: String, busy: bool, error: Option<String> },
@@ -14,8 +16,38 @@ pub enum Dialog {
     /// `label` = o que será adicionado; `filter` = busca rápida nas playlists.
     AddTo { label: String, video_ids: Vec<String>, filter: String, busy: bool, error: Option<String> },
     /// Preferências de reprodução e modo offline (`used_mb` = espaço já ocupado).
-    Settings { draft: Settings, used_mb: u64, ytdlp: YtdlpPanel },
+    /// `themes` = (id, nome) dos temas disponíveis (presets + pasta do usuário).
+    Settings { draft: Settings, used_mb: u64, ytdlp: YtdlpPanel, nightbot: NightbotPanel, themes: Vec<(String, String)> },
 }
+
+/// Seção "Nightbot Song Request" das Configurações.
+#[derive(Default, PartialEq)]
+pub struct NightbotPanel {
+    /// Conta conectada (`None` = desconectado).
+    pub user: Option<String>,
+    /// Client Secret digitado (só vai para o arquivo DPAPI; zerado ao fechar).
+    pub secret: String,
+    /// Janela de autorização aberta.
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
+impl NightbotPanel {
+    pub fn new(user: Option<String>) -> Self {
+        Self { user, secret: String::new(), busy: false, error: None }
+    }
+}
+
+impl Drop for NightbotPanel {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.secret.zeroize();
+    }
+}
+
+pub const NIGHTBOT_CONNECT: &str = "Conectar Nightbot";
+pub const NIGHTBOT_DISCONNECT: &str = "Desconectar";
+pub const THEMES_FOLDER: &str = "Abrir pasta de temas";
 
 /// Seção "yt-dlp" das Configurações: versão encontrada e atualização em um clique.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -64,6 +96,14 @@ pub enum DialogAction {
     SaveSettings(Settings),
     /// `yt-dlp -U` (a resposta chega por `AppMsg::YtdlpUpdated`).
     UpdateYtdlp,
+    /// Tema escolhido no seletor: aplicado na hora (Cancelar volta ao salvo).
+    PreviewTheme(String),
+    OpenThemesFolder,
+    /// Abre a janela de autorização do Nightbot (OAuth).
+    NightbotConnect { client_id: String, client_secret: String, redirect: String },
+    NightbotDisconnect,
+    /// Página de apps do Nightbot (criar Client ID/Secret).
+    OpenNightbotApps,
 }
 
 pub const SETTINGS_SAVE: &str = "Salvar";
@@ -96,22 +136,37 @@ fn section(ui: &mut egui::Ui, title: &str) {
 }
 
 fn hint(ui: &mut egui::Ui, text: impl Into<String>) {
-    ui.label(egui::RichText::new(text.into()).font(theme::font(12.0)).color(theme::TEXT_DIM));
+    ui.label(egui::RichText::new(text.into()).font(theme::font(12.0)).color(theme::text_dim()));
 }
 
-fn settings_form(ui: &mut egui::Ui, draft: &mut Settings, used_mb: u64, ytdlp: &YtdlpPanel) -> Option<DialogAction> {
+fn settings_form(
+    ui: &mut egui::Ui,
+    draft: &mut Settings,
+    used_mb: u64,
+    ytdlp: &YtdlpPanel,
+    nightbot: &mut NightbotPanel,
+    themes: &[(String, String)],
+) -> Option<DialogAction> {
     header(ui, "Configurações");
     let mut hotkey_error = None;
     let mut update = false;
+    let mut extra = None;
     egui::ScrollArea::vertical().max_height(470.0).auto_shrink([false, true]).show(ui, |ui| {
+        extra = theme_section(ui, draft, themes);
         hotkey_error = settings_body(ui, draft, used_mb);
+        if let Some(a) = nightbot_section(ui, draft, nightbot) {
+            extra = Some(a);
+        }
         update = ytdlp_section(ui, ytdlp);
     });
     if update {
         return Some(DialogAction::UpdateYtdlp);
     }
+    if extra.is_some() {
+        return extra;
+    }
     if let Some(e) = &hotkey_error {
-        ui.colored_label(theme::ERROR, e);
+        ui.colored_label(theme::error(), e);
     }
     let (ok, cancel) = footer(ui, false, &None, SETTINGS_SAVE, false);
     if ok && hotkey_error.is_none() {
@@ -133,6 +188,7 @@ fn settings_body(ui: &mut egui::Ui, draft: &mut Settings, used_mb: u64) -> Optio
                 let hint = match q {
                     AudioQuality::High => "Alta — 256 kbps (Premium) ou 128 kbps",
                     AudioQuality::Medium => "Média — 128 kbps AAC",
+                    AudioQuality::Low if cfg!(feature = "opus") => "Economia — Opus ~70 kbps (metade dos dados)",
                     AudioQuality::Low => "Economia — menor AAC-LC disponível",
                 };
                 ui.selectable_value(&mut draft.quality, q, hint);
@@ -144,7 +200,7 @@ fn settings_body(ui: &mut egui::Ui, draft: &mut Settings, used_mb: u64) -> Optio
     ui.label(
         egui::RichText::new("Envia stats/playback e stats/watchtime, como o site; alimenta o histórico e as recomendações.")
             .font(theme::font(12.0))
-            .color(theme::TEXT_DIM),
+            .color(theme::text_dim()),
     );
     ui.add_space(10.0);
     ui.label(egui::RichText::new("Modo offline").font(theme::font_bold(15.0)));
@@ -156,7 +212,7 @@ fn settings_body(ui: &mut egui::Ui, draft: &mut Settings, used_mb: u64) -> Optio
         }
     });
     ui.label(
-        egui::RichText::new(format!("Em uso: {:.1} GB", used_mb as f32 / 1024.0)).font(theme::font(12.0)).color(theme::TEXT_DIM),
+        egui::RichText::new(format!("Em uso: {:.1} GB", used_mb as f32 / 1024.0)).font(theme::font(12.0)).color(theme::text_dim()),
     );
 
     section(ui, "Janela e bandeja do sistema");
@@ -199,11 +255,108 @@ fn settings_body(ui: &mut egui::Ui, draft: &mut Settings, used_mb: u64) -> Optio
     egui::Grid::new("app-shortcuts").num_columns(2).spacing([12.0, 2.0]).show(ui, |ui| {
         for (keys, what) in APP_SHORTCUTS {
             ui.label(egui::RichText::new(keys).font(theme::font_bold(13.0)));
-            ui.label(egui::RichText::new(what).font(theme::font(13.0)).color(theme::TEXT_DIM));
+            ui.label(egui::RichText::new(what).font(theme::font(13.0)).color(theme::text_dim()));
             ui.end_row();
         }
     });
     error
+}
+
+/// Tema da interface (troca na hora; "Cancelar" volta ao salvo).
+fn theme_section(ui: &mut egui::Ui, draft: &mut Settings, themes: &[(String, String)]) -> Option<DialogAction> {
+    ui.label(egui::RichText::new("Aparência").font(theme::font_bold(15.0)));
+    let mut action = None;
+    ui.horizontal(|ui| {
+        ui.label("Tema");
+        let current = themes.iter().find(|(id, _)| *id == draft.theme).map_or(draft.theme.as_str(), |(_, n)| n.as_str());
+        egui::ComboBox::from_id_salt("theme").selected_text(current).width(240.0).show_ui(ui, |ui| {
+            for (id, name) in themes {
+                if ui.selectable_label(draft.theme == *id, name).clicked() && draft.theme != *id {
+                    draft.theme = id.clone();
+                    action = Some(DialogAction::PreviewTheme(id.clone()));
+                }
+            }
+        });
+        if ui.button(THEMES_FOLDER).clicked() {
+            action = Some(DialogAction::OpenThemesFolder);
+        }
+    });
+    hint(ui, "Temas próprios: arquivos .json em %APPDATA%\\ytmusic-rs\\themes (veja o exemplo criado na pasta).");
+    ui.add_space(10.0);
+    action
+}
+
+/// Nightbot Song Request: conexão OAuth, Modo Nightbot e arquivo para overlays.
+fn nightbot_section(ui: &mut egui::Ui, draft: &mut Settings, nb: &mut NightbotPanel) -> Option<DialogAction> {
+    section(ui, "Nightbot Song Request");
+    let mut action = None;
+    match &nb.user {
+        Some(user) => {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(format!("Conectado como {user}")).color(theme::offline()));
+                if ui.button(NIGHTBOT_DISCONNECT).clicked() {
+                    action = Some(DialogAction::NightbotDisconnect);
+                }
+            });
+        }
+        None => {
+            hint(ui, "Crie um aplicativo em nightbot.tv/account/applications com o Redirect URI abaixo e cole o Client ID e o Client Secret.");
+            egui::Grid::new("nightbot-app").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                ui.label("Client ID");
+                ui.add(egui::TextEdit::singleline(&mut draft.nightbot_client_id).desired_width(240.0).char_limit(128));
+                ui.end_row();
+                ui.label("Client Secret");
+                ui.add(egui::TextEdit::singleline(&mut nb.secret).password(true).desired_width(240.0).char_limit(256));
+                ui.end_row();
+                ui.label("Redirect URI");
+                ui.add(egui::TextEdit::singleline(&mut draft.nightbot_redirect).desired_width(240.0).char_limit(300));
+                ui.end_row();
+            });
+            ui.horizontal(|ui| {
+                if nb.busy {
+                    ui.add(egui::Spinner::new().size(16.0));
+                    ui.label(egui::RichText::new("Autorize na janela do Nightbot…").font(theme::font(13.0)).color(theme::text_dim()));
+                } else {
+                    let ready = !draft.nightbot_client_id.trim().is_empty() && !nb.secret.trim().is_empty();
+                    if ui.add_enabled(ready, egui::Button::new(NIGHTBOT_CONNECT)).clicked() {
+                        action = Some(DialogAction::NightbotConnect {
+                            client_id: draft.nightbot_client_id.trim().to_owned(),
+                            client_secret: nb.secret.trim().to_owned(),
+                            redirect: draft.nightbot_redirect.trim().to_owned(),
+                        });
+                    }
+                    if ui.button("Criar app no Nightbot").clicked() {
+                        action = Some(DialogAction::OpenNightbotApps);
+                    }
+                }
+            });
+        }
+    }
+    if let Some(e) = &nb.error {
+        ui.add(egui::Label::new(egui::RichText::new(e).font(theme::font(12.0)).color(theme::error())).wrap());
+    }
+    ui.add_enabled_ui(nb.user.is_some(), |ui| {
+        ui.checkbox(&mut draft.nightbot_mode, "Modo Nightbot: pedidos do chat tocam antes da fila");
+        ui.horizontal(|ui| {
+            ui.label("Consultar a fila a cada");
+            ui.add(egui::Slider::new(&mut draft.nightbot_poll_secs, 5..=30).suffix(" s"));
+        });
+        ui.horizontal(|ui| {
+            ui.label("Sem pedidos");
+            let label = |f: NightbotFallback| match f {
+                NightbotFallback::Radio => "continuar a fila/rádio do YouTube Music",
+                NightbotFallback::Playlist => "tocar a playlist reserva do Nightbot",
+            };
+            egui::ComboBox::from_id_salt("nightbot-fallback").selected_text(label(draft.nightbot_fallback)).show_ui(ui, |ui| {
+                for f in [NightbotFallback::Radio, NightbotFallback::Playlist] {
+                    ui.selectable_value(&mut draft.nightbot_fallback, f, label(f));
+                }
+            });
+        });
+    });
+    ui.checkbox(&mut draft.now_playing_file, "Gravar a faixa atual em now_playing.txt (overlays do OBS)");
+    hint(ui, "%APPDATA%\\ytmusic-rs\\now_playing.txt: \"Música - Artista (Pedido por @usuario)\". Feche o player do Nightbot no navegador para não tocar em dobro.");
+    action
 }
 
 /// Versão do yt-dlp + botão de atualização com retorno na própria tela.
@@ -220,13 +373,13 @@ fn ytdlp_section(ui: &mut egui::Ui, st: &YtdlpPanel) -> bool {
             ui.horizontal(|ui| {
                 if st.updating {
                     ui.add(egui::Spinner::new().size(16.0));
-                    ui.label(egui::RichText::new("Atualizando o yt-dlp…").font(theme::font(13.0)).color(theme::TEXT_DIM));
+                    ui.label(egui::RichText::new("Atualizando o yt-dlp…").font(theme::font(13.0)).color(theme::text_dim()));
                 } else if ui.button(UPDATE_YTDLP).on_hover_text("O YouTube muda o player com frequência: atualize se as músicas pararem de tocar.").clicked() {
                     clicked = true;
                 }
             });
             if let Some((ok, msg)) = &st.result {
-                let color = if *ok { theme::OFFLINE } else { theme::ERROR };
+                let color = if *ok { theme::offline() } else { theme::error() };
                 ui.add(egui::Label::new(egui::RichText::new(msg).font(theme::font(12.0)).color(color)).wrap());
             }
         }
@@ -241,7 +394,7 @@ fn header(ui: &mut egui::Ui, title: &str) {
 
 fn footer(ui: &mut egui::Ui, busy: bool, error: &Option<String>, confirm: &str, danger: bool) -> (bool, bool) {
     if let Some(e) = error {
-        ui.colored_label(theme::ERROR, e);
+        ui.colored_label(theme::error(), e);
     }
     ui.add_space(8.0);
     let mut ok = false;
@@ -254,8 +407,8 @@ fn footer(ui: &mut egui::Ui, busy: bool, error: &Option<String>, confirm: &str, 
         if ui.add(egui::Button::new("Cancelar").min_size(vec2(90.0, 32.0))).clicked() {
             cancel = true;
         }
-        let fill = if danger { theme::DANGER } else { theme::TEXT };
-        let color = if danger { theme::ON_DARK } else { theme::ON_LIGHT };
+        let fill = if danger { theme::danger() } else { theme::text() };
+        let color = if danger { theme::on_dark() } else { theme::on_light() };
         let btn = egui::Button::new(egui::RichText::new(confirm).color(color)).fill(fill).min_size(vec2(110.0, 32.0));
         if ui.add(btn).clicked() {
             ok = true;
@@ -286,7 +439,7 @@ pub fn show(ctx: &egui::Context, dialog: &mut Dialog, playlists: &[(String, Stri
                     });
                 });
                 if !video_ids.is_empty() {
-                    ui.label(egui::RichText::new(format!("{} música(s) serão adicionadas", video_ids.len())).color(theme::TEXT_DIM));
+                    ui.label(egui::RichText::new(format!("{} música(s) serão adicionadas", video_ids.len())).color(theme::text_dim()));
                 }
                 let (ok, cancel) = footer(ui, *busy, error, "Criar", false);
                 if ok {
@@ -329,7 +482,7 @@ pub fn show(ctx: &egui::Context, dialog: &mut Dialog, playlists: &[(String, Stri
             }
             Dialog::AddTo { label, video_ids, filter, busy, error } => {
                 header(ui, "Adicionar à playlist");
-                ui.label(egui::RichText::new(label.as_str()).color(theme::TEXT_DIM));
+                ui.label(egui::RichText::new(label.as_str()).color(theme::text_dim()));
                 ui.add_space(6.0);
                 let search = ui.add(
                     egui::TextEdit::singleline(filter).hint_text(ADD_FILTER_HINT).desired_width(f32::INFINITY).char_limit(80),
@@ -347,7 +500,7 @@ pub fn show(ctx: &egui::Context, dialog: &mut Dialog, playlists: &[(String, Stri
                     ui.add(egui::Spinner::new().size(18.0));
                 } else if shown.is_empty() {
                     let msg = if playlists.is_empty() { "Nenhuma playlist na biblioteca." } else { "Nenhuma playlist com esse nome." };
-                    ui.label(egui::RichText::new(msg).color(theme::TEXT_DIM));
+                    ui.label(egui::RichText::new(msg).color(theme::text_dim()));
                 }
                 egui::ScrollArea::vertical().max_height(320.0).show_rows(ui, 34.0, shown.len(), |ui, range| {
                     for (id, name) in &shown[range] {
@@ -366,7 +519,9 @@ pub fn show(ctx: &egui::Context, dialog: &mut Dialog, playlists: &[(String, Stri
                     action = Some(DialogAction::Close);
                 }
             }
-            Dialog::Settings { draft, used_mb, ytdlp } => action = settings_form(ui, draft, *used_mb, ytdlp),
+            Dialog::Settings { draft, used_mb, ytdlp, nightbot, themes } => {
+                action = settings_form(ui, draft, *used_mb, ytdlp, nightbot, themes)
+            }
         }
     });
     if modal.should_close() && action.is_none() {

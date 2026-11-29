@@ -10,6 +10,7 @@ mod auth;
 mod cache;
 mod ext;
 mod models;
+mod nightbot;
 mod offline;
 mod os;
 mod ui;
@@ -35,6 +36,13 @@ fn main() -> anyhow::Result<()> {
                 .map(PathBuf::from)
                 .ok_or_else(|| anyhow::anyhow!("diretório de perfil ausente"))?;
             auth::webview::run_login_window(profile)
+        }
+        // Processo filho: autorização do Nightbot (WebView2 efêmera; termina ao capturar o código).
+        Some(nightbot::oauth::NIGHTBOT_ARG) => {
+            let profile = args.next().map(PathBuf::from).ok_or_else(|| anyhow::anyhow!("diretório de perfil ausente"))?;
+            let url = args.next().ok_or_else(|| anyhow::anyhow!("URL ausente"))?;
+            let redirect = args.next().ok_or_else(|| anyhow::anyhow!("redirect ausente"))?;
+            nightbot::oauth::run_auth_window(profile, url, redirect)
         }
         // Fluxo de teste dedicado: abre a janela de login do Google, salva a sessão
         // com DPAPI e termina (nenhum cookie é impresso).
@@ -62,6 +70,8 @@ fn run_app(opts: ui::StartOptions) -> anyhow::Result<()> {
     // Sobras de uma execução encerrada à força (login/importação interrompidos).
     auth::webview::sweep_stale_profiles();
     auth::import::sweep_stale_jars();
+    // session.dat/nightbot.dat de versões antigas: ACL só do usuário, sem novo login.
+    auth::session::harden_stored_files();
     ui::run(opts)
 }
 

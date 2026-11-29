@@ -205,6 +205,19 @@ pub fn delete() {
     let _ = std::fs::remove_file(session_path());
 }
 
+/// Arquivos sensíveis gravados por versões anteriores à v1.0 (ACL herdada):
+/// endurece a pasta de configuração, `session.dat` e `nightbot.dat` na abertura,
+/// sem exigir novo login.
+pub fn harden_stored_files() {
+    let dir = paths::config_dir();
+    for p in [session_path(), dir.join(crate::nightbot::token::FILE_NAME)] {
+        if p.exists() {
+            secure_store::harden_existing(&dir);
+            secure_store::harden_existing(&p);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -629,6 +629,7 @@ fn parse_track(r: &Value, fallback_artist: Option<&str>, fallback_thumb: Option<
         counterpart: None,
         artists,
         album_id,
+        request: None,
     })
 }
 
@@ -894,6 +895,7 @@ fn parse_panel_video(r: &Value) -> Option<Track> {
         set_video_id: None,
         is_video: kind_from_watch(watch) == ItemKind::Video,
         counterpart: None,
+        request: None,
     })
 }
 

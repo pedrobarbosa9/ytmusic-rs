@@ -82,6 +82,18 @@ function Get-Raw([string]$repo, [string]$tag, [string]$path) {
 $ytLicense = Get-Raw 'yt-dlp/yt-dlp' $yt.tag_name 'LICENSE'
 $ytThird = Get-Raw 'yt-dlp/yt-dlp' $yt.tag_name 'THIRD_PARTY_LICENSES.txt'
 $dnLicense = Get-Raw 'denoland/deno' $dn.tag_name 'LICENSE.md'
+# libopus (BSD-3-Clause) is compiled statically into ytmusic-rs.exe by opusic-sys
+# (feature "opus"): its copyright notice must ship with the binary.
+$opusPkg = cargo tree -e normal --target $target --prefix none -i opusic-sys -f '{p}' 2>$null | Select-Object -First 1
+$opusNotice = ''
+if ($opusPkg -match 'opusic-sys v([0-9.]+)') {
+    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+    $copying = Get-ChildItem (Join-Path $cargoHome 'registry\src') -Directory |
+        ForEach-Object { Join-Path $_.FullName "opusic-sys-$($Matches[1])\opus\COPYING" } |
+        Where-Object { Test-Path $_ } | Select-Object -First 1
+    if (-not $copying) { throw "libopus COPYING not found for opusic-sys $($Matches[1])" }
+    $opusNotice = Get-Content -Raw $copying
+}
 $crates = cargo tree -e normal --target $target --prefix none -f '{p} | {l} | {r}' |
     Where-Object { $_ -and $_ -notmatch '^ytmusic-rs ' -and $_ -notmatch '\(\*\)$' } |
     ForEach-Object { $_ -replace ' \(proc-macro\)', '' } | Sort-Object -Unique
@@ -120,6 +132,18 @@ $sep
 $sep
 $($crates -join "`r`n")
 "@
+if ($opusNotice) {
+    $notices += @"
+
+
+$sep
+4. libopus (via opusic-sys, statically linked into ytmusic-rs.exe for the
+   "Economia" quality: Opus/WebM decoding)
+   https://opus-codec.org - License: BSD-3-Clause
+$sep
+$opusNotice
+"@
+}
 
 # 5) Stage + zip + checksum
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }

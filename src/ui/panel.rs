@@ -66,6 +66,8 @@ pub struct PanelState {
     pub lyrics: Load<Option<Lyrics>>,
     pub related: Load<Related>,
     pub queue: QueueUi,
+    /// Estado do Nightbot (conectado/modo/pedidos) para o cabeçalho da aba A seguir.
+    pub nightbot: Option<crate::nightbot::NbStatus>,
     /// Rolagem automática da letra (desliga quando o usuário rola à mão).
     follow: bool,
     last_line: Option<usize>,
@@ -81,6 +83,7 @@ impl Default for PanelState {
             lyrics: Load::Idle,
             related: Load::Idle,
             queue: QueueUi::default(),
+            nightbot: None,
             follow: true,
             last_line: None,
         }
@@ -128,7 +131,7 @@ pub fn show(
     tabs(ui, st);
     ui.add_space(12.0);
     match st.tab {
-        PanelTab::Queue => queue::show(ui, view, &mut st.queue, thumbs, out),
+        PanelTab::Queue => queue::show(ui, view, &mut st.queue, thumbs, st.nightbot.as_ref(), out),
         PanelTab::Lyrics => lyrics_tab(ui, st, view, position, out),
         PanelTab::Related => related_tab(ui, st, view, thumbs, playing, out),
     }
@@ -141,10 +144,10 @@ fn tabs(ui: &mut Ui, st: &mut PanelState) {
         for t in PanelTab::ALL {
             let (rect, resp) = ui.allocate_exact_size(vec2(w, 36.0), Sense::click());
             let sel = st.tab == t;
-            let color = if sel { theme::TEXT } else { theme::TEXT_DIM };
+            let color = if sel { theme::text() } else { theme::text_dim() };
             ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, t.label(), theme::font_bold(13.0), color);
             let line = if sel { 2.0 } else { 1.0 };
-            let stroke_color = if sel { theme::TEXT } else { theme::SEPARATOR };
+            let stroke_color = if sel { theme::text() } else { theme::separator() };
             ui.painter().hline(rect.x_range(), rect.bottom() - line / 2.0, egui::Stroke::new(line, stroke_color));
             // Rótulo acessível (testes de UI e leitores de tela).
             let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
@@ -158,7 +161,7 @@ fn tabs(ui: &mut Ui, st: &mut PanelState) {
 
 fn empty(ui: &mut Ui, msg: &str) {
     ui.add_space(24.0);
-    ui.vertical_centered(|ui| ui.label(egui::RichText::new(msg).color(theme::TEXT_DIM)));
+    ui.vertical_centered(|ui| ui.label(egui::RichText::new(msg).color(theme::text_dim())));
 }
 
 fn lyrics_tab(ui: &mut Ui, st: &mut PanelState, view: &PlayerView, position: Duration, out: &mut Vec<Action>) {
@@ -183,9 +186,9 @@ fn lyrics_tab(ui: &mut Ui, st: &mut PanelState, view: &PlayerView, position: Dur
         for (i, line) in lyrics.lines.iter().enumerate() {
             let text = if line.text.trim().is_empty() { if lyrics.synced { "♪" } else { " " } } else { line.text.as_str() };
             let color = match active {
-                Some(a) if a == i => theme::TEXT,
-                _ if lyrics.synced => theme::TEXT_DIM,
-                _ => theme::TEXT,
+                Some(a) if a == i => theme::text(),
+                _ if lyrics.synced => theme::text_dim(),
+                _ => theme::text(),
             };
             let label = egui::Label::new(egui::RichText::new(text).font(font.clone()).color(color)).wrap();
             let resp = if lyrics.synced { ui.add(label.sense(Sense::click())) } else { ui.add(label) };
@@ -205,7 +208,7 @@ fn lyrics_tab(ui: &mut Ui, st: &mut PanelState, view: &PlayerView, position: Dur
         }
         ui.add_space(16.0);
         if !lyrics.source.is_empty() {
-            ui.label(egui::RichText::new(&lyrics.source).font(theme::font(12.0)).color(theme::TEXT_DIM));
+            ui.label(egui::RichText::new(&lyrics.source).font(theme::font(12.0)).color(theme::text_dim()));
         }
     });
     // Rolagem manual pausa o acompanhamento (como no site).
@@ -241,7 +244,7 @@ fn related_tab(
             if let Some((title, text)) = &rel.about {
                 ui.label(egui::RichText::new(title).font(theme::font_bold(20.0)));
                 ui.add_space(6.0);
-                ui.label(egui::RichText::new(text).color(theme::TEXT_DIM));
+                ui.label(egui::RichText::new(text).color(theme::text_dim()));
                 ui.add_space(16.0);
             }
         },

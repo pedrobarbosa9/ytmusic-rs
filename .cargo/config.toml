@@ -2,3 +2,9 @@
 # sem o pacote Visual C++ Redistributable (vcruntime140.dll). Sem target-cpu=native.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# cmake para compilar o libopus (recurso `opus`): o que vem no VS Build Tools 2022.
+# `force = false`: um `CMAKE` já definido no ambiente (outra edição do VS, cmake
+# próprio) tem prioridade. Sem cmake: `cargo build --no-default-features`.
+[env]
+CMAKE = { value = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe', force = false }

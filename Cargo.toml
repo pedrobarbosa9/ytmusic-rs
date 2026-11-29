@@ -1,6 +1,6 @@
 [package]
 name = "ytmusic-rs"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "Cliente desktop nativo e leve para o YouTube Music (InnerTube WEB_REMIX)"
 license = "Apache-2.0"
@@ -31,9 +31,12 @@ eframe = { version = "0.31", default-features = false, features = ["default_font
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 rfd = "0.15"
 
-# Áudio: symphonia decodifica (AAC/M4A), rodio/cpal só faz a saída
+# Áudio: symphonia decodifica (AAC/M4A; WebM/Opus com o recurso `opus`), rodio/cpal só faz a saída
 rodio = { version = "0.20", default-features = false }
-symphonia = { version = "0.5", default-features = false, features = ["aac", "isomp4"] }
+symphonia = { version = "0.5", default-features = false, features = ["aac", "isomp4", "mkv"] }
+# Opus (qualidade Economia, itag 250/249): libopus estático (compilado com o cmake do
+# VS Build Tools, CRT estático). Sem o recurso, Economia volta ao AAC-LC.
+symphonia-adapter-libopus = { version = "0.2.9", optional = true }
 
 # Janela de login efêmera (processo filho isolado)
 wry = "0.50"
@@ -52,8 +55,11 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Securit
 # Alocador global opcional sob o contador do soak. Avaliado na fase 4 e deixado
 # DESLIGADO: no --soak elevou o privado de ~120 MB para ~200 MB (arenas por thread)
 # sem ganho no heap do Rust. Reproduzir: cargo build --release --features mimalloc
-default = []
+default = ["opus"]
 mimalloc = ["dep:mimalloc"]
+# Decodificação Opus (WebM) para a qualidade Economia. Exige cmake no build
+# (o do VS Build Tools é apontado em .cargo/config.toml; `CMAKE` no ambiente sobrepõe).
+opus = ["dep:symphonia-adapter-libopus"]
 
 [build-dependencies]
 # Ícone, versão e manifesto embutidos no .exe (precisa do rc.exe do Windows SDK).

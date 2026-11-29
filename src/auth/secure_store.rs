@@ -8,25 +8,42 @@ use std::path::Path;
 #[cfg(windows)]
 const ENTROPY: &[u8] = b"ytmusic-rs/session/v1";
 
+/// Entropia do token do Nightbot (blob separado do da sessão do Google).
+#[cfg(windows)]
+pub const NIGHTBOT_ENTROPY: &[u8] = b"ytmusic-rs/nightbot/v1";
+#[cfg(not(windows))]
+pub const NIGHTBOT_ENTROPY: &[u8] = b"";
+
 #[cfg(windows)]
 pub fn protect(data: &[u8]) -> Result<Vec<u8>> {
-    dpapi(data, true)
+    dpapi(data, true, ENTROPY)
 }
 
 #[cfg(windows)]
 pub fn unprotect(data: &[u8]) -> Result<Vec<u8>> {
-    dpapi(data, false)
+    dpapi(data, false, ENTROPY)
+}
+
+/// DPAPI com entropia própria (outro segredo, outro blob).
+#[cfg(windows)]
+pub fn protect_with(data: &[u8], entropy: &[u8]) -> Result<Vec<u8>> {
+    dpapi(data, true, entropy)
 }
 
 #[cfg(windows)]
-fn dpapi(data: &[u8], encrypt: bool) -> Result<Vec<u8>> {
+pub fn unprotect_with(data: &[u8], entropy: &[u8]) -> Result<Vec<u8>> {
+    dpapi(data, false, entropy)
+}
+
+#[cfg(windows)]
+fn dpapi(data: &[u8], encrypt: bool, entropy: &[u8]) -> Result<Vec<u8>> {
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{
         CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
 
     let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
-    let entropy = CRYPT_INTEGER_BLOB { cbData: ENTROPY.len() as u32, pbData: ENTROPY.as_ptr() as *mut u8 };
+    let entropy = CRYPT_INTEGER_BLOB { cbData: entropy.len() as u32, pbData: entropy.as_ptr() as *mut u8 };
     let mut output = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
 
     // SAFETY: ponteiros válidos durante a chamada; o buffer de saída é alocado
@@ -111,6 +128,101 @@ pub fn set_owner_only_dacl(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A DACL já é a de [`set_owner_only_dacl`]? (protegida, sem herança, só o
+/// usuário atual + SYSTEM com controle total). Lê o SDDL atual do arquivo.
+#[cfg(windows)]
+pub fn is_owner_only(path: &Path) -> Result<bool> {
+    let sddl = dacl_sddl(path)?;
+    Ok(sddl_is_owner_only(&sddl, &current_user_sid()?, path.is_dir()))
+}
+
+/// Compara o SDDL de uma DACL com "só usuário + SYSTEM" (pura, testada).
+pub fn sddl_is_owner_only(sddl: &str, sid: &str, dir: bool) -> bool {
+    let Some(rest) = sddl.strip_prefix("D:") else { return false };
+    let (flags, aces) = rest.split_at(rest.find('(').unwrap_or(rest.len()));
+    if !flags.contains('P') {
+        return false; // herda da pasta-mãe
+    }
+    let inherit = if dir { "OICI" } else { "" };
+    let mut want = vec![format!("A;{inherit};FA;;;{sid}"), format!("A;{inherit};FA;;;SY")];
+    let mut got: Vec<String> = aces
+        .split(')')
+        .filter_map(|a| a.strip_prefix('('))
+        .map(str::to_owned)
+        .collect();
+    want.sort();
+    got.sort();
+    got == want
+}
+
+#[cfg(windows)]
+fn dacl_sddl(path: &Path) -> Result<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{GetFileSecurityW, DACL_SECURITY_INFORMATION};
+
+    let path_w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: caminho terminado em NUL; buffer do descritor com o tamanho pedido
+    // pelo sistema (alinhado a 8); a string SDDL é liberada com LocalFree.
+    unsafe {
+        let mut need = 0u32;
+        GetFileSecurityW(path_w.as_ptr(), DACL_SECURITY_INFORMATION, std::ptr::null_mut(), 0, &mut need);
+        if need == 0 {
+            anyhow::bail!("GetFileSecurityW: {}", std::io::Error::last_os_error());
+        }
+        let mut buf = vec![0u64; (need as usize).div_ceil(8)];
+        if GetFileSecurityW(path_w.as_ptr(), DACL_SECURITY_INFORMATION, buf.as_mut_ptr().cast(), need, &mut need) == 0 {
+            anyhow::bail!("GetFileSecurityW: {}", std::io::Error::last_os_error());
+        }
+        let mut s: *mut u16 = std::ptr::null_mut();
+        if ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            buf.as_ptr().cast_mut().cast(),
+            SDDL_REVISION_1,
+            DACL_SECURITY_INFORMATION,
+            &mut s,
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            anyhow::bail!("ConvertSecurityDescriptorToString: {}", std::io::Error::last_os_error());
+        }
+        let n = (0..).take_while(|&i| *s.add(i) != 0).count();
+        let out = String::from_utf16_lossy(std::slice::from_raw_parts(s, n));
+        LocalFree(s as _);
+        Ok(out)
+    }
+}
+
+/// Arquivo/pasta sensível criado por uma versão antiga (sem ACL restrita):
+/// aplica a ACL na hora, sem pedir novo login. Retorna `true` se mudou algo.
+#[cfg(windows)]
+pub fn harden_existing(path: &Path) -> bool {
+    if !path.exists() {
+        return false;
+    }
+    match is_owner_only(path) {
+        Ok(true) => false,
+        Ok(false) | Err(_) => match set_owner_only_dacl(path) {
+            Ok(()) => {
+                tracing::info!("ACL restrita aplicada a {}", path.file_name().map_or_else(Default::default, |n| n.to_string_lossy()));
+                true
+            }
+            Err(e) => {
+                tracing::warn!("não foi possível restringir a ACL de {}: {e:#}", path.display());
+                false
+            }
+        },
+    }
+}
+
+#[cfg(not(windows))]
+pub fn harden_existing(path: &Path) -> bool {
+    restrict_permissions(path);
+    false
+}
+
 /// SID do usuário do processo ("S-1-5-21-…").
 #[cfg(windows)]
 fn current_user_sid() -> Result<String> {
@@ -158,6 +270,16 @@ pub fn unprotect(data: &[u8]) -> Result<Vec<u8>> {
 }
 
 #[cfg(not(windows))]
+pub fn protect_with(data: &[u8], _entropy: &[u8]) -> Result<Vec<u8>> {
+    Ok(data.to_vec())
+}
+
+#[cfg(not(windows))]
+pub fn unprotect_with(data: &[u8], _entropy: &[u8]) -> Result<Vec<u8>> {
+    Ok(data.to_vec())
+}
+
+#[cfg(not(windows))]
 pub fn restrict_permissions(path: &Path) {
     #[cfg(unix)]
     {
@@ -189,6 +311,43 @@ mod tests {
             assert_eq!(text.contains("(OI)(CI)"), inherit, "{text}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// session.dat de uma versão antiga (ACL herdada da pasta): detectado e
+    /// endurecido na abertura; a 2ª passada não mexe mais (idempotente).
+    #[test]
+    fn harden_legacy_session_file() {
+        let dir = std::env::temp_dir().join(format!("ytm-acl-legacy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("session.dat");
+        std::fs::write(&file, b"blob").unwrap();
+        assert!(!super::is_owner_only(&file).unwrap(), "arquivo novo herda a ACL do %TEMP%");
+        assert!(super::harden_existing(&file), "aplicou");
+        assert!(super::is_owner_only(&file).unwrap());
+        assert!(!super::harden_existing(&file), "já estava restrito");
+        assert!(super::harden_existing(&dir) && super::is_owner_only(&dir).unwrap(), "pasta com OI/CI");
+        assert_eq!(std::fs::read(&file).unwrap(), b"blob", "conteúdo intacto (sem novo login)");
+        assert!(!super::harden_existing(&dir.join("nao-existe.dat")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sddl_comparison() {
+        let sid = "S-1-5-21-1-2-3-1001";
+        assert!(super::sddl_is_owner_only(&format!("D:P(A;;FA;;;{sid})(A;;FA;;;SY)"), sid, false));
+        assert!(super::sddl_is_owner_only(&format!("D:PAI(A;;FA;;;SY)(A;;FA;;;{sid})"), sid, false));
+        assert!(super::sddl_is_owner_only(&format!("D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)"), sid, true));
+        assert!(!super::sddl_is_owner_only(&format!("D:AI(A;;FA;;;{sid})(A;;FA;;;SY)"), sid, false), "sem P");
+        assert!(!super::sddl_is_owner_only(&format!("D:P(A;;FA;;;{sid})(A;;FA;;;SY)(A;;FR;;;BU)"), sid, false));
+        assert!(!super::sddl_is_owner_only(&format!("D:P(A;ID;FA;;;{sid})(A;;FA;;;SY)"), sid, false));
+        assert!(!super::sddl_is_owner_only("O:BA", sid, false));
+    }
+
+    #[test]
+    fn dpapi_entropy_separates_secrets() {
+        let enc = super::protect_with(b"token", super::NIGHTBOT_ENTROPY).unwrap();
+        assert_eq!(super::unprotect_with(&enc, super::NIGHTBOT_ENTROPY).unwrap(), b"token");
+        assert!(super::unprotect(&enc).is_err(), "a entropia da sessão não abre o blob do Nightbot");
     }
 
     #[test]

@@ -1,67 +1,335 @@
-//! Tema escuro do YouTube Music. **Todas** as cores e tamanhos de fonte da UI
-//! saem daqui (nenhum `Color32` solto nas telas): um tema alternativo no futuro
-//! só precisa trocar estas constantes por uma paleta carregada em runtime.
+//! Temas da interface. **Todas** as cores e tamanhos de fonte da UI saem daqui
+//! (nenhum `Color32` solto nas telas). As cores vivem numa [`Palette`] trocada
+//! em runtime: as telas chamam os acessores (`theme::text()`, `theme::accent()`…),
+//! que leem a paleta ativa. O padrão é o tema escuro do YouTube Music, idêntico
+//! às constantes da v1.0 (os testes de layout não mudam).
+//!
+//! Presets embutidos + temas do usuário em `%APPDATA%\ytmusic-rs\themes\*.json`:
+//! `{"name": "Meu tema", "base": "midnight", "colors": {"accent": "#ff8800", "row_hover": "#ffffff14"}}`
+//! (`#RRGGBB` ou `#RRGGBBAA`; chaves = nomes dos campos da `Palette`; ausentes herdam da base).
 
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::{Arc, RwLock};
 
 use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextStyle};
 
-// ---- superfícies -------------------------------------------------------------
-pub const BG: Color32 = Color32::from_rgb(3, 3, 3);
-pub const SIDEBAR: Color32 = Color32::from_rgb(10, 10, 10);
-pub const PLAYER: Color32 = Color32::from_rgb(33, 33, 33);
-/// Popups (sugestões da busca).
-pub const POPUP: Color32 = Color32::from_rgb(33, 33, 33);
-pub const SURFACE: Color32 = Color32::from_rgb(40, 40, 40);
-pub const HOVER: Color32 = Color32::from_rgb(56, 56, 56);
-pub const PRESSED: Color32 = Color32::from_rgb(70, 70, 70);
-pub const WINDOW: Color32 = Color32::from_rgb(28, 28, 28);
-pub const WINDOW_STROKE: Color32 = Color32::from_rgb(50, 50, 50);
-pub const FAINT: Color32 = Color32::from_rgb(18, 18, 18);
-pub const SEPARATOR: Color32 = Color32::from_rgb(40, 40, 40);
-pub const TOAST: Color32 = Color32::from_rgb(50, 50, 50);
-pub const PLACEHOLDER: Color32 = Color32::from_rgb(38, 38, 38);
-
-// ---- texto e destaque ---------------------------------------------------------
-pub const TEXT: Color32 = Color32::from_rgb(241, 241, 241);
-pub const TEXT_DIM: Color32 = Color32::from_rgb(170, 170, 170);
-/// Texto sobre fundo claro (pílula principal, chip selecionado).
-pub const ON_LIGHT: Color32 = Color32::BLACK;
-/// Texto/ícone sobre imagem ou cor forte.
-pub const ON_DARK: Color32 = Color32::WHITE;
-pub const DISABLED: Color32 = Color32::from_gray(90);
-pub const OUTLINE: Color32 = Color32::from_gray(90);
-pub const ACCENT: Color32 = Color32::from_rgb(255, 0, 51);
-pub const SELECTION: Color32 = Color32::from_rgb(90, 20, 30);
-pub const ERROR: Color32 = Color32::from_rgb(255, 120, 120);
-pub const DANGER: Color32 = Color32::from_rgb(200, 40, 50);
-/// Faixa de aviso (sessão expirada) e o ícone dela.
-pub const WARNING_BG: Color32 = Color32::from_rgb(66, 48, 10);
-pub const WARNING: Color32 = Color32::from_rgb(255, 196, 0);
-pub const AVATAR: Color32 = Color32::from_rgb(0, 121, 107);
-/// Selo "Offline" no player (faixa tocando do disco).
-pub const OFFLINE: Color32 = Color32::from_rgb(76, 200, 120);
-
-// ---- camadas translúcidas (pré-multiplicadas) ------------------------------------
+const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
+    Color32::from_rgb(r, g, b)
+}
+/// Camadas translúcidas (pré-multiplicadas).
 const fn white(a: u8) -> Color32 {
     Color32::from_rgba_premultiplied(a, a, a, a)
 }
 const fn black(a: u8) -> Color32 {
     Color32::from_rgba_premultiplied(0, 0, 0, a)
 }
-pub const ROW_HOVER: Color32 = white(10);
-pub const ROW_ACTIVE: Color32 = white(18);
-pub const NAV_HOVER: Color32 = white(12);
-pub const NAV_SELECTED: Color32 = white(22);
-pub const MENU_HOVER: Color32 = white(14);
-pub const ICON_HOVER: Color32 = white(20);
-pub const PROGRESS_TRACK: Color32 = white(28);
-/// Botão alternável ligado (aleatório/repetir).
-pub const TOGGLE_ON: Color32 = white(36);
-pub const SCRIM: Color32 = black(110);
-pub const SCRIM_STRONG: Color32 = black(120);
-pub const PLAY_BADGE: Color32 = black(200);
-pub const BANNER_SHADE: Color32 = black(230);
+
+macro_rules! palette {
+    ($( $(#[$m:meta])* $field:ident = $default:expr; )*) => {
+        /// Paleta completa de um tema.
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        pub struct Palette { $( $(#[$m])* pub $field: Color32, )* }
+
+        impl Palette {
+            /// YouTube Music Dark (padrão) — valores da v1.0.
+            pub const DEFAULT: Palette = Palette { $( $field: $default, )* };
+            /// Nomes aceitos no JSON dos temas do usuário.
+            #[allow(dead_code)] // usado nos testes e como referência do formato JSON
+            pub const KEYS: &'static [&'static str] = &[$(stringify!($field)),*];
+
+            fn slot(&mut self, key: &str) -> Option<&mut Color32> {
+                match key {
+                    $( stringify!($field) => Some(&mut self.$field), )*
+                    _ => None,
+                }
+            }
+        }
+
+        $(
+            $(#[$m])*
+            #[inline]
+            #[allow(dead_code)]
+            pub fn $field() -> Color32 {
+                current().$field
+            }
+        )*
+    };
+}
+
+palette! {
+    // ---- superfícies --------------------------------------------------------
+    bg = rgb(3, 3, 3);
+    sidebar = rgb(10, 10, 10);
+    player = rgb(33, 33, 33);
+    /// Popups (sugestões da busca).
+    popup = rgb(33, 33, 33);
+    surface = rgb(40, 40, 40);
+    hover = rgb(56, 56, 56);
+    pressed = rgb(70, 70, 70);
+    window = rgb(28, 28, 28);
+    window_stroke = rgb(50, 50, 50);
+    faint = rgb(18, 18, 18);
+    separator = rgb(40, 40, 40);
+    toast = rgb(50, 50, 50);
+    placeholder = rgb(38, 38, 38);
+    // ---- texto e destaque -----------------------------------------------------
+    text = rgb(241, 241, 241);
+    text_dim = rgb(170, 170, 170);
+    /// Texto sobre fundo claro (pílula principal, chip selecionado).
+    on_light = Color32::BLACK;
+    /// Texto/ícone sobre imagem ou cor forte.
+    on_dark = Color32::WHITE;
+    disabled = Color32::from_gray(90);
+    outline = Color32::from_gray(90);
+    accent = rgb(255, 0, 51);
+    selection = rgb(90, 20, 30);
+    error = rgb(255, 120, 120);
+    danger = rgb(200, 40, 50);
+    /// Faixa de aviso (sessão expirada) e o ícone dela.
+    warning_bg = rgb(66, 48, 10);
+    warning = rgb(255, 196, 0);
+    avatar = rgb(0, 121, 107);
+    /// Selo "Offline" no player (faixa tocando do disco).
+    offline = rgb(76, 200, 120);
+    // ---- camadas translúcidas ---------------------------------------------------
+    row_hover = white(10);
+    row_active = white(18);
+    nav_hover = white(12);
+    nav_selected = white(22);
+    menu_hover = white(14);
+    icon_hover = white(20);
+    progress_track = white(28);
+    /// Botão alternável ligado (aleatório/repetir).
+    toggle_on = white(36);
+    scrim = black(110);
+    scrim_strong = black(120);
+    play_badge = black(200);
+    banner_shade = black(230);
+}
+
+static CURRENT: RwLock<Palette> = RwLock::new(Palette::DEFAULT);
+
+/// Paleta ativa (cópia barata; leitura sem disputa).
+pub fn current() -> Palette {
+    *CURRENT.read().unwrap_or_else(|p| p.into_inner())
+}
+
+fn set_current(p: Palette) {
+    *CURRENT.write().unwrap_or_else(|p| p.into_inner()) = p;
+}
+
+// ---- presets ----------------------------------------------------------------------
+
+pub const DEFAULT_THEME: &str = "ytm-dark";
+
+/// Presets embutidos: (id, nome exibido, paleta).
+pub fn presets() -> [(&'static str, &'static str, Palette); 4] {
+    let d = Palette::DEFAULT;
+    let oled = Palette {
+        bg: rgb(0, 0, 0),
+        sidebar: rgb(0, 0, 0),
+        player: rgb(8, 8, 8),
+        popup: rgb(16, 16, 16),
+        surface: rgb(22, 22, 22),
+        hover: rgb(38, 38, 38),
+        pressed: rgb(52, 52, 52),
+        window: rgb(10, 10, 10),
+        window_stroke: rgb(44, 44, 44),
+        faint: rgb(6, 6, 6),
+        separator: rgb(30, 30, 30),
+        toast: rgb(30, 30, 30),
+        placeholder: rgb(20, 20, 20),
+        ..d
+    };
+    let midnight = Palette {
+        bg: rgb(10, 14, 26),
+        sidebar: rgb(13, 18, 33),
+        player: rgb(22, 29, 50),
+        popup: rgb(26, 33, 56),
+        surface: rgb(32, 40, 66),
+        hover: rgb(44, 54, 86),
+        pressed: rgb(56, 68, 104),
+        window: rgb(20, 26, 45),
+        window_stroke: rgb(48, 58, 90),
+        faint: rgb(15, 20, 36),
+        separator: rgb(34, 42, 70),
+        toast: rgb(42, 52, 84),
+        placeholder: rgb(28, 35, 60),
+        text: rgb(232, 237, 250),
+        text_dim: rgb(152, 164, 194),
+        disabled: rgb(84, 94, 124),
+        outline: rgb(84, 94, 124),
+        accent: rgb(96, 165, 250),
+        selection: rgb(30, 54, 104),
+        avatar: rgb(67, 97, 238),
+        ..d
+    };
+    let contrast = Palette {
+        bg: rgb(0, 0, 0),
+        sidebar: rgb(0, 0, 0),
+        player: rgb(12, 12, 12),
+        popup: rgb(16, 16, 16),
+        surface: rgb(26, 26, 26),
+        hover: rgb(60, 60, 60),
+        pressed: rgb(84, 84, 84),
+        window: rgb(8, 8, 8),
+        window_stroke: Color32::WHITE,
+        faint: rgb(10, 10, 10),
+        separator: rgb(150, 150, 150),
+        toast: rgb(40, 40, 40),
+        placeholder: rgb(30, 30, 30),
+        text: Color32::WHITE,
+        text_dim: rgb(225, 225, 225),
+        disabled: rgb(150, 150, 150),
+        outline: Color32::WHITE,
+        accent: rgb(255, 214, 0),
+        selection: rgb(110, 86, 0),
+        error: rgb(255, 150, 150),
+        row_hover: white(28),
+        row_active: white(44),
+        nav_hover: white(30),
+        nav_selected: white(52),
+        menu_hover: white(36),
+        icon_hover: white(44),
+        progress_track: white(70),
+        toggle_on: white(70),
+        ..d
+    };
+    [
+        (DEFAULT_THEME, "YouTube Music Dark (Padrão)", d),
+        ("oled", "OLED Preto Puro", oled),
+        ("midnight", "Meia-Noite", midnight),
+        ("high-contrast", "Alto Contraste", contrast),
+    ]
+}
+
+// ---- temas do usuário (JSON) ----------------------------------------------------------
+
+/// Tema disponível para escolha nas Configurações.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThemeEntry {
+    /// Preset (`midnight`) ou arquivo (`file:<nome sem extensão>`).
+    pub id: String,
+    pub name: String,
+    pub palette: Palette,
+}
+
+/// Limites de leitura: arquivos pequenos e poucos (a pasta é do usuário).
+const MAX_FILE_BYTES: u64 = 64 * 1024;
+const MAX_FILES: usize = 50;
+const MAX_NAME: usize = 40;
+
+#[derive(serde::Deserialize)]
+struct ThemeFile {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    base: String,
+    #[serde(default)]
+    colors: std::collections::BTreeMap<String, String>,
+}
+
+/// `#RRGGBB` / `#RRGGBBAA` (alfa não multiplicado).
+pub fn parse_hex(s: &str) -> Option<Color32> {
+    let h = s.trim().strip_prefix('#')?;
+    if !h.is_ascii() || !(h.len() == 6 || h.len() == 8) {
+        return None;
+    }
+    let byte = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).ok();
+    let (r, g, b) = (byte(0)?, byte(2)?, byte(4)?);
+    let a = if h.len() == 8 { byte(6)? } else { 255 };
+    Some(Color32::from_rgba_unmultiplied(r, g, b, a))
+}
+
+fn preset(id: &str) -> Option<Palette> {
+    presets().into_iter().find(|(p, _, _)| *p == id).map(|(_, _, pal)| pal)
+}
+
+/// Lê um tema JSON. Erros de chave/cor viram avisos (a cor fica a da base).
+pub fn parse_theme(json: &str, fallback_name: &str) -> anyhow::Result<(String, Palette, Vec<String>)> {
+    let f: ThemeFile = serde_json::from_str(json)?;
+    let mut pal = preset(f.base.trim()).unwrap_or(Palette::DEFAULT);
+    let mut warnings = Vec::new();
+    for (key, value) in &f.colors {
+        match (pal.slot(key.trim()), parse_hex(value)) {
+            (Some(slot), Some(c)) => *slot = c,
+            (None, _) => warnings.push(format!("chave desconhecida: {}", key.chars().take(40).collect::<String>())),
+            (Some(_), None) => warnings.push(format!("cor inválida em {key}")),
+        }
+    }
+    let name: String = f.name.trim().chars().filter(|c| !c.is_control()).take(MAX_NAME).collect();
+    let name = if name.is_empty() { fallback_name.chars().take(MAX_NAME).collect() } else { name };
+    Ok((name, pal, warnings))
+}
+
+/// Presets + temas válidos da pasta (ordenados por nome do arquivo).
+pub fn available(dir: &Path) -> Vec<ThemeEntry> {
+    let mut out: Vec<ThemeEntry> = presets()
+        .into_iter()
+        .map(|(id, name, palette)| ThemeEntry { id: id.to_owned(), name: name.to_owned(), palette })
+        .collect();
+    let Ok(rd) = std::fs::read_dir(dir) else { return out };
+    let mut files: Vec<_> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("json")))
+        .collect();
+    files.sort();
+    for path in files.into_iter().take(MAX_FILES) {
+        let Some(stem) = path.file_stem().map(|s| s.to_string_lossy().into_owned()) else { continue };
+        if std::fs::metadata(&path).map_or(true, |m| m.len() > MAX_FILE_BYTES) {
+            tracing::warn!("tema ignorado (grande demais): {stem}");
+            continue;
+        }
+        let parsed = std::fs::read_to_string(&path).map_err(anyhow::Error::from).and_then(|j| parse_theme(&j, &stem));
+        match parsed {
+            Ok((name, palette, warnings)) => {
+                for w in warnings {
+                    tracing::warn!("tema {stem}: {w}");
+                }
+                out.push(ThemeEntry { id: format!("file:{stem}"), name, palette });
+            }
+            Err(e) => tracing::warn!("tema {stem} inválido: {e}"),
+        }
+    }
+    out
+}
+
+/// Paleta de um id (`file:` lido da pasta); desconhecido = padrão.
+pub fn resolve(id: &str, dir: &Path) -> Palette {
+    if let Some(p) = preset(id) {
+        return p;
+    }
+    if id.starts_with("file:") {
+        if let Some(e) = available(dir).into_iter().find(|e| e.id == id) {
+            return e.palette;
+        }
+        tracing::warn!("tema {id} não encontrado; usando o padrão");
+    }
+    Palette::DEFAULT
+}
+
+/// Pasta dos temas do usuário; criada com um exemplo na primeira vez.
+pub fn themes_dir() -> std::path::PathBuf {
+    let dir = crate::cache::paths::config_dir().join("themes");
+    if !dir.exists() && std::fs::create_dir_all(&dir).is_ok() {
+        let _ = std::fs::write(dir.join("exemplo-ambar.json"), EXAMPLE_THEME);
+    }
+    dir
+}
+
+pub const EXAMPLE_THEME: &str = r##"{
+  "name": "Exemplo (Âmbar)",
+  "base": "oled",
+  "colors": {
+    "accent": "#ffb300",
+    "selection": "#5a4000",
+    "text_dim": "#c8b89a"
+  }
+}
+"##;
+
+// ---- fontes -------------------------------------------------------------------------
 
 pub fn bold() -> FontFamily {
     FontFamily::Name("bold".into())
@@ -94,6 +362,8 @@ fn try_font(defs: &mut FontDefinitions, key: &str, file: &str) -> bool {
     }
 }
 
+/// Fontes + estilo + tema padrão (chamado uma vez ao abrir; o app aplica o
+/// tema salvo logo depois com [`apply`]).
 pub fn install(ctx: &egui::Context) {
     // Fontes: Segoe UI (Windows) com fallback para as fontes embutidas do egui
     // (que trazem os ícones ▶ ⏸ ⏮ ⏭ 🔊 usados na interface).
@@ -113,28 +383,7 @@ pub fn install(ctx: &egui::Context) {
     defs.families.insert(bold(), bold_family);
     ctx.set_fonts(defs);
 
-    let mut v = egui::Visuals::dark();
-    v.panel_fill = BG;
-    v.window_fill = WINDOW;
-    v.window_stroke = Stroke::new(1.0_f32, WINDOW_STROKE);
-    v.window_corner_radius = CornerRadius::same(12);
-    v.extreme_bg_color = WINDOW;
-    v.faint_bg_color = FAINT;
-    v.override_text_color = Some(TEXT);
-    v.selection.bg_fill = SELECTION;
-    v.selection.stroke = Stroke::new(1.0_f32, ACCENT);
-    v.hyperlink_color = TEXT;
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, SEPARATOR);
-    v.widgets.inactive.weak_bg_fill = SURFACE;
-    v.widgets.inactive.bg_fill = SURFACE;
-    v.widgets.inactive.corner_radius = CornerRadius::same(18);
-    v.widgets.hovered.weak_bg_fill = HOVER;
-    v.widgets.hovered.bg_fill = HOVER;
-    v.widgets.hovered.corner_radius = CornerRadius::same(18);
-    v.widgets.active.weak_bg_fill = PRESSED;
-    v.widgets.active.corner_radius = CornerRadius::same(18);
-    v.slider_trailing_fill = true;
-    ctx.set_visuals(v);
+    apply(ctx, Palette::DEFAULT);
 
     ctx.style_mut(|s| {
         s.spacing.item_spacing = egui::vec2(8.0, 6.0);
@@ -146,4 +395,95 @@ pub fn install(ctx: &egui::Context) {
         s.text_styles.insert(TextStyle::Heading, font_bold(22.0));
         s.interaction.selectable_labels = false;
     });
+}
+
+/// Troca o tema na hora (paleta + visuais do egui); o próximo frame já desenha com ele.
+pub fn apply(ctx: &egui::Context, p: Palette) {
+    set_current(p);
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = p.bg;
+    v.window_fill = p.window;
+    v.window_stroke = Stroke::new(1.0_f32, p.window_stroke);
+    v.window_corner_radius = CornerRadius::same(12);
+    v.extreme_bg_color = p.window;
+    v.faint_bg_color = p.faint;
+    v.override_text_color = Some(p.text);
+    v.selection.bg_fill = p.selection;
+    v.selection.stroke = Stroke::new(1.0_f32, p.accent);
+    v.hyperlink_color = p.text;
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.separator);
+    v.widgets.inactive.weak_bg_fill = p.surface;
+    v.widgets.inactive.bg_fill = p.surface;
+    v.widgets.inactive.corner_radius = CornerRadius::same(18);
+    v.widgets.hovered.weak_bg_fill = p.hover;
+    v.widgets.hovered.bg_fill = p.hover;
+    v.widgets.hovered.corner_radius = CornerRadius::same(18);
+    v.widgets.active.weak_bg_fill = p.pressed;
+    v.widgets.active.corner_radius = CornerRadius::same(18);
+    v.slider_trailing_fill = true;
+    ctx.set_visuals(v);
+    ctx.request_repaint();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_palette_matches_v1() {
+        // O padrão não pode mudar: o visual do YouTube Music é a referência.
+        let d = Palette::DEFAULT;
+        assert_eq!(d.bg, Color32::from_rgb(3, 3, 3));
+        assert_eq!(d.accent, Color32::from_rgb(255, 0, 51));
+        assert_eq!(d.text_dim, Color32::from_rgb(170, 170, 170));
+        assert_eq!(d.row_hover, Color32::from_rgba_premultiplied(10, 10, 10, 10));
+        assert_eq!(presets()[0].2, d);
+        assert_eq!(presets()[0].0, DEFAULT_THEME);
+        let ids: Vec<_> = presets().iter().map(|p| p.0).collect();
+        assert_eq!(ids, ["ytm-dark", "oled", "midnight", "high-contrast"]);
+    }
+
+    #[test]
+    fn hex_and_json_themes() {
+        assert_eq!(parse_hex("#ff0033"), Some(Color32::from_rgb(255, 0, 51)));
+        assert_eq!(parse_hex("#FFFFFF14"), Some(Color32::from_rgba_unmultiplied(255, 255, 255, 20)));
+        for bad in ["ff0033", "#ff00", "#gg0000", "#ff00331", "#ÿÿÿÿÿÿ", ""] {
+            assert_eq!(parse_hex(bad), None, "{bad}");
+        }
+        let (name, pal, warn) =
+            parse_theme(r##"{"name":"Teste","base":"midnight","colors":{"accent":"#00ff00","nada":"#000000","bg":"azul"}}"##, "x")
+                .unwrap();
+        assert_eq!(name, "Teste");
+        assert_eq!(pal.accent, Color32::from_rgb(0, 255, 0));
+        assert_eq!(pal.bg, preset("midnight").unwrap().bg, "cor inválida mantém a da base");
+        assert_eq!(warn.len(), 2);
+        let (name, pal, _) = parse_theme("{}", "arquivo").unwrap();
+        assert_eq!((name.as_str(), pal), ("arquivo", Palette::DEFAULT));
+        assert!(parse_theme("[1,2]", "x").is_err());
+        let (exemplo, _, w) = parse_theme(EXAMPLE_THEME, "x").unwrap();
+        assert_eq!(exemplo, "Exemplo (Âmbar)");
+        assert!(w.is_empty());
+        // Todas as chaves documentadas são aceitas.
+        let mut p = Palette::DEFAULT;
+        for k in Palette::KEYS {
+            assert!(p.slot(k).is_some(), "{k}");
+        }
+    }
+
+    #[test]
+    fn folder_themes_are_listed_and_resolved() {
+        let dir = std::env::temp_dir().join(format!("ytm-themes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("b-meu.json"), r##"{"name":"Meu","colors":{"accent":"#123456"}}"##).unwrap();
+        std::fs::write(dir.join("a-quebrado.json"), "{ não é json").unwrap();
+        std::fs::write(dir.join("c-grande.json"), vec![b' '; (MAX_FILE_BYTES + 1) as usize]).unwrap();
+        std::fs::write(dir.join("leia.txt"), "x").unwrap();
+        let list = available(&dir);
+        assert_eq!(list.len(), 5, "4 presets + 1 arquivo válido");
+        assert_eq!(list[4].id, "file:b-meu");
+        assert_eq!(resolve("file:b-meu", &dir).accent, Color32::from_rgb(0x12, 0x34, 0x56));
+        assert_eq!(resolve("file:sumiu", &dir), Palette::DEFAULT);
+        assert_eq!(resolve("midnight", &dir), preset("midnight").unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

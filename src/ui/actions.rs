@@ -78,6 +78,8 @@ pub enum Action {
     RescanTools,
     /// Abre uma página no navegador padrão (só URLs fixas do app).
     OpenUrl(&'static str),
+    /// Liga/desliga o Modo Nightbot (aba A seguir).
+    NightbotMode(bool),
 }
 
 impl Action {

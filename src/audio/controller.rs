@@ -86,6 +86,9 @@ pub enum PlayerCmd {
     /// Fila salva ao fechar: restaurada pausada (nada toca nem baixa até o play).
     Restore(Box<SavedPlayer>),
     Sleep(Option<SleepTimer>),
+    /// Pedidos do Nightbot (ordem do chat): logo depois da faixa atual. Lista
+    /// vazia tira os pendentes. Player ocioso (fila vazia/terminada) começa a tocar.
+    Requests(Vec<Track>),
 }
 
 /// Eventos públicos do player (ponto de extensão).
@@ -214,6 +217,8 @@ impl PlayerHandle {
             warmed: None,
             resolve_task: None,
             recovered: None,
+            ended: false,
+            radio_seeded: None,
         };
         rt.spawn(ctl.run(rx, ev_rx));
         Self { tx, view, engine, events }
@@ -313,6 +318,10 @@ struct Ctl {
     resolve_task: Option<tokio::task::AbortHandle>,
     /// Última recuperação automática (URL expirada no meio da faixa): uma por faixa a cada minuto.
     recovered: Option<(String, std::time::Instant)>,
+    /// A fila terminou (última faixa acabou sem próxima): um pedido novo começa a tocar.
+    ended: bool,
+    /// videoId do pedido usado para semear o rádio ao fim de uma fila só de pedidos.
+    radio_seeded: Option<String>,
 }
 
 impl Ctl {
@@ -431,6 +440,7 @@ impl Ctl {
         self.new_queue();
         self.engine.stop();
         self.loading = None;
+        self.ended = false;
         let n = saved.tracks.len();
         let index = saved.index.filter(|&i| i < n);
         {
@@ -554,7 +564,31 @@ impl Ctl {
             PlayerCmd::SeekTo(pos) => self.engine.seek(pos),
             PlayerCmd::Restore(saved) => self.restore(*saved),
             PlayerCmd::Sleep(t) => self.set_sleep(t),
+            PlayerCmd::Requests(reqs) => self.set_requests(reqs),
         }
+    }
+
+    fn set_requests(&mut self, reqs: Vec<Track>) {
+        if !self.view().queue.set_requests(reqs) {
+            return;
+        }
+        let idle = self.current.is_none()
+            && self.loading.is_none()
+            && self.engine.status().state == PlaybackState::Stopped
+            && (self.ended || self.view().queue.current().is_none());
+        if idle {
+            // Nada tocando (fila vazia ou terminada): o primeiro pedido começa já.
+            let first = {
+                let v = self.view();
+                let start = v.queue.index.map_or(0, |i| i + 1);
+                v.queue.items.iter().enumerate().skip(start).find(|(_, t)| t.request.is_some()).map(|(i, _)| i)
+            };
+            if let Some(i) = first {
+                self.play_index(i);
+                return;
+            }
+        }
+        self.after_reorder();
     }
 
     /// Depois de mover/remover/embaralhar: os slots seguem o índice atual da fila
@@ -776,10 +810,23 @@ impl Ctl {
             } else if let Some(pid) = self.automix_from.take() {
                 let api = self.api.clone();
                 (MoreKind::AutomixProbe, Box::pin(async move { api.watch_queue(None, Some(&pid), None).await }))
+            } else if let Some(vid) = self.request_seed() {
+                // Fila só de pedidos do chat acabando: rádio do último pedido (sem silêncio).
+                self.radio_seeded = Some(vid.clone());
+                let api = self.api.clone();
+                let pid = format!("RDAMVM{vid}");
+                (MoreKind::Automix, Box::pin(async move { api.watch_queue(Some(&vid), Some(&pid), None).await }))
             } else {
                 return;
             };
         self.spawn_more(kind, fut);
+    }
+
+    /// Última faixa da fila é um pedido do Nightbot ainda não usado como semente de rádio?
+    fn request_seed(&self) -> Option<String> {
+        let v = self.view();
+        let last = v.queue.items.last().filter(|t| t.request.is_some())?;
+        (self.radio_seeded.as_deref() != Some(last.video_id.as_str())).then(|| last.video_id.clone())
     }
 
     fn spawn_more(
@@ -877,6 +924,7 @@ impl Ctl {
 
     fn play_index(&mut self, idx: usize) {
         let Some(track) = self.view().queue.items.get(idx).cloned() else { return };
+        self.ended = false;
         self.view().resume_at = None;
         if let Some(old) = self.current.take() {
             self.end_telemetry(self.engine.status().position.as_secs_f64(), false);
@@ -1111,6 +1159,8 @@ impl Ctl {
                             }
                         }
                         None => {
+                            self.current = None;
+                            self.ended = true;
                             let _ = self.events.send(PlayerEvent::Stopped);
                         }
                     }

@@ -615,6 +615,57 @@ fn qa_controller_without_ytdlp_stops_with_clear_error() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Pedidos do Nightbot com o player ocioso (fila vazia): o primeiro começa na
+/// hora; com a fila tocando, entram logo depois da atual sem trocar a faixa.
+#[test]
+fn qa_controller_requests_start_idle_player_and_take_priority() {
+    use crate::audio::controller::{PlayerCmd, PlayerHandle};
+    use crate::audio::resolver::{Resolver, Tools};
+    use crate::models::{RequestSource, SongRequest};
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let store = Arc::new(crate::cache::store::Store::in_memory(1).unwrap());
+    let api = Arc::new(crate::api::innertube::InnerTube::new(crate::api::build_http_client().unwrap(), "pt", "BR"));
+    let resolver = Arc::new(Resolver::with_tools(store.clone(), Tools::default()));
+    let dir = std::env::temp_dir().join(format!("ytm-qa-req-{}", std::process::id()));
+    let offline = crate::offline::Offline::new(store, dir.clone(), api.clone(), resolver.clone(), rt.handle().clone(), Arc::new(|| {}));
+    let settings = crate::models::Settings { normalize: false, report_history: false, ..Default::default() };
+    let p = PlayerHandle::spawn(rt.handle(), api, resolver, offline, settings, Arc::new(|| {}));
+    let req = |id: &str, rid: &str| Track {
+        video_id: id.into(),
+        title: id.into(),
+        request: Some(SongRequest { id: rid.into(), user: Some("chat".into()), source: RequestSource::Queue }),
+        ..Default::default()
+    };
+    let wait = |what: &str, cond: &dyn Fn(&crate::audio::controller::PlayerView) -> bool| {
+        let t0 = Instant::now();
+        while !cond(&p.view()) {
+            assert!(t0.elapsed() < Duration::from_secs(5), "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    p.send(PlayerCmd::Requests(vec![req("dQw4w9WgXcQ", "a"), req("jNQXAC9IVRw", "b")]));
+    // Sem yt-dlp a resolução falha, mas a tentativa prova que o 1º pedido começou.
+    wait("1º pedido começou", &|v| v.queue.index == Some(0) && v.error.is_some());
+    assert_eq!(p.view().queue.len(), 2);
+    // Fila normal + pedidos: entram depois da atual, a atual não muda.
+    let t = |id: &str| Track { video_id: id.into(), title: id.into(), ..Default::default() };
+    p.send(PlayerCmd::Restore(Box::new(crate::models::SavedPlayer {
+        tracks: vec![t("pMt0tVdInfc"), t("kJQP7kiw5Fk")],
+        index: Some(0),
+        position_secs: 30.0,
+        ..Default::default()
+    })));
+    p.send(PlayerCmd::Requests(vec![req("fJ9rUzIMcZQ", "c")]));
+    wait("pedido depois da atual", &|v| v.queue.items.get(1).is_some_and(|t| t.video_id == "fJ9rUzIMcZQ"));
+    let v = p.view().clone();
+    assert_eq!(v.queue.index, Some(0), "posição restaurada não vira autoplay");
+    assert_eq!(v.queue.items.iter().map(|t| t.video_id.as_str()).collect::<Vec<_>>(), ["pMt0tVdInfc", "fJ9rUzIMcZQ", "kJQP7kiw5Fk"]);
+    assert_eq!(p.engine().status().state, crate::audio::PlaybackState::Stopped);
+    p.send(PlayerCmd::Requests(Vec::new()));
+    wait("modo desligado tira os pendentes", &|v| v.queue.len() == 2);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 // ---------------------------------------------------------------------------
 // 4. Primeira execução ("máquina limpa")
 // ---------------------------------------------------------------------------

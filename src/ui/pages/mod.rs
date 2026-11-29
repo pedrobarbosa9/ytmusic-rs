@@ -60,7 +60,7 @@ pub fn load_more_sentinel(ui: &mut Ui, has_more: bool, loading_more: bool, out: 
     }
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());
     if loading_more {
-        ui.put(rect, egui::Spinner::new().size(22.0).color(theme::TEXT_DIM));
+        ui.put(rect, egui::Spinner::new().size(22.0).color(theme::text_dim()));
     } else if ui.is_rect_visible(rect) {
         out.push(Action::LoadMore);
     }

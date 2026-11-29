@@ -12,12 +12,14 @@ use rusqlite::{params, Connection, OptionalExtension};
 use sha1::{Digest, Sha1};
 
 use super::url_cache::now_unix;
-use crate::models::{AudioQuality, Hotkeys, SavedPlayer, Settings, Track};
+use crate::models::{AudioQuality, Hotkeys, Lyrics, NightbotFallback, SavedPlayer, Settings, Track};
 
 /// Teto do cache de capas em disco; a limpeza desce até `COVERS_TARGET`.
 pub const COVERS_MAX_BYTES: u64 = 250 * 1024 * 1024;
 const COVERS_TARGET_BYTES: u64 = 200 * 1024 * 1024;
 const SEARCH_HISTORY_MAX: i64 = 200;
+/// "Sem letra" confirmado vale 7 dias (a letra pode ser publicada depois).
+pub const LYRICS_MISS_TTL: i64 = 7 * 24 * 3600;
 
 pub struct Store {
     conn: Mutex<Connection>,
@@ -83,7 +85,11 @@ impl Store {
              CREATE TABLE IF NOT EXISTS offline_playlists(playlist_id TEXT PRIMARY KEY, title TEXT NOT NULL, added_at INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS offline_links(
                  playlist_id TEXT NOT NULL, video_id TEXT NOT NULL, position INTEGER NOT NULL,
-                 PRIMARY KEY(playlist_id, video_id));",
+                 PRIMARY KEY(playlist_id, video_id));
+             -- Letras já buscadas (JSON de `Lyrics`; NULL = confirmado sem letra).
+             CREATE TABLE IF NOT EXISTS lyrics(
+                 video_id TEXT PRIMARY KEY, json TEXT, synced INTEGER NOT NULL DEFAULT 0,
+                 source TEXT NOT NULL DEFAULT '', fetched_at INTEGER NOT NULL);",
         )?;
         let now = now_unix() as i64;
         conn.execute("DELETE FROM stream_urls WHERE expires_at <= ?1", [now])?;
@@ -260,6 +266,48 @@ impl Store {
         let _ = conn.execute("INSERT INTO plays(video_id,played_at) VALUES(?1,?2)", params![t.video_id, now]);
     }
 
+    // ---- letras -----------------------------------------------------------------
+
+    /// Letra em cache: `Some(Some(l))` = letra, `Some(None)` = já confirmado que não
+    /// há (vale [`LYRICS_MISS_TTL`]), `None` = nunca buscada.
+    pub fn lyrics_get(&self, video_id: &str) -> Option<Option<Lyrics>> {
+        let (json, at): (Option<String>, i64) = self
+            .conn()
+            .query_row("SELECT json, fetched_at FROM lyrics WHERE video_id=?1", [video_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+            .ok()??;
+        match json {
+            Some(j) => serde_json::from_str::<Lyrics>(&j).ok().filter(|l| !l.lines.is_empty()).map(Some),
+            None if now_unix() as i64 - at < LYRICS_MISS_TTL => Some(None),
+            None => None,
+        }
+    }
+
+    /// Grava a letra (ou a ausência dela) da faixa.
+    pub fn lyrics_put(&self, video_id: &str, lyrics: Option<&Lyrics>) {
+        let json = lyrics.and_then(|l| serde_json::to_string(l).ok());
+        let _ = self.conn().execute(
+            "INSERT OR REPLACE INTO lyrics(video_id,json,synced,source,fetched_at) VALUES(?1,?2,?3,?4,?5)",
+            params![
+                video_id,
+                json,
+                lyrics.is_some_and(|l| l.synced),
+                lyrics.map_or("", |l| l.source.as_str()),
+                now_unix() as i64
+            ],
+        );
+    }
+
+    #[cfg(test)]
+    pub fn lyrics_put_at_for_test(&self, video_id: &str, at: i64) {
+        let _ = self.conn().execute("UPDATE lyrics SET fetched_at=?2 WHERE video_id=?1", params![video_id, at]);
+    }
+
+    #[cfg(test)]
+    pub fn lyrics_count(&self) -> i64 {
+        self.conn().query_row("SELECT COUNT(*) FROM lyrics", [], |r| r.get(0)).unwrap_or(0)
+    }
+
     // ---- preferências ---------------------------------------------------------
 
     pub fn settings(&self) -> Settings {
@@ -287,6 +335,15 @@ impl Store {
             },
             discord_rpc: flag("discord_rpc", d.discord_rpc),
             discord_app_id: text("discord_app_id", &d.discord_app_id),
+            theme: text("theme", &d.theme),
+            nightbot_mode: flag("nightbot_mode", d.nightbot_mode),
+            nightbot_poll_secs: get("nightbot_poll_secs")
+                .and_then(|v| v.parse().ok())
+                .map_or(d.nightbot_poll_secs, |v: u64| v.clamp(5, 30)),
+            nightbot_fallback: get("nightbot_fallback").map_or(d.nightbot_fallback, |v| NightbotFallback::from_key(&v)),
+            nightbot_client_id: text("nightbot_client_id", &d.nightbot_client_id),
+            nightbot_redirect: text("nightbot_redirect", &d.nightbot_redirect),
+            now_playing_file: flag("now_playing_file", d.now_playing_file),
         }
     }
 
@@ -294,6 +351,7 @@ impl Store {
         let conn = self.conn();
         let b = |v: bool| if v { "1" } else { "0" };
         let limit = s.offline_limit_mb.to_string();
+        let poll = s.nightbot_poll_secs.clamp(5, 30).to_string();
         let mut pairs: Vec<(&str, &str)> = vec![
             ("quality", s.quality.key()),
             ("normalize", b(s.normalize)),
@@ -304,6 +362,13 @@ impl Store {
             ("global_hotkeys", b(s.global_hotkeys)),
             ("discord_rpc", b(s.discord_rpc)),
             ("discord_app_id", s.discord_app_id.as_str()),
+            ("theme", s.theme.as_str()),
+            ("nightbot_mode", b(s.nightbot_mode)),
+            ("nightbot_poll_secs", poll.as_str()),
+            ("nightbot_fallback", s.nightbot_fallback.key()),
+            ("nightbot_client_id", s.nightbot_client_id.as_str()),
+            ("nightbot_redirect", s.nightbot_redirect.as_str()),
+            ("now_playing_file", b(s.now_playing_file)),
         ];
         for (k, _, v) in s.hotkeys.entries() {
             pairs.push((k, v.as_str()));
@@ -530,6 +595,13 @@ mod tests {
             hotkeys,
             discord_rpc: true,
             discord_app_id: "1234567890123456789".into(),
+            theme: "file:meu-tema".into(),
+            nightbot_mode: true,
+            nightbot_poll_secs: 12,
+            nightbot_fallback: crate::models::NightbotFallback::Playlist,
+            nightbot_client_id: "abc123".into(),
+            nightbot_redirect: "http://localhost:9999/cb".into(),
+            now_playing_file: true,
         };
         store.save_settings(&s);
         assert_eq!(store.settings(), s);

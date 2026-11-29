@@ -33,14 +33,16 @@ pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Início da mensagem de erro quando não há yt-dlp (o controlador não pula a fila).
 pub const YTDLP_MISSING: &str = "yt-dlp não encontrado";
 
-/// Só AAC-LC em M4A: o symphonia não tem Opus e, no HE-AAC (itag 139), decodifica
-/// só o núcleo LC a 22,05 kHz, sem SBR (banda ~11 kHz) — testado em
+/// AAC-LC em M4A para Alta/Média (no HE-AAC, itag 139, o symphonia decodifica só o
+/// núcleo LC a 22,05 kHz, sem SBR) e Opus em WebM na Economia (libopus) — testado em
 /// `decoder::live_tests::live_quality_decode`. 141 = 256 kbps (Premium), 140 = 128 kbps.
 fn format_for(q: AudioQuality) -> &'static str {
     match q {
         AudioQuality::High => "141/bestaudio[ext=m4a][acodec^=mp4a.40.2]/140",
         AudioQuality::Medium => "bestaudio[ext=m4a][acodec^=mp4a.40.2][abr<=160]/140/bestaudio[ext=m4a]",
-        // Menor AAC-LC disponível (no YouTube hoje é o próprio 140).
+        // Opus em WebM (250 ≈ 70 kbps, 249 ≈ 50 kbps, banda cheia a 48 kHz): metade do
+        // tráfego do 140. Sem o recurso `opus`, o menor AAC-LC (no YouTube é o 140).
+        AudioQuality::Low if cfg!(feature = "opus") => "250/249/worstaudio[acodec=opus]/worstaudio[ext=m4a][acodec^=mp4a.40.2]/140",
         AudioQuality::Low => "worstaudio[ext=m4a][acodec^=mp4a.40.2]/140",
     }
 }

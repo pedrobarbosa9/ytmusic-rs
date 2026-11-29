@@ -102,18 +102,11 @@ pub fn run_login_window(profile_dir: PathBuf) -> Result<()> {
 pub async fn login_via_webview() -> Result<Session> {
     use zeroize::Zeroize;
     let exe = std::env::current_exe().context("caminho do executável")?;
-    let profile = std::env::temp_dir().join(format!("{PROFILE_PREFIX}{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&profile);
-    // Perfil do WebView2 (cookies do Google) só legível pelo usuário atual.
-    std::fs::create_dir_all(&profile).context("perfil temporário do login")?;
-    super::secure_store::restrict_permissions(&profile);
-    // Apaga o perfil em qualquer saída: sucesso, erro ou login cancelado (a
-    // tarefa abortada derruba este future no meio do `.await`).
-    let _guard = ProfileGuard(profile.clone());
+    let profile = temp_profile("")?;
 
     let mut output = tokio::process::Command::new(exe)
         .arg(LOGIN_ARG)
-        .arg(&profile)
+        .arg(profile.path())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -145,7 +138,25 @@ const PROFILE_PREFIX: &str = "ytmusic-rs-login-";
 
 /// Remove o perfil temporário do WebView2 ao sair de escopo (em outra thread:
 /// o WebView2 pode segurar arquivos por alguns instantes após o processo sair).
-struct ProfileGuard(PathBuf);
+pub struct ProfileGuard(PathBuf);
+
+impl ProfileGuard {
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+/// Perfil do WebView2 em `%TEMP%` (cookies do Google/Twitch) só legível pelo
+/// usuário atual e apagado em qualquer saída: sucesso, erro ou janela cancelada
+/// (a tarefa abortada derruba o guard no meio do `.await`). `tag` separa o
+/// login do Google ("") do Nightbot ("nb").
+pub fn temp_profile(tag: &str) -> Result<ProfileGuard> {
+    let profile = std::env::temp_dir().join(format!("{PROFILE_PREFIX}{tag}{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&profile);
+    std::fs::create_dir_all(&profile).context("perfil temporário do WebView2")?;
+    super::secure_store::restrict_permissions(&profile);
+    Ok(ProfileGuard(profile))
+}
 
 impl Drop for ProfileGuard {
     fn drop(&mut self) {

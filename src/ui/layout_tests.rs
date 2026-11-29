@@ -417,3 +417,47 @@ fn string_literals(src: &str) -> Vec<String> {
     }
     out
 }
+
+/// v1.1: cada preset de tema aplicado no app inteiro (visuais do egui trocam na
+/// hora, layout idêntico) com um pedido do Nightbot na fila; "Cancelar" nas
+/// Configurações desfaz a prévia.
+#[test]
+fn layout_themes_and_nightbot_request() {
+    use crate::models::{RequestSource, SongRequest};
+    use crate::ui::dialogs::{Dialog, DialogAction};
+    use crate::ui::theme;
+    let mut h = app_harness(Variant { size: [1280.0, 720.0], ppp: 1.0, panel: true, deps_banner: false });
+    let req = Track {
+        video_id: "fJ9rUzIMcZQ".into(),
+        title: "Pedido do chat com um título bem comprido para reticenciar na fila".into(),
+        artist: "Canal do Artista".into(),
+        request: Some(SongRequest { id: "req1".into(), user: Some("espectador_com_nome_longo".into()), source: RequestSource::Queue }),
+        ..Default::default()
+    };
+    h.state().player.send(PlayerCmd::Requests(vec![req]));
+    for _ in 0..50 {
+        h.run_steps(1);
+        if h.state().player.view().queue.items.get(1).is_some_and(|t| t.request.is_some()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(h.state().player.view().queue.items[1].request.is_some(), "pedido logo após a atual");
+    let mut problems = Vec::new();
+    for (id, _, pal) in theme::presets() {
+        h.state_mut().handle_dialog(DialogAction::PreviewTheme(id.into()));
+        h.run_steps(2);
+        let v = h.state().ctx.style().visuals.clone();
+        assert_eq!((v.panel_fill, v.window_fill, v.override_text_color), (pal.bg, pal.window, Some(pal.text)), "{id}");
+        problems.extend(audit(&h, &format!("tema {id}"), false));
+    }
+    // Prévia + Cancelar = volta ao tema salvo (padrão).
+    h.state_mut().handle_action(crate::ui::actions::Action::OpenSettings);
+    if let Some(Dialog::Settings { draft, .. }) = &mut h.state_mut().dialog {
+        draft.theme = "high-contrast".into();
+    }
+    h.state_mut().handle_dialog(DialogAction::Close);
+    h.run_steps(2);
+    assert_eq!(h.state().ctx.style().visuals.panel_fill, theme::Palette::DEFAULT.bg);
+    assert!(problems.is_empty(), "problemas de layout:\n{}", problems.join("\n"));
+}

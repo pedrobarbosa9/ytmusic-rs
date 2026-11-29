@@ -222,6 +222,49 @@ impl Queue {
         }
     }
 
+    /// Pedidos do Nightbot: tira os pedidos pendentes (depois da atual) e insere
+    /// `reqs` logo após a faixa atual, na ordem recebida (prioridade sobre a fila
+    /// normal, que continua depois deles). A atual nunca sai; pedidos repetidos
+    /// ou iguais ao atual são ignorados. Retorna `true` se as próximas mudaram.
+    pub fn set_requests(&mut self, reqs: Vec<Track>) -> bool {
+        let req_id = |t: &Track| t.request.as_ref().map(|r| r.id.clone());
+        let cur_id = self.current().and_then(req_id);
+        let mut wanted: Vec<Track> = Vec::with_capacity(reqs.len());
+        for t in reqs {
+            let Some(id) = req_id(&t) else { continue };
+            if Some(&id) != cur_id.as_ref() && !wanted.iter().any(|w| req_id(w).as_ref() == Some(&id)) {
+                wanted.push(t);
+            }
+        }
+        let start = self.index.map_or(0, |i| (i + 1).min(self.items.len()));
+        let upcoming: Vec<String> = self.items[start..].iter().filter_map(req_id).collect();
+        let wanted_ids: Vec<String> = wanted.iter().filter_map(req_id).collect();
+        let contiguous = self.items[start..].iter().take(wanted.len()).filter_map(req_id).collect::<Vec<_>>() == wanted_ids;
+        if upcoming == wanted_ids && contiguous {
+            return false;
+        }
+        let mut i = start;
+        while i < self.items.len() {
+            if self.items[i].request.is_some() {
+                self.items.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        let cur_vid = self.current().map(|t| t.video_id.clone());
+        if let Some(orig) = &mut self.unshuffled {
+            orig.retain(|t| t.request.is_none() || (cur_id.is_some() && t.request.as_ref().map(|r| &r.id) == cur_id.as_ref()));
+            let pos = cur_vid.and_then(|v| orig.iter().position(|o| o.video_id == v)).map_or(0, |p| p + 1);
+            for (k, t) in wanted.iter().enumerate() {
+                orig.insert((pos + k).min(orig.len()), t.clone());
+            }
+        }
+        for (k, t) in wanted.into_iter().enumerate() {
+            self.items.insert(start + k, t);
+        }
+        true
+    }
+
     /// Chip de refinamento: mantém o histórico e a atual, troca as próximas.
     pub fn replace_upcoming(&mut self, tracks: Vec<Track>) {
         let keep = self.index.map_or(0, |i| i + 1).min(self.items.len());
@@ -279,6 +322,59 @@ mod tests {
         let mut q = Queue::default();
         q.set((0..n).map(|i| t(&format!("v{i}"))).collect(), Some(cur));
         q
+    }
+
+    fn req(id: &str, rid: &str) -> Track {
+        Track {
+            request: Some(crate::models::SongRequest { id: rid.into(), user: Some("chat".into()), source: Default::default() }),
+            ..t(id)
+        }
+    }
+
+    #[test]
+    fn nightbot_requests_go_right_after_current() {
+        let mut q = queue(4, 1);
+        assert!(q.set_requests(vec![req("r1", "a"), req("r2", "b")]));
+        assert_eq!(ids(&q), ["v0", "v1", "r1", "r2", "v2", "v3"], "pedidos antes da fila normal");
+        assert_eq!(q.index, Some(1));
+        assert!(!q.set_requests(vec![req("r1", "a"), req("r2", "b")]), "mesma lista = nada muda");
+        // Novo pedido no fim; um saiu do Nightbot (pulado lá).
+        assert!(q.set_requests(vec![req("r2", "b"), req("r3", "c")]));
+        assert_eq!(ids(&q), ["v0", "v1", "r2", "r3", "v2", "v3"]);
+        // O pedido atual nunca sai nem duplica; histórico fica.
+        q.index = Some(2);
+        assert!(!q.set_requests(vec![req("r2", "b"), req("r3", "c"), req("r3", "c"), t("sem-pedido")]));
+        assert_eq!(ids(&q), ["v0", "v1", "r2", "r3", "v2", "v3"]);
+        // Lista vazia: tira os pendentes, a fila normal continua.
+        assert!(q.set_requests(Vec::new()));
+        assert_eq!(ids(&q), ["v0", "v1", "r2", "v2", "v3"]);
+        assert_eq!(q.current().unwrap().video_id, "r2");
+        // Fila vazia: os pedidos viram a fila.
+        let mut e = Queue::default();
+        assert!(e.set_requests(vec![req("r1", "a")]));
+        assert_eq!(ids(&e), ["r1"]);
+        assert_eq!(e.index, None);
+        // Arrastado para o fim pelo usuário: volta para a frente.
+        let mut q = queue(3, 0);
+        q.set_requests(vec![req("r1", "a")]);
+        q.move_item(1, 3);
+        assert_eq!(ids(&q), ["v0", "v1", "v2", "r1"]);
+        assert!(q.set_requests(vec![req("r1", "a")]));
+        assert_eq!(ids(&q), ["v0", "r1", "v1", "v2"]);
+    }
+
+    #[test]
+    fn nightbot_requests_with_shuffle_restore_order() {
+        let mut q = queue(5, 0);
+        q.set_shuffle(true);
+        q.set_requests(vec![req("r1", "a")]);
+        assert_eq!(q.items[1].video_id, "r1");
+        q.set_shuffle(false);
+        assert_eq!(ids(&q), ["v0", "r1", "v1", "v2", "v3", "v4"], "ordem original guarda o pedido logo após a atual");
+        q.set_shuffle(true);
+        q.set_requests(Vec::new());
+        q.set_shuffle(false);
+        assert_eq!(ids(&q), ["v0", "v1", "v2", "v3", "v4"]);
     }
 
     #[test]

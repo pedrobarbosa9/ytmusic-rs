@@ -1,5 +1,6 @@
 pub mod innertube;
 pub mod lrclib;
+pub mod lyrics;
 
 use std::time::Duration;
 

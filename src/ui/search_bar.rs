@@ -159,7 +159,7 @@ impl SearchBar {
             .fixed_pos(anchor.left_bottom() + vec2(0.0, 4.0))
             .show(ui.ctx(), |ui| {
                 egui::Frame::new()
-                    .fill(theme::POPUP)
+                    .fill(theme::popup())
                     .corner_radius(8)
                     .inner_margin(egui::Margin::symmetric(0, 6))
                     .show(ui, |ui| {
@@ -169,18 +169,18 @@ impl SearchBar {
                             let h = if matches!(row, Row::Item(_)) { 56.0 } else { 40.0 };
                             let (rect, resp) = ui.allocate_exact_size(vec2(anchor.width(), h), Sense::click());
                             if resp.hovered() || selected == Some(i) {
-                                ui.painter().rect_filled(rect, 0, theme::MENU_HOVER);
+                                ui.painter().rect_filled(rect, 0, theme::menu_hover());
                             }
                             let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
                             match row {
                                 Row::History(q) | Row::Query(q) => {
                                     let icon = if matches!(row, Row::History(_)) { "🕘" } else { "🔍" };
-                                    ui.painter().text(pos2(rect.left() + 20.0, rect.center().y), Align2::CENTER_CENTER, icon, theme::font(15.0), theme::TEXT_DIM);
-                                    text_line(ui, pos2(rect.left() + 44.0, rect.center().y - 9.0), q, theme::font(15.0), theme::TEXT, rect.width() - 90.0);
+                                    ui.painter().text(pos2(rect.left() + 20.0, rect.center().y), Align2::CENTER_CENTER, icon, theme::font(15.0), theme::text_dim());
+                                    text_line(ui, pos2(rect.left() + 44.0, rect.center().y - 9.0), q, theme::font(15.0), theme::text(), rect.width() - 90.0);
                                     if let Row::History(q) = row {
                                         let x = Rect::from_center_size(pos2(rect.right() - 22.0, rect.center().y), vec2(28.0, 28.0));
                                         let xr = ui.interact(x, ui.id().with(("rm-hist", i)), Sense::click());
-                                        ui.painter().text(x.center(), Align2::CENTER_CENTER, "✖", theme::font(12.0), if xr.hovered() { theme::TEXT } else { theme::TEXT_DIM });
+                                        ui.painter().text(x.center(), Align2::CENTER_CENTER, "✖", theme::font(12.0), if xr.hovered() { theme::text() } else { theme::text_dim() });
                                         if xr.clicked() {
                                             events.push(SearchEvent::RemoveHistory((*q).to_owned()));
                                             continue;
@@ -194,8 +194,8 @@ impl SearchBar {
                                     let img = Rect::from_min_size(rect.min + vec2(12.0, 8.0), vec2(40.0, 40.0));
                                     thumb(ui, thumbs, it.thumbnail.as_deref(), img, if it.kind == ItemKind::Artist { 20 } else { 3 });
                                     let x = img.right() + 12.0;
-                                    text_line(ui, pos2(x, rect.top() + 9.0), &it.title, theme::font_bold(14.5), theme::TEXT, rect.right() - x - 12.0);
-                                    text_line(ui, pos2(x, rect.top() + 29.0), &it.subtitle, theme::font(12.5), theme::TEXT_DIM, rect.right() - x - 12.0);
+                                    text_line(ui, pos2(x, rect.top() + 9.0), &it.title, theme::font_bold(14.5), theme::text(), rect.right() - x - 12.0);
+                                    text_line(ui, pos2(x, rect.top() + 29.0), &it.subtitle, theme::font(12.5), theme::text_dim(), rect.right() - x - 12.0);
                                     if resp.clicked() {
                                         events.push(SearchEvent::OpenItem(Box::new((*it).clone())));
                                         close = true;

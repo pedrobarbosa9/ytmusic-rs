@@ -14,7 +14,7 @@ use crate::ui::theme;
 fn paragraph(ui: &mut Ui, text: &str, rows: usize, width: f32) {
     let mut job = egui::text::LayoutJob::single_section(
         text.to_owned(),
-        egui::TextFormat::simple(theme::font(14.0), theme::TEXT_DIM),
+        egui::TextFormat::simple(theme::font(14.0), theme::text_dim()),
     );
     job.wrap = egui::text::TextWrapping {
         max_width: width,
@@ -24,7 +24,7 @@ fn paragraph(ui: &mut Ui, text: &str, rows: usize, width: f32) {
     };
     let galley = ui.fonts(|f| f.layout_job(job));
     let (rect, resp) = ui.allocate_exact_size(galley.size(), Sense::hover());
-    ui.painter().galley(rect.min, galley, theme::TEXT_DIM);
+    ui.painter().galley(rect.min, galley, theme::text_dim());
     resp.on_hover_text(text);
 }
 
@@ -37,11 +37,11 @@ pub fn artist(ui: &mut Ui, st: &PageState, p: &Page, cx: &mut Ctx, out: &mut Vec
     if ui.is_rect_visible(banner) {
         thumb_shaped(ui, cx.thumbs, h.thumbnail.as_deref(), banner, 8, Shape::Banner);
         let shade = Rect::from_min_max(pos2(banner.left(), banner.bottom() - 140.0), banner.max);
-        let mesh = gradient(shade, Color32::TRANSPARENT, theme::BANNER_SHADE);
+        let mesh = gradient(shade, Color32::TRANSPARENT, theme::banner_shade());
         ui.painter().add(mesh);
-        text_line(ui, pos2(banner.left() + 24.0, banner.bottom() - 74.0), &h.title, theme::font_bold(46.0), theme::TEXT, width - 48.0);
+        text_line(ui, pos2(banner.left() + 24.0, banner.bottom() - 74.0), &h.title, theme::font_bold(46.0), theme::text(), width - 48.0);
         if !h.subtitle.is_empty() {
-            text_line(ui, pos2(banner.left() + 26.0, banner.bottom() - 22.0), &h.subtitle, theme::font(14.0), theme::TEXT_DIM, width);
+            text_line(ui, pos2(banner.left() + 26.0, banner.bottom() - 22.0), &h.subtitle, theme::font(14.0), theme::text_dim(), width);
         }
     }
     ui.add_space(16.0);
@@ -150,13 +150,13 @@ fn collection_header(ui: &mut Ui, p: &Page, h: &PageHeader, browse: Option<Brows
     let x = img.right() + 28.0;
     let w = rect.right() - x;
     let mut y = rect.top() + 4.0;
-    y = text_line(ui, pos2(x, y), &h.title, theme::font_bold(32.0), theme::TEXT, w).bottom() + 8.0;
+    y = text_line(ui, pos2(x, y), &h.title, theme::font_bold(32.0), theme::text(), w).bottom() + 8.0;
     if let Some(artist) = &h.strapline {
-        let r = text_line(ui, pos2(x, y), artist, theme::font_bold(16.0), theme::TEXT, w);
+        let r = text_line(ui, pos2(x, y), artist, theme::font_bold(16.0), theme::text(), w);
         if let Some(target) = &h.strapline_target {
             let resp = ui.interact(r, ui.id().with("strapline"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
             if resp.hovered() {
-                ui.painter().line_segment([r.left_bottom(), r.right_bottom()], (1.0_f32, theme::TEXT));
+                ui.painter().line_segment([r.left_bottom(), r.right_bottom()], (1.0_f32, theme::text()));
             }
             if resp.clicked() {
                 out.push(Action::Browse(target.clone()));
@@ -166,7 +166,7 @@ fn collection_header(ui: &mut Ui, p: &Page, h: &PageHeader, browse: Option<Brows
     }
     for line in [&h.subtitle, &h.second_subtitle] {
         if !line.is_empty() {
-            y = text_line(ui, pos2(x, y), line, theme::font(14.0), theme::TEXT_DIM, w).bottom() + 4.0;
+            y = text_line(ui, pos2(x, y), line, theme::font(14.0), theme::text_dim(), w).bottom() + 4.0;
         }
     }
     if let Some(d) = &h.description {
@@ -241,7 +241,7 @@ fn collection_header(ui: &mut Ui, p: &Page, h: &PageHeader, browse: Option<Brows
             Align2::LEFT_TOP,
             "Nenhuma faixa",
             theme::font(14.0),
-            theme::TEXT_DIM,
+            theme::text_dim(),
         );
     }
 }

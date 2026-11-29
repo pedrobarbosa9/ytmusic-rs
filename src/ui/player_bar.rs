@@ -115,11 +115,11 @@ fn toggle_button(ui: &mut Ui, icon: &str, size: f32, on: bool) -> Response {
     let side = size + 16.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(side, side), Sense::click());
     if on {
-        ui.painter().circle_filled(rect.center(), side / 2.0, theme::TOGGLE_ON);
+        ui.painter().circle_filled(rect.center(), side / 2.0, theme::toggle_on());
     } else if resp.hovered() {
-        ui.painter().circle_filled(rect.center(), side / 2.0, theme::ICON_HOVER);
+        ui.painter().circle_filled(rect.center(), side / 2.0, theme::icon_hover());
     }
-    let color = if on { theme::TEXT } else { theme::TEXT_DIM };
+    let color = if on { theme::text() } else { theme::text_dim() };
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon, theme::font(size), color);
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
@@ -128,15 +128,15 @@ fn toggle_button(ui: &mut Ui, icon: &str, size: f32, on: bool) -> Response {
 fn song_video_switch(ui: &mut Ui, rect: Rect, is_video: bool) -> bool {
     let half = rect.width() / 2.0;
     let mut clicked = false;
-    ui.painter().rect_filled(rect, 14, theme::SURFACE);
+    ui.painter().rect_filled(rect, 14, theme::surface());
     for (i, (label, active)) in [("Música", !is_video), ("Vídeo", is_video)].into_iter().enumerate() {
         let r = Rect::from_min_size(pos2(rect.left() + half * i as f32, rect.top()), vec2(half, rect.height()));
         let resp = ui.interact(r, ui.id().with(("song-video", i)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
         if active {
-            ui.painter().rect_filled(r.shrink(2.0), 12, theme::TEXT);
+            ui.painter().rect_filled(r.shrink(2.0), 12, theme::text());
         }
-        let color = if active { theme::ON_LIGHT } else { theme::TEXT };
+        let color = if active { theme::on_light() } else { theme::text() };
         ui.painter().text(r.center(), Align2::CENTER_CENTER, label, theme::font(13.0), color);
         if resp.clicked() && !active {
             clicked = true;
@@ -188,14 +188,14 @@ pub fn show(
     let bar_h = if active { 4.0 } else { 2.0 };
     let line = Rect::from_min_size(pos2(full.left(), full.top()), vec2(full.width(), bar_h));
     let p = ui.painter();
-    p.rect_filled(line, 0, theme::PROGRESS_TRACK);
-    p.rect_filled(Rect::from_min_size(line.min, vec2(line.width() * shown, bar_h)), 0, theme::ACCENT);
+    p.rect_filled(line, 0, theme::progress_track());
+    p.rect_filled(Rect::from_min_size(line.min, vec2(line.width() * shown, bar_h)), 0, theme::accent());
     if active {
-        p.circle_filled(pos2(line.left() + line.width() * shown, line.center().y), 6.5, theme::ACCENT);
+        p.circle_filled(pos2(line.left() + line.width() * shown, line.center().y), 6.5, theme::accent());
         if let Some(hp) = resp.hover_pos() {
             let f = ((hp.x - line.left()) / line.width()).clamp(0.0, 1.0);
             let label = fmt_duration(Duration::from_secs_f32(f * dur_s));
-            p.text(pos2(hp.x, line.bottom() + 10.0), Align2::CENTER_TOP, label, theme::font(12.0), theme::TEXT);
+            p.text(pos2(hp.x, line.bottom() + 10.0), Align2::CENTER_TOP, label, theme::font(12.0), theme::text());
         }
     }
     if can_seek {
@@ -216,7 +216,7 @@ pub fn show(
             let playing = matches!(status.state, PlaybackState::Playing | PlaybackState::Buffering | PlaybackState::Loading);
             if bar.loading || matches!(status.state, PlaybackState::Loading | PlaybackState::Buffering) {
                 let (r, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
-                ui.put(r, egui::Spinner::new().size(26.0).color(theme::TEXT));
+                ui.put(r, egui::Spinner::new().size(26.0).color(theme::text()));
             } else {
                 let icon = if playing { "⏸" } else { "▶" };
                 if icon_button(ui, icon, 30.0, track.is_some()).on_hover_text("Reproduzir/pausar (espaço)").clicked() {
@@ -229,15 +229,15 @@ pub fn show(
         });
     });
     let time = format!("{} / {}", fmt_duration(Duration::from_secs_f32(pos_s)), fmt_duration(dur));
-    let r = ui.painter().text(pos2(controls.right() + 4.0, cy), Align2::LEFT_CENTER, &time, theme::font(12.0), theme::TEXT_DIM);
+    let r = ui.painter().text(pos2(controls.right() + 4.0, cy), Align2::LEFT_CENTER, &time, theme::font(12.0), theme::text_dim());
     ui.interact(r, ui.id().with("time"), Sense::hover()).widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &time));
     let mut left_edge = r.right();
     // Origem do áudio (acima do tempo): arquivo baixado ou rede.
     if track.is_some() && status.state != PlaybackState::Stopped {
         let (label, color, hint) = if bar.local {
-            (SOURCE_OFFLINE, theme::OFFLINE, "Tocando do arquivo baixado (sem rede)")
+            (SOURCE_OFFLINE, theme::offline(), "Tocando do arquivo baixado (sem rede)")
         } else {
-            (SOURCE_STREAM, theme::TEXT_DIM, "Tocando pela internet")
+            (SOURCE_STREAM, theme::text_dim(), "Tocando pela internet")
         };
         let r = ui.painter().text(pos2(controls.right() + 4.0, cy - 16.0), Align2::LEFT_CENTER, label, theme::font(11.0), color);
         left_edge = left_edge.max(r.right());
@@ -247,7 +247,7 @@ pub fn show(
     }
     if let Some(s) = bar.sleep {
         let label = sleep_label(s);
-        let r = ui.painter().text(pos2(controls.right() + 4.0, cy + 16.0), Align2::LEFT_CENTER, &label, theme::font(12.0), theme::ACCENT);
+        let r = ui.painter().text(pos2(controls.right() + 4.0, cy + 16.0), Align2::LEFT_CENTER, &label, theme::font(12.0), theme::accent());
         left_edge = left_edge.max(r.right());
         let resp = ui.interact(r, ui.id().with("sleep-indicator"), Sense::hover());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &label));
@@ -344,12 +344,12 @@ pub fn show(
             }
         }
 
-        text_line(ui, pos2(x, info.top() + 5.0), &t.title, theme::font_bold(15.0), theme::TEXT, w);
+        text_line(ui, pos2(x, info.top() + 5.0), &t.title, theme::font_bold(15.0), theme::text(), w);
         let sub = match &t.album {
-            Some(a) if !a.is_empty() => format!("{} • {}", t.artist, a),
-            _ => t.artist.clone(),
+            Some(a) if !a.is_empty() && t.request.is_none() => format!("{} • {}", t.artist, a),
+            _ => super::queue::subtitle(t),
         };
-        text_line(ui, pos2(x, info.top() + 26.0), &sub, theme::font(13.0), theme::TEXT_DIM, w);
+        text_line(ui, pos2(x, info.top() + 26.0), &sub, theme::font(13.0), theme::text_dim(), w);
     }
 
     // --- Volume, repetir, aleatório e painel (direita) ---

@@ -25,7 +25,19 @@ const COOKIE_NAMES: &[&str] = &[
     "VISITOR_PRIVACY_METADATA",
 ];
 
-const AUTH_MARKERS: &[&str] = &["SAPISIDHASH ", "SAPISID1PHASH ", "SAPISID3PHASH ", "Bearer "];
+/// Headers de autorização e campos OAuth (Nightbot): o valor depois da marca some.
+const AUTH_MARKERS: &[&str] = &[
+    "SAPISIDHASH ",
+    "SAPISID1PHASH ",
+    "SAPISID3PHASH ",
+    "Bearer ",
+    "access_token=",
+    "refresh_token=",
+    "client_secret=",
+    "\"access_token\":\"",
+    "\"refresh_token\":\"",
+    "\"client_secret\":\"",
+];
 
 const MASK: &str = "[oculto]";
 
@@ -130,6 +142,16 @@ mod tests {
         let r = redact("erro em https://rr1.googlevideo.com/videoplayback?expire=1&ip=191.1.2.3&sig=AB (timeout)");
         assert_eq!(r, "erro em https://rr1.googlevideo.com/videoplayback?[oculto] (timeout)");
         assert_eq!(redact("sem url aqui"), "sem url aqui");
+    }
+
+    #[test]
+    fn masks_oauth_tokens() {
+        let r = redact("Authorization: Bearer abc.DEF-123 ok");
+        assert_eq!(r, "Authorization: Bearer [oculto] ok");
+        let r = redact("grant_type=refresh_token&refresh_token=R3fr&client_secret=S3cr&code=x");
+        assert!(!r.contains("R3fr") && !r.contains("S3cr"), "{r}");
+        let r = redact(r#"{"access_token":"tok123","refresh_token":"ref456","expires_in":10}"#);
+        assert!(!r.contains("tok123") && !r.contains("ref456") && r.contains("expires_in"), "{r}");
     }
 
     #[test]
