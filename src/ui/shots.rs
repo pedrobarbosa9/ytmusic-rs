@@ -54,6 +54,9 @@ pub enum ShotStep {
     SettingsTab(super::dialogs::SettingsTab),
     /// Destaque roxo no rascunho das Configurações (prévia aplicada).
     SeedAccent,
+    /// Seção do Nightbot desconectada com o formulário do app preenchido
+    /// (Client ID/Secret, botões "Colar" e "Criar app no Nightbot"; v1.3.3).
+    NightbotForm,
     CloseDialog,
     Mini(bool),
     Capture(String),
@@ -103,6 +106,8 @@ pub fn script() -> Vec<ShotStep> {
             CloseDialog,
             Settings(true),
             Capture(format!("{tag}-config-nightbot")),
+            NightbotForm,
+            Capture(format!("{tag}-config-nightbot-app")),
             CloseDialog,
             SettingsAudio,
             SeedEq,
@@ -252,7 +257,7 @@ mod tests {
             .into_iter()
             .filter_map(|s| if let ShotStep::Capture(n) = s { Some(n) } else { None })
             .collect();
-        assert_eq!(caps.len(), 4 * 15 + 3 * 5 + 4);
+        assert_eq!(caps.len(), 4 * 16 + 3 * 5 + 4);
         for (w, h) in RESOLUTIONS {
             for screen in [
                 "inicio",
@@ -262,6 +267,7 @@ mod tests {
                 "letras",
                 "config",
                 "config-nightbot",
+                "config-nightbot-app",
                 "config-audio",
                 "fechar",
                 "filtro",

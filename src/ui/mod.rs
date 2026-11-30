@@ -19,6 +19,8 @@ mod v113_tests;
 mod v12_tests;
 #[cfg(test)]
 mod v132_tests;
+#[cfg(test)]
+mod v133_tests;
 mod player_bar;
 mod queue;
 mod router;
@@ -31,6 +33,8 @@ mod thumbs;
 mod widgets;
 
 pub use app::StartOptions;
+#[cfg(test)]
+pub(crate) use app::{NODE_DOWNLOAD, YTDLP_RELEASES};
 
 /// Cor de destaque (RGB) para o ícone da bandeja/janela.
 pub fn accent_rgb() -> [u8; 3] {

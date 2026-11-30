@@ -318,21 +318,7 @@ pub fn open_in_browser(url: &str) -> Result<()> {
     if !authorize_allowed(url) {
         bail!("URL de autorização inesperada");
     }
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::UI::Shell::ShellExecuteW;
-        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-        let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
-        let (verb, target) = (wide("open"), wide(url));
-        // SAFETY: strings UTF-16 terminadas em zero que vivem até o fim da chamada.
-        let r = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), target.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
-        if r as isize <= 32 {
-            bail!("não foi possível abrir o navegador padrão (código {})", r as isize);
-        }
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    bail!("abrir o navegador só é suportado no Windows")
+    crate::os::browser::shell_open(url)
 }
 
 /// Abre o navegador, espera a autorização e devolve as credenciais prontas para salvar.

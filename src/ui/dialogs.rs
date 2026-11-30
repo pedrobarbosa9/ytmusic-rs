@@ -123,6 +123,43 @@ pub const NIGHTBOT_CREATE_APP: &str = "Criar app no Nightbot";
 pub const NIGHTBOT_CLIENT_ID_FIELD: &str = "nightbot_client_id";
 pub const NIGHTBOT_SECRET_FIELD: &str = "nightbot_client_secret";
 pub const NIGHTBOT_REDIRECT_FIELD: &str = "nightbot_redirect_uri";
+/// Botão discreto ao lado do Client ID/Secret (v1.3.3); nome acessível = "Colar <campo>".
+pub const NIGHTBOT_PASTE: &str = "Colar";
+/// Limites dos campos do app do Nightbot (também aplicados ao "Colar").
+pub const CLIENT_ID_MAX: usize = 128;
+pub const CLIENT_SECRET_MAX: usize = 256;
+
+/// Campo preenchido pelo botão "Colar".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NightbotField {
+    ClientId,
+    ClientSecret,
+}
+
+impl NightbotField {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ClientId => "Client ID",
+            Self::ClientSecret => "Client Secret",
+        }
+    }
+
+    pub fn max_chars(self) -> usize {
+        match self {
+            Self::ClientId => CLIENT_ID_MAX,
+            Self::ClientSecret => CLIENT_SECRET_MAX,
+        }
+    }
+}
+
+/// Texto colado num campo de credencial: aparado (o site costuma levar espaço ou
+/// quebra de linha junto), sem caracteres de controle e no limite do campo.
+/// `None` = nada aproveitável.
+pub fn pasted_credential(text: &str, max_chars: usize) -> Option<String> {
+    let v: String = text.trim().chars().filter(|c| !c.is_control()).take(max_chars).collect();
+    let v = v.trim_end().to_owned();
+    (!v.is_empty()).then_some(v)
+}
 pub const THEMES_FOLDER: &str = "Abrir pasta de temas";
 /// Interruptor do pool comunitário (A seguir e Configurações).
 pub const POOL_TOGGLE: &str = "Repetir pedidos concluídos aleatoriamente quando a fila acabar";
@@ -210,8 +247,10 @@ pub enum DialogAction {
     /// Copia o Redirect URI para colar no app do Nightbot.
     CopyNightbotRedirect(String),
     NightbotDisconnect,
-    /// Página de apps do Nightbot (criar Client ID/Secret).
+    /// Página de apps do Nightbot (criar Client ID/Secret) no navegador padrão.
     OpenNightbotApps,
+    /// Botão "Colar": substitui o campo pelo texto da área de transferência do Windows.
+    NightbotPaste(NightbotField),
     /// Tira uma música (videoId) do pool comunitário.
     NightbotPoolRemove(String),
     NightbotPoolClear,
@@ -965,25 +1004,47 @@ fn nightbot_section(ui: &mut egui::Ui, draft: &mut Settings, nb: &mut NightbotPa
                  2) Abra o app, clique em \"New Secret\" e cole o Client ID e o Client Secret aqui. \
                  3) \"Conectar Nightbot\" abre a autorização no seu navegador padrão, onde você já está logado na Twitch/YouTube.",
             );
+            // Campo + "Colar" cabem na coluna mesmo em 900×560 (o campo encolhe, o botão não).
+            let field_w = (ui.available_width() - 190.0).clamp(160.0, 280.0);
             egui::Grid::new("nightbot-app").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                let paste = |ui: &mut egui::Ui, field: NightbotField| {
+                    let r = ui.add(egui::Button::new(egui::RichText::new(NIGHTBOT_PASTE).font(theme::font(12.0))).small());
+                    let name = format!("{NIGHTBOT_PASTE} {}", field.label());
+                    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+                    r.on_hover_text("Cola o texto copiado em outro programa (Ctrl+V também funciona)").clicked().then_some(DialogAction::NightbotPaste(field))
+                };
                 let l = ui.label("Client ID").id;
                 // Ids explícitos e únicos: com ids automáticos o estado de um campo
                 // (cursor, colar) podia cair em outro e a Redirect URI aparecia no Client ID.
                 let id = egui::Id::unique(NIGHTBOT_CLIENT_ID_FIELD);
-                ui.add(egui::TextEdit::singleline(&mut draft.nightbot_client_id).id(id).desired_width(280.0).char_limit(128)).labelled_by(l);
+                // Campo + "Colar" na mesma célula (a última coluna do Grid recebe a largura
+                // toda; uma coluna do meio herdaria a do frame anterior, 40 px no início).
+                // `with_layout` e não `horizontal`: este força a altura mínima de interação
+                // e descia o campo 5,5 px em relação ao rótulo.
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::TextEdit::singleline(&mut draft.nightbot_client_id).id(id).desired_width(field_w).char_limit(CLIENT_ID_MAX)).labelled_by(l);
+                    if let Some(a) = paste(ui, NightbotField::ClientId) {
+                        action = Some(a);
+                    }
+                });
                 ui.end_row();
                 let l = ui.label("Client Secret").id;
                 let id = egui::Id::unique(NIGHTBOT_SECRET_FIELD);
-                ui.add(egui::TextEdit::singleline(&mut nb.secret).id(id).password(true).desired_width(280.0).char_limit(256)).labelled_by(l);
-                // O histórico de desfazer do egui guarda o texto sem máscara: zera a cada frame.
-                if let Some(mut st) = egui::text_edit::TextEditState::load(ui.ctx(), id) {
-                    st.clear_undoer();
-                    st.store(ui.ctx(), id);
-                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::TextEdit::singleline(&mut nb.secret).id(id).password(true).desired_width(field_w).char_limit(CLIENT_SECRET_MAX)).labelled_by(l);
+                    // O histórico de desfazer do egui guarda o texto sem máscara: zera a cada frame.
+                    if let Some(mut st) = egui::text_edit::TextEditState::load(ui.ctx(), id) {
+                        st.clear_undoer();
+                        st.store(ui.ctx(), id);
+                    }
+                    if let Some(a) = paste(ui, NightbotField::ClientSecret) {
+                        action = Some(a);
+                    }
+                });
                 ui.end_row();
                 let l = ui.label("Redirect URI").id;
                 let id = egui::Id::unique(NIGHTBOT_REDIRECT_FIELD);
-                ui.add(egui::TextEdit::singleline(&mut draft.nightbot_redirect).id(id).desired_width(280.0).char_limit(300)).labelled_by(l);
+                ui.add(egui::TextEdit::singleline(&mut draft.nightbot_redirect).id(id).desired_width(field_w).char_limit(300)).labelled_by(l);
                 ui.end_row();
             });
             let redirect_error = crate::nightbot::oauth::validate_redirect(&draft.nightbot_redirect).err();

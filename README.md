@@ -81,8 +81,8 @@ Atalhos globais (opcionais, configuráveis): Ctrl+Alt+P tocar/pausar, Ctrl+Alt+N
 
 **Nightbot Song Request** — o app vira o player dos pedidos do chat:
 
-1. Em [nightbot.tv/settings/connections](https://nightbot.tv/settings/connections), clique em **New App** e cole como Redirect URI exatamente `http://127.0.0.1:48912/callback` (o botão **Copiar URL de redirecionamento** copia).
-2. Abra o app criado, clique em **New Secret** e cole o **Client ID** e o **Client Secret** em **Configurações › Integrações**.
+1. Em [nightbot.tv/settings/connections](https://nightbot.tv/settings/connections) (o botão **Criar app no Nightbot** abre essa página), clique em **New App** e cole como Redirect URI exatamente `http://127.0.0.1:48912/callback` (o botão **Copiar URL de redirecionamento** copia).
+2. Abra o app criado, clique em **New Secret** e cole o **Client ID** e o **Client Secret** em **Configurações › Integrações** (Ctrl+V ou o botão **Colar** ao lado de cada campo).
 3. **Conectar Nightbot** abre a autorização no seu navegador padrão. Depois, ligue o **Modo Nightbot** na aba **A seguir**.
 
 Com a fila do chat vazia, o app pode sortear pedidos antigos que tocaram até o fim (**pool comunitário**) ou seguir com o rádio ou a playlist reserva. Feche o player do Nightbot no navegador para não tocar em dobro.
@@ -106,6 +106,7 @@ Com a fila do chat vazia, o app pode sortear pedidos antigos que tocaram até o 
 | Faixa "exige conta" | Faça login |
 | Erro de gateway / conexão segura recusada | VPN, proxy ou antivírus interceptando: troque de servidor ou de rede |
 | "A porta 48912 já está em uso" (Nightbot) | Troque a porta no Redirect URI das Configurações **e** no app do Nightbot |
+| "Não foi possível abrir o navegador" | Defina um navegador padrão no Windows ou acesse o endereço mostrado na mensagem |
 | Relatar um problema | **Abrir pasta de logs** e **Copiar resumo de diagnóstico** (sem dados pessoais) |
 
 ## Compilar a partir do código-fonte

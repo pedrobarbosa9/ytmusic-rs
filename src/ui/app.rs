@@ -136,6 +136,10 @@ mod v13_app_tests;
 #[path = "v131_app_tests.rs"]
 mod v131_app_tests;
 
+#[cfg(test)]
+#[path = "v133_app_tests.rs"]
+mod v133_app_tests;
+
 pub struct YtmApp {
     rt: Option<tokio::runtime::Runtime>,
     handle: tokio::runtime::Handle,
@@ -502,6 +506,54 @@ impl YtmApp {
         if self.toasts.len() > 4 {
             self.toasts.remove(0);
         }
+    }
+
+    /// Abre uma página oficial no navegador padrão (`os::browser::open`: allowlist +
+    /// `ShellExecuteW`). Devolve o erro já em pt-BR (também mostrado em toast).
+    /// O `ctx.open_url` do egui não serve: sem o recurso `links` ele não faz nada.
+    fn open_external(&mut self, url: &str) -> Result<(), String> {
+        match crate::os::browser::open(url) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                tracing::warn!("abrir no navegador: {}", redact::error(&e));
+                let msg = format!("Não foi possível abrir o navegador: {}. Acesse manualmente: {url}", redact::error(&e));
+                self.toast(msg.clone());
+                Err(msg)
+            }
+        }
+    }
+
+    /// Botão "Colar" do Client ID/Secret: lê a área de transferência do Windows e
+    /// substitui o campo (aparado, sem controles, no limite do campo). O texto nunca
+    /// vai para toast/log; o do Secret é zerado depois de copiado para o painel.
+    fn paste_nightbot_field(&mut self, field: dialogs::NightbotField) {
+        let read = crate::os::clipboard::get_text().map(zeroize::Zeroizing::new);
+        let Some(Dialog::Settings { draft, nightbot, .. }) = &mut self.dialog else { return };
+        let msg = match read {
+            Ok(text) => match dialogs::pasted_credential(&text, field.max_chars()) {
+                Some(value) => {
+                    let value = zeroize::Zeroizing::new(value);
+                    let target = match field {
+                        dialogs::NightbotField::ClientId => &mut draft.nightbot_client_id,
+                        dialogs::NightbotField::ClientSecret => &mut nightbot.secret,
+                    };
+                    zeroize::Zeroize::zeroize(target);
+                    target.push_str(&value);
+                    nightbot.error = None;
+                    format!("{} colado", field.label())
+                }
+                None => {
+                    nightbot.error = Some(format!("Nada para colar no {}: copie o valor no site do Nightbot", field.label()));
+                    "A área de transferência não tem texto".to_owned()
+                }
+            },
+            Err(e) => {
+                let msg = format!("Não foi possível colar no {}: {}", field.label(), redact::error(&e));
+                nightbot.error = Some(msg.clone());
+                msg
+            }
+        };
+        self.toast(msg);
     }
 
     fn spawn<F>(&self, fut: F) -> AbortHandle
@@ -1522,7 +1574,9 @@ impl YtmApp {
                 });
                 self.refresh_downloads_view();
             }
-            Action::OpenAppUpdate => self.ctx.open_url(egui::OpenUrl::new_tab(crate::api::github::RELEASES_PAGE)),
+            Action::OpenAppUpdate => {
+                let _ = self.open_external(crate::api::github::RELEASES_PAGE);
+            }
             Action::UnpinOffline(playlist_id) => {
                 let n = self.offline.unpin(&playlist_id);
                 self.toast(format!("Removida dos downloads ({n} arquivo(s) apagado(s))"));
@@ -1635,12 +1689,13 @@ impl YtmApp {
                 });
             }
             Action::OpenUrl(url) => {
-                self.ctx.open_url(egui::OpenUrl::new_tab(url));
+                let _ = self.open_external(url);
             }
             Action::ManageCollaboration(playlist_id) => match InnerTube::playlist_web_url(&playlist_id) {
                 Some(url) => {
-                    self.ctx.open_url(egui::OpenUrl::new_tab(url));
-                    self.toast("Abrindo a playlist no YouTube Music: use \"Colaborar\" para convidar pessoas");
+                    if self.open_external(&url).is_ok() {
+                        self.toast("Abrindo a playlist no YouTube Music: use \"Colaborar\" para convidar pessoas");
+                    }
                 }
                 None => self.toast("Playlist inválida"),
             },
@@ -1800,8 +1855,19 @@ impl YtmApp {
                 self.toast("Resumo de diagnóstico copiado (sem conta, tokens, cookies, IPs nem caminhos pessoais)");
             }
             DialogAction::CheckAppUpdate => self.check_app_update(),
-            DialogAction::OpenReleasesPage => self.ctx.open_url(egui::OpenUrl::new_tab(crate::api::github::RELEASES_PAGE)),
-            DialogAction::OpenNightbotApps => self.ctx.open_url(egui::OpenUrl::new_tab(nightbot::APPS_URL)),
+            DialogAction::OpenReleasesPage => {
+                let _ = self.open_external(crate::api::github::RELEASES_PAGE);
+            }
+            DialogAction::OpenNightbotApps => {
+                let result = self.open_external(nightbot::APPS_URL);
+                if result.is_ok() {
+                    self.toast("Abrindo nightbot.tv/settings/connections no navegador padrão");
+                }
+                if let Some(Dialog::Settings { nightbot, .. }) = &mut self.dialog {
+                    nightbot.error = result.err();
+                }
+            }
+            DialogAction::NightbotPaste(field) => self.paste_nightbot_field(field),
             DialogAction::NightbotPoolRemove(video_id) => {
                 if let Some(Dialog::NightbotPool { entries, .. }) = &mut self.dialog {
                     entries.retain(|e| e.video_id != video_id);
@@ -2510,6 +2576,15 @@ impl YtmApp {
             ShotStep::SettingsTab(t) => {
                 if let Some(Dialog::Settings { tab, .. }) = &mut self.dialog {
                     *tab = t;
+                }
+                None
+            }
+            ShotStep::NightbotForm => {
+                if let Some(Dialog::Settings { draft, nightbot, .. }) = &mut self.dialog {
+                    nightbot.user = None;
+                    draft.nightbot_client_id = "f3a9c2e1b7d84c06a5e2d91b4c7e8f10".into();
+                    nightbot.secret = "segredo-ficticio-das-capturas".into();
+                    draft.nightbot_redirect = crate::models::NIGHTBOT_REDIRECT.into();
                 }
                 None
             }

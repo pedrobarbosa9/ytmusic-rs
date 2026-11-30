@@ -1,6 +1,6 @@
 [package]
 name = "ytmusic-rs"
-version = "1.3.2"
+version = "1.3.3"
 edition = "2021"
 description = "Cliente desktop nativo e leve para o YouTube Music (InnerTube WEB_REMIX)"
 license = "Apache-2.0"
@@ -26,8 +26,12 @@ rusqlite = { version = "0.43", features = ["bundled", "serialize"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "sync", "time", "net", "io-util"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip", "brotli", "deflate", "http2", "charset"] }
 
-# UI nativa: glow (OpenGL) consome bem menos memória que wgpu
-eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow"] }
+# UI nativa: glow (OpenGL) consome bem menos memória que wgpu.
+# `clipboard` (v1.3.3) = área de transferência do SO (arboard) no Ctrl+C/X/V dos campos;
+# sem ele o egui-winit usa um buffer interno e o Ctrl+V nunca via o que foi copiado
+# em outro programa. `links` fica DESLIGADO de propósito: URLs externas só saem por
+# `os::browser::open` (allowlist + ShellExecuteW, com erro visível).
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "clipboard"] }
 # egui 0.37 tirou do `default_fonts` as fontes de ícones/emoji monocromáticas
 # (emoji-icon-font + NotoEmoji) que a UI usa (☰ ➕ 📻 ⏮ 💾…); o recurso as devolve.
 # Mesmo crate que o eframe já traz: só liga o recurso.
@@ -53,6 +57,9 @@ raw-window-handle = "0.6"
 global-hotkey = "0.7"
 souvlaki = "0.9"
 tray-icon = "0.21"
+# Botões "Colar" do Nightbot (v1.3.3): o mesmo arboard que o recurso `clipboard` do
+# eframe já traz (nenhum crate novo no Cargo.lock).
+arboard = { version = "3.6", default-features = false }
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_Memory", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_Registry", "Win32_System_Com", "Win32_System_LibraryLoader"] }
 
 [features]
@@ -73,6 +80,10 @@ winresource = "0.1"
 # Testes de UI headless (cliques simulados por rótulo, sem janela nem mouse)
 # Desde o 0.37 o recurso `eframe` do kittest já liga `eframe/accesskit`.
 egui_kittest = { version = "0.37", features = ["eframe"] }
+# Teste real da área de transferência (`v133_live_windows_clipboard`): usa a mesma
+# `Clipboard` que o eframe usa no Ctrl+V. Sem recursos aqui, para o teste falhar se o
+# `clipboard` do eframe for desligado.
+egui-winit = { version = "0.37", default-features = false }
 
 # Sem `-C target-cpu=native` (nem aqui nem em .cargo/config.toml): o binário
 # roda em qualquer x86-64 com Windows 10/11.

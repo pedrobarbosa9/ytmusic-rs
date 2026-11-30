@@ -77,9 +77,46 @@ pub fn is_allowed_update_url(url: &str) -> bool {
     })
 }
 
+/// Páginas que o app abre no navegador padrão (v1.3.3): só HTTPS e só estes hosts
+/// exatos (apps do Nightbot, releases do app/yt-dlp no GitHub, download do Node.js,
+/// playlist no YouTube Music). Sem credenciais nem porta diferente de 443.
+pub fn is_allowed_browser_url(url: &str) -> bool {
+    const HOSTS: &[&str] = &["nightbot.tv", "github.com", "nodejs.org", "music.youtube.com"];
+    https_host(url).is_some_and(|h| HOSTS.contains(&h.as_str()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_url_allowlist() {
+        for ok in [
+            crate::nightbot::APPS_URL,
+            crate::api::github::RELEASES_PAGE,
+            crate::ui::YTDLP_RELEASES,
+            crate::ui::NODE_DOWNLOAD,
+            "https://music.youtube.com/playlist?list=PLabc",
+        ] {
+            assert!(is_allowed_browser_url(ok), "{ok}");
+        }
+        for bad in [
+            "http://nightbot.tv/settings/connections",
+            "https://nightbot.tv.evil.com/settings/connections",
+            "https://evil.com\\nightbot.tv/settings/connections",
+            "https://u:p@nightbot.tv/settings/connections",
+            "https://nightbot.tv:8443/settings/connections",
+            "https://api.nightbot.tv/1/me",
+            "file:///C:/Windows/System32/calc.exe",
+            "C:\\Windows\\System32\\calc.exe",
+            "calc",
+            "https://github.com/x y",
+            "javascript:alert(1)",
+            "",
+        ] {
+            assert!(!is_allowed_browser_url(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn update_url_allowlist_is_exact() {

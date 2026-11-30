@@ -8,6 +8,8 @@
 //! e o Discord com o estado do player. A UI só recebe [`UiNotice`]s (lidas no
 //! próximo frame) — com a janela oculta nenhum frame é pedido.
 
+pub mod browser;
+pub mod clipboard;
 pub mod discord;
 pub mod instance;
 #[cfg(windows)]
