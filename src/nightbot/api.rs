@@ -259,6 +259,14 @@ impl NightbotApi {
         self.call(reqwest::Method::DELETE, &format!("/1/song_requests/queue/{id}"), token).await.map(drop)
     }
 
+    /// Leva o item para o topo da fila (`POST /queue/:id/promote`).
+    pub async fn promote(&self, token: &str, id: &str) -> Result<(), NbError> {
+        if !is_safe_token(id) || id.len() > 64 {
+            return Err(NbError::Status(400, "id inválido".into()));
+        }
+        self.call(reqwest::Method::POST, &format!("/1/song_requests/queue/{id}/promote"), token).await.map(drop)
+    }
+
     /// Itens aleatórios da playlist reserva (só os tocáveis, do YouTube).
     pub async fn playlist_random(&self, token: &str) -> Result<Vec<QueueItem>, NbError> {
         let v = self.call(reqwest::Method::GET, "/1/song_requests/playlist?sort_by=random&limit=10", token).await?;

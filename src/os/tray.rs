@@ -19,13 +19,60 @@ use crate::models::Hotkeys as HotkeyConfig;
 thread_local! {
     // O ícone vive na thread da UI; "Sair" (mesma thread) o remove antes de encerrar.
     static TRAY: RefCell<Option<TrayIcon>> = const { RefCell::new(None) };
+    // Itens que mudam de texto: faixa atual (desabilitado, só informa) e Pausar/Reproduzir.
+    static NOW_ITEM: RefCell<Option<MenuItem>> = const { RefCell::new(None) };
+    static PLAY_ITEM: RefCell<Option<MenuItem>> = const { RefCell::new(None) };
+    static LAST: RefCell<(String, bool)> = const { RefCell::new((String::new(), false)) };
 }
 
-/// Ações do menu da bandeja, na ordem exibida.
+/// Estado mostrado no menu: (faixa atual, tocando).
+pub type TrayState = Arc<dyn Fn() -> (Option<String>, bool) + Send + Sync>;
+
+pub const NOTHING_PLAYING: &str = "Nada tocando";
+pub const PAUSE: &str = "Pausar";
+pub const PLAY: &str = "Reproduzir";
+/// Itens de menu do Windows: limite visual e `&` vira atalho de teclado se não dobrado.
+const MENU_TEXT_MAX: usize = 60;
+
+/// Texto do item informativo (uma linha, `&` escapado, com reticências).
+pub fn menu_label(track: Option<&str>) -> String {
+    let t = track.map(str::trim).filter(|t| !t.is_empty()).unwrap_or(NOTHING_PLAYING);
+    let mut s: String = t.chars().filter(|c| !c.is_control()).take(MENU_TEXT_MAX).collect();
+    if t.chars().count() > MENU_TEXT_MAX {
+        s.push('…');
+    }
+    s.replace('&', "&&")
+}
+
+/// Atualiza o item da faixa e o Pausar/Reproduzir (thread da UI; só se mudou).
+pub fn refresh_menu(track: Option<&str>, playing: bool) {
+    let label = menu_label(track);
+    let changed = LAST.with(|l| {
+        let mut l = l.borrow_mut();
+        let changed = l.0 != label || l.1 != playing;
+        *l = (label.clone(), playing);
+        changed
+    });
+    if !changed {
+        return;
+    }
+    NOW_ITEM.with(|i| {
+        if let Some(item) = i.borrow().as_ref() {
+            item.set_text(&label);
+        }
+    });
+    PLAY_ITEM.with(|i| {
+        if let Some(item) = i.borrow().as_ref() {
+            item.set_text(if playing { PAUSE } else { PLAY });
+        }
+    });
+}
+
+/// Ações do menu da bandeja, na ordem exibida (abaixo da faixa atual).
 const ITEMS: [(&str, &str); 7] = [
     ("toggle", "Abrir/Ocultar"),
     ("mini", "Mini-player"),
-    ("play", "Reproduzir/Pausar"),
+    ("play", PLAY),
     ("next", "Próxima"),
     ("prev", "Anterior"),
     ("like", "Curtir faixa atual"),
@@ -45,15 +92,25 @@ pub fn menu_cmd(id: &str) -> Option<OsCmd> {
     })
 }
 
-/// Cria o ícone. `quit` roda na thread da UI (grava o estado e encerra).
-pub fn install(os: OsHandle, quit: Arc<dyn Fn() + Send + Sync>) -> anyhow::Result<()> {
+/// Cria o ícone. `quit` roda na thread da UI (grava o estado e encerra);
+/// `state` dá a faixa atual e se está tocando (lido ao abrir o menu, inclusive
+/// com a janela oculta, quando o `update` do egui não roda).
+pub fn install(os: OsHandle, quit: Arc<dyn Fn() + Send + Sync>, state: TrayState) -> anyhow::Result<()> {
     let menu = Menu::new();
+    let now = MenuItem::with_id("now", NOTHING_PLAYING, false, None);
+    menu.append(&now)?;
+    menu.append(&PredefinedMenuItem::separator())?;
     for (i, (id, label)) in ITEMS.iter().enumerate() {
         if matches!(i, 2 | 6) {
             menu.append(&PredefinedMenuItem::separator())?;
         }
-        menu.append(&MenuItem::with_id(*id, *label, true, None))?;
+        let item = MenuItem::with_id(*id, *label, true, None);
+        menu.append(&item)?;
+        if *id == "play" {
+            PLAY_ITEM.with(|p| *p.borrow_mut() = Some(item));
+        }
     }
+    NOW_ITEM.with(|n| *n.borrow_mut() = Some(now));
     let icon = tray_icon::Icon::from_rgba(super::window::icon_rgba(32), 32, 32)?;
     let tray = TrayIconBuilder::new()
         .with_icon(icon)
@@ -77,10 +134,15 @@ pub fn install(os: OsHandle, quit: Arc<dyn Fn() + Send + Sync>) -> anyhow::Resul
             os_menu.send(cmd);
         }
     }));
-    TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
-        if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
-            os.send(OsCmd::ToggleWindow);
+    // O evento chega (na thread da UI) antes de o menu abrir: dá tempo de atualizar os textos.
+    TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| match e {
+        TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } => os.send(OsCmd::ToggleWindow),
+        TrayIconEvent::Click { button: MouseButton::Right, button_state: MouseButtonState::Down, .. } | TrayIconEvent::Enter { .. } => {
+            let (track, playing) = state();
+            refresh_menu(track.as_deref(), playing);
+            set_tooltip(track.as_deref().unwrap_or("YT Music"));
         }
+        _ => {}
     }));
     Ok(())
 }
@@ -195,7 +257,19 @@ mod tests {
         assert_eq!(menu_cmd("toggle"), Some(OsCmd::ToggleWindow));
         assert_eq!(menu_cmd("like"), Some(OsCmd::Like));
         assert_eq!(menu_cmd("quit"), None, "Sair é tratado na thread da UI");
+        assert_eq!(menu_cmd("now"), None, "faixa atual só informa");
         assert_eq!(ITEMS.len(), 7);
+    }
+
+    #[test]
+    fn tray_now_playing_label() {
+        assert_eq!(menu_label(None), NOTHING_PLAYING);
+        assert_eq!(menu_label(Some("  ")), NOTHING_PLAYING);
+        assert_eq!(menu_label(Some("Rock & Roll — Led Zeppelin")), "Rock && Roll — Led Zeppelin", "& não vira atalho");
+        let long = "x".repeat(200);
+        let l = menu_label(Some(&long));
+        assert_eq!(l.chars().count(), MENU_TEXT_MAX + 1, "cortado com reticências");
+        assert!(!menu_label(Some("a\tb\nc")).contains(['\t', '\n']));
     }
 
     /// Registra os atalhos padrão no Windows (`RegisterHotKey`) e os libera.

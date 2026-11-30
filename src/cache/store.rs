@@ -12,7 +12,11 @@ use rusqlite::{params, Connection, OptionalExtension};
 use sha1::{Digest, Sha1};
 
 use super::url_cache::now_unix;
-use crate::models::{AudioQuality, Hotkeys, Lyrics, NightbotFallback, PoolEntry, SavedPlayer, Settings, Track};
+use crate::audio::eq::{EqPreset, EqSettings};
+use crate::models::{
+    AudioQuality, CloseAction, Hotkeys, Lyrics, NightbotFallback, PoolEntry, SavedPlayer, Settings, Track, MAX_CROSSFADE_SECS,
+    MAX_REQUEST_MINUTES,
+};
 
 /// Teto do cache de capas em disco; a limpeza desce até `COVERS_TARGET`.
 pub const COVERS_MAX_BYTES: u64 = 250 * 1024 * 1024;
@@ -395,7 +399,13 @@ impl Store {
             normalize: flag("normalize", d.normalize),
             report_history: flag("report_history", d.report_history),
             offline_limit_mb: get("offline_limit_mb").and_then(|v| v.parse().ok()).unwrap_or(d.offline_limit_mb),
-            tray_on_close: flag("tray_on_close", d.tray_on_close),
+            // Sem escolha salva: "perguntar" (o diálogo da 1ª vez). Quem já tinha
+            // desligado "fechar esconde na bandeja" na v1.1 continua saindo.
+            close_action: match get("close_action") {
+                Some(v) => CloseAction::from_key(&v),
+                None if get("tray_on_close").as_deref() == Some("0") => CloseAction::Exit,
+                None => d.close_action,
+            },
             tray_on_minimize: flag("tray_on_minimize", d.tray_on_minimize),
             global_hotkeys: flag("global_hotkeys", d.global_hotkeys),
             hotkeys: Hotkeys {
@@ -417,6 +427,22 @@ impl Store {
             nightbot_client_id: text("nightbot_client_id", &d.nightbot_client_id),
             nightbot_redirect: text("nightbot_redirect", &d.nightbot_redirect),
             now_playing_file: flag("now_playing_file", d.now_playing_file),
+            obs_files: flag("obs_files", d.obs_files),
+            nightbot_max_minutes: get("nightbot_max_minutes")
+                .and_then(|v| v.parse().ok())
+                .map_or(d.nightbot_max_minutes, |v: u32| v.min(MAX_REQUEST_MINUTES)),
+            audio_device: text("audio_device", &d.audio_device).chars().take(256).collect(),
+            eq: EqSettings {
+                enabled: flag("eq_enabled", d.eq.enabled),
+                preamp: get("eq_preamp").and_then(|v| v.parse().ok()).unwrap_or(d.eq.preamp),
+                bands: get("eq_bands").and_then(|v| parse_bands(&v)).unwrap_or(d.eq.bands),
+            }
+            .clamped(),
+            eq_preset: get("eq_preset").map_or(d.eq_preset, |v| EqPreset::from_key(&v)),
+            crossfade_secs: get("crossfade_secs")
+                .and_then(|v| v.parse().ok())
+                .map_or(d.crossfade_secs, |v: u8| v.min(MAX_CROSSFADE_SECS)),
+            mini_dim: flag("mini_dim", d.mini_dim),
         }
     }
 
@@ -425,12 +451,17 @@ impl Store {
         let b = |v: bool| if v { "1" } else { "0" };
         let limit = s.offline_limit_mb.to_string();
         let poll = s.nightbot_poll_secs.clamp(5, 30).to_string();
+        let max_minutes = s.nightbot_max_minutes.min(MAX_REQUEST_MINUTES).to_string();
+        let eq = s.eq.clamped();
+        let preamp = eq.preamp.to_string();
+        let bands = eq.bands.iter().map(i16::to_string).collect::<Vec<_>>().join(",");
+        let crossfade = s.crossfade_secs.min(MAX_CROSSFADE_SECS).to_string();
         let mut pairs: Vec<(&str, &str)> = vec![
             ("quality", s.quality.key()),
             ("normalize", b(s.normalize)),
             ("report_history", b(s.report_history)),
             ("offline_limit_mb", limit.as_str()),
-            ("tray_on_close", b(s.tray_on_close)),
+            ("close_action", s.close_action.key()),
             ("tray_on_minimize", b(s.tray_on_minimize)),
             ("global_hotkeys", b(s.global_hotkeys)),
             ("discord_rpc", b(s.discord_rpc)),
@@ -443,6 +474,15 @@ impl Store {
             ("nightbot_client_id", s.nightbot_client_id.as_str()),
             ("nightbot_redirect", s.nightbot_redirect.as_str()),
             ("now_playing_file", b(s.now_playing_file)),
+            ("obs_files", b(s.obs_files)),
+            ("nightbot_max_minutes", max_minutes.as_str()),
+            ("audio_device", s.audio_device.as_str()),
+            ("eq_enabled", b(eq.enabled)),
+            ("eq_preamp", preamp.as_str()),
+            ("eq_bands", bands.as_str()),
+            ("eq_preset", s.eq_preset.key()),
+            ("crossfade_secs", crossfade.as_str()),
+            ("mini_dim", b(s.mini_dim)),
         ];
         for (k, _, v) in s.hotkeys.entries() {
             pairs.push((k, v.as_str()));
@@ -450,6 +490,25 @@ impl Store {
         for (k, v) in pairs {
             let _ = conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,?2)", params![k, v]);
         }
+    }
+
+    // ---- geometria das janelas ----------------------------------------------------
+
+    /// Posição/tamanho salvos (`window_main` / `window_mini`), em pontos lógicos.
+    pub fn window_geometry(&self, key: &str) -> Option<[f32; 4]> {
+        let v: String =
+            self.conn().query_row("SELECT value FROM settings WHERE key=?1", [key], |r| r.get(0)).optional().ok()??;
+        let nums: Vec<f32> = v.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+        let g: [f32; 4] = nums.try_into().ok()?;
+        g.iter().all(|n| n.is_finite() && n.abs() < 100_000.0).then_some(g)
+    }
+
+    pub fn save_window_geometry(&self, key: &str, g: [f32; 4]) {
+        if !g.iter().all(|n| n.is_finite()) {
+            return;
+        }
+        let v = g.iter().map(|n| format!("{n:.0}")).collect::<Vec<_>>().join(",");
+        let _ = self.conn().execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,?2)", params![key, v]);
     }
 
     // ---- estado do player (fila/posição/volume) ----------------------------------
@@ -623,6 +682,12 @@ impl Store {
     }
 }
 
+/// "0,10,-20,…" (10 inteiros em décimos de dB) do equalizador.
+fn parse_bands(v: &str) -> Option<[i16; 10]> {
+    let nums: Vec<i16> = v.split(',').map(|n| n.trim().parse().ok()).collect::<Option<_>>()?;
+    nums.try_into().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -663,7 +728,7 @@ mod tests {
             normalize: false,
             report_history: false,
             offline_limit_mb: 512,
-            tray_on_close: false,
+            close_action: CloseAction::Tray,
             tray_on_minimize: true,
             global_hotkeys: true,
             hotkeys,
@@ -677,9 +742,49 @@ mod tests {
             nightbot_client_id: "abc123".into(),
             nightbot_redirect: "http://localhost:9999/cb".into(),
             now_playing_file: true,
+            obs_files: true,
+            nightbot_max_minutes: 8,
+            audio_device: "Alto-falantes (Realtek(R) Audio)".into(),
+            eq: EqSettings { enabled: true, preamp: -35, bands: [60, 50, 40, 20, 0, 0, -5, -10, 0, 120] },
+            eq_preset: EqPreset::Custom,
+            crossfade_secs: 4,
+            mini_dim: true,
         };
         store.save_settings(&s);
         assert_eq!(store.settings(), s);
+        // Valores fora da faixa (banco editado à mão) voltam limitados.
+        let conn = store.conn();
+        for (k, v) in [("eq_bands", "999,-999,0,0,0,0,0,0,0,0"), ("crossfade_secs", "99"), ("nightbot_max_minutes", "9999")] {
+            conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,?2)", params![k, v]).unwrap();
+        }
+        conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('eq_preamp','abc')", []).unwrap();
+        drop(conn);
+        let got = store.settings();
+        assert_eq!(&got.eq.bands[..2], &[120, -120]);
+        assert_eq!(got.eq.preamp, 0, "texto inválido = padrão");
+        assert_eq!(got.crossfade_secs, MAX_CROSSFADE_SECS);
+        assert_eq!(got.nightbot_max_minutes, MAX_REQUEST_MINUTES);
+        assert_eq!(parse_bands("1,2"), None, "precisa de 10 bandas");
+    }
+
+    #[test]
+    fn close_action_migrates_from_v11_and_geometry_roundtrips() {
+        let store = Store::in_memory(1).unwrap();
+        assert_eq!(store.settings().close_action, CloseAction::Ask, "1ª vez pergunta");
+        store.conn().execute("INSERT INTO settings(key,value) VALUES('tray_on_close','0')", []).unwrap();
+        assert_eq!(store.settings().close_action, CloseAction::Exit, "quem desligou a bandeja na v1.1 continua saindo");
+        store.conn().execute("INSERT INTO settings(key,value) VALUES('close_action','tray')", []).unwrap();
+        assert_eq!(store.settings().close_action, CloseAction::Tray);
+
+        assert_eq!(store.window_geometry("window_main"), None);
+        store.save_window_geometry("window_main", [-1910.0, 20.0, 1200.0, 740.0]);
+        assert_eq!(store.window_geometry("window_main"), Some([-1910.0, 20.0, 1200.0, 740.0]));
+        store.save_window_geometry("window_mini", [f32::NAN, 0.0, 1.0, 1.0]);
+        assert_eq!(store.window_geometry("window_mini"), None, "NaN nunca é gravado");
+        store.conn().execute("INSERT OR REPLACE INTO settings(key,value) VALUES('window_mini','1,2,3')", []).unwrap();
+        assert_eq!(store.window_geometry("window_mini"), None);
+        store.conn().execute("INSERT OR REPLACE INTO settings(key,value) VALUES('window_mini','1e30,2,3,4')", []).unwrap();
+        assert_eq!(store.window_geometry("window_mini"), None, "valores absurdos recusados");
     }
 
     #[test]

@@ -24,6 +24,8 @@ pub struct Ctx<'a> {
     pub logged_in: bool,
     /// Avaliações feitas nesta sessão ("Gostei" nas linhas).
     pub likes: &'a super::likes::Likes,
+    /// Ctrl+Shift+F: abre e foca o filtro da lista desta tela.
+    pub focus_filter: bool,
 }
 
 impl<'a> Ctx<'a> {

@@ -227,6 +227,17 @@ fn route(m: &mut Mock, method: &str, path: &str, auth: &str, body: &str) -> Repl
             m.current = if m.queue.is_empty() { None } else { Some(m.queue.remove(0)) };
             Reply::Json(200, json!({"status": 200, "item": m.current}))
         }
+        ("POST", p) if p.starts_with("/1/song_requests/queue/") && p.ends_with("/promote") => {
+            let id = &p["/1/song_requests/queue/".len()..p.len() - "/promote".len()];
+            match m.queue.iter().position(|i| i["_id"] == id) {
+                Some(pos) => {
+                    let it = m.queue.remove(pos);
+                    m.queue.insert(0, it);
+                    Reply::Json(200, json!({"status": 200}))
+                }
+                None => Reply::Json(404, json!({"status": 404, "message": "not found"})),
+            }
+        }
         ("DELETE", p) if p.starts_with("/1/song_requests/queue/") => {
             let id = &p["/1/song_requests/queue/".len()..];
             let before = m.queue.len();
@@ -333,6 +344,55 @@ impl Rig {
 
 fn plain(video: &str) -> Track {
     Track { video_id: video.into(), ..Default::default() }
+}
+
+/// v1.2: "Promover" leva o pedido ao topo do Nightbot e o app reordena no ciclo
+/// seguinte; pedido acima do limite de duração sai do Nightbot (DELETE) sem tocar;
+/// o pool não sorteia músicas acima do limite.
+#[test]
+fn nightbot_promote_and_duration_limit() {
+    let mut mock = Mock::new();
+    mock.current = Some(item("a1", "dQw4w9WgXcQ", Some("Fulano")));
+    let mut long = item("l9", "kJQP7kiw5Fk", Some("Longo"));
+    long["track"]["duration"] = json!(1200); // 20 min
+    mock.queue = vec![item("b2", "fJ9rUzIMcZQ", Some("Ciclano")), long, item("c3", "9bZkp7q19f0", Some("Beltrano"))];
+    let mut s = settings(NightbotFallback::Radio, false);
+    s.nightbot_max_minutes = 10;
+    let r = rig(mock, auth("tok1", "ref1"), s.clone());
+    r.wait("1ª consulta sem o pedido longo", |r| r.last_sent() == Some(vec!["dQw4w9WgXcQ".into(), "fJ9rUzIMcZQ".into(), "9bZkp7q19f0".into()]));
+    r.wait("pedido longo removido do Nightbot", |r| r.log_has("DELETE /1/song_requests/queue/l9"));
+
+    r.handle.send(NbCmd::Promote("c3".into()));
+    r.wait("promovido no Nightbot", |r| r.log_has("POST /1/song_requests/queue/c3/promote"));
+    r.wait("app reordenado", |r| r.last_sent() == Some(vec!["dQw4w9WgXcQ".into(), "9bZkp7q19f0".into(), "fJ9rUzIMcZQ".into()]));
+    assert!(r.handle.status().error.is_none());
+
+    // Id inválido nunca vira caminho de URL.
+    r.handle.send(NbCmd::Promote("../../x".into()));
+    r.wait("erro na UI", |r| r.handle.status().error.is_some());
+    assert!(!r.mock.lock().unwrap().log.iter().any(|l| l.contains("..")));
+
+    // Pool: com a fila vazia só sorteia o que cabe no limite.
+    {
+        let mut m = r.mock.lock().unwrap();
+        m.current = None;
+        m.queue.clear();
+    }
+    let mut short = plain("XnQJbp5JpUs");
+    short.duration = Some(Duration::from_secs(200));
+    let mut huge = plain("jNQXAC9IVRw");
+    huge.duration = Some(Duration::from_secs(3600));
+    r.pool.pool_add(&short, Some("a"));
+    r.pool.pool_add(&huge, Some("b"));
+    s.nightbot_pool = true;
+    r.handle.send(NbCmd::Settings(Box::new(s)));
+    for _ in 0..3 {
+        r.wait("sorteio do pool", |r| r.last_sent().is_some_and(|v| v.len() == 1));
+        assert_eq!(r.last_sent().unwrap(), ["XnQJbp5JpUs"], "música longa nunca sai do pool");
+        let t = r.last_tracks().remove(0);
+        r.play(t);
+        r.wait("próximo ciclo", |r| r.sent.lock().unwrap().len() > 2);
+    }
 }
 
 /// Pedido atual + fila: tocam em ordem; trocar de faixa avança o Nightbot com

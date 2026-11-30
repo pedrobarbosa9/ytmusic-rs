@@ -31,12 +31,24 @@ pub enum ShotStep {
     Panel(Option<super::soak::SoakTab>),
     /// Abre as Configurações (`true` = rolada até a seção do Nightbot).
     Settings(bool),
+    /// Configurações roladas até "Áudio" (saída, equalizador, crossfade).
+    SettingsAudio,
+    /// Equalizador ligado com o preset Bass Boost e crossfade de 3 s no rascunho.
+    SeedEq,
+    /// Diálogo do X (1ª vez).
+    AskClose,
+    /// Abre um álbum/playlist (browseId).
+    Album(&'static str),
+    /// Filtro da lista com o texto e ordenação por duração.
+    Filter(&'static str),
     CloseDialog,
     Mini(bool),
     Capture(String),
 }
 
 pub const RESOLUTIONS: [(f32, f32); 4] = [(900.0, 560.0), (1280.0, 720.0), (1920.0, 1080.0), (2560.0, 1440.0)];
+/// Álbum público (anônimo) usado na captura do filtro.
+pub const SHOTS_ALBUM: &str = "MPREb_0Zt5RTN8i8L";
 pub const THEME_NAMES: [&str; 4] = ["padrao", "oled", "meia-noite", "alto-contraste"];
 
 /// Roteiro completo: todas as telas em 4 tamanhos (tema padrão), as telas
@@ -74,6 +86,16 @@ pub fn script() -> Vec<ShotStep> {
             Settings(true),
             Capture(format!("{tag}-config-nightbot")),
             CloseDialog,
+            SettingsAudio,
+            SeedEq,
+            Capture(format!("{tag}-config-audio")),
+            CloseDialog,
+            AskClose,
+            Capture(format!("{tag}-fechar")),
+            CloseDialog,
+            Album(SHOTS_ALBUM),
+            Filter("love"),
+            Capture(format!("{tag}-filtro")),
         ]);
     }
     s.push(Size(1280.0, 720.0));
@@ -202,9 +224,9 @@ mod tests {
             .into_iter()
             .filter_map(|s| if let ShotStep::Capture(n) = s { Some(n) } else { None })
             .collect();
-        assert_eq!(caps.len(), 4 * 7 + 3 * 4 + 4);
+        assert_eq!(caps.len(), 4 * 10 + 3 * 4 + 4);
         for (w, h) in RESOLUTIONS {
-            for screen in ["inicio", "explorar", "busca", "a-seguir", "letras", "config", "config-nightbot"] {
+            for screen in ["inicio", "explorar", "busca", "a-seguir", "letras", "config", "config-nightbot", "config-audio", "fechar", "filtro"] {
                 let n = format!("{}x{}-{screen}", w as u32, h as u32);
                 assert!(caps.contains(&n), "{n}");
             }

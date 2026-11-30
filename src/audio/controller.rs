@@ -42,6 +42,15 @@ pub const PRELOAD_LEAD: Duration = Duration::from_secs(20);
 /// Depois de 5 s estáveis na faixa, só a URL da próxima é resolvida (cache
 /// SQLite): "Próxima" manual não espera o yt-dlp, e nada é baixado à toa.
 const WARM_AFTER: Duration = Duration::from_secs(5);
+/// Pré-resolução especulativa (álbum/playlist aberto): espera a tela assentar
+/// (navegar depressa não abre um yt-dlp por página) e resolve no máximo 2 faixas,
+/// uma por vez.
+const PREWARM_DELAY: Duration = Duration::from_millis(600);
+const PREWARM_MAX: usize = 2;
+/// Metadados do `player` trazidos pela pré-resolução valem para um play nesse prazo
+/// (as URLs de telemetria são da sessão de reprodução; usados uma vez só).
+const PREFETCH_TTL: Duration = Duration::from_secs(600);
+const PREFETCH_CAP: usize = 8;
 
 /// Timer de desligamento: pausa num horário ou ao fim da faixa atual.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,7 +83,7 @@ pub enum PlayerCmd {
     SwitchCounterpart,
     /// Versão vinculada descoberta depois (aba da faixa atual no `next`).
     SetCounterpart { video_id: String, counterpart: Box<Counterpart> },
-    Settings(Settings),
+    Settings(Box<Settings>),
     /// Play/pause; parado = retoma a faixa atual (na posição restaurada, se houver).
     TogglePause,
     Play,
@@ -89,6 +98,9 @@ pub enum PlayerCmd {
     /// Pedidos do Nightbot (ordem do chat): logo depois da faixa atual. Lista
     /// vazia tira os pendentes. Player ocioso (fila vazia/terminada) começa a tocar.
     Requests(Vec<Track>),
+    /// Pré-resolução especulativa (só a URL, sem baixar) das primeiras faixas de
+    /// um álbum/playlist aberto: o clique em "Reproduzir" não espera o yt-dlp.
+    Prewarm(Vec<String>),
 }
 
 /// Eventos públicos do player (ponto de extensão).
@@ -152,6 +164,8 @@ enum Msg {
     Meta { id: u64, meta: PlayerMeta },
     QueueLoaded { epoch: u64, anchor: Option<String>, result: anyhow::Result<WatchQueue> },
     MoreLoaded { epoch: u64, kind: MoreKind, result: anyhow::Result<WatchQueue> },
+    /// Metadados do `player` buscados junto com a pré-resolução.
+    Prefetched { video_id: String, meta: PlayerMeta },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -190,6 +204,8 @@ impl PlayerHandle {
             ev_tx,
             crate::cache::paths::audio_tmp_dir(),
         ));
+        engine.set_device(&settings.audio_device);
+        engine.set_eq(settings.eq);
         let (tx, rx) = unbounded_channel();
         let view = Arc::new(Mutex::new(PlayerView::default()));
         let (events, _) = broadcast::channel(32);
@@ -225,6 +241,8 @@ impl PlayerHandle {
             aac_fallback: None,
             ended: false,
             radio_seeded: None,
+            prewarm_task: None,
+            prefetched: HashMap::new(),
         };
         rt.spawn(ctl.run(rx, ev_rx));
         Self { tx, view, engine, events }
@@ -331,6 +349,10 @@ struct Ctl {
     ended: bool,
     /// videoId do pedido usado para semear o rádio ao fim de uma fila só de pedidos.
     radio_seeded: Option<String>,
+    /// Pré-resolução especulativa em andamento (a mais nova cancela a anterior).
+    prewarm_task: Option<tokio::task::AbortHandle>,
+    /// `player` (normalização/telemetria) já buscado pela pré-resolução, por videoId.
+    prefetched: HashMap<String, (PlayerMeta, Instant)>,
 }
 
 impl Ctl {
@@ -486,6 +508,15 @@ impl Ctl {
             }
             Msg::QueueLoaded { epoch, anchor, result } => self.on_queue(epoch, anchor, result),
             Msg::MoreLoaded { epoch, kind, result } => self.on_more(epoch, kind, result),
+            Msg::Prefetched { video_id, meta } => {
+                self.prefetched.retain(|_, (_, at)| at.elapsed() < PREFETCH_TTL);
+                if self.prefetched.len() >= PREFETCH_CAP {
+                    if let Some(oldest) = self.prefetched.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| k.clone()) {
+                        self.prefetched.remove(&oldest);
+                    }
+                }
+                self.prefetched.insert(video_id, (meta, Instant::now()));
+            }
         }
     }
 
@@ -548,7 +579,20 @@ impl Ctl {
                     t.counterpart = Some(counterpart);
                 }
             }
-            PlayerCmd::Settings(s) => self.settings = s,
+            PlayerCmd::Settings(s) => {
+                let s = *s;
+                self.engine.set_device(&s.audio_device);
+                self.engine.set_eq(s.eq);
+                if s.crossfade_secs != self.settings.crossfade_secs {
+                    // A pré-carga já pedida leva o crossfade antigo: refaz.
+                    self.settings = s;
+                    self.reset_preload();
+                    self.preload_next();
+                } else {
+                    self.settings = s;
+                }
+            }
+            PlayerCmd::Prewarm(ids) => self.prewarm(ids),
             PlayerCmd::TogglePause => self.toggle_pause(),
             PlayerCmd::Play => match self.engine.status().state {
                 PlaybackState::Stopped => self.resume_stopped(),
@@ -574,6 +618,81 @@ impl Ctl {
             PlayerCmd::Restore(saved) => self.restore(*saved),
             PlayerCmd::Sleep(t) => self.set_sleep(t),
             PlayerCmd::Requests(reqs) => self.set_requests(reqs),
+        }
+    }
+
+    /// Resolve em segundo plano as URLs de `ids` (as que não estão em cache nem no
+    /// disco), uma por vez, depois de [`PREWARM_DELAY`]. Um pedido novo cancela o
+    /// anterior; o clique numa faixa em resolução espera o mesmo yt-dlp (`Resolver::dedup`).
+    fn prewarm(&mut self, ids: Vec<String>) {
+        if let Some(t) = self.prewarm_task.take() {
+            t.abort();
+        }
+        let quality = self.settings.quality;
+        let ids: Vec<String> = ids
+            .into_iter()
+            .filter(|v| crate::util::validate::is_video_id(v))
+            .filter(|v| !self.offline.is_downloaded(v) && !self.resolver.is_cached(v, quality))
+            .take(PREWARM_MAX)
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let resolver = self.resolver.clone();
+        let session = self.api.session();
+        let api = self.api.clone();
+        let tx = self.tx.clone();
+        let want_meta = self.settings.normalize || (self.settings.report_history && self.api.logged_in());
+        let task = tokio::spawn(async move {
+            tokio::time::sleep(PREWARM_DELAY).await;
+            for id in ids {
+                let t0 = Instant::now();
+                // URL (yt-dlp) e `player` em paralelo: o clique depois não espera nenhum dos dois.
+                let meta = async {
+                    if want_meta {
+                        tokio::time::timeout(META_TIMEOUT * 2, api.player_meta(&id)).await.ok().and_then(Result::ok)
+                    } else {
+                        None
+                    }
+                };
+                let (resolved, meta) = tokio::join!(resolver.resolve(&id, quality, session.as_deref()), meta);
+                match resolved {
+                    Ok(_) => tracing::debug!("pré-resolução especulativa em {:.1} s", t0.elapsed().as_secs_f32()),
+                    Err(e) => tracing::debug!("pré-resolução especulativa: {}", redact::error(&e)),
+                }
+                if let Some(meta) = meta {
+                    let _ = tx.send(Msg::Prefetched { video_id: id, meta });
+                }
+            }
+        });
+        self.prewarm_task = Some(task.abort_handle());
+    }
+
+    /// A próxima da fila (rádio/fila recém-carregada) sem esperar os 5 s do [`Self::warm_next`].
+    fn prewarm_upcoming(&mut self) {
+        let next = {
+            let v = self.view();
+            v.queue.auto_next().filter(|&n| Some(n) != v.queue.index).and_then(|n| v.queue.items.get(n)).map(|t| t.video_id.clone())
+        };
+        if let Some(id) = next {
+            self.warmed = Some(id.clone());
+            self.prewarm(vec![id]);
+        }
+    }
+
+    /// Crossfade da transição para `next`: só no aleatório ou no rádio/mix
+    /// (playlist `RD…`); álbuns e playlists em ordem continuam gapless.
+    fn crossfade_for(&self) -> Duration {
+        let secs = self.settings.crossfade_secs.min(crate::models::MAX_CROSSFADE_SECS);
+        if secs == 0 {
+            return Duration::ZERO;
+        }
+        let v = self.view();
+        let radio = v.playlist_id.as_deref().is_some_and(|p| p.starts_with("RD"));
+        if (v.queue.shuffled() || radio) && v.queue.repeat != Repeat::One {
+            Duration::from_secs(secs as u64)
+        } else {
+            Duration::ZERO
         }
     }
 
@@ -802,6 +921,8 @@ impl Ctl {
                 self.play_index(0);
             }
         }
+        // Rádio/fila nova: a 2ª faixa já fica resolvida enquanto a 1ª começa.
+        self.prewarm_upcoming();
     }
 
     /// Fila infinita: continuação do rádio, automix ou descoberta do automix.
@@ -994,6 +1115,12 @@ impl Ctl {
         let tx = self.tx.clone();
         let want_meta = settings.normalize || (settings.report_history && api.logged_in());
         let fallback = !preload && self.aac_fallback.as_deref() == Some(track.video_id.as_str());
+        // Já buscado pela pré-resolução: usado uma vez (a telemetria é por reprodução).
+        let prefetched = self
+            .prefetched
+            .remove(&track.video_id)
+            .filter(|(_, at)| at.elapsed() < PREFETCH_TTL)
+            .map(|(m, _)| m);
         let task = tokio::spawn(async move {
             let video_id = track.video_id.clone();
             // 1) Arquivo offline: toca sem rede; metadados (telemetria) chegam depois.
@@ -1018,6 +1145,9 @@ impl Ctl {
             let meta_fut = async {
                 if !want_meta {
                     return None;
+                }
+                if prefetched.is_some() {
+                    return prefetched;
                 }
                 match tokio::time::timeout(META_TIMEOUT, api.player_meta(&video_id)).await {
                     Ok(Ok(m)) => Some(m),
@@ -1055,11 +1185,12 @@ impl Ctl {
 
     fn on_resolved(&mut self, id: u64, idx: usize, preload: bool, video_id: String, result: anyhow::Result<Prepared>) {
         if preload {
+            let crossfade = self.crossfade_for();
             let Some(p) = self.preload.as_mut().filter(|p| p.id == id) else { return };
             match result {
                 Ok(r) => {
                     let hint = r.duration.or_else(|| self.view.lock().ok()?.queue.items.get(idx).and_then(|t| t.duration));
-                    self.engine.preload(id, r.source, hint, r.gain);
+                    self.engine.preload(id, r.source, hint, r.gain, crossfade);
                     p.ready = true;
                     if let Some(m) = r.meta {
                         self.metas.insert(id, m);
@@ -1353,6 +1484,54 @@ mod live_tests {
 
     fn t(id: &str) -> Track {
         Track { video_id: id.into(), title: id.into(), ..Default::default() }
+    }
+
+    /// v1.2: latência do clique até o som, a frio (yt-dlp na hora) e com a
+    /// pré-resolução especulativa já em andamento (álbum aberto). Confere que o
+    /// clique durante a pré-resolução espera o MESMO yt-dlp (1 execução).
+    /// `cargo test live_controller_prewarm -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore]
+    fn live_controller_prewarm_latency() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let api = Arc::new(InnerTube::new(crate::api::build_http_client().unwrap(), "pt", "BR"));
+        rt.block_on(api.bootstrap()).expect("bootstrap");
+        let store = Arc::new(crate::cache::store::Store::in_memory(1).unwrap());
+        let resolver = Arc::new(Resolver::new(store.clone()));
+        let dir = std::env::temp_dir().join(format!("ytm-live-pw-{}", std::process::id()));
+        let offline = Offline::new(store, dir.clone(), api.clone(), resolver.clone(), rt.handle().clone(), Arc::new(|| {}));
+        let settings = Settings { report_history: false, ..Default::default() };
+        let p = PlayerHandle::spawn(rt.handle(), api, resolver.clone(), offline, settings, Arc::new(|| {}));
+        p.engine().set_volume(0.0);
+        let playing = |p: &PlayerHandle| p.engine().status().state == PlaybackState::Playing;
+
+        // A frio: clique direto.
+        let runs0 = resolver.runs();
+        p.send(PlayerCmd::PlayTracks { tracks: vec![t("dQw4w9WgXcQ")], start: 0, shuffle: false, playlist_id: None });
+        let cold = wait("a frio: clique → som", 60, &|| playing(&p));
+        assert_eq!(resolver.runs() - runs0, 1);
+        p.send(PlayerCmd::Stop);
+
+        // Álbum aberto: pré-resolução começa (600 ms de espera + yt-dlp); o clique chega no meio.
+        let runs0 = resolver.runs();
+        p.send(PlayerCmd::Prewarm(vec!["fJ9rUzIMcZQ".into()]));
+        std::thread::sleep(Duration::from_millis(1200));
+        p.send(PlayerCmd::PlayTracks { tracks: vec![t("fJ9rUzIMcZQ")], start: 0, shuffle: false, playlist_id: None });
+        let mid = wait("clique durante a pré-resolução → som", 60, &|| playing(&p));
+        assert_eq!(resolver.runs() - runs0, 1, "o clique esperou o mesmo yt-dlp");
+        p.send(PlayerCmd::Stop);
+
+        // Pré-resolução já terminada (o usuário leu a página antes de clicar).
+        p.send(PlayerCmd::Prewarm(vec!["kJQP7kiw5Fk".into()]));
+        wait("pré-resolução concluída", 60, &|| resolver.is_cached("kJQP7kiw5Fk", crate::models::AudioQuality::Medium));
+        let runs0 = resolver.runs();
+        p.send(PlayerCmd::PlayTracks { tracks: vec![t("kJQP7kiw5Fk")], start: 0, shuffle: false, playlist_id: None });
+        let warm = wait("pré-resolvida: clique → som", 30, &|| playing(&p));
+        assert_eq!(resolver.runs() - runs0, 0, "nenhum yt-dlp no clique");
+        println!("latência: a frio {cold:.2} s | no meio {mid:.2} s | pré-resolvida {warm:.2} s");
+        assert!(warm < cold, "pré-resolvida deveria começar antes");
+        p.engine().stop();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Stream primário que não abre (aqui: uma página que não é áudio) -> o controlador

@@ -5,7 +5,10 @@ use eframe::egui::{self, vec2};
 
 use super::theme;
 use super::widgets;
-use crate::models::{fmt_duration, AudioQuality, NightbotFallback, PoolEntry, Privacy, Settings};
+use crate::audio::eq::{EqPreset, BANDS, MAX_TENTHS};
+use crate::models::{
+    fmt_duration, AudioQuality, CloseAction, NightbotFallback, PoolEntry, Privacy, Settings, MAX_CROSSFADE_SECS, MAX_REQUEST_MINUTES,
+};
 
 // Um diálogo aberto por vez (`Option<Dialog>` no app): o tamanho do maior não pesa.
 #[allow(clippy::large_enum_variant)]
@@ -17,9 +20,29 @@ pub enum Dialog {
     AddTo { label: String, video_ids: Vec<String>, filter: String, busy: bool, error: Option<String> },
     /// Preferências de reprodução e modo offline (`used_mb` = espaço já ocupado).
     /// `themes` = (id, nome) dos temas disponíveis (presets + pasta do usuário).
-    Settings { draft: Settings, used_mb: u64, ytdlp: YtdlpPanel, nightbot: NightbotPanel, themes: Vec<(String, String)> },
+    Settings {
+        draft: Settings,
+        used_mb: u64,
+        ytdlp: YtdlpPanel,
+        nightbot: NightbotPanel,
+        themes: Vec<(String, String)>,
+        system: SystemPanel,
+    },
     /// Pool comunitário do Nightbot (pedidos que tocaram até o fim).
     NightbotPool { entries: Vec<PoolEntry>, confirm_clear: bool },
+    /// 1º clique no X: bandeja ou sair (com "Lembrar minha escolha").
+    Close { remember: bool },
+    /// Músicas que já estão na playlist de destino: adicionar mesmo assim?
+    Duplicates { playlist_id: String, playlist: String, video_ids: Vec<String>, dups: Vec<String>, busy: bool, error: Option<String> },
+}
+
+/// Partes das Configurações que vêm do sistema (não do banco).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SystemPanel {
+    /// Dispositivos de saída do Windows (nomes do WASAPI).
+    pub devices: Vec<String>,
+    /// Valor `ytmusic-rs` em HKCU\...\Run aponta para este exe.
+    pub autostart: bool,
 }
 
 /// Seção "Nightbot Song Request" das Configurações.
@@ -91,8 +114,9 @@ impl Dialog {
             Dialog::Create { busy, .. }
             | Dialog::Edit { busy, .. }
             | Dialog::Delete { busy, .. }
-            | Dialog::AddTo { busy, .. } => *busy = b,
-            Dialog::Settings { .. } | Dialog::NightbotPool { .. } => {}
+            | Dialog::AddTo { busy, .. }
+            | Dialog::Duplicates { busy, .. } => *busy = b,
+            Dialog::Settings { .. } | Dialog::NightbotPool { .. } | Dialog::Close { .. } => {}
         }
     }
 
@@ -102,8 +126,9 @@ impl Dialog {
             Dialog::Create { error, .. }
             | Dialog::Edit { error, .. }
             | Dialog::Delete { error, .. }
-            | Dialog::AddTo { error, .. } => *error = e,
-            Dialog::Settings { .. } | Dialog::NightbotPool { .. } => {}
+            | Dialog::AddTo { error, .. }
+            | Dialog::Duplicates { error, .. } => *error = e,
+            Dialog::Settings { .. } | Dialog::NightbotPool { .. } | Dialog::Close { .. } => {}
         }
     }
 }
@@ -114,8 +139,10 @@ pub enum DialogAction {
     Edit { playlist_id: String, title: String, description: String },
     Delete { playlist_id: String },
     AddTo { playlist_id: String, video_ids: Vec<String> },
+    /// Depois do aviso de duplicata: `skip_dups` = só as que ainda não estão lá.
+    AddToConfirmed { playlist_id: String, video_ids: Vec<String> },
     NewPlaylistWith(Vec<String>),
-    SaveSettings(Settings),
+    SaveSettings(Box<Settings>),
     /// `yt-dlp -U` (a resposta chega por `AppMsg::YtdlpUpdated`).
     UpdateYtdlp,
     /// Tema escolhido no seletor: aplicado na hora (Cancelar volta ao salvo).
@@ -133,6 +160,15 @@ pub enum DialogAction {
     /// Tira uma música (videoId) do pool comunitário.
     NightbotPoolRemove(String),
     NightbotPoolClear,
+    /// Equalizador mexido nas Configurações: aplicado na hora (Cancelar desfaz).
+    PreviewEq(crate::audio::eq::EqSettings),
+    /// Dispositivo de saída escolhido: troca na hora (Cancelar desfaz).
+    PreviewDevice(String),
+    /// "Iniciar com o Windows" (gravado no Registro na hora).
+    SetAutostart(bool),
+    CreateStartMenuShortcut,
+    /// Diálogo do X: `tray` = esconder na bandeja (senão sair); `remember` = salvar.
+    CloseChoice { tray: bool, remember: bool },
 }
 
 pub const SETTINGS_SAVE: &str = "Salvar";
@@ -143,17 +179,52 @@ pub const ADD_FILTER_HINT: &str = "Buscar playlists";
 pub const NEW_PLAYLIST: &str = "➕  Nova playlist";
 
 /// Atalhos dentro do app (mostrados nas Configurações).
-pub const APP_SHORTCUTS: [(&str, &str); 9] = [
+pub const APP_SHORTCUTS: [(&str, &str); 15] = [
     ("Espaço", "Reproduzir/pausar"),
     ("← / →", "Voltar/avançar 5 s"),
+    ("↑ / ↓", "Volume +5% / −5%"),
     ("Shift+N / Shift+P", "Próxima/anterior"),
+    ("S", "Aleatório"),
+    ("R", "Repetir (fila, faixa, desligado)"),
+    ("Q", "Abrir a fila (A seguir)"),
+    ("G", "Ir até a faixa atual na fila"),
     ("Ctrl+F", "Buscar"),
+    ("Ctrl+Shift+F", "Filtrar a lista aberta"),
     ("L", "Curtir/descurtir"),
     ("M", "Silenciar"),
     ("Alt+← / Alt+→", "Navegar"),
     ("Ctrl+M", "Mini-player"),
     ("Esc", "Fechar menus/diálogos"),
 ];
+
+pub const CLOSE_TITLE: &str = "Fechar o YT Music?";
+pub const CLOSE_TRAY: &str = "Minimizar para a bandeja";
+pub const CLOSE_EXIT: &str = "Sair do aplicativo";
+pub const CLOSE_REMEMBER: &str = "Lembrar minha escolha";
+pub const DUP_ADD_ANYWAY: &str = "Adicionar mesmo assim";
+pub const DUP_SKIP: &str = "Só as que faltam";
+pub const AUTOSTART: &str = "Iniciar com o Windows (minimizado na bandeja)";
+pub const START_MENU_SHORTCUT: &str = "Criar atalho no Menu Iniciar";
+pub const DEFAULT_DEVICE: &str = "Padrão do sistema";
+pub const EQ_ENABLE: &str = "Equalizador";
+
+/// "Esta música já está na playlist…" (1) ou "N das M músicas já estão…".
+pub fn duplicates_message(dups: usize, total: usize, playlist: &str) -> String {
+    if total <= 1 {
+        format!("Esta música já está na playlist \"{playlist}\". Adicionar mesmo assim?")
+    } else {
+        format!("{dups} das {total} músicas já estão na playlist \"{playlist}\". Adicionar mesmo assim?")
+    }
+}
+
+/// Rótulo curto da banda ("31", "1k", "16k").
+pub fn band_label(hz: u32) -> String {
+    if hz >= 1000 {
+        format!("{}k", hz / 1000)
+    } else {
+        hz.to_string()
+    }
+}
 
 /// Playlists cujo título contém o filtro (sem diferenciar maiúsculas).
 pub fn filter_playlists<'a>(playlists: &'a [(String, String)], filter: &str) -> Vec<&'a (String, String)> {
@@ -177,6 +248,7 @@ fn settings_form(
     ytdlp: &YtdlpPanel,
     nightbot: &mut NightbotPanel,
     themes: &[(String, String)],
+    system: &mut SystemPanel,
 ) -> Option<DialogAction> {
     header(ui, "Configurações");
     let mut hotkey_error = None;
@@ -189,7 +261,11 @@ fn settings_form(
     let to_nightbot = ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::new(super::app::SHOTS_SETTINGS_SCROLL))).unwrap_or(false);
     egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
         extra = theme_section(ui, draft, themes);
-        hotkey_error = settings_body(ui, draft, used_mb);
+        let (err, a) = settings_body(ui, draft, used_mb, system);
+        hotkey_error = err;
+        if a.is_some() {
+            extra = a;
+        }
         if to_nightbot {
             ui.scroll_to_cursor(Some(egui::Align::TOP));
         }
@@ -209,7 +285,7 @@ fn settings_form(
     }
     let (ok, cancel) = footer(ui, false, &None, SETTINGS_SAVE, false);
     if ok && hotkey_error.is_none() {
-        Some(DialogAction::SaveSettings(draft.clone()))
+        Some(DialogAction::SaveSettings(Box::new(draft.clone())))
     } else if cancel {
         Some(DialogAction::Close)
     } else {
@@ -217,8 +293,94 @@ fn settings_form(
     }
 }
 
-/// Corpo das Configurações. Retorna o erro dos atalhos globais, se houver.
-fn settings_body(ui: &mut egui::Ui, draft: &mut Settings, used_mb: u64) -> Option<String> {
+/// Saída, equalizador e crossfade. Devolve a prévia a aplicar (EQ/dispositivo).
+fn audio_section(ui: &mut egui::Ui, draft: &mut Settings, system: &SystemPanel) -> Option<DialogAction> {
+    let mut action = None;
+    ui.horizontal(|ui| {
+        ui.label("Saída de áudio");
+        let shown = if draft.audio_device.is_empty() { DEFAULT_DEVICE } else { draft.audio_device.as_str() };
+        egui::ComboBox::from_id_salt("audio-device").selected_text(shown).width(260.0).truncate().show_ui(ui, |ui| {
+            if ui.selectable_label(draft.audio_device.is_empty(), DEFAULT_DEVICE).clicked() && !draft.audio_device.is_empty() {
+                draft.audio_device.clear();
+                action = Some(DialogAction::PreviewDevice(String::new()));
+            }
+            for d in &system.devices {
+                if ui.selectable_label(draft.audio_device == *d, d).clicked() && draft.audio_device != *d {
+                    draft.audio_device = d.clone();
+                    action = Some(DialogAction::PreviewDevice(d.clone()));
+                }
+            }
+        });
+    });
+    if !draft.audio_device.is_empty() && !system.devices.contains(&draft.audio_device) {
+        hint(ui, "Dispositivo desconectado: o padrão do sistema toca até ele voltar.");
+    }
+
+    let before = draft.eq;
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut draft.eq.enabled, EQ_ENABLE);
+        ui.add_enabled_ui(draft.eq.enabled, |ui| {
+            egui::ComboBox::from_id_salt("eq-preset").selected_text(draft.eq_preset.label()).show_ui(ui, |ui| {
+                for p in EqPreset::ALL {
+                    if ui.selectable_label(draft.eq_preset == p, p.label()).clicked() {
+                        draft.eq_preset = p;
+                        if let Some((pre, bands)) = p.values() {
+                            draft.eq.preamp = pre;
+                            draft.eq.bands = bands;
+                        }
+                    }
+                }
+            });
+        });
+    });
+    ui.add_enabled_ui(draft.eq.enabled, |ui| {
+        let max = MAX_TENTHS as f32 / 10.0;
+        ui.horizontal(|ui| {
+            ui.label("Pré-amp");
+            let mut db = draft.eq.preamp as f32 / 10.0;
+            if ui.add(egui::Slider::new(&mut db, -max..=max).step_by(0.5).suffix(" dB")).changed() {
+                draft.eq.preamp = (db * 10.0).round() as i16;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().slider_width = 96.0;
+            for (i, hz) in BANDS.iter().enumerate() {
+                ui.vertical(|ui| {
+                    ui.set_width(34.0);
+                    let mut db = draft.eq.bands[i] as f32 / 10.0;
+                    let s = egui::Slider::new(&mut db, -max..=max).vertical().step_by(0.5).show_value(false);
+                    let r = ui.add(s).on_hover_text(format!("{} Hz: {db:+.1} dB", hz));
+                    r.widget_info(|| egui::WidgetInfo::slider(true, db as f64, format!("{} Hz", hz)));
+                    if r.changed() {
+                        draft.eq.bands[i] = (db * 10.0).round() as i16;
+                    }
+                    ui.label(egui::RichText::new(band_label(*hz)).font(theme::font(12.0)).color(theme::text_dim()));
+                });
+            }
+        });
+    });
+    if draft.eq != before {
+        if draft.eq.preamp != before.preamp || draft.eq.bands != before.bands {
+            draft.eq_preset = EqPreset::matching(draft.eq.preamp, &draft.eq.bands);
+        }
+        action = Some(DialogAction::PreviewEq(draft.eq));
+    }
+
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.label("Crossfade");
+        ui.add(egui::Slider::new(&mut draft.crossfade_secs, 0..=MAX_CROSSFADE_SECS).suffix(" s"));
+    });
+    hint(ui, "Só no aleatório e no rádio/mix: álbuns e playlists em ordem continuam sem lacuna (gapless). 0 = desligado.");
+    action
+}
+
+/// Corpo das Configurações. Retorna o erro dos atalhos globais, se houver, e uma
+/// ação imediata (prévia de EQ/dispositivo, autostart, atalho no Menu Iniciar).
+fn settings_body(ui: &mut egui::Ui, draft: &mut Settings, used_mb: u64, system: &mut SystemPanel) -> (Option<String>, Option<DialogAction>) {
+    let mut action = None;
     ui.label(egui::RichText::new("Reprodução").font(theme::font_bold(15.0)));
     ui.horizontal(|ui| {
         ui.label("Qualidade do áudio");
@@ -241,6 +403,13 @@ fn settings_body(ui: &mut egui::Ui, draft: &mut Settings, used_mb: u64) -> Optio
             .font(theme::font(12.0))
             .color(theme::text_dim()),
     );
+    section(ui, "Áudio");
+    if ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::new(super::app::SHOTS_SETTINGS_AUDIO))).unwrap_or(false) {
+        ui.scroll_to_cursor(Some(egui::Align::TOP));
+    }
+    if let Some(a) = audio_section(ui, draft, system) {
+        action = Some(a);
+    }
     ui.add_space(10.0);
     ui.label(egui::RichText::new("Modo offline").font(theme::font_bold(15.0)));
     ui.horizontal(|ui| {
@@ -255,9 +424,25 @@ fn settings_body(ui: &mut egui::Ui, draft: &mut Settings, used_mb: u64) -> Optio
     );
 
     section(ui, "Janela e bandeja do sistema");
-    ui.checkbox(&mut draft.tray_on_close, "Fechar (X) esconde na bandeja e continua tocando");
+    ui.horizontal(|ui| {
+        ui.label("Ao fechar (X)");
+        egui::ComboBox::from_id_salt("close-action").selected_text(draft.close_action.label()).show_ui(ui, |ui| {
+            for c in CloseAction::ALL {
+                ui.selectable_value(&mut draft.close_action, c, c.label());
+            }
+        });
+    });
     ui.checkbox(&mut draft.tray_on_minimize, "Minimizar esconde na bandeja");
     hint(ui, "Oculto na bandeja, a interface não desenha nada (0% de GPU). \"Sair\" fica no menu do ícone.");
+    let mut autostart = system.autostart;
+    if ui.checkbox(&mut autostart, AUTOSTART).changed() {
+        system.autostart = autostart;
+        action = Some(DialogAction::SetAutostart(autostart));
+    }
+    if ui.button(START_MENU_SHORTCUT).clicked() {
+        action = Some(DialogAction::CreateStartMenuShortcut);
+    }
+    ui.checkbox(&mut draft.mini_dim, "Mini-player: opacidade reduzida quando sem foco");
 
     section(ui, "Atalhos globais");
     ui.checkbox(&mut draft.global_hotkeys, "Ativar atalhos globais (funcionam com o app em segundo plano)");
@@ -281,11 +466,25 @@ fn settings_body(ui: &mut egui::Ui, draft: &mut Settings, used_mb: u64) -> Optio
     ui.checkbox(&mut draft.discord_rpc, "Mostrar o que estou ouvindo no Discord (Rich Presence)");
     ui.add_enabled_ui(draft.discord_rpc, |ui| {
         ui.horizontal(|ui| {
-            ui.label("Application ID");
-            ui.add(egui::TextEdit::singleline(&mut draft.discord_app_id).desired_width(200.0).char_limit(20));
+            ui.label("Application ID (opcional)");
+            ui.add(
+                egui::TextEdit::singleline(&mut draft.discord_app_id)
+                    .hint_text("padrão do ytmusic-rs")
+                    .desired_width(200.0)
+                    .char_limit(20),
+            );
         });
-        hint(ui, "Crie um aplicativo em discord.com/developers e cole o ID. Envia ao Discord local: música, artista, capa e tempo.");
-        if draft.discord_rpc && !crate::os::discord::valid_app_id(&draft.discord_app_id) {
+        let builtin = crate::os::discord::DEFAULT_APP_ID.is_some();
+        hint(
+            ui,
+            if builtin {
+                "Vazio = aplicativo do ytmusic-rs. Para outro nome/ícone, crie um app em discord.com/developers e cole o ID. Envia ao Discord local: música, artista, capa e tempo."
+            } else {
+                "Crie um aplicativo em discord.com/developers e cole o ID. Envia ao Discord local: música, artista, capa e tempo."
+            },
+        );
+        let id = draft.discord_app_id.trim();
+        if draft.discord_rpc && !(crate::os::discord::valid_app_id(id) || (id.is_empty() && builtin)) {
             error.get_or_insert_with(|| "Discord: informe um Application ID numérico".to_owned());
         }
     });
@@ -298,7 +497,7 @@ fn settings_body(ui: &mut egui::Ui, draft: &mut Settings, used_mb: u64) -> Optio
             ui.end_row();
         }
     });
-    error
+    (error, action)
 }
 
 /// Tema da interface (troca na hora; "Cancelar" volta ao salvo).
@@ -418,6 +617,11 @@ fn nightbot_section(ui: &mut egui::Ui, draft: &mut Settings, nb: &mut NightbotPa
                 }
             });
         });
+        ui.horizontal(|ui| {
+            ui.label("Pular pedidos com mais de");
+            ui.add(egui::DragValue::new(&mut draft.nightbot_max_minutes).range(0..=MAX_REQUEST_MINUTES).suffix(" min"));
+        });
+        hint(ui, "0 = sem limite. Vale para os pedidos do chat (pulados também no Nightbot) e para o pool.");
         ui.checkbox(&mut draft.nightbot_pool, POOL_TOGGLE);
         hint(ui, format!("{} (pedidos que tocaram até o fim; pulados não entram)", pool_count_label(nb.pool)));
         if nb.pool > 0 {
@@ -439,6 +643,8 @@ fn nightbot_section(ui: &mut egui::Ui, draft: &mut Settings, nb: &mut NightbotPa
     });
     ui.checkbox(&mut draft.now_playing_file, "Gravar a faixa atual em now_playing.txt (overlays do OBS)");
     hint(ui, "%APPDATA%\\ytmusic-rs\\now_playing.txt: \"Música - Artista (Pedido por @usuario)\". Feche o player do Nightbot no navegador para não tocar em dobro.");
+    ui.checkbox(&mut draft.obs_files, "Também gravar now_playing.json e now_playing_cover.jpg");
+    hint(ui, "Na mesma pasta, sem abrir porta: título, artista, duração, @usuario, origem (chat/pool) e estado (playing/paused), mais a capa.");
     action
 }
 
@@ -662,16 +868,65 @@ pub fn show(ctx: &egui::Context, dialog: &mut Dialog, playlists: &[(String, Stri
                     action = Some(DialogAction::Close);
                 }
             }
-            Dialog::Settings { draft, used_mb, ytdlp, nightbot, themes } => {
-                action = settings_form(ui, draft, *used_mb, ytdlp, nightbot, themes)
+            Dialog::Settings { draft, used_mb, ytdlp, nightbot, themes, system } => {
+                action = settings_form(ui, draft, *used_mb, ytdlp, nightbot, themes, system)
             }
             Dialog::NightbotPool { entries, confirm_clear } => action = pool_dialog(ui, entries, confirm_clear),
+            Dialog::Close { remember } => {
+                header(ui, CLOSE_TITLE);
+                ui.label("A música pode continuar tocando com a janela escondida na bandeja (ícone perto do relógio).");
+                ui.add_space(8.0);
+                ui.checkbox(remember, CLOSE_REMEMBER);
+                hint(ui, "Dá para mudar depois em Configurações › Janela e bandeja do sistema.");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new("Cancelar").min_size(vec2(90.0, 32.0))).clicked() {
+                        action = Some(DialogAction::Close);
+                    }
+                    if ui.add(egui::Button::new(CLOSE_EXIT).min_size(vec2(110.0, 32.0))).clicked() {
+                        action = Some(DialogAction::CloseChoice { tray: false, remember: *remember });
+                    }
+                    let btn = egui::Button::new(egui::RichText::new(CLOSE_TRAY).color(theme::on_light()))
+                        .fill(theme::text())
+                        .min_size(vec2(110.0, 32.0));
+                    if ui.add(btn).clicked() {
+                        action = Some(DialogAction::CloseChoice { tray: true, remember: *remember });
+                    }
+                });
+            }
+            Dialog::Duplicates { playlist_id, playlist, video_ids, dups, busy, error } => {
+                header(ui, "Música repetida");
+                ui.label(duplicates_message(dups.len(), video_ids.len(), playlist));
+                if let Some(e) = error {
+                    ui.colored_label(theme::error(), e.as_str());
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if *busy {
+                        ui.add(egui::Spinner::new().size(18.0));
+                        return;
+                    }
+                    if ui.add(egui::Button::new("Cancelar").min_size(vec2(90.0, 32.0))).clicked() {
+                        action = Some(DialogAction::Close);
+                    }
+                    let missing: Vec<String> = video_ids.iter().filter(|v| !dups.contains(v)).cloned().collect();
+                    if !missing.is_empty() && ui.add(egui::Button::new(DUP_SKIP).min_size(vec2(110.0, 32.0))).clicked() {
+                        action = Some(DialogAction::AddToConfirmed { playlist_id: playlist_id.clone(), video_ids: missing });
+                    }
+                    let btn = egui::Button::new(egui::RichText::new(DUP_ADD_ANYWAY).color(theme::on_light()))
+                        .fill(theme::text())
+                        .min_size(vec2(110.0, 32.0));
+                    if ui.add(btn).clicked() {
+                        action = Some(DialogAction::AddToConfirmed { playlist_id: playlist_id.clone(), video_ids: video_ids.clone() });
+                    }
+                });
+            }
         }
     });
     if modal.should_close() && action.is_none() {
         let busy = matches!(dialog,
             Dialog::Create { busy: true, .. } | Dialog::Edit { busy: true, .. }
-            | Dialog::Delete { busy: true, .. } | Dialog::AddTo { busy: true, .. });
+            | Dialog::Delete { busy: true, .. } | Dialog::AddTo { busy: true, .. } | Dialog::Duplicates { busy: true, .. });
         if !busy {
             action = Some(DialogAction::Close);
         }

@@ -501,18 +501,11 @@ fn handle(mut c: TcpStream, fault: Fault, n: u32, data: &[u8]) {
 }
 
 fn shared() -> Arc<crate::audio::engine::Shared> {
-    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8};
-    Arc::new(crate::audio::engine::Shared {
-        gen: AtomicU64::new(0),
-        epoch: AtomicU64::new(0),
-        paused: AtomicBool::new(false),
-        volume_bits: std::sync::atomic::AtomicU32::new(0),
-        state: AtomicU8::new(0),
-        track: AtomicU64::new(1),
-        pos_frames: AtomicU64::new(0),
-        rate: std::sync::atomic::AtomicU32::new(44_100),
-        duration_ms: AtomicU64::new(0),
-    })
+    let s = crate::audio::engine::Shared::for_tests();
+    s.volume_bits.store(0, std::sync::atomic::Ordering::Relaxed);
+    s.state.store(0, std::sync::atomic::Ordering::Relaxed);
+    s.track.store(1, std::sync::atomic::Ordering::Relaxed);
+    Arc::new(s)
 }
 
 /// Baixa pelo `StreamFile` e lê tudo pelo leitor bloqueante (como o decodificador).
@@ -706,7 +699,10 @@ fn qa_clean_machine_store() {
     let store = crate::cache::store::Store::open(&dir.join("library.db")).expect("banco novo");
     let s = store.settings();
     assert_eq!(s, crate::models::Settings::default(), "configurações padrão");
-    assert!(s.tray_on_close && !s.global_hotkeys && !s.discord_rpc, "padrões seguros");
+    assert!(
+        s.close_action == crate::models::CloseAction::Ask && !s.global_hotkeys && !s.discord_rpc && !s.obs_files && !s.eq.enabled,
+        "padrões seguros"
+    );
     assert!(store.load_player().is_none(), "sem fila salva");
     assert!(store.offline_tracks().is_empty() && store.search_history("", 10).is_empty());
     // Banco corrompido (lixo no arquivo): abrir falha com erro, sem pânico (o app cai para memória).

@@ -11,9 +11,10 @@
 //! Por que não `--cookies -`: testado no yt-dlp 2026.11.23, ele **não** lê stdin
 //! e, ao sair, grava o cookie jar em texto puro num arquivo chamado `-`.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -151,12 +152,20 @@ pub struct ResolvedStream {
     pub duration: Option<Duration>,
 }
 
+/// Resolução em andamento compartilhada por quem pedir a mesma chave.
+type Inflight = Arc<tokio::sync::OnceCell<Result<ResolvedStream, String>>>;
+
 /// Resolve `videoId` -> URL de áudio (yt-dlp em background + cache SQLite).
 pub struct Resolver {
     tools: RwLock<Tools>,
     /// Programas fixados (testes): nunca procura de novo.
     fixed: bool,
     cache: UrlCache,
+    /// Pedidos iguais em voo (pré-resolução especulativa + clique na mesma faixa)
+    /// esperam o mesmo yt-dlp em vez de abrir outro processo.
+    inflight: Mutex<HashMap<String, Inflight>>,
+    /// Execuções do yt-dlp desde o início (testes e diagnóstico).
+    runs: std::sync::atomic::AtomicU64,
     /// Testes: URL devolvida no lugar do stream da qualidade escolhida (simula um
     /// stream primário que não abre; o plano B continua real).
     #[cfg(test)]
@@ -226,15 +235,54 @@ impl Resolver {
             tools: RwLock::new(Tools::discover()),
             fixed: false,
             cache: UrlCache::new(store),
+            inflight: Mutex::default(),
+            runs: Default::default(),
             #[cfg(test)]
             primary_override: Default::default(),
         }
     }
 
+    /// Quantas vezes o yt-dlp foi executado (testes).
+    #[cfg(test)]
+    pub fn runs(&self) -> u64 {
+        self.runs.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// A URL já está no cache (nenhum processo seria aberto)?
+    pub fn is_cached(&self, video_id: &str, quality: AudioQuality) -> bool {
+        self.cache.get(&cache_key(video_id, quality)).is_some()
+    }
+
+    /// Executa `f` uma vez por chave: quem chega enquanto ela roda espera o mesmo
+    /// resultado. Se a tarefa que inicializa é cancelada (clique em outra faixa),
+    /// a próxima que espera assume a execução.
+    async fn dedup<F, Fut>(&self, key: &str, f: F) -> Result<ResolvedStream>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<ResolvedStream>>,
+    {
+        let cell: Inflight = self.inflight.lock().unwrap_or_else(|p| p.into_inner()).entry(key.to_owned()).or_default().clone();
+        let result = cell.get_or_init(|| async { f().await.map_err(|e| format!("{e:#}")) }).await.clone();
+        {
+            let mut map = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
+            if map.get(key).is_some_and(|c| Arc::ptr_eq(c, &cell)) {
+                map.remove(key);
+            }
+        }
+        result.map_err(|e| anyhow!(e))
+    }
+
     /// Programas fixos, sem nova procura (testes: máquina sem yt-dlp, yt-dlp com erro).
     #[cfg(test)]
     pub fn with_tools(store: Arc<Store>, tools: Tools) -> Self {
-        Self { tools: RwLock::new(tools), fixed: true, cache: UrlCache::new(store), primary_override: Default::default() }
+        Self {
+            tools: RwLock::new(tools),
+            fixed: true,
+            cache: UrlCache::new(store),
+            inflight: Mutex::default(),
+            runs: Default::default(),
+            primary_override: Default::default(),
+        }
     }
 
     #[cfg(test)]
@@ -316,7 +364,11 @@ impl Resolver {
         if let Some(url) = self.primary_override.lock().unwrap().clone() {
             return Ok(ResolvedStream { url, ext: "webm".into(), duration: None });
         }
-        self.resolve_format(video_id, stream_format(quality), &cache_key(video_id, quality), quality == AudioQuality::High, session)
+        let key = cache_key(video_id, quality);
+        if let Some(c) = self.cache.get(&key) {
+            return Ok(ResolvedStream { url: c.url, ext: c.ext, duration: c.duration_ms.map(Duration::from_millis) });
+        }
+        self.dedup(&key, || self.resolve_format(video_id, stream_format(quality), &key, quality == AudioQuality::High, session))
             .await
     }
 
@@ -467,6 +519,7 @@ impl Resolver {
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
 
+        self.runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut child = cmd.spawn().context("falha ao executar yt-dlp").map_err(RunError::Other)?;
         if let Some(buf) = stdin_buf.as_mut() {
             let write = async {
@@ -632,6 +685,54 @@ fn find_ytdlp() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Duas resoluções iguais ao mesmo tempo (pré-resolução + clique) = um yt-dlp só;
+    /// a que inicializa cancelada passa a vez para a que espera.
+    #[test]
+    fn dedup_shares_one_run_and_survives_cancel() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let store = Arc::new(Store::in_memory(1).unwrap());
+        let r = Arc::new(Resolver::with_tools(store, Tools::default()));
+        let calls = Arc::new(AtomicU32::new(0));
+        let ok = |u: &str| ResolvedStream { url: u.into(), ext: "webm".into(), duration: None };
+        let run = |r: Arc<Resolver>, calls: Arc<AtomicU32>, ms: u64| async move {
+            r.dedup("k", || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                Ok(ResolvedStream { url: "https://x".into(), ext: "webm".into(), duration: None })
+            })
+            .await
+        };
+        let (a, b) = rt.block_on(async {
+            let a = tokio::spawn(run(r.clone(), calls.clone(), 150));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let b = tokio::spawn(run(r.clone(), calls.clone(), 150));
+            (a.await.unwrap(), b.await.unwrap())
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "uma execução para os dois");
+        assert_eq!(a.unwrap().url, ok("https://x").url);
+        assert_eq!(b.unwrap().url, "https://x");
+        assert!(r.inflight.lock().unwrap().is_empty(), "nada fica pendurado no mapa");
+
+        // A primeira (pré-resolução) é abortada no meio: a segunda roda a sua.
+        calls.store(0, Ordering::SeqCst);
+        let b = rt.block_on(async {
+            let a = tokio::spawn(run(r.clone(), calls.clone(), 400));
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let b = tokio::spawn(run(r.clone(), calls.clone(), 50));
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            a.abort();
+            b.await.unwrap()
+        });
+        assert!(b.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "quem esperava assumiu");
+        // Erro também é compartilhado (e não fica em cache).
+        let e = rt.block_on(r.dedup("erro", || async { Err(anyhow!("yt-dlp: falhou")) }));
+        assert!(e.unwrap_err().to_string().contains("falhou"));
+        assert!(r.inflight.lock().unwrap().is_empty());
+        assert_eq!(r.runs(), 0, "nenhum yt-dlp de verdade");
+    }
 
     #[test]
     fn stdin_config_quotes_and_rejects_injection() {

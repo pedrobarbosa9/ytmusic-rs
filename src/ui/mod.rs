@@ -15,6 +15,8 @@ mod v11_tests;
 mod v112_tests;
 #[cfg(test)]
 mod v113_tests;
+#[cfg(test)]
+mod v12_tests;
 mod player_bar;
 mod queue;
 mod router;
@@ -46,6 +48,10 @@ pub fn run(opts: StartOptions) -> anyhow::Result<()> {
         .with_inner_size([1200.0, 740.0])
         .with_min_inner_size([900.0, 560.0])
         .with_icon(eframe::egui::IconData { rgba: crate::os::window::icon_rgba(64), width: 64, height: 64 });
+    if opts.start_in_tray {
+        // `--tray` (autostart): nasce invisível e vai direto para a bandeja no 1º frame.
+        viewport = viewport.with_visible(false);
+    }
     if opts.shots_dir.is_some() {
         // Capturas em 2560×1440 num monitor menor: o Windows limita o tamanho
         // máximo da janela à tela, a menos que o app informe um máximo.

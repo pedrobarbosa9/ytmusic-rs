@@ -13,7 +13,7 @@ use super::nav::{best_thumbnail, first_entry, nav, nav_arr, nav_str, page_type, 
 use crate::models::{
     parse_duration, AccountInfo, ArtistRef, BrowseTarget, Chip, Continuation, Counterpart, ItemKind, LikeStatus, LyricLine, Lyrics,
     MediaItem, Page, PageChunk, PageHeader, PageKind, PlayTarget, PlayerMeta, QueueChip, Related, SearchResults, Section,
-    SectionLayout, Segment, Suggestions, TopResult, Track, WatchInfo, WatchQueue,
+    SectionLayout, Segment, Suggestions, TopResult, Track, Vote, VoteStatus, WatchInfo, WatchQueue,
 };
 
 const SINGLE_TAB: &[&str] = &["contents", "singleColumnBrowseResultsRenderer", "tabs", "0", "tabRenderer", "content"];
@@ -582,6 +582,43 @@ pub fn row_like_status(r: &Value) -> Option<LikeStatus> {
     })
 }
 
+/// Votação da faixa numa playlist colaborativa (conta real, 30/11/2026):
+/// `engagementBar.engagementBarViewModel.actions[].votingViewModel` com
+/// `initialState{votes, status}` e, em `upvoteButton`/`downvoteButton`
+/// (`toggleButtonViewModel`), o `feedbackToken` de votar
+/// (`defaultButtonViewModel`) e o de desfazer (`toggledButtonViewModel`).
+pub fn row_vote(r: &Value) -> Option<Vote> {
+    let vm = nav_arr(r, &["engagementBar", "engagementBarViewModel", "actions"])
+        .iter()
+        .find_map(|a| a.get("votingViewModel"))?;
+    let token = |button: &str, which: &str| -> Option<String> {
+        let t = nav_str(
+            vm,
+            &[button, "toggleButtonViewModel", which, "buttonViewModel", "onTap", "innertubeCommand", "feedbackEndpoint", "feedbackToken"],
+        )?;
+        crate::util::validate::is_safe_token(t).then(|| t.to_owned())
+    };
+    let state = vm.get("initialState");
+    let up_on = nav(vm, &["upvoteButton", "toggleButtonViewModel", "isToggled"]).and_then(Value::as_bool) == Some(true);
+    let down_on = nav(vm, &["downvoteButton", "toggleButtonViewModel", "isToggled"]).and_then(Value::as_bool) == Some(true);
+    let status = match state.and_then(|s| s.get("status")).and_then(Value::as_str) {
+        Some(s) if s.contains("UPVOTE") => VoteStatus::Up,
+        Some(s) if s.contains("DOWNVOTE") => VoteStatus::Down,
+        _ if up_on => VoteStatus::Up,
+        _ if down_on => VoteStatus::Down,
+        _ => VoteStatus::None,
+    };
+    Some(Vote {
+        item_id: vm.get("itemId").and_then(Value::as_str).filter(|s| s.len() <= 64).unwrap_or_default().to_owned(),
+        votes: state.and_then(|s| s.get("votes")).and_then(Value::as_i64).unwrap_or(0).clamp(-1_000_000, 1_000_000),
+        status,
+        up: token("upvoteButton", "defaultButtonViewModel")?,
+        up_undo: token("upvoteButton", "toggledButtonViewModel")?,
+        down: token("downvoteButton", "defaultButtonViewModel")?,
+        down_undo: token("downvoteButton", "toggledButtonViewModel")?,
+    })
+}
+
 /// Episódios de podcast (`musicMultiRowListItemRenderer`).
 fn parse_multi_row(r: &Value) -> Option<MediaItem> {
     let title = r.get("title").and_then(text_of)?;
@@ -708,6 +745,7 @@ fn parse_track(r: &Value, fallback_artist: Option<&str>, fallback_thumb: Option<
         request: None,
         added_by: added_by(r),
         like: row_like_status(r),
+        vote: row_vote(r).map(Box::new),
     })
 }
 
@@ -977,6 +1015,7 @@ fn parse_panel_video(r: &Value) -> Option<Track> {
         request: None,
         added_by: None,
         like: None,
+        vote: None,
     })
 }
 
@@ -1566,5 +1605,48 @@ mod tests {
         // Valores estranhos não viram avaliação.
         let odd = liked_row(serde_json::json!({"topLevelButtons": [{"likeButtonRenderer": {"likeStatus": 7}}]}));
         assert_eq!(row_like_status(&odd), None);
+    }
+
+    /// Botão de voto no formato real (`toggleButtonViewModel` com o token de votar
+    /// e o de desfazer), 30/11/2026.
+    fn vote_button(on: bool, token: &str, undo: &str) -> serde_json::Value {
+        let tap = |t: &str| serde_json::json!({"buttonViewModel": {"onTap": {"innertubeCommand": {"feedbackEndpoint": {"feedbackToken": t}}}}});
+        serde_json::json!({"toggleButtonViewModel": {"defaultButtonViewModel": tap(token), "toggledButtonViewModel": tap(undo), "isToggled": on}})
+    }
+
+    fn voting_row(status: &str, votes: i64, up_on: bool, down_on: bool) -> serde_json::Value {
+        let mut row = liked_row(serde_json::json!({}));
+        row["engagementBar"] = serde_json::json!({"engagementBarViewModel": {"actions": [{"votingViewModel": {
+            "itemId": "56B44F6D10557CC6",
+            "initialState": {"votes": votes, "status": status, "compactVotes": votes.to_string()},
+            "upvoteButton": vote_button(up_on, "AB9zfpIUvM-up", "AB9zfpKfr-upundo"),
+            "downvoteButton": vote_button(down_on, "AB9zfpJIf0-down", "AB9zfpJ0Ts-downundo"),
+        }}]}});
+        row
+    }
+
+    #[test]
+    fn collaborative_votes_in_rows() {
+        let (tracks, _) = parse_track_rows(
+            &[serde_json::json!({"musicResponsiveListItemRenderer": voting_row("VOTE_STATUS_UNSPECIFIED", 0, false, false)})],
+            None,
+            None,
+        );
+        let v = tracks[0].vote.as_deref().expect("voto");
+        assert_eq!((v.item_id.as_str(), v.votes, v.status), ("56B44F6D10557CC6", 0, VoteStatus::None));
+        assert_eq!((v.up.as_str(), v.up_undo.as_str()), ("AB9zfpIUvM-up", "AB9zfpKfr-upundo"));
+        assert_eq!((v.down.as_str(), v.down_undo.as_str()), ("AB9zfpJIf0-down", "AB9zfpJ0Ts-downundo"));
+        assert_eq!(row_vote(&voting_row("VOTE_STATUS_UPVOTED", 3, true, false)).unwrap().status, VoteStatus::Up);
+        assert_eq!(row_vote(&voting_row("VOTE_STATUS_DOWNVOTED", -1, false, true)).unwrap().status, VoteStatus::Down);
+        // Status ausente: vale o botão pressionado.
+        assert_eq!(row_vote(&voting_row("", 1, true, false)).unwrap().status, VoteStatus::Up);
+        // Sem votação (playlist comum) ou token fora do alfabeto seguro: nada.
+        assert!(row_vote(&liked_row(serde_json::json!({}))).is_none());
+        let mut bad = voting_row("VOTE_STATUS_UNSPECIFIED", 0, false, false);
+        bad["engagementBar"]["engagementBarViewModel"]["actions"][0]["votingViewModel"]["upvoteButton"] =
+            vote_button(false, "x\"><script>", "y");
+        assert!(row_vote(&bad).is_none(), "token inválido descarta o voto");
+        // Placar absurdo é limitado.
+        assert_eq!(row_vote(&voting_row("", i64::MAX, false, false)).unwrap().votes, 1_000_000);
     }
 }

@@ -1,6 +1,13 @@
 //! Thread de decodificação (symphonia). Produz blocos PCM para o canal de saída,
 //! trata seek e encadeia a faixa pré-carregada sem lacuna (gapless).
+//!
+//! Crossfade (opcional, só quando o controlador pede na pré-carga): quando a
+//! faixa atual entra nos últimos N segundos, a pré-carregada vira a ativa e a
+//! anterior continua sendo decodificada por baixo ([`Fade`]), reamostrada para a
+//! taxa da nova e misturada com curvas de potência constante. Os blocos
+//! misturados já pertencem à faixa nova (a UI troca no início da transição).
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::*;
 use std::sync::Arc;
@@ -26,7 +33,7 @@ const TARGET_FRAMES: usize = 4096;
 
 pub(crate) enum DecoderCmd {
     Load { id: u64, src: MediaSource, gen: u64, epoch: u64, duration_hint: Option<Duration>, gain: f32 },
-    Preload { id: u64, src: MediaSource, epoch: u64, duration_hint: Option<Duration>, gain: f32 },
+    Preload { id: u64, src: MediaSource, epoch: u64, duration_hint: Option<Duration>, gain: f32, crossfade: Duration },
     PlayPreloaded { gen: u64 },
     ClearPreload,
     Seek { gen: u64, pos: Duration },
@@ -50,6 +57,23 @@ struct Pending {
     epoch: u64,
     duration_hint: Option<Duration>,
     gain: f32,
+    /// Zero = gapless puro.
+    crossfade: Duration,
+}
+
+/// Abaixo disto o fim já está perto demais: a troca fica gapless.
+const MIN_CROSSFADE_MS: u64 = 300;
+
+/// Faixa que sai durante o crossfade.
+struct Fade {
+    track: ActiveTrack,
+    /// Frames (na taxa da faixa que entra) já misturados e o total da transição.
+    done: u64,
+    total: u64,
+    /// Frames estéreo da faixa que sai, na taxa dela, ainda não usados.
+    buf: VecDeque<[f32; 2]>,
+    frac: f64,
+    eof: bool,
 }
 
 struct ActiveTrack {
@@ -78,12 +102,13 @@ struct DecoderThread {
     gen: u64,
     active: Option<ActiveTrack>,
     pending: Option<Pending>,
+    fading: Option<Fade>,
 }
 
 pub(crate) fn spawn(ctx: DecoderCtx) {
     std::thread::Builder::new()
         .name("ytm-decoder".into())
-        .spawn(move || DecoderThread { ctx, gen: 0, active: None, pending: None }.run())
+        .spawn(move || DecoderThread { ctx, gen: 0, active: None, pending: None, fading: None }.run())
         .expect("falha ao criar a thread de decodificação");
 }
 
@@ -113,7 +138,12 @@ impl DecoderThread {
             let gen = self.gen;
             let Some(at) = self.active.as_mut() else { continue };
             match decode_chunk(at, gen) {
-                Ok(Step::Chunk(chunk)) => {
+                Ok(Step::Chunk(mut chunk)) => {
+                    if self.fading.is_some() {
+                        self.mix_fade(&mut chunk);
+                    } else {
+                        self.maybe_crossfade(&chunk);
+                    }
                     if !self.send_chunk(chunk) {
                         return;
                     }
@@ -138,15 +168,16 @@ impl DecoderThread {
                 self.gen = gen;
                 self.active = None;
                 self.pending = None;
+                self.fading = None;
                 match self.open_source(src, id) {
-                    Ok(stream) => self.activate(Pending { id, stream, epoch, duration_hint, gain }),
+                    Ok(stream) => self.activate(Pending { id, stream, epoch, duration_hint, gain, crossfade: Duration::ZERO }),
                     Err(e) => self.report(id, epoch, anyhow!(e).context("falha ao abrir o áudio")),
                 }
             }
-            DecoderCmd::Preload { id, src, epoch, duration_hint, gain } => {
+            DecoderCmd::Preload { id, src, epoch, duration_hint, gain, crossfade } => {
                 if epoch == self.ctx.shared.epoch.load(Acquire) {
                     match self.open_source(src, id) {
-                        Ok(stream) => self.pending = Some(Pending { id, stream, epoch, duration_hint, gain }),
+                        Ok(stream) => self.pending = Some(Pending { id, stream, epoch, duration_hint, gain, crossfade }),
                         Err(e) => tracing::warn!("pré-carga falhou: {e}"),
                     }
                 }
@@ -154,6 +185,7 @@ impl DecoderThread {
             DecoderCmd::PlayPreloaded { gen } => {
                 self.gen = gen;
                 self.active = None;
+                self.fading = None;
                 if let Some(p) = self.pending.take() {
                     self.activate(p);
                 } else {
@@ -163,6 +195,7 @@ impl DecoderThread {
             DecoderCmd::ClearPreload => self.pending = None,
             DecoderCmd::Seek { gen, pos } => {
                 self.gen = gen;
+                self.fading = None;
                 if let Some(at) = self.active.as_mut() {
                     if let Err(e) = seek_track(at, &self.ctx.shared, pos) {
                         let id = at.id;
@@ -175,6 +208,7 @@ impl DecoderThread {
             DecoderCmd::Stop => {
                 self.active = None;
                 self.pending = None;
+                self.fading = None;
             }
             DecoderCmd::Shutdown => return false,
         }
@@ -198,6 +232,85 @@ impl DecoderThread {
                 self.active = Some(t);
             }
             Err(e) => self.report(id, epoch, e),
+        }
+    }
+
+    /// Começa o crossfade se a pré-carga pede e a faixa ativa entrou nos últimos
+    /// segundos (`chunk` = bloco que acabou de sair dela).
+    fn maybe_crossfade(&mut self, chunk: &Chunk) {
+        let Some(p) = self.pending.as_ref() else { return };
+        let Some(at) = self.active.as_ref() else { return };
+        let xf = p.crossfade.as_millis() as u64;
+        if xf == 0 || at.dur_ms == 0 || chunk.rate == 0 {
+            return;
+        }
+        let frames = (chunk.data.len() / chunk.channels.max(1) as usize) as u64;
+        let end_ms = (chunk.start_frame + frames) * 1000 / chunk.rate as u64;
+        let remaining = at.dur_ms.saturating_sub(end_ms);
+        if remaining > xf || remaining < MIN_CROSSFADE_MS {
+            return;
+        }
+        let p = self.pending.take().expect("pré-carga");
+        match open_track(p.id, p.stream, p.epoch, p.duration_hint, p.gain, &self.ctx.shared) {
+            Ok(incoming) => {
+                let total = remaining * incoming.rate.max(1) as u64 / 1000;
+                let outgoing = self.active.replace(incoming).expect("faixa ativa");
+                tracing::debug!("crossfade de {remaining} ms");
+                self.fading = Some(Fade { track: outgoing, done: 0, total, buf: VecDeque::new(), frac: 0.0, eof: false });
+            }
+            // A atual segue até o fim; o controlador resolve a próxima de novo.
+            Err(e) => tracing::warn!("crossfade: a próxima faixa não abriu ({e:#})"),
+        }
+    }
+
+    /// Mistura a faixa que sai por baixo do bloco da que entra (sempre estéreo).
+    fn mix_fade(&mut self, chunk: &mut Chunk) {
+        let gen = self.gen;
+        let Some(f) = self.fading.as_mut() else { return };
+        let ch = chunk.channels.max(1) as usize;
+        let frames = chunk.data.len() / ch;
+        let step = f.track.rate.max(1) as f64 / chunk.rate.max(1) as f64;
+        // O ganho da faixa nova vai no bloco (aplicado na saída): a antiga é
+        // compensada aqui para manter a normalização dela durante a transição.
+        let ratio = f.track.gain / chunk.gain.max(1e-6);
+        let mut out = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let new = if ch == 1 { [chunk.data[i]; 2] } else { [chunk.data[i * ch], chunk.data[i * ch + 1]] };
+            if f.done >= f.total {
+                out.extend_from_slice(&new);
+                continue;
+            }
+            while f.buf.len() < 2 && !f.eof {
+                match decode_chunk(&mut f.track, gen) {
+                    Ok(Step::Chunk(c)) => {
+                        let cc = c.channels.max(1) as usize;
+                        f.buf.extend(c.data.chunks_exact(cc).map(|s| if cc == 1 { [s[0]; 2] } else { [s[0], s[1]] }));
+                    }
+                    Ok(Step::Eof) | Err(_) => f.eof = true,
+                }
+            }
+            let old = match (f.buf.front(), f.buf.get(1)) {
+                (Some(a), Some(b)) => {
+                    let t = f.frac as f32;
+                    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+                }
+                (Some(a), None) => *a,
+                _ => [0.0; 2],
+            };
+            f.frac += step;
+            while f.frac >= 1.0 && !f.buf.is_empty() {
+                f.buf.pop_front();
+                f.frac -= 1.0;
+            }
+            let (gin, gout) = crossfade_gains(f.done, f.total);
+            out.push(new[0] * gin + old[0] * ratio * gout);
+            out.push(new[1] * gin + old[1] * ratio * gout);
+            f.done += 1;
+        }
+        chunk.data = out;
+        chunk.channels = 2;
+        if f.done >= f.total {
+            self.fading = None;
         }
     }
 
@@ -255,6 +368,12 @@ impl DecoderThread {
             }
         }
     }
+}
+
+/// Curvas de potência constante: (entrada, saída) no frame `done` de `total`.
+pub(crate) fn crossfade_gains(done: u64, total: u64) -> (f32, f32) {
+    let t = (done as f32 / total.max(1) as f32).clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2;
+    (t.sin(), t.cos())
 }
 
 /// Início da mensagem quando a sondagem do symphonia recusa o arquivo (o controlador
@@ -477,20 +596,13 @@ fn decode_chunk(at: &mut ActiveTrack, gen: u64) -> Result<Step> {
 mod live_tests {
     use super::*;
     use crate::audio::engine::PlaybackState;
-    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8};
 
     fn shared() -> Arc<Shared> {
-        Arc::new(Shared {
-            gen: AtomicU64::new(0),
-            epoch: AtomicU64::new(0),
-            paused: AtomicBool::new(false),
-            volume_bits: AtomicU32::new(1f32.to_bits()),
-            state: AtomicU8::new(PlaybackState::Loading as u8),
-            track: AtomicU64::new(1),
-            pos_frames: AtomicU64::new(0),
-            rate: AtomicU32::new(44_100),
-            duration_ms: AtomicU64::new(0),
-        })
+        let s = Shared::for_tests();
+        s.volume_bits.store(1f32.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        s.state.store(PlaybackState::Loading as u8, std::sync::atomic::Ordering::Relaxed);
+        s.track.store(1, std::sync::atomic::Ordering::Relaxed);
+        Arc::new(s)
     }
 
     /// Cada qualidade: itag escolhido, taxa/canais e se o tempo decodificado bate
@@ -649,17 +761,7 @@ mod live_tests {
         let r = rt.block_on(resolver.resolve("dQw4w9WgXcQ", q, None)).expect("resolve");
         let itag = r.url.split(['?', '&']).find_map(|kv| kv.strip_prefix("itag=")).unwrap_or("?").to_owned();
         println!("{}: itag {itag} ext={} dur={:?}", q.label(), r.ext, r.duration);
-        let shared = Arc::new(Shared {
-            gen: AtomicU64::new(0),
-            epoch: AtomicU64::new(0),
-            paused: AtomicBool::new(false),
-            volume_bits: AtomicU32::new(1f32.to_bits()),
-            state: AtomicU8::new(PlaybackState::Loading as u8),
-            track: AtomicU64::new(1),
-            pos_frames: AtomicU64::new(0),
-            rate: AtomicU32::new(44_100),
-            duration_ms: AtomicU64::new(0),
-        });
+        let shared = shared();
         let http = crate::api::build_http_client().unwrap();
         let t0 = std::time::Instant::now();
         let sf = StreamFile::start(rt.handle(), &http, r.url, &std::env::temp_dir(), 1).unwrap();

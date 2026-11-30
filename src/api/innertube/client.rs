@@ -589,6 +589,20 @@ impl InnerTube {
         Ok(())
     }
 
+    /// Voto numa faixa de playlist colaborativa (`feedbackToken` do `votingViewModel`):
+    /// `POST feedback {feedbackTokens: [token]}`, o mesmo do cliente web.
+    pub async fn send_feedback(&self, token: &str) -> Result<()> {
+        ensure!(is_safe_token(token), "token de voto inválido");
+        let v = self.mutate("feedback", json!({ "feedbackTokens": [token], "isFeedbackTokenUnencrypted": false, "shouldMerge": false })).await?;
+        // `feedbackResponses[].isProcessed = false` = o servidor recusou.
+        let refused = v
+            .get("feedbackResponses")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(|r| r.get("isProcessed").and_then(Value::as_bool) == Some(false)));
+        ensure!(!refused, "o YouTube Music não registrou o voto");
+        Ok(())
+    }
+
     pub async fn set_subscribed(&self, channel_id: &str, subscribed: bool) -> Result<()> {
         ensure!(is_safe_token(channel_id), "channelId inválido");
         let ep = if subscribed { "subscription/subscribe" } else { "subscription/unsubscribe" };
@@ -601,7 +615,8 @@ impl InnerTube {
 /// Pode repetir depois de um 502/503/504? Criar playlist e editar (adicionar faixa)
 /// não: o gateway pode ter repassado o pedido, e repetir duplicaria.
 pub(crate) fn idempotent(endpoint: &str) -> bool {
-    !matches!(endpoint, "playlist/create" | "browse/edit_playlist")
+    // `feedback` alterna o voto: repetir depois de um 502 poderia desfazê-lo.
+    !matches!(endpoint, "playlist/create" | "browse/edit_playlist" | "feedback")
 }
 
 fn validate_title(t: &str) -> Result<String> {

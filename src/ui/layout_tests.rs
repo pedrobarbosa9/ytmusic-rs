@@ -166,7 +166,8 @@ fn audit(h: &Harness<'_, YtmApp>, label: &str, whole_screen: bool) -> Vec<String
         println!("  faixas: topo<{top:.0} rodapé>{bottom:.0}; na faixa: {:?}", ctrls.iter().map(|(r, n)| format!("{n}@{:.0},{:.0}", r.center().x, r.center().y)).collect::<Vec<_>>());
         println!("  todos: {:?}", every.iter().map(|(r, n)| format!("{n}@{:.0},{:.0}", r.center().x, r.center().y)).collect::<Vec<_>>());
     }
-    assert!(band_texts >= 8 && ctrls.len() >= 6, "{label}: auditoria vazia");
+    // (O Gostei do mini-player é vetorial desde a v1.2: um texto a menos na faixa.)
+    assert!(band_texts >= 7 && ctrls.len() >= 6, "{label}: auditoria vazia");
     for (r, name) in &ctrls {
         if !screen.expand(tol).contains_rect(*r) {
             problems.push(format!("{label}: controle fora da tela {name:?} {r:?}"));

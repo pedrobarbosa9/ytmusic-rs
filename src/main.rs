@@ -53,6 +53,8 @@ fn main() -> anyhow::Result<()> {
             let dir = args.next().map(PathBuf::from).ok_or_else(|| anyhow::anyhow!("pasta das capturas ausente"))?;
             run_app(ui::StartOptions { shots_dir: Some(dir), ..Default::default() })
         }
+        // Inicialização com o Windows (valor em HKCU\...\Run): abre escondido na bandeja.
+        Some(os::shell::TRAY_ARG) => run_app(ui::StartOptions { start_in_tray: true, ..Default::default() }),
         _ => run_app(ui::StartOptions::default()),
     }
 }

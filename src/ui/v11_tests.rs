@@ -39,6 +39,7 @@ fn settings(user: Option<&str>) -> Harness<'static, DialogState> {
         ytdlp: Default::default(),
         nightbot: NightbotPanel::new(user.map(str::to_owned), 0),
         themes,
+        system: Default::default(),
     };
     Harness::builder().with_size(vec2(900.0, 900.0)).build_state(
         |ctx, s: &mut DialogState| {

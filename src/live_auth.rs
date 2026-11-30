@@ -344,6 +344,93 @@ async fn live_auth_dump_raw() {
     }
 }
 
+/// v1.2: resposta crua da primeira playlist colaborativa da biblioteca (votos por
+/// faixa, `votingViewModel`). Só leitura. `$env:YTM_DUMP_DIR="..."; cargo test live_auth_dump_collab -- --ignored --nocapture`
+#[tokio::test]
+#[ignore]
+async fn live_auth_dump_collab() {
+    let Some(dir) = std::env::var_os("YTM_DUMP_DIR").map(std::path::PathBuf::from) else { return };
+    let (api, _) = api().await;
+    let lib = api.library(crate::models::LibraryTab::Playlists, LibrarySort::RecentlyAdded).await.expect("biblioteca");
+    for item in lib.sections.iter().flat_map(|s| s.items.iter()).take(40) {
+        let Some(b) = &item.browse else { continue };
+        if !b.browse_id.starts_with("VLPL") {
+            continue;
+        }
+        let page = api.browse(b).await.expect("playlist");
+        if page.header.as_ref().is_some_and(|h| h.collaborative) {
+            let v = api.browse_raw(&b.browse_id, None).await.expect("browse");
+            std::fs::write(dir.join("collab.json"), serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+            println!("colaborativa gravada: {} faixas", page.tracks.len());
+            return;
+        }
+    }
+    println!("nenhuma colaborativa nas 40 primeiras playlists");
+}
+
+/// v1.2: voto numa faixa da primeira playlist colaborativa (POST `feedback`) e
+/// volta ao estado original, conferindo pela página recarregada a cada passo.
+/// `cargo test live_auth_vote -- --ignored --nocapture`
+#[tokio::test]
+#[ignore]
+async fn live_auth_vote_and_undo() {
+    use crate::models::VoteStatus;
+    let (api, _) = api().await;
+    let lib = api.library(crate::models::LibraryTab::Playlists, LibrarySort::RecentlyAdded).await.expect("biblioteca");
+    let mut target = None;
+    for item in lib.sections.iter().flat_map(|s| s.items.iter()).take(40) {
+        let Some(b) = &item.browse else { continue };
+        if !b.browse_id.starts_with("VLPL") {
+            continue;
+        }
+        let page = api.browse(b).await.expect("playlist");
+        if page.header.as_ref().is_some_and(|h| h.collaborative) && page.tracks.iter().any(|t| t.vote.is_some()) {
+            target = Some(b.clone());
+            break;
+        }
+    }
+    let browse = target.expect("colaborativa com votos");
+    let vote_of = |p: &crate::models::Page, item: &str| {
+        p.tracks.iter().find_map(|t| t.vote.as_deref().filter(|v| v.item_id == item).cloned()).expect("faixa votada na página")
+    };
+    let page = api.browse(&browse).await.expect("playlist");
+    let first = page.tracks.iter().find_map(|t| t.vote.as_deref()).cloned().unwrap();
+    let item = first.item_id.clone();
+    println!("antes: {} votos, {:?}", first.votes, first.status);
+    // Apoia (ou, se já apoiada, desfaz) e espera a página refletir (propagação de
+    // alguns segundos: uma leitura cedo demais ainda mostra o estado antigo).
+    let (token, want, votes) = first.click(true);
+    api.send_feedback(token).await.expect("feedback");
+    let mut mid = first.clone();
+    for _ in 0..15 {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        mid = vote_of(&api.browse(&browse).await.expect("recarga"), &item);
+        if mid.status == want && mid.votes == votes {
+            break;
+        }
+    }
+    println!("depois do clique: {} votos, {:?} (esperado {votes}, {want:?})", mid.votes, mid.status);
+    // Desfaz com o token do estado original (os tokens não mudam entre leituras).
+    let undo = match first.status {
+        VoteStatus::None => &first.up_undo,
+        VoteStatus::Up => &first.up,
+        VoteStatus::Down => &first.down,
+    };
+    api.send_feedback(undo).await.expect("desfazer");
+    let mut end = mid.clone();
+    for _ in 0..10 {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        end = vote_of(&api.browse(&browse).await.expect("recarga"), &item);
+        if end.status == first.status && end.votes == first.votes {
+            break;
+        }
+    }
+    println!("restaurado: {} votos, {:?}", end.votes, end.status);
+    assert_eq!(mid.status, want, "o voto foi registrado");
+    assert_eq!(mid.votes, votes, "placar do clique");
+    assert_eq!((end.status, end.votes), (first.status, first.votes), "estado original de volta");
+}
+
 /// v1.1.3: avaliação nas linhas de lista, só leitura. "Músicas que você curtiu" =
 /// tudo LIKE; álbum, "Principais músicas" do artista e busca trazem a avaliação de
 /// cada linha (o 1º item curtido das curtidas aparece como LIKE na busca).
@@ -381,3 +468,4 @@ async fn live_auth_list_likes() {
         assert_eq!(i.like, Some(LikeStatus::Like), "a curtida aparece como LIKE na busca");
     }
 }
+

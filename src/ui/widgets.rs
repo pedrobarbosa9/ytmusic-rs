@@ -1,7 +1,7 @@
 //! Componentes reutilizáveis: texto truncado, miniaturas, cards, linhas,
 //! chips, seções e listas virtualizadas (custo O(linhas visíveis)).
 
-use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Rect, Response, Sense, Ui};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Pos2, Rect, Response, Sense, Ui};
 
 use super::actions::Action;
 use super::likes::{self, RowLikes};
@@ -401,6 +401,53 @@ pub fn added_by_label(who: &str) -> String {
     format!("Adicionado por {who}")
 }
 
+/// Largura do placar de votos (▲ n ▼) nas faixas de playlist colaborativa.
+pub const VOTE_W: f32 = 76.0;
+pub const VOTE_UP: &str = "Apoiar";
+pub const VOTE_DOWN: &str = "Reprovar";
+
+/// Placar de votos com os dois botões (setas vetoriais: a fonte padrão não tem
+/// ▲▼ em todos os tamanhos). Devolve `Some(true)` = apoiar, `Some(false)` = reprovar.
+pub fn vote_widget(ui: &mut Ui, center: Pos2, id: egui::Id, v: &crate::models::Vote, enabled: bool) -> Option<bool> {
+    use crate::models::VoteStatus;
+    let mut clicked = None;
+    for (up, dx) in [(true, -VOTE_W / 2.0 + 12.0), (false, VOTE_W / 2.0 - 12.0)] {
+        let r = Rect::from_center_size(pos2(center.x + dx, center.y), vec2(22.0, 22.0));
+        let resp = ui.interact(r, id.with(up), if enabled { Sense::click() } else { Sense::hover() });
+        let on = (up && v.status == VoteStatus::Up) || (!up && v.status == VoteStatus::Down);
+        let label = if up { VOTE_UP } else { VOTE_DOWN };
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, on, label));
+        let color = if on {
+            theme::accent()
+        } else if resp.hovered() && enabled {
+            theme::text()
+        } else {
+            theme::text_dim()
+        };
+        if resp.hovered() && enabled {
+            ui.painter().circle_filled(r.center(), 11.0, theme::row_hover());
+        }
+        let c = r.center();
+        let (tip, base) = if up { (c.y - 5.0, c.y + 4.0) } else { (c.y + 5.0, c.y - 4.0) };
+        let tri = vec![pos2(c.x, tip), pos2(c.x + 6.0, base), pos2(c.x - 6.0, base)];
+        if on {
+            ui.painter().add(egui::Shape::convex_polygon(tri, color, egui::Stroke::NONE));
+        } else {
+            ui.painter().add(egui::Shape::closed_line(tri, egui::Stroke::new(1.5_f32, color)));
+        }
+        let resp = resp.on_hover_text(label);
+        if resp.clicked() {
+            clicked = Some(up);
+        }
+    }
+    let color = match v.status {
+        crate::models::VoteStatus::None => theme::text_dim(),
+        _ => theme::accent(),
+    };
+    ui.painter().text(center, Align2::CENTER_CENTER, v.votes.to_string(), theme::font(13.0), color);
+    clicked
+}
+
 /// Linha de faixa (álbum/playlist/curtidas): índice, capa, título, artista, álbum, duração, menu.
 #[allow(clippy::too_many_arguments)]
 pub fn track_row(
@@ -432,7 +479,8 @@ pub fn track_row(
     let menu_w = 40.0;
     let dur_w = 56.0;
     let like_w = likes::BUTTON_W + 4.0;
-    let avail = rect.right() - x - menu_w - dur_w - like_w;
+    let vote_w = if t.vote.is_some() { VOTE_W + 8.0 } else { 0.0 };
+    let avail = rect.right() - x - menu_w - dur_w - like_w - vote_w;
     let title_w = avail * 0.42;
     let artist_w = avail * 0.30;
     let album_w = avail - title_w - artist_w;
@@ -456,6 +504,13 @@ pub fn track_row(
     let status = rows.status(&t.video_id, t.like);
     if let Some(status) = likes::row_button(ui, like_center, ui.id().with(("track-like", idx)), status, hovered, rows.logged_in) {
         out.push(Action::SetLike { video_id: t.video_id.clone(), status });
+    }
+    // Playlist colaborativa: votos (apoiar/reprovar) antes do polegar.
+    if let Some(v) = &t.vote {
+        let center = pos2(like_center.x - like_w / 2.0 - 4.0 - VOTE_W / 2.0, cy);
+        if let Some(up) = vote_widget(ui, center, ui.id().with(("track-vote", idx)), v, rows.logged_in) {
+            out.push(Action::Vote { item_id: v.item_id.clone(), up });
+        }
     }
 
     // Botão "⋮" com o mesmo menu do clique direito.

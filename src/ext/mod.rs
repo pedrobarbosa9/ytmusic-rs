@@ -7,6 +7,7 @@
 
 pub mod history;
 pub mod now_playing;
+pub mod obs;
 
 use tokio::sync::broadcast::{self, error::RecvError};
 

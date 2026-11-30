@@ -112,8 +112,183 @@ pub fn collection(ui: &mut Ui, st: &PageState, p: &Page, cx: &mut Ctx, out: &mut
     }
 }
 
-/// Lista de faixas virtualizada (O(linhas visíveis), mesmo com milhares de faixas).
-/// `source`: playlist de origem (automix ao fim da lista).
+/// Ordenação local de uma lista de faixas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TrackSort {
+    #[default]
+    Original,
+    Title,
+    Artist,
+    Duration,
+    AddedBy,
+}
+
+impl TrackSort {
+    pub const ALL: [TrackSort; 5] = [TrackSort::Original, TrackSort::Title, TrackSort::Artist, TrackSort::Duration, TrackSort::AddedBy];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TrackSort::Original => "Ordem original",
+            TrackSort::Title => "Título",
+            TrackSort::Artist => "Artista",
+            TrackSort::Duration => "Duração",
+            TrackSort::AddedBy => "Adicionado por",
+        }
+    }
+}
+
+/// (consulta, ordem, impressão digital da lista) → índices exibidos.
+type FilterCache = (String, TrackSort, (usize, u64), std::sync::Arc<Vec<usize>>);
+
+/// Filtro instantâneo + ordenação (memória do egui, um por tela).
+#[derive(Clone, Default)]
+pub struct TrackFilter {
+    pub open: bool,
+    pub query: String,
+    pub sort: TrackSort,
+    cache: Option<FilterCache>,
+}
+
+pub const FILTER_BUTTON: &str = "🔍  Filtrar";
+pub const FILTER_HINT: &str = "Filtrar por título, artista, álbum ou quem adicionou";
+
+/// Minúsculas e sem acento (busca "acao" acha "Ação").
+pub fn fold(s: &str) -> String {
+    s.chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| match c {
+            'á' | 'à' | 'â' | 'ã' | 'ä' => 'a',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'í' | 'ì' | 'î' | 'ï' => 'i',
+            'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' => 'u',
+            'ç' => 'c',
+            'ñ' => 'n',
+            c => c,
+        })
+        .collect()
+}
+
+/// Índices de `tracks` exibidos para `query`/`sort` (estável: empates mantêm a ordem original).
+pub fn filtered_order(tracks: &[crate::models::Track], query: &str, sort: TrackSort) -> Vec<usize> {
+    let terms: Vec<String> = fold(query).split_whitespace().map(str::to_owned).collect();
+    let mut idx: Vec<usize> = (0..tracks.len())
+        .filter(|&i| {
+            if terms.is_empty() {
+                return true;
+            }
+            let t = &tracks[i];
+            let hay = fold(&format!(
+                "{} {} {} {}",
+                t.title,
+                t.artist,
+                t.album.as_deref().unwrap_or(""),
+                t.added_by.as_deref().unwrap_or("")
+            ));
+            terms.iter().all(|w| hay.contains(w.as_str()))
+        })
+        .collect();
+    let key = |i: &usize| -> (String, u64) {
+        let t = &tracks[*i];
+        match sort {
+            TrackSort::Original => (String::new(), 0),
+            TrackSort::Title => (fold(&t.title), 0),
+            TrackSort::Artist => (fold(&t.artist), 0),
+            TrackSort::Duration => (String::new(), t.duration.map_or(u64::MAX, |d| d.as_millis() as u64)),
+            // Sem autor vai para o fim.
+            TrackSort::AddedBy => (t.added_by.as_deref().map_or_else(|| "\u{10FFFF}".to_owned(), fold), 0),
+        }
+    };
+    if sort != TrackSort::Original {
+        idx.sort_by_cached_key(key);
+    }
+    idx
+}
+
+fn fingerprint(tracks: &[crate::models::Track]) -> (usize, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    tracks.first().map(|t| &t.video_id).hash(&mut h);
+    tracks.last().map(|t| &t.video_id).hash(&mut h);
+    (tracks.len(), h.finish())
+}
+
+/// Barra "Filtrar" + "Ordenar por" acima da lista. Devolve os índices a exibir.
+fn filter_bar(ui: &mut Ui, tracks: &[crate::models::Track], focus: bool) -> std::sync::Arc<Vec<usize>> {
+    let id = ui.id().with("track-filter");
+    let mut f: TrackFilter = ui.data_mut(|d| d.get_temp(id)).unwrap_or_default();
+    if focus {
+        f.open = true;
+    }
+    // `--shots`: filtro preenchido pelo roteiro de capturas.
+    if let Some(q) = ui.ctx().data(|d| d.get_temp::<String>(egui::Id::new(crate::ui::app::SHOTS_FILTER))) {
+        if !f.open {
+            f.open = true;
+            f.query = q;
+            f.sort = TrackSort::Duration;
+        }
+    }
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        if f.open {
+            let edit = ui.add(
+                egui::TextEdit::singleline(&mut f.query)
+                    .id(id.with("edit"))
+                    .hint_text(FILTER_HINT)
+                    .margin(egui::vec2(8.0, 7.0))
+                    .desired_width(300.0)
+                    .char_limit(80),
+            );
+            if focus {
+                edit.request_focus();
+            }
+            if edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                f.open = false;
+                f.query.clear();
+            }
+            if !f.query.is_empty() && widgets::icon_button(ui, "✖", 13.0, true).on_hover_text("Limpar filtro").clicked() {
+                f.query.clear();
+            }
+        } else if widgets::pill(ui, FILTER_BUTTON, false).on_hover_text("Filtrar esta lista (Ctrl+Shift+F)").clicked() {
+            f.open = true;
+            ui.memory_mut(|m| m.request_focus(id.with("edit")));
+        }
+        ui.label(egui::RichText::new("Ordenar por").font(theme::font(13.0)).color(theme::text_dim()));
+        egui::ComboBox::from_id_salt(id.with("sort")).selected_text(f.sort.label()).show_ui(ui, |ui| {
+            for s in TrackSort::ALL {
+                if s == TrackSort::AddedBy && tracks.iter().all(|t| t.added_by.is_none()) {
+                    continue;
+                }
+                ui.selectable_value(&mut f.sort, s, s.label());
+            }
+        });
+    });
+    let fp = fingerprint(tracks);
+    let order = match &f.cache {
+        Some((q, s, p, o)) if *q == f.query && *s == f.sort && *p == fp => o.clone(),
+        _ => {
+            let o = std::sync::Arc::new(filtered_order(tracks, &f.query, f.sort));
+            f.cache = Some((f.query.clone(), f.sort, fp, o.clone()));
+            o
+        }
+    };
+    if !f.query.trim().is_empty() {
+        let n = order.len();
+        let msg = match n {
+            0 => "Nenhuma faixa com esse filtro".to_owned(),
+            1 => "1 faixa".to_owned(),
+            n => format!("{n} faixas"),
+        };
+        ui.label(egui::RichText::new(msg).font(theme::font(12.0)).color(theme::text_dim()));
+    }
+    ui.data_mut(|d| d.insert_temp(id, f));
+    ui.add_space(6.0);
+    order
+}
+
+/// Lista de faixas virtualizada (O(linhas visíveis), mesmo com milhares de faixas),
+/// com filtro instantâneo e ordenação local. `source`: playlist de origem (automix
+/// ao fim da lista; só na ordem original e sem filtro).
 #[allow(clippy::too_many_arguments)]
 pub fn virtual_track_list(
     ui: &mut Ui,
@@ -126,18 +301,23 @@ pub fn virtual_track_list(
     out: &mut Vec<Action>,
 ) {
     let tracks = &p.tracks;
-    widgets::virtual_rows(ui, tracks.len(), TRACK_ROW_H, |ui, i, rect| {
+    let order = if tracks.len() > 1 { filter_bar(ui, tracks, cx.focus_filter) } else { std::sync::Arc::new((0..tracks.len()).collect()) };
+    cx.focus_filter = false;
+    let identity = order.len() == tracks.len() && order.iter().enumerate().all(|(k, &i)| k == i);
+    widgets::virtual_rows(ui, order.len(), TRACK_ROW_H, |ui, k, rect| {
+        let i = order[k];
         let t = &tracks[i];
         let is_playing = playing == Some(t.video_id.as_str());
         let rows = super::super::likes::RowLikes::new(cx.likes, cx.logged_in);
-        let (resp, mut acts) = widgets::track_row(ui, rect, i, t, cx.thumbs, show_thumbs, is_playing, extra, rows);
+        let (resp, mut acts) = widgets::track_row(ui, rect, k, t, cx.thumbs, show_thumbs, is_playing, extra, rows);
         if resp.double_clicked() || (resp.clicked() && !is_playing) {
-            acts.push(Action::PlayTracks {
-                tracks: tracks.clone(),
-                start: i,
-                shuffle: false,
-                playlist_id: source.map(str::to_owned),
-            });
+            // Filtrada/ordenada: toca exatamente o que está na tela, nessa ordem.
+            let (list, start, origin) = if identity {
+                (tracks.clone(), i, source.map(str::to_owned))
+            } else {
+                (order.iter().map(|&j| tracks[j].clone()).collect(), k, None)
+            };
+            acts.push(Action::PlayTracks { tracks: list, start, shuffle: false, playlist_id: origin });
         }
         out.extend(acts);
     });
@@ -190,13 +370,24 @@ fn collection_header(ui: &mut Ui, p: &Page, h: &PageHeader, browse: Option<Brows
         }
     }
     if let Some(d) = &h.description {
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(x, y + 4.0), vec2(w.min(720.0), 60.0))));
-        paragraph(&mut child, d, 2, w.min(720.0));
+        // Só as linhas que cabem acima dos botões (janela estreita: títulos quebram
+        // e a descrição invadia a linha de botões).
+        let room = img.bottom() - 40.0 - 8.0 - (y + 4.0);
+        let rows = ((room / 19.0).floor() as usize).min(2);
+        if rows > 0 {
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(x, y + 4.0), vec2(w.min(720.0), room))));
+            paragraph(&mut child, d, rows, w.min(720.0));
+        }
     }
 
     // Botões de ação, alinhados à base da capa.
     let buttons = Rect::from_min_size(pos2(x, img.bottom() - 40.0), vec2(w, 40.0));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(buttons), |ui| {
+    // Filho solto: uma linha de botões mais larga que a janela é cortada aqui em vez de
+    // alargar a página inteira (as durações das faixas ficavam fora da tela em 900 px).
+    let mut bui = ui.new_child(egui::UiBuilder::new().max_rect(buttons));
+    bui.set_clip_rect(buttons.expand(6.0).intersect(ui.clip_rect()));
+    {
+        let ui = &mut bui;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
             if !p.tracks.is_empty() {
@@ -256,7 +447,7 @@ fn collection_header(ui: &mut Ui, p: &Page, h: &PageHeader, browse: Option<Brows
                 }
             }
         });
-    });
+    }
     if p.tracks.is_empty() && p.tracks_continuation.is_none() {
         ui.add_space(12.0);
         ui.painter().text(

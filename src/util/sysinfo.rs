@@ -78,6 +78,19 @@ pub fn process_heap() -> (usize, usize) {
     (0, 0)
 }
 
+/// Junta os blocos livres do heap padrão e devolve ao sistema as páginas livres
+/// grandes (`HeapCompact`). Chamado em momentos ociosos (troca de faixa, bandeja):
+/// o heap do Windows mantém comprometidas as páginas liberadas por alocações
+/// grandes e transitórias (JSON da InnerTube, capas, blocos de áudio).
+pub fn compact_heap() {
+    #[cfg(windows)]
+    // SAFETY: heap padrão do próprio processo; flags 0 (serializado).
+    unsafe {
+        use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapCompact};
+        HeapCompact(GetProcessHeap(), 0);
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ProcessMemory {
     /// Working set (o que o Gerenciador de Tarefas mostra por padrão).

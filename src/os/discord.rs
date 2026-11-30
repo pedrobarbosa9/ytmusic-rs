@@ -36,6 +36,20 @@ pub struct Presence {
     app_id: String,
 }
 
+/// Application ID do ytmusic-rs embutido no build (variável `YTMUSIC_DISCORD_APP_ID`
+/// em tempo de compilação): o Rich Presence funciona sem o usuário criar um app.
+pub const DEFAULT_APP_ID: Option<&str> = option_env!("YTMUSIC_DISCORD_APP_ID");
+
+/// ID efetivo: o do usuário (se preenchido) ou o embutido.
+pub fn effective_app_id(custom: &str) -> String {
+    let custom = custom.trim();
+    if custom.is_empty() {
+        DEFAULT_APP_ID.filter(|d| valid_app_id(d)).unwrap_or_default().to_owned()
+    } else {
+        custom.to_owned()
+    }
+}
+
 /// Application IDs do Discord são snowflakes numéricos.
 pub fn valid_app_id(id: &str) -> bool {
     (17..=20).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit())

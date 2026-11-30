@@ -12,6 +12,7 @@ pub mod discord;
 pub mod instance;
 #[cfg(windows)]
 mod media;
+pub mod shell;
 #[cfg(windows)]
 pub mod tray;
 pub mod window;
@@ -130,7 +131,7 @@ impl Bridge {
         #[cfg(not(windows))]
         let _ = handle;
         let mut discord = discord::Presence::default();
-        discord.configure(ctx.settings.discord_rpc, &ctx.settings.discord_app_id);
+        discord.configure(ctx.settings.discord_rpc, &discord::effective_app_id(&ctx.settings.discord_app_id));
         Self {
             ctx,
             notices,
@@ -186,7 +187,11 @@ impl Bridge {
                 self.notify(UiNotice::ToggleMini);
             }
             OsCmd::Settings(s) => {
-                self.discord.configure(s.discord_rpc, &s.discord_app_id);
+                self.discord.configure(s.discord_rpc, &discord::effective_app_id(&s.discord_app_id));
+                if self.ctx.settings.obs_files && !s.obs_files {
+                    crate::util::fsx::remove_plain(&crate::ext::obs::json_path());
+                    crate::util::fsx::remove_plain(&crate::ext::obs::cover_path());
+                }
                 self.published = Published::default();
                 self.ctx.settings = *s;
             }
@@ -220,12 +225,21 @@ impl Bridge {
         let vid = track.as_ref().map(|t| t.video_id.clone());
         let duration = status.duration.or(track.as_ref().and_then(|t| t.duration));
 
-        if vid != self.published.video_id {
+        let track_changed = vid != self.published.video_id;
+        if track_changed {
             #[cfg(windows)]
             if let Some(s) = &mut self.smtc {
                 s.set_track(track.as_ref(), duration);
             }
+            if self.ctx.settings.obs_files {
+                let (http, store) = (self.ctx.api.http().clone(), self.ctx.store.clone());
+                let thumb = track.as_ref().and_then(|t| t.thumbnail.clone());
+                self.ctx.rt.spawn(crate::ext::obs::write_cover(http, store, thumb, crate::ext::obs::cover_path()));
+            }
             self.published = Published { video_id: vid.clone(), ..Default::default() };
+            // Momento ocioso: devolve ao sistema as páginas livres do heap (JSON, capas e
+            // blocos de áudio transitórios da faixa anterior; ver `sysinfo::compact_heap`).
+            crate::util::sysinfo::compact_heap();
             // A fila mudou de faixa: grava o estado (sobrevive a logoff/queda).
             if track.is_some() && self.ctx.persist {
                 self.ctx.store.save_player(&self.ctx.player.snapshot());
@@ -243,6 +257,11 @@ impl Bridge {
                 s.set_state(state, status.position);
             }
             self.discord.update(track.as_ref(), state, status.position, duration);
+            if self.ctx.settings.obs_files {
+                let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+                let text = crate::ext::obs::json_for(track.as_ref(), state, status.position, duration, now_ms);
+                crate::ext::obs::write_json(&crate::ext::obs::json_path(), &text);
+            }
             self.published.state = Some(state);
             self.published.position = status.position;
             self.published.at = Some(Instant::now());

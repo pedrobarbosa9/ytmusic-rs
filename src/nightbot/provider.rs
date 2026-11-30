@@ -1,0 +1,180 @@
+//! Provedor de pedidos de música ([`SongRequestProvider`]): a parte que fala
+//! com o serviço (Nightbot hoje; StreamElements e afins no futuro). A lógica
+//! genérica — prioridade na fila do app, pool comunitário, playlist reserva,
+//! limite de duração, conclusão ao trocar de faixa — fica em [`super::sync`] e
+//! só conhece este trait.
+//!
+//! Contrato: cada método faz no máximo uma operação no serviço (com uma nova
+//! tentativa interna depois de renovar a credencial, se o serviço exigir);
+//! `Err(NbError::Unauthorized)` = sem conta ou credencial recusada de vez
+//! ([`SongRequestProvider::broken`] diz qual); `RateLimited` = não chamar nada
+//! até passar o prazo; `Network`/5xx = refazer depois.
+
+use std::future::Future;
+
+use zeroize::Zeroizing;
+
+use super::api::{NbError, NightbotApi, QueueItem, QueueState};
+use super::token::NightbotAuth;
+
+pub trait SongRequestProvider: Send + 'static {
+    /// Credencial entregue ao conectar (Nightbot: tokens OAuth).
+    type Auth: Send + 'static;
+
+    /// Nome para logs e mensagens ("Nightbot").
+    fn name(&self) -> &'static str;
+    /// Conta conectada (nome de exibição).
+    fn user(&self) -> Option<String>;
+    /// Credencial recusada e não renovável: espera reconectar.
+    fn broken(&self) -> bool;
+    /// Pode consultar o serviço.
+    fn ready(&self) -> bool {
+        self.user().is_some() && !self.broken()
+    }
+    /// Nova conta/credencial. Devolve o nome de exibição.
+    fn connect(&mut self, auth: Self::Auth) -> String;
+    /// Desconecta (revoga no serviço, melhor esforço).
+    fn disconnect(&mut self) -> impl Future<Output = ()> + Send;
+    /// Fila atual (`current` + `queue`, na ordem do serviço).
+    fn queue(&mut self) -> impl Future<Output = Result<QueueState, NbError>> + Send;
+    /// Pedido tocado/pulado/removido no app: tira do serviço (pula se é o atual,
+    /// remove se ainda está na fila, nada se já saiu).
+    fn finish(&mut self, id: &str) -> impl Future<Output = Result<(), NbError>> + Send;
+    /// Leva o pedido para o topo da fila do serviço.
+    fn promote(&mut self, id: &str) -> impl Future<Output = Result<(), NbError>> + Send;
+    /// Alguns itens aleatórios da playlist reserva do serviço.
+    fn reserve_random(&mut self) -> impl Future<Output = Result<Vec<QueueItem>, NbError>> + Send;
+}
+
+pub type TokenSaver = Box<dyn Fn(&NightbotAuth) + Send + Sync>;
+
+/// Nightbot (API v1 + OAuth com refresh de uso único).
+pub struct NightbotProvider {
+    api: NightbotApi,
+    auth: Option<NightbotAuth>,
+    save: TokenSaver,
+    broken: bool,
+}
+
+impl NightbotProvider {
+    pub fn new(api: NightbotApi, save: TokenSaver, auth: Option<NightbotAuth>) -> Self {
+        Self { api, auth, save, broken: false }
+    }
+
+    /// Token válido (renova perto de expirar). A cópia é zerada ao sair de escopo.
+    async fn token(&mut self) -> Result<Zeroizing<String>, NbError> {
+        if self.broken {
+            return Err(NbError::Unauthorized);
+        }
+        let needs = self.auth.as_ref().map(|a| a.needs_refresh() && !a.refresh_token.is_empty()).ok_or(NbError::Unauthorized)?;
+        if needs {
+            self.refresh().await?;
+        }
+        self.auth.as_ref().map(|a| Zeroizing::new(a.access_token.clone())).ok_or(NbError::Unauthorized)
+    }
+
+    /// Renova (o refresh antigo deixa de valer). 4xx = sessão perdida (`broken`).
+    async fn refresh(&mut self) -> Result<(), NbError> {
+        let Some(auth) = self.auth.as_mut() else { return Err(NbError::Unauthorized) };
+        let refresh = Zeroizing::new(auth.refresh_token.clone());
+        match self.api.refresh(&auth.creds(), &refresh).await {
+            Ok(t) => {
+                auth.apply(&t);
+                (self.save)(auth);
+                tracing::info!("token do Nightbot renovado");
+                Ok(())
+            }
+            Err(e) => {
+                tracing::warn!("renovar token do Nightbot: {e}");
+                if matches!(e, NbError::Unauthorized | NbError::Status(400..=499, _)) {
+                    self.broken = true;
+                    return Err(NbError::Unauthorized);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Chamada com token; 401 = renova uma vez e refaz.
+    async fn with_token<T, F, Fut>(&mut self, call: F) -> Result<T, NbError>
+    where
+        F: Fn(NightbotApi, Zeroizing<String>) -> Fut,
+        Fut: Future<Output = Result<T, NbError>>,
+    {
+        let token = self.token().await?;
+        match call(self.api.clone(), token).await {
+            Err(NbError::Unauthorized) => {
+                self.refresh().await?;
+                let token = self.token().await?;
+                let r = call(self.api.clone(), token).await;
+                if matches!(r, Err(NbError::Unauthorized)) {
+                    self.broken = true;
+                }
+                r
+            }
+            r => r,
+        }
+    }
+}
+
+impl SongRequestProvider for NightbotProvider {
+    type Auth = NightbotAuth;
+
+    fn name(&self) -> &'static str {
+        "Nightbot"
+    }
+
+    fn user(&self) -> Option<String> {
+        self.auth.as_ref().map(|a| a.user.clone())
+    }
+
+    fn broken(&self) -> bool {
+        self.broken
+    }
+
+    fn connect(&mut self, auth: NightbotAuth) -> String {
+        let user = auth.user.clone();
+        self.auth = Some(auth);
+        self.broken = false;
+        user
+    }
+
+    async fn disconnect(&mut self) {
+        if let Some(a) = self.auth.take() {
+            self.api.revoke(&a.access_token).await;
+        }
+        self.broken = false;
+    }
+
+    async fn queue(&mut self) -> Result<QueueState, NbError> {
+        self.with_token(|api, t| async move { api.queue(&t).await }).await
+    }
+
+    async fn finish(&mut self, id: &str) -> Result<(), NbError> {
+        let id = id.to_owned();
+        self.with_token(|api, t| {
+            let id = id.clone();
+            async move {
+                match api.queue(&t).await? {
+                    st if st.current.as_ref().is_some_and(|c| c.id == id) => api.skip(&t).await,
+                    st if st.queue.iter().any(|q| q.id == id) => api.delete_item(&t, &id).await,
+                    _ => Ok(()), // já saiu (pulado no painel do Nightbot / por um moderador)
+                }
+            }
+        })
+        .await
+    }
+
+    async fn promote(&mut self, id: &str) -> Result<(), NbError> {
+        let id = id.to_owned();
+        self.with_token(|api, t| {
+            let id = id.clone();
+            async move { api.promote(&t, &id).await }
+        })
+        .await
+    }
+
+    async fn reserve_random(&mut self) -> Result<Vec<QueueItem>, NbError> {
+        self.with_token(|api, t| async move { api.playlist_random(&t).await }).await
+    }
+}

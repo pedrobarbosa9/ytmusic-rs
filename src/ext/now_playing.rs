@@ -30,13 +30,8 @@ impl NowPlayingFile {
 /// Grava de forma atômica (o OBS nunca lê meio arquivo); se o leitor segura o
 /// arquivo e o rename falha, escreve direto.
 pub fn write_atomic(path: &std::path::Path, text: &str) {
-    let tmp = path.with_extension("txt.tmp");
-    let ok = std::fs::write(&tmp, text.as_bytes()).is_ok() && std::fs::rename(&tmp, path).is_ok();
-    if !ok {
-        let _ = std::fs::remove_file(&tmp);
-        if let Err(e) = std::fs::write(path, text.as_bytes()) {
-            tracing::debug!("now_playing.txt: {e}");
-        }
+    if let Err(e) = crate::util::fsx::write_atomic(path, text.as_bytes()) {
+        tracing::debug!("now_playing.txt: {e}");
     }
 }
 
@@ -80,7 +75,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "Música - Artista (Pedido por @fulano)");
         ext.on_player_event(&PlayerEvent::Stopped);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
-        assert!(!dir.join("now_playing.txt.tmp").exists());
+        assert!(std::fs::read_dir(&dir).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".tmp")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

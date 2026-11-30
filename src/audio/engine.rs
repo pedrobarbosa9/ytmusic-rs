@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crossbeam_channel::{bounded, unbounded, Sender};
@@ -76,9 +76,39 @@ pub(crate) struct Shared {
     pub pos_frames: AtomicU64,
     pub rate: AtomicU32,
     pub duration_ms: AtomicU64,
+    /// Dispositivo de saída pedido (vazio = padrão do sistema) e geração: a
+    /// saída reabre o stream quando a geração muda.
+    pub device: Mutex<String>,
+    pub device_gen: AtomicU64,
+    /// Equalizador (lido pelo callback só quando `eq_gen` muda, com `try_lock`).
+    pub eq: Mutex<super::eq::EqSettings>,
+    pub eq_gen: AtomicU64,
 }
 
 impl Shared {
+    pub(crate) fn new() -> Self {
+        Shared {
+            gen: AtomicU64::new(0),
+            epoch: AtomicU64::new(0),
+            paused: AtomicBool::new(false),
+            volume_bits: AtomicU32::new(perceptual_gain(0.8).to_bits()),
+            state: AtomicU8::new(PlaybackState::Stopped as u8),
+            track: AtomicU64::new(0),
+            pos_frames: AtomicU64::new(0),
+            rate: AtomicU32::new(44_100),
+            duration_ms: AtomicU64::new(0),
+            device: Mutex::new(String::new()),
+            device_gen: AtomicU64::new(0),
+            eq: Mutex::new(Default::default()),
+            eq_gen: AtomicU64::new(0),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_tests() -> Self {
+        Self::new()
+    }
+
     pub fn state(&self) -> PlaybackState {
         PlaybackState::from_u8(self.state.load(Acquire))
     }
@@ -119,17 +149,7 @@ impl AudioEngine {
         events: UnboundedSender<AudioEvent>,
         tmp_dir: PathBuf,
     ) -> Self {
-        let shared = Arc::new(Shared {
-            gen: AtomicU64::new(0),
-            epoch: AtomicU64::new(0),
-            paused: AtomicBool::new(false),
-            volume_bits: AtomicU32::new(perceptual_gain(0.8).to_bits()),
-            state: AtomicU8::new(PlaybackState::Stopped as u8),
-            track: AtomicU64::new(0),
-            pos_frames: AtomicU64::new(0),
-            rate: AtomicU32::new(44_100),
-            duration_ms: AtomicU64::new(0),
-        });
+        let shared = Arc::new(Shared::new());
         let (chunk_tx, chunk_rx) = bounded(CHUNK_QUEUE);
         let (cmd_tx, cmd_rx) = unbounded();
         let (wake_tx, wake_rx) = unbounded();
@@ -170,10 +190,30 @@ impl AudioEngine {
         self.wake_output();
     }
 
-    /// Pré-carrega a próxima faixa para transição sem lacuna.
-    pub fn preload(&self, id: u64, src: MediaSource, duration_hint: Option<Duration>, gain: f32) {
+    /// Pré-carrega a próxima faixa para transição sem lacuna. `crossfade` > 0:
+    /// a próxima entra misturada nos últimos segundos da atual (aleatório/rádio).
+    pub fn preload(&self, id: u64, src: MediaSource, duration_hint: Option<Duration>, gain: f32, crossfade: Duration) {
         let epoch = self.shared.epoch.load(Acquire);
-        let _ = self.cmd_tx.send(DecoderCmd::Preload { id, src, epoch, duration_hint, gain });
+        let _ = self.cmd_tx.send(DecoderCmd::Preload { id, src, epoch, duration_hint, gain, crossfade });
+    }
+
+    /// Troca o dispositivo de saída em tempo real (vazio = padrão do sistema).
+    pub fn set_device(&self, name: &str) {
+        {
+            let mut d = self.shared.device.lock().unwrap_or_else(|p| p.into_inner());
+            if *d == name {
+                return;
+            }
+            *d = name.to_owned();
+        }
+        self.shared.device_gen.fetch_add(1, AcqRel);
+        self.wake_output();
+    }
+
+    /// Equalizador aplicado na saída (próximo bloco de áudio).
+    pub fn set_eq(&self, eq: super::eq::EqSettings) {
+        *self.shared.eq.lock().unwrap_or_else(|p| p.into_inner()) = eq.clamped();
+        self.shared.eq_gen.fetch_add(1, AcqRel);
     }
 
     /// Pula imediatamente para a faixa pré-carregada (download já em andamento).
@@ -316,6 +356,50 @@ mod live_tests {
         }
     }
 
+    /// v1.2: crossfade real entre duas faixas: a próxima começa (evento `Started`)
+    /// com a atual ainda a ~N s do fim, sem erro, e segue sozinha depois.
+    /// `cargo test live_engine_crossfade -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_engine_crossfade() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let resolver = crate::audio::resolver::Resolver::new(Arc::new(crate::cache::store::Store::in_memory(1).unwrap()));
+        let a = rt.block_on(resolver.resolve("jNQXAC9IVRw", crate::models::AudioQuality::Medium, None)).unwrap(); // 19 s
+        let b = rt.block_on(resolver.resolve("dQw4w9WgXcQ", crate::models::AudioQuality::Low, None)).unwrap(); // outra taxa/codec
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let engine = AudioEngine::new(rt.handle().clone(), crate::api::build_http_client().unwrap(), tx, std::env::temp_dir());
+        engine.set_volume(0.0);
+        engine.load(1, MediaSource::Url(a.url), a.duration, 1.0);
+        wait_for(&engine, "tocando A", Duration::from_secs(15), |s| s.state == PlaybackState::Playing);
+        engine.seek(Duration::from_secs(9));
+        wait_for(&engine, "A em 9 s", Duration::from_secs(5), |s| s.position >= Duration::from_secs(9) && s.state == PlaybackState::Playing);
+        let dur_a = engine.status().duration.expect("duração de A");
+        engine.preload(2, MediaSource::Url(b.url), b.duration, 0.8, Duration::from_secs(4));
+        let t0 = Instant::now();
+        let mut at_start = None;
+        let mut last_a = Duration::ZERO;
+        while t0.elapsed() < Duration::from_secs(20) && at_start.is_none() {
+            let s = engine.status();
+            if s.track == 1 {
+                last_a = s.position;
+            }
+            while let Ok(ev) = rx.try_recv() {
+                assert!(!matches!(ev, AudioEvent::Error(..) | AudioEvent::Finished(1)), "transição deveria ser crossfade: {ev:?}");
+                if matches!(ev, AudioEvent::Started(2)) {
+                    at_start = Some(last_a);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let pos_a = at_start.expect("B começou");
+        let left = dur_a.saturating_sub(pos_a);
+        println!("B entrou com A em {:.2} s de {:.2} s (faltando {:.2} s)", pos_a.as_secs_f32(), dur_a.as_secs_f32(), left.as_secs_f32());
+        assert!(left > Duration::from_millis(2500) && left < Duration::from_millis(5500), "crossfade de ~4 s: faltavam {left:?}");
+        let s = wait_for(&engine, "B sozinha", Duration::from_secs(8), |s| s.track == 2 && s.position > Duration::from_secs(5));
+        assert_eq!(s.state, PlaybackState::Playing);
+        engine.stop();
+    }
+
     /// Toca de verdade no dispositivo padrão (volume baixo). `cargo test -- --ignored live_engine --nocapture`
     #[test]
     #[ignore]
@@ -347,7 +431,7 @@ mod live_tests {
         wait_for(&engine, "retomado", Duration::from_secs(3), |s| s.position > p1 + Duration::from_millis(200));
 
         // Gapless: pré-carrega a próxima e espera a troca automática no fim (~13 s).
-        engine.preload(2, MediaSource::Url(b.url), b.duration, 1.0);
+        engine.preload(2, MediaSource::Url(b.url), b.duration, 1.0, Duration::ZERO);
         let t0 = Instant::now();
         let mut started_2 = false;
         while t0.elapsed() < Duration::from_secs(25) {

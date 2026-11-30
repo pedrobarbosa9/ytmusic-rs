@@ -9,7 +9,7 @@ use super::theme;
 use super::thumbs::ThumbCache;
 use super::widgets::{song_menu_items, text_line, thumb, RowExtra};
 use crate::audio::controller::PlayerView;
-use crate::models::{fmt_duration, Track};
+use crate::models::{fmt_duration, RequestSource, Track};
 use crate::nightbot::NbStatus;
 
 const ROW_H: f32 = 56.0;
@@ -21,7 +21,13 @@ const HEADER_TEXT_H: f32 = 62.0;
 pub struct QueueUi {
     pub dragging: Option<usize>,
     drop_at: Option<usize>,
+    /// Tecla G: rola até a faixa atual no próximo frame.
+    pub scroll_to_current: bool,
 }
+
+pub const SAVE_QUEUE: &str = "💾  Salvar fila como playlist";
+pub const PROMOTE: &str = "⬆  Mover para o topo (Promover)";
+pub const SKIP_UNPOOL: &str = "⏭  Pular e remover do pool";
 
 pub const NIGHTBOT_MODE: &str = "Modo Nightbot";
 
@@ -116,10 +122,21 @@ pub fn show(ui: &mut Ui, view: &PlayerView, st: &mut QueueUi, thumbs: &mut Thumb
         ui.label(egui::RichText::new(if view.loading { "Carregando fila…" } else { "A fila está vazia" }).color(theme::text_dim()));
         return;
     }
+    let save = egui::Button::new(egui::RichText::new(SAVE_QUEUE).font(theme::font(12.0)).color(theme::text_dim())).frame(false);
+    if ui.add(save).on_hover_text("Cria uma playlist na sua conta com as músicas da fila (sem repetidas)").on_hover_cursor(CursorIcon::PointingHand).clicked() {
+        out.push(Action::SaveQueueAsPlaylist);
+    }
+    ui.add_space(4.0);
 
     let (pointer, released) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_released()));
     st.drop_at = None;
-    egui::ScrollArea::vertical().id_salt("queue").auto_shrink([false, false]).show_rows(ui, ROW_H, q.len(), |ui, range| {
+    let mut area = egui::ScrollArea::vertical().id_salt("queue").auto_shrink([false, false]);
+    if std::mem::take(&mut st.scroll_to_current) {
+        if let Some(i) = q.index {
+            area = area.vertical_scroll_offset((i as f32 * (ROW_H + ui.spacing().item_spacing.y) - 2.0 * ROW_H).max(0.0));
+        }
+    }
+    area.show_rows(ui, ROW_H, q.len(), |ui, range| {
         for i in range {
             let t = &q.items[i];
             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click_and_drag());
@@ -161,6 +178,18 @@ pub fn show(ui: &mut Ui, view: &PlayerView, st: &mut QueueUi, thumbs: &mut Thumb
             let resp = resp.on_hover_cursor(if st.dragging.is_some() { CursorIcon::Grabbing } else { CursorIcon::PointingHand });
             resp.context_menu(|ui| {
                 song_menu_items(ui, t, RowExtra::None, out);
+                if let Some(r) = &t.request {
+                    ui.separator();
+                    // Promover só faz sentido para quem ainda espera na fila do Nightbot.
+                    if r.source == RequestSource::Queue && !current && ui.button(PROMOTE).clicked() {
+                        out.push(Action::NightbotPromote(r.id.clone()));
+                        ui.close_menu();
+                    }
+                    if ui.button(SKIP_UNPOOL).clicked() {
+                        out.push(Action::NightbotSkipUnpool(i));
+                        ui.close_menu();
+                    }
+                }
                 if !current {
                     ui.separator();
                     if ui.button("✖  Remover da fila").clicked() {

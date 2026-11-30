@@ -136,6 +136,8 @@ pub struct Sample {
     pub rust_heap: usize,
     /// Heap padrão do processo: (alocado, comprometido).
     pub process_heap: (usize, usize),
+    /// Comprometido logo depois de um `HeapCompact`.
+    pub compacted: usize,
     pub textures: usize,
     pub pending_thumbs: usize,
     pub loaded_pages: usize,
@@ -239,13 +241,14 @@ impl Soak {
         self.cycle += 1;
         self.step = 0;
         self.lines.push(format!(
-            "ciclo {:>2}: WS {:>6.1} MB | privado {:>6.1} MB | heap Rust {:>5.1} MB | heap proc. {:>5.1}/{:>5.1} MB | texturas {:>3} | downloads pendentes {:>2} | telas carregadas {:>2} | capas em disco {:>6} KB | atlas {}x{}",
+            "ciclo {:>2}: WS {:>6.1} MB | privado {:>6.1} MB | heap Rust {:>5.1} MB | heap proc. {:>5.1}/{:>5.1} MB (compactado {:>5.1}) | texturas {:>3} | downloads pendentes {:>2} | telas carregadas {:>2} | capas em disco {:>6} KB | atlas {}x{}",
             self.cycle,
             s.mem.working_set as f64 / 1048576.0,
             s.mem.private as f64 / 1048576.0,
             s.rust_heap as f64 / 1048576.0,
             s.process_heap.0 as f64 / 1048576.0,
             s.process_heap.1 as f64 / 1048576.0,
+            s.compacted as f64 / 1048576.0,
             s.textures,
             s.pending_thumbs,
             s.loaded_pages,
@@ -312,10 +315,14 @@ pub fn sample_now(
     font_atlas: [usize; 2],
     seen: Seen,
 ) -> Sample {
+    let process_heap = crate::util::sysinfo::process_heap();
+    crate::util::sysinfo::compact_heap();
+    let compacted = crate::util::sysinfo::process_heap().1;
     Sample {
         seen,
         rust_heap: crate::util::sysinfo::rust_heap_bytes(),
-        process_heap: crate::util::sysinfo::process_heap(),
+        process_heap,
+        compacted,
         font_atlas,
         mem: process_memory(),
         textures,

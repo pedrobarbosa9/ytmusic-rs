@@ -2,8 +2,14 @@
 //! bloqueia (de forma cancelável) até os bytes pedidos chegarem.
 //!
 //! Usar disco em vez de RAM mantém o consumo de memória constante mesmo em
-//! mixes de 1 hora. O download usa requisições `Range` em blocos, que é o
-//! padrão aceito pelo googlevideo sem estrangulamento de velocidade.
+//! mixes de 1 hora. O download usa requisições `Range` de até 10 MB (o mesmo
+//! `http_chunk_size` do yt-dlp para o YouTube: o googlevideo não estrangula a
+//! velocidade), e o corpo de cada uma chega em fluxo contínuo: os pedaços da
+//! rede são copiados para UM buffer de 128 KB reutilizado durante todo o
+//! download e gravados no arquivo a cada 64 KB (16 KB no começo, para a
+//! sondagem do decodificador começar com os primeiros bytes). Até a v1.1.3
+//! eram blocos de 2 MB, cada um um pedido novo e uma escrita/notificação por
+//! pedaço da rede.
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -17,8 +23,14 @@ use symphonia::core::io::MediaSource;
 
 use super::engine::Shared;
 
-const RANGE_CHUNK: u64 = 2 * 1024 * 1024;
+const RANGE_CHUNK: u64 = 10 * 1024 * 1024;
 const MAX_RETRIES: u32 = 4;
+/// Buffer de escrita (alocado uma vez por download).
+const WRITE_BUF: usize = 128 * 1024;
+/// Grava quando o buffer passa disto...
+const FLUSH_AT: usize = 64 * 1024;
+/// ...ou disto no começo do arquivo (o decodificador já pode sondar o formato).
+const FIRST_FLUSH_AT: usize = 16 * 1024;
 
 #[derive(Default)]
 struct DlState {
@@ -112,8 +124,54 @@ fn is_media_type(v: Option<&reqwest::header::HeaderValue>) -> bool {
     ct.starts_with("audio/") || ct.starts_with("video/") || ct.starts_with("application/octet-stream") || ct.is_empty()
 }
 
-async fn download(http: reqwest::Client, url: String, mut file: File, weak: Weak<StreamFile>) {
-    let mut offset: u64 = 0;
+/// Buffer de escrita reutilizado: acumula os pedaços da rede e grava em blocos.
+/// `written` = bytes já no arquivo (visíveis para o leitor).
+struct Writer {
+    file: File,
+    buf: Vec<u8>,
+    written: u64,
+}
+
+impl Writer {
+    fn new(file: File) -> Self {
+        Self { file, buf: Vec::with_capacity(WRITE_BUF), written: 0 }
+    }
+
+    /// Bytes recebidos (no arquivo ou ainda no buffer).
+    fn received(&self) -> u64 {
+        self.written + self.buf.len() as u64
+    }
+
+    /// Acrescenta; devolve `true` se gravou (há bytes novos para o leitor).
+    fn push(&mut self, bytes: &[u8]) -> io::Result<bool> {
+        let mut flushed = false;
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let room = WRITE_BUF - self.buf.len();
+            let n = room.min(rest.len());
+            self.buf.extend_from_slice(&rest[..n]);
+            rest = &rest[n..];
+            let threshold = if self.written == 0 { FIRST_FLUSH_AT } else { FLUSH_AT };
+            if self.buf.len() >= threshold {
+                self.flush()?;
+                flushed = true;
+            }
+        }
+        Ok(flushed)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if !self.buf.is_empty() {
+            self.file.write_all(&self.buf)?;
+            self.written += self.buf.len() as u64;
+            self.buf.clear(); // mantém a capacidade: nenhuma alocação nova
+        }
+        Ok(())
+    }
+}
+
+async fn download(http: reqwest::Client, url: String, file: File, weak: Weak<StreamFile>) {
+    let mut w = Writer::new(file);
     let mut total: Option<u64> = None;
     let mut retries = 0u32;
 
@@ -124,6 +182,16 @@ async fn download(http: reqwest::Client, url: String, mut file: File, weak: Weak
     };
 
     'outer: loop {
+        // Bytes ainda no buffer entram no arquivo antes de cada novo pedido
+        // (a retomada parte do que está gravado).
+        if let Err(e) = w.flush() {
+            fail(&weak, format!("erro gravando cache de áudio: {e}"));
+            return;
+        }
+        let offset = w.written;
+        if let Some(sf) = weak.upgrade() {
+            sf.update(|s| s.written = offset);
+        }
         if total.is_some_and(|t| offset >= t) {
             break;
         }
@@ -199,13 +267,22 @@ async fn download(http: reqwest::Client, url: String, mut file: File, weak: Weak
         loop {
             match resp.chunk().await {
                 Ok(Some(bytes)) => {
-                    if let Err(e) = file.write_all(&bytes) {
-                        fail(&weak, format!("erro gravando cache de áudio: {e}"));
-                        return;
+                    match w.push(&bytes) {
+                        Ok(true) => {
+                            let Some(sf) = weak.upgrade() else { return };
+                            let written = w.written;
+                            sf.update(|s| s.written = written);
+                        }
+                        Ok(false) => {
+                            if weak.strong_count() == 0 {
+                                return; // faixa descartada no meio do corpo
+                            }
+                        }
+                        Err(e) => {
+                            fail(&weak, format!("erro gravando cache de áudio: {e}"));
+                            return;
+                        }
                     }
-                    offset += bytes.len() as u64;
-                    let Some(sf) = weak.upgrade() else { return };
-                    sf.update(|s| s.written = offset);
                 }
                 Ok(None) => break,
                 Err(e) => {
@@ -223,7 +300,7 @@ async fn download(http: reqwest::Client, url: String, mut file: File, weak: Weak
         if ignored_range {
             break; // corpo completo recebido numa única resposta
         }
-        if offset == before {
+        if w.received() == before {
             // 206 sem bytes: fim do arquivo (sem tamanho conhecido) ou servidor
             // com defeito — nunca repetir o mesmo pedido para sempre.
             if offset > 0 && total.is_none() {
@@ -239,11 +316,16 @@ async fn download(http: reqwest::Client, url: String, mut file: File, weak: Weak
         }
         retries = 0;
     }
-    let _ = file.flush();
+    if let Err(e) = w.flush() {
+        fail(&weak, format!("erro gravando cache de áudio: {e}"));
+        return;
+    }
+    let end = w.written;
     if let Some(sf) = weak.upgrade() {
         sf.update(|s| {
+            s.written = end;
             s.done = true;
-            s.total = Some(offset);
+            s.total = Some(end);
         });
     }
 }

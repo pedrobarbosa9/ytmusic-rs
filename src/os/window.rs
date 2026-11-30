@@ -119,6 +119,102 @@ pub fn show_window(ctx: &egui::Context, activate: bool) {
     ctx.request_repaint();
 }
 
+/// Mini-player ativo (a geometria salva no "Sair" da bandeja vai para a chave certa).
+static MINI: AtomicBool = AtomicBool::new(false);
+/// Opacidade aplicada (255 = opaca, sem `WS_EX_LAYERED`).
+static ALPHA: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(255);
+
+pub fn set_mini_flag(on: bool) {
+    MINI.store(on, Ordering::Release);
+}
+
+pub fn is_mini() -> bool {
+    MINI.load(Ordering::Acquire)
+}
+
+/// Chave no banco da geometria da janela atual.
+pub fn geometry_key() -> &'static str {
+    if is_mini() {
+        "window_mini"
+    } else {
+        "window_main"
+    }
+}
+
+/// Retângulo da janela em pixels físicos (x, y, largura, altura), só com ela
+/// visível, normal (nem minimizada, nem maximizada, nem oculta na bandeja).
+pub fn outer_rect() -> Option<[i32; 4]> {
+    #[cfg(windows)]
+    if let Some(h) = hwnd() {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsZoomed};
+        if is_hidden() {
+            return None;
+        }
+        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        // SAFETY: HWND da nossa janela; `r` é um RECT local gravável.
+        let ok = unsafe { IsIconic(h as _) == 0 && IsZoomed(h as _) == 0 && GetWindowRect(h as _, &mut r) != 0 };
+        let (w, hgt) = (r.right - r.left, r.bottom - r.top);
+        return (ok && w > 0 && hgt > 0).then_some([r.left, r.top, w, hgt]);
+    }
+    None
+}
+
+/// O retângulo (salvo numa sessão anterior) ainda cabe num monitor conectado?
+/// Exige tamanho plausível e a faixa da barra de título (40 px) visível em algum
+/// monitor, para a janela nunca reabrir fora da tela.
+pub fn rect_on_screen(r: [i32; 4]) -> bool {
+    let [x, y, w, h] = r;
+    if !(200..=16_384).contains(&w) || !(100..=16_384).contains(&h) || x.abs() > 100_000 || y.abs() > 100_000 {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::Graphics::Gdi::{MonitorFromRect, MONITOR_DEFAULTTONULL};
+        let title = RECT { left: x + 8, top: y, right: x + w - 8, bottom: y + 40.min(h) };
+        // SAFETY: ponteiro para um RECT local válido durante a chamada.
+        return !unsafe { MonitorFromRect(&title, MONITOR_DEFAULTTONULL) }.is_null();
+    }
+    #[allow(unreachable_code)]
+    false
+}
+
+/// Move/redimensiona (pixels físicos) sem ativar nem mudar a visibilidade.
+pub fn set_outer_rect(r: [i32; 4]) {
+    #[cfg(windows)]
+    if let Some(h) = hwnd() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER};
+        // SAFETY: HWND da nossa janela; chamada sem ponteiros.
+        unsafe { SetWindowPos(h as _, std::ptr::null_mut(), r[0], r[1], r[2], r[3], SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER) };
+    }
+    #[cfg(not(windows))]
+    let _ = r;
+}
+
+/// Opacidade da janela (255 = opaca). Só mexe no estilo quando muda.
+pub fn set_opacity(alpha: u8) {
+    if ALPHA.swap(alpha, Ordering::AcqRel) == alpha {
+        return;
+    }
+    #[cfg(windows)]
+    if let Some(h) = hwnd() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetWindowLongPtrW, SetLayeredWindowAttributes, SetWindowLongPtrW, GWL_EXSTYLE, LWA_ALPHA, WS_EX_LAYERED,
+        };
+        // SAFETY: HWND da nossa janela; só o bit WS_EX_LAYERED muda no estilo estendido.
+        unsafe {
+            let ex = GetWindowLongPtrW(h as _, GWL_EXSTYLE);
+            if alpha == 255 {
+                SetWindowLongPtrW(h as _, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
+            } else {
+                SetWindowLongPtrW(h as _, GWL_EXSTYLE, ex | WS_EX_LAYERED as isize);
+                SetLayeredWindowAttributes(h as _, 0, alpha, LWA_ALPHA);
+            }
+        }
+    }
+}
+
 /// Minimizada (ícone na barra de tarefas)?
 pub fn is_minimized() -> bool {
     #[cfg(windows)]

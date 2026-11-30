@@ -262,6 +262,51 @@ pub struct Track {
     /// Avaliação na conta vinda da linha da lista (nunca gravada: fica velha).
     #[serde(skip)]
     pub like: Option<LikeStatus>,
+    /// Playlist colaborativa: votos da faixa (tokens do `feedback`; nunca gravados).
+    #[serde(skip)]
+    pub vote: Option<Box<Vote>>,
+}
+
+/// Meu voto numa faixa de playlist colaborativa.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VoteStatus {
+    #[default]
+    None,
+    Up,
+    Down,
+}
+
+/// Votação de uma faixa (`engagementBar…votingViewModel`): placar e os quatro
+/// `feedbackToken`s (apoiar, desfazer apoio, reprovar, desfazer reprovação).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Vote {
+    /// `itemId` da entrada (identifica a linha entre recargas).
+    pub item_id: String,
+    pub votes: i64,
+    pub status: VoteStatus,
+    pub up: String,
+    pub up_undo: String,
+    pub down: String,
+    pub down_undo: String,
+}
+
+impl Vote {
+    /// Clique em apoiar (`up = true`) ou reprovar: (token a enviar, novo estado, novo placar).
+    pub fn click(&self, up: bool) -> (&str, VoteStatus, i64) {
+        use VoteStatus::*;
+        let base = self.votes
+            - match self.status {
+                Up => 1,
+                Down => -1,
+                None => 0,
+            };
+        match (up, self.status) {
+            (true, Up) => (&self.up_undo, None, base),
+            (true, _) => (&self.up, Up, base + 1),
+            (false, Down) => (&self.down_undo, None, base),
+            (false, _) => (&self.down, Down, base - 1),
+        }
+    }
 }
 
 /// Origem de uma faixa vinda do Nightbot.
@@ -576,8 +621,8 @@ pub struct Settings {
     pub report_history: bool,
     /// Teto do modo offline em MB.
     pub offline_limit_mb: u64,
-    /// Fechar (X) esconde na bandeja em vez de sair.
-    pub tray_on_close: bool,
+    /// Fechar (X): perguntar (1ª vez), esconder na bandeja ou sair.
+    pub close_action: CloseAction,
     /// Minimizar esconde na bandeja.
     pub tray_on_minimize: bool,
     /// Atalhos globais (funcionam com o app em segundo plano).
@@ -603,7 +648,59 @@ pub struct Settings {
     pub nightbot_redirect: String,
     /// Grava a faixa atual em `%APPDATA%\ytmusic-rs\now_playing.txt` (overlays).
     pub now_playing_file: bool,
+    /// Também grava `now_playing.json` e `now_playing_cover.jpg` (OBS, sem porta HTTP).
+    pub obs_files: bool,
+    /// Pedidos/pool acima disto (minutos) são pulados; 0 = sem limite.
+    pub nightbot_max_minutes: u32,
+    /// Dispositivo de saída (nome do WASAPI); vazio = padrão do sistema.
+    pub audio_device: String,
+    /// Equalizador de 10 bandas (décimos de dB) e o preset escolhido.
+    pub eq: crate::audio::eq::EqSettings,
+    pub eq_preset: crate::audio::eq::EqPreset,
+    /// Crossfade (0–5 s) só no aleatório/rádio; álbuns seguem gapless.
+    pub crossfade_secs: u8,
+    /// Mini-player semitransparente quando a janela perde o foco.
+    pub mini_dim: bool,
 }
+
+/// O que o X da janela faz.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CloseAction {
+    /// Pergunta (diálogo com "Lembrar minha escolha").
+    #[default]
+    Ask,
+    Tray,
+    Exit,
+}
+
+impl CloseAction {
+    pub const ALL: [CloseAction; 3] = [CloseAction::Ask, CloseAction::Tray, CloseAction::Exit];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            CloseAction::Ask => "ask",
+            CloseAction::Tray => "tray",
+            CloseAction::Exit => "exit",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Self {
+        Self::ALL.into_iter().find(|c| c.key() == s).unwrap_or_default()
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CloseAction::Ask => "Perguntar",
+            CloseAction::Tray => "Minimizar para a bandeja",
+            CloseAction::Exit => "Sair do aplicativo",
+        }
+    }
+}
+
+/// Limite do crossfade (segundos).
+pub const MAX_CROSSFADE_SECS: u8 = 5;
+/// Limite configurável da duração de pedidos (minutos).
+pub const MAX_REQUEST_MINUTES: u32 = 60;
 
 /// O que tocar quando a fila de pedidos do Nightbot está vazia.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -642,7 +739,7 @@ impl Default for Settings {
             normalize: true,
             report_history: true,
             offline_limit_mb: 4096,
-            tray_on_close: true,
+            close_action: CloseAction::Ask,
             tray_on_minimize: false,
             global_hotkeys: false,
             hotkeys: Hotkeys::default(),
@@ -656,6 +753,13 @@ impl Default for Settings {
             nightbot_client_id: String::new(),
             nightbot_redirect: NIGHTBOT_REDIRECT.into(),
             now_playing_file: false,
+            obs_files: false,
+            nightbot_max_minutes: 0,
+            audio_device: String::new(),
+            eq: crate::audio::eq::EqSettings::default(),
+            eq_preset: crate::audio::eq::EqPreset::Flat,
+            crossfade_secs: 0,
+            mini_dim: false,
         }
     }
 }

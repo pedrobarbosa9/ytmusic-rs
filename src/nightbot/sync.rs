@@ -20,9 +20,14 @@
 //! - Sem pedidos nem pool: a fila/rádio do app continua; com "playlist reserva",
 //!   um item aleatório da playlist do Nightbot entra como próximo.
 //!
-//! Renovação de token: o refresh do Nightbot é de uso único (o antigo deixa de
-//! valer). Toda chamada à API sai desta tarefa, que processa um evento por vez
-//! (`&mut self`), então duas renovações nunca correm juntas com o mesmo refresh.
+//! - **Limite de duração** (`nightbot_max_minutes`): pedido mais longo é pulado
+//!   (sai do Nightbot como concluído) e o pool não sorteia músicas acima dele.
+//!
+//! Tudo que é específico do serviço passa pelo [`SongRequestProvider`]
+//! (`NightbotProvider` hoje). Renovação de token: o refresh do Nightbot é de uso
+//! único (o antigo deixa de valer). Toda chamada à API sai desta tarefa, que
+//! processa um evento por vez (`&mut self`), então duas renovações nunca correm
+//! juntas com o mesmo refresh.
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -30,9 +35,10 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
-use zeroize::Zeroizing;
 
 use super::api::{NbError, NightbotApi, QueueState};
+pub use super::provider::TokenSaver;
+use super::provider::{NightbotProvider, SongRequestProvider};
 use super::token::NightbotAuth;
 use crate::audio::controller::{PlayerEvent, Repaint};
 use crate::cache::store::Store;
@@ -44,12 +50,15 @@ const DONE_CAP: usize = 500;
 /// Conclusões guardadas para refazer (rede fora/429).
 const PENDING_CAP: usize = 20;
 
-pub enum NbCmd {
+/// Comandos da UI. `A` = credencial do provedor (Nightbot: tokens OAuth).
+pub enum NbCmd<A = NightbotAuth> {
     Settings(Box<Settings>),
-    Connected(Box<NightbotAuth>),
+    Connected(Box<A>),
     Disconnect,
     /// Pedido removido da fila do app: sai do Nightbot também.
     Remove(String),
+    /// Pedido levado ao topo da fila do Nightbot ("Promover").
+    Promote(String),
     /// Esvazia o pool comunitário.
     PoolClear,
     /// Tira uma música (videoId) do pool.
@@ -81,7 +90,6 @@ pub struct NightbotHandle {
 }
 
 pub type RequestSink = Box<dyn Fn(Vec<Track>) + Send + Sync>;
-pub type TokenSaver = Box<dyn Fn(&NightbotAuth) + Send + Sync>;
 
 impl NightbotHandle {
     /// `send` entrega os pedidos ao player; `save` grava tokens renovados (DPAPI);
@@ -110,15 +118,13 @@ impl NightbotHandle {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0x9E37_79B9_7F4A_7C15, |d| d.as_nanos() as u64);
         let task = SyncTask {
-            api,
+            provider: NightbotProvider::new(api, save, auth),
             send,
-            save,
-            auth,
-            broken: false,
             mode: settings.nightbot_mode,
             poll: poll_interval(settings),
             fallback: settings.nightbot_fallback,
             pool_on: settings.nightbot_pool,
+            max_len: max_len(settings),
             pool,
             drawn: HashSet::new(),
             last_drawn: None,
@@ -150,6 +156,17 @@ impl NightbotHandle {
 
 fn poll_interval(s: &Settings) -> Duration {
     Duration::from_secs(s.nightbot_poll_secs.clamp(5, 30))
+}
+
+/// Duração máxima de um pedido (`None` = sem limite).
+fn max_len(s: &Settings) -> Option<Duration> {
+    let m = s.nightbot_max_minutes.min(crate::models::MAX_REQUEST_MINUTES);
+    (m > 0).then(|| Duration::from_secs(m as u64 * 60))
+}
+
+/// Passa do limite? Duração desconhecida nunca é pulada.
+pub fn too_long(d: Option<Duration>, max: Option<Duration>) -> bool {
+    matches!((d, max), (Some(d), Some(m)) if d > m)
 }
 
 /// Pedidos tocáveis na ordem do Nightbot, sem os já concluídos. O `_currentSong`
@@ -196,18 +213,16 @@ fn is_local_reserve(r: &SongRequest) -> bool {
     matches!(r.source, RequestSource::Playlist | RequestSource::Pool)
 }
 
-struct SyncTask {
-    api: NightbotApi,
+struct SyncTask<P: SongRequestProvider> {
+    provider: P,
     send: RequestSink,
-    save: TokenSaver,
-    auth: Option<NightbotAuth>,
-    /// Token recusado e renovação falhou: espera reconectar.
-    broken: bool,
     mode: bool,
     poll: Duration,
     fallback: NightbotFallback,
     /// "Repetir pedidos concluídos aleatoriamente quando a fila acabar".
     pool_on: bool,
+    /// Pedidos/pool mais longos que isto são pulados.
+    max_len: Option<Duration>,
     pool: Arc<Store>,
     /// videoIds já sorteados nesta volta do pool.
     drawn: HashSet<String>,
@@ -231,10 +246,10 @@ struct SyncTask {
     cleared: bool,
 }
 
-impl SyncTask {
-    async fn run(mut self, mut rx: UnboundedReceiver<NbCmd>, mut events: broadcast::Receiver<PlayerEvent>) {
+impl<P: SongRequestProvider> SyncTask<P> {
+    async fn run(mut self, mut rx: UnboundedReceiver<NbCmd<P::Auth>>, mut events: broadcast::Receiver<PlayerEvent>) {
         loop {
-            let polling = self.mode && self.auth.is_some() && !self.broken;
+            let polling = self.mode && self.provider.ready();
             let wake = tokio::time::sleep_until(self.next_poll.into());
             tokio::select! {
                 cmd = rx.recv() => match cmd {
@@ -312,12 +327,19 @@ impl SyncTask {
         self.next_poll = self.next_poll.min(at);
     }
 
-    async fn on_cmd(&mut self, cmd: NbCmd) {
+    async fn on_cmd(&mut self, cmd: NbCmd<P::Auth>) {
         match cmd {
             NbCmd::Settings(s) => {
                 let was = self.mode;
                 self.mode = s.nightbot_mode;
                 self.poll = poll_interval(&s);
+                if self.max_len != max_len(&s) {
+                    self.max_len = max_len(&s);
+                    if self.reserve.as_ref().is_some_and(|t| too_long(t.duration, self.max_len)) {
+                        self.reserve = None;
+                    }
+                    self.poll_soon();
+                }
                 if self.fallback != s.nightbot_fallback {
                     self.fallback = s.nightbot_fallback;
                     if self.reserve_is(RequestSource::Playlist) {
@@ -346,9 +368,7 @@ impl SyncTask {
                 });
             }
             NbCmd::Connected(auth) => {
-                let user = auth.user.clone();
-                self.auth = Some(*auth);
-                self.broken = false;
+                let user = self.provider.connect(*auth);
                 self.next_poll = Instant::now();
                 self.set_status(|st| {
                     st.user = Some(user);
@@ -356,9 +376,7 @@ impl SyncTask {
                 });
             }
             NbCmd::Disconnect => {
-                if let Some(a) = self.auth.take() {
-                    self.api.revoke(&a.access_token).await;
-                }
+                self.provider.disconnect().await;
                 self.pending_done.clear();
                 self.clear_player();
                 self.set_status(|st| {
@@ -379,6 +397,23 @@ impl SyncTask {
                 };
                 self.mark_done(&id);
                 self.complete(SongRequest { id, user: None, source }).await;
+            }
+            NbCmd::Promote(id) => {
+                if self.rate_limited() || !self.provider.ready() {
+                    self.set_status(|s| s.error = Some("Não foi possível promover agora: tente de novo em instantes".into()));
+                    return;
+                }
+                match self.provider.promote(&id).await {
+                    Ok(()) => {
+                        tracing::info!("pedido promovido ao topo da fila do {}", self.provider.name());
+                        self.poll_soon();
+                    }
+                    Err(NbError::RateLimited(d)) => self.rate_until = Some(Instant::now() + d),
+                    Err(e) => {
+                        tracing::warn!("promover pedido: {e}");
+                        self.set_status(|s| s.error = Some(format!("Promover: {e}")));
+                    }
+                }
             }
             NbCmd::PoolClear => {
                 self.pool.pool_clear();
@@ -445,43 +480,11 @@ impl SyncTask {
         self.rate_until.is_some_and(|t| Instant::now() < t)
     }
 
-    /// Token válido (renova perto de expirar). `None` = sem conta ou recusado.
-    /// A cópia é zerada ao sair de escopo.
-    async fn token(&mut self) -> Option<Zeroizing<String>> {
-        if self.broken {
-            return None;
-        }
-        let needs = self.auth.as_ref().map(|a| a.needs_refresh() && !a.refresh_token.is_empty())?;
-        if needs {
-            self.refresh().await;
-        }
-        if self.broken {
-            return None;
-        }
-        self.auth.as_ref().map(|a| Zeroizing::new(a.access_token.clone()))
-    }
-
-    async fn refresh(&mut self) -> bool {
-        let Some(auth) = self.auth.as_mut() else { return false };
-        let refresh = Zeroizing::new(auth.refresh_token.clone());
-        match self.api.refresh(&auth.creds(), &refresh).await {
-            Ok(t) => {
-                auth.apply(&t);
-                (self.save)(auth);
-                tracing::info!("token do Nightbot renovado");
-                true
-            }
-            Err(e) => {
-                tracing::warn!("renovar token do Nightbot: {e}");
-                if let NbError::RateLimited(d) = e {
-                    self.rate_until = Some(Instant::now() + d);
-                    self.next_poll = Instant::now() + d;
-                } else if matches!(e, NbError::Unauthorized | NbError::Status(400..=499, _)) {
-                    self.broken = true;
-                    self.set_status(|s| s.error = Some("Sessão do Nightbot expirou — reconecte em Configurações".into()));
-                }
-                false
-            }
+    /// Credencial perdida de vez: avisa na UI (até reconectar).
+    fn mark_broken(&self) {
+        if self.provider.broken() {
+            let name = self.provider.name();
+            self.set_status(|s| s.error = Some(format!("Sessão do {name} expirou — reconecte em Configurações")));
         }
     }
 
@@ -490,22 +493,31 @@ impl SyncTask {
             self.next_poll = self.rate_until.unwrap_or_else(Instant::now);
             return;
         }
-        if self.token().await.is_none() {
+        if !self.provider.ready() {
             return;
         }
         for r in std::mem::take(&mut self.pending_done) {
             self.complete(r).await;
         }
-        if self.rate_limited() {
+        if self.rate_limited() || !self.provider.ready() {
             return;
         }
-        // De novo: a conclusão acima pode ter renovado o token.
-        let Some(token) = self.token().await else { return };
-        match self.api.queue(&token).await {
+        match self.provider.queue().await {
             Ok(state) => {
                 self.backoff = Duration::ZERO;
                 self.rate_until = None;
                 self.next_poll = Instant::now() + self.poll;
+                // Pedidos acima do limite de duração: pulados também no serviço.
+                let long: Vec<SongRequest> = plan(&state, self.fallback, &|id| self.is_done(id))
+                    .into_iter()
+                    .filter(|t| too_long(t.duration, self.max_len))
+                    .filter_map(|t| t.request)
+                    .collect();
+                for r in long {
+                    tracing::info!("pedido acima do limite de duração pulado");
+                    self.mark_done(&r.id);
+                    self.complete(r).await;
+                }
                 let live = plan(&state, self.fallback, &|id| self.is_done(id));
                 let chat = live.iter().any(|t| t.request.as_ref().is_some_and(is_chat_request));
                 let mut pending = live.len();
@@ -517,7 +529,7 @@ impl SyncTask {
                     pending = 0;
                     pool_active = true;
                 } else if reqs.is_empty() && self.fallback == NightbotFallback::Playlist {
-                    self.pick_reserve(&token).await;
+                    self.pick_reserve().await;
                     reqs.extend(self.reserve.clone().filter(|t| t.request.as_ref().is_some_and(|r| r.source == RequestSource::Playlist)));
                 }
                 self.cleared = reqs.is_empty();
@@ -531,10 +543,9 @@ impl SyncTask {
                 });
             }
             Err(NbError::Unauthorized) => {
-                if self.refresh().await {
-                    self.next_poll = Instant::now();
-                } else if !self.broken && !self.rate_limited() {
-                    self.broken = true;
+                if self.provider.broken() {
+                    self.mark_broken();
+                } else {
                     self.set_status(|s| s.error = Some(NbError::Unauthorized.to_string()));
                 }
             }
@@ -557,7 +568,8 @@ impl SyncTask {
         if self.reserve_is(RequestSource::Pool) {
             return true;
         }
-        let entries = self.pool.pool_list();
+        let max = self.max_len;
+        let entries: Vec<PoolEntry> = self.pool.pool_list().into_iter().filter(|e| !too_long(e.duration, max)).collect();
         let r = self.rand();
         let Some(i) = draw_from_pool(&entries, &mut self.drawn, self.last_drawn.as_deref(), r) else {
             return false;
@@ -568,13 +580,16 @@ impl SyncTask {
         true
     }
 
-    async fn pick_reserve(&mut self, token: &str) {
+    async fn pick_reserve(&mut self) {
         if self.reserve_is(RequestSource::Playlist) {
             return;
         }
-        match self.api.playlist_random(token).await {
+        match self.provider.reserve_random().await {
             Ok(items) => {
-                if let Some(mut t) = items.into_iter().find_map(|i| i.to_track(RequestSource::Playlist)) {
+                let max = self.max_len;
+                if let Some(mut t) =
+                    items.into_iter().filter(|i| !too_long(i.duration, max)).find_map(|i| i.to_track(RequestSource::Playlist))
+                {
                     // Id único por vez que a reserva toca (a mesma música pode voltar depois).
                     self.reserve_seq += 1;
                     if let Some(r) = t.request.as_mut() {
@@ -599,16 +614,14 @@ impl SyncTask {
             self.defer(r);
             return;
         }
-        let Some(token) = self.token().await else { return };
-        let mut result = finish_on_nightbot(&self.api, &token, &r.id).await;
-        if matches!(result, Err(NbError::Unauthorized)) && self.refresh().await {
-            // Token recusado no meio do caminho: renova uma vez e refaz.
-            if let Some(token) = self.token().await {
-                result = finish_on_nightbot(&self.api, &token, &r.id).await;
-            }
+        if !self.provider.ready() {
+            return;
         }
+        // Token recusado no meio do caminho: o provedor renova uma vez e refaz.
+        let result = self.provider.finish(&r.id).await;
         match result {
-            Ok(()) => tracing::info!("pedido do Nightbot concluído"),
+            Ok(()) => tracing::info!("pedido do {} concluído", self.provider.name()),
+            Err(NbError::Unauthorized) => self.mark_broken(),
             Err(NbError::Network(e)) => {
                 tracing::warn!("Nightbot sem conexão ao concluir o pedido ({e}); tento de novo");
                 self.defer(r);
@@ -636,14 +649,6 @@ impl SyncTask {
     }
 }
 
-/// `skip` se o pedido é o `_currentSong`, `DELETE` se ainda está na fila, nada se já saiu.
-async fn finish_on_nightbot(api: &NightbotApi, token: &str, id: &str) -> Result<(), NbError> {
-    match api.queue(token).await? {
-        st if st.current.as_ref().is_some_and(|c| c.id == id) => api.skip(token).await,
-        st if st.queue.iter().any(|q| q.id == id) => api.delete_item(token, id).await,
-        _ => Ok(()), // já saiu (pulado no painel do Nightbot / por um moderador)
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -710,6 +715,20 @@ mod tests {
         let mut d: HashSet<String> = ["a", "b"].iter().map(|s| s.to_string()).collect();
         let grown = entries(&["a", "b", "novo"]);
         assert_eq!(grown[draw_from_pool(&grown, &mut d, Some("b"), 0).unwrap()].video_id, "novo");
+    }
+
+    #[test]
+    fn duration_limit() {
+        let min = |m: u64| Some(Duration::from_secs(m * 60));
+        assert!(too_long(min(9), min(8)));
+        assert!(!too_long(min(8), min(8)), "no limite toca");
+        assert!(!too_long(None, min(1)), "duração desconhecida nunca é pulada");
+        assert!(!too_long(min(600), None), "sem limite");
+        let s = Settings { nightbot_max_minutes: 5, ..Default::default() };
+        assert_eq!(max_len(&s), min(5));
+        assert_eq!(max_len(&Settings::default()), None);
+        let huge = Settings { nightbot_max_minutes: 10_000, ..Default::default() };
+        assert_eq!(max_len(&huge), min(crate::models::MAX_REQUEST_MINUTES as u64), "limitado");
     }
 
     #[test]

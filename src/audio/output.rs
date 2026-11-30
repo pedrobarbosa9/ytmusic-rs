@@ -2,8 +2,12 @@
 //!
 //! A fonte `Consumer` roda no callback do dispositivo e nunca bloqueia: puxa
 //! blocos PCM do canal, reamostra linearmente com estado contínuo para a taxa do
-//! dispositivo (sem cliques entre blocos/faixas), aplica volume logarítmico e
-//! um fade curto em pausa/retomada.
+//! dispositivo (sem cliques entre blocos/faixas), passa pelo equalizador,
+//! aplica volume logarítmico e um fade curto em pausa/retomada.
+//!
+//! Dispositivo: o escolhido nas Configurações (por nome) ou o padrão do
+//! sistema. Trocar reabre o stream na hora (o bloco em reprodução, ~90 ms, se
+//! perde); um dispositivo que sumiu (fone USB desconectado) cai no padrão.
 
 use std::sync::atomic::Ordering::*;
 use std::sync::Arc;
@@ -14,6 +18,7 @@ use rodio::{OutputStream, OutputStreamHandle, Source};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::engine::{AudioEvent, Chunk, PlaybackState, Shared};
+use super::eq::Equalizer;
 
 /// Tempo pausado/parado antes de fechar o dispositivo (CPU ~0%).
 const IDLE_RELEASE: Duration = Duration::from_secs(5);
@@ -35,9 +40,18 @@ fn output_loop(shared: Arc<Shared>, chunk_rx: Receiver<Chunk>, events: Unbounded
     let mut stream: Option<(OutputStream, OutputStreamHandle)> = None;
     let mut idle_since: Option<Instant> = None;
     let mut last_error_track = u64::MAX;
+    let mut opened_gen = shared.device_gen.load(Acquire);
 
     // Acorda a cada comando do motor ou, no máximo, a cada 1 s.
     while !matches!(wake_rx.recv_timeout(Duration::from_millis(1000)), Err(RecvTimeoutError::Disconnected)) {
+        let gen = shared.device_gen.load(Acquire);
+        if gen != opened_gen {
+            // Outro dispositivo escolhido: fecha já; reabre abaixo se estiver tocando.
+            opened_gen = gen;
+            if stream.take().is_some() {
+                tracing::info!("saída de áudio: trocando de dispositivo");
+            }
+        }
         if shared.wants_output() {
             idle_since = None;
             if stream.is_none() {
@@ -66,19 +80,50 @@ fn output_loop(shared: Arc<Shared>, chunk_rx: Receiver<Chunk>, events: Unbounded
     }
 }
 
+/// Nomes dos dispositivos de saída do Windows (WASAPI), na ordem do sistema.
+pub fn output_devices() -> Vec<String> {
+    use rodio::cpal::traits::{DeviceTrait, HostTrait};
+    let mut names: Vec<String> = match rodio::cpal::default_host().output_devices() {
+        Ok(devs) => devs.filter_map(|d| d.name().ok()).filter(|n| !n.trim().is_empty()).collect(),
+        Err(e) => {
+            tracing::warn!("listar dispositivos de áudio: {e}");
+            Vec::new()
+        }
+    };
+    names.dedup();
+    names
+}
+
+fn find_device(name: &str) -> Option<rodio::cpal::Device> {
+    use rodio::cpal::traits::{DeviceTrait, HostTrait};
+    rodio::cpal::default_host().output_devices().ok()?.find(|d| d.name().is_ok_and(|n| n == name))
+}
+
 fn open_stream(
     shared: &Arc<Shared>,
     chunk_rx: &Receiver<Chunk>,
     events: &UnboundedSender<AudioEvent>,
 ) -> anyhow::Result<(OutputStream, OutputStreamHandle)> {
     use rodio::cpal::traits::{DeviceTrait, HostTrait};
-    let device_rate = rodio::cpal::default_host()
-        .default_output_device()
-        .and_then(|d| d.default_output_config().ok())
-        .map(|c| c.sample_rate().0)
-        .unwrap_or(48_000);
-    let (stream, handle) = OutputStream::try_default()?;
+    let wanted = shared.device.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let device = match wanted.as_str() {
+        "" => None,
+        name => {
+            let d = find_device(name);
+            if d.is_none() {
+                tracing::warn!("dispositivo de áudio escolhido não encontrado; usando o padrão do sistema");
+            }
+            d
+        }
+    };
+    let device = match device {
+        Some(d) => d,
+        None => rodio::cpal::default_host().default_output_device().ok_or_else(|| anyhow::anyhow!("nenhum dispositivo de saída"))?,
+    };
+    let device_rate = device.default_output_config().map(|c| c.sample_rate().0).unwrap_or(48_000);
+    let (stream, handle) = OutputStream::try_from_device(&device)?;
     handle.play_raw(Consumer::new(chunk_rx.clone(), shared.clone(), events.clone(), device_rate))?;
+    tracing::debug!("saída de áudio a {device_rate} Hz");
     Ok((stream, handle))
 }
 
@@ -105,6 +150,12 @@ struct Consumer {
     /// Normalização da faixa que está saindo agora (vem em cada bloco).
     track_gain: f32,
     pending_right: Option<f32>,
+
+    eq: Equalizer,
+    /// Geração do equalizador já aplicada (`u64::MAX` = nunca lida).
+    eq_gen: u64,
+    /// Frames até conferir de novo se o equalizador mudou.
+    eq_check: u32,
 }
 
 impl Consumer {
@@ -128,6 +179,27 @@ impl Consumer {
             gain_step: 1.0 / (out_rate as f32 * 0.012), // fade de ~12 ms
             track_gain: 1.0,
             pending_right: None,
+            eq: Equalizer::default(),
+            eq_gen: u64::MAX,
+            eq_check: 0,
+        }
+    }
+
+    /// Lê o equalizador quando ele muda (a cada ~10 ms; nunca bloqueia o callback).
+    #[inline]
+    fn refresh_eq(&mut self) {
+        if self.eq_check > 0 {
+            self.eq_check -= 1;
+            return;
+        }
+        self.eq_check = 512;
+        let gen = self.shared.eq_gen.load(Acquire);
+        if gen == self.eq_gen {
+            return;
+        }
+        if let Ok(s) = self.shared.eq.try_lock() {
+            self.eq.configure(*s, self.out_rate);
+            self.eq_gen = gen;
         }
     }
 
@@ -226,8 +298,12 @@ impl Consumer {
         if paused && self.gain <= 0.0 {
             return [0.0, 0.0]; // pausado: não consome o buffer
         }
+        self.refresh_eq();
         match self.resampled_frame() {
-            Some([l, r]) => [soft_limit(l * self.gain), soft_limit(r * self.gain)],
+            Some(f) => {
+                let [l, r] = self.eq.process(f);
+                [soft_limit(l * self.gain), soft_limit(r * self.gain)]
+            }
             None => [0.0, 0.0],
         }
     }
@@ -279,6 +355,31 @@ impl Source for Consumer {
 #[cfg(test)]
 mod tests {
     use super::soft_limit;
+
+    /// O callback com o equalizador ligado: aplica a configuração nova sem travar
+    /// e nunca devolve NaN, mesmo com o PCM e os ganhos no limite.
+    #[test]
+    fn consumer_applies_eq_and_stays_finite() {
+        use super::super::engine::{Chunk, Shared};
+        use super::super::eq::EqSettings;
+        use super::Consumer;
+        use std::sync::atomic::Ordering::*;
+        use std::sync::Arc;
+
+        let shared = Arc::new(Shared::for_tests());
+        shared.volume_bits.store(1.0f32.to_bits(), Relaxed);
+        shared.set_state(super::PlaybackState::Playing);
+        *shared.eq.lock().unwrap() = EqSettings { enabled: true, preamp: 120, bands: [120; 10] };
+        shared.eq_gen.store(1, Release);
+        let (tx, rx) = crossbeam_channel::bounded(4);
+        let (ev, _evr) = tokio::sync::mpsc::unbounded_channel();
+        let mut c = Consumer::new(rx, shared.clone(), ev, 48_000);
+        let data: Vec<f32> = (0..8192).map(|i| if i % 3 == 0 { 1.0 } else { -1.0 }).collect();
+        tx.send(Chunk { gen: 0, track: 1, rate: 44_100, channels: 2, start_frame: 0, dur_ms: 0, end: false, gain: 1.585, data }).unwrap();
+        let out: Vec<f32> = (&mut c).take(6000).collect();
+        assert!(c.eq.is_active(), "configuração lida pelo callback");
+        assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.0), "limitador segura o reforço do EQ");
+    }
 
     #[test]
     fn limiter_is_transparent_below_knee_and_bounded() {

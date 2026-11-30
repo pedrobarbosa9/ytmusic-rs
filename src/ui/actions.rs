@@ -87,6 +87,14 @@ pub enum Action {
     NightbotPool(bool),
     /// Lista do pool comunitário (remover músicas / limpar).
     OpenNightbotPool,
+    /// Pedido do chat levado ao topo da fila do Nightbot (id do pedido).
+    NightbotPromote(String),
+    /// Pula o pedido (índice na fila do app) e tira a música do pool comunitário.
+    NightbotSkipUnpool(usize),
+    /// "Salvar fila como playlist" (aba A seguir).
+    SaveQueueAsPlaylist,
+    /// Voto numa faixa de playlist colaborativa (`item_id` da linha; `up` = apoiar).
+    Vote { item_id: String, up: bool },
 }
 
 impl Action {
