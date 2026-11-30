@@ -23,14 +23,15 @@ Detalhes: `docs/ai/technical-map.md` §2 (`ui/`), §3 (`Action`, `DialogAction`,
 ## Cores e textos
 - Cores só pelos acessores `theme::<cor>()`; nenhum `Color32` solto nas telas nem constante de cor fora do `palette!` em `theme.rs`. Cor nova = linha no `palette!` + presets + README.
 - Texto/ícone sobre o destaque: `theme::on_accent()`, nunca `on_dark()` fixo.
-- Todo texto visível em pt-BR. Widgets desenhados à mão expõem rótulo via `widget_info`; barras fixas novas passam por `a11y_group` e entram em `layout_tests::audit`.
+- Todo texto visível em pt-BR. Widgets desenhados à mão expõem rótulo via `widget_info` (no egui 0.37 quem não tem `WidgetInfo` nem entra na árvore de acessibilidade); barras fixas novas chamam `a11y_group(ui, nome)` dentro do painel e entram em `layout_tests::audit`.
+- Entradas (combo, slider, campo) sempre com nome acessível: `dialogs::labeled_row`, `.labelled_by(rótulo.id)` ou `ui.name_inputs(nome, …)` — o kittest 0.37 reprova entrada sem nome.
 
 ## Padrões de código
 - Interação nova = variante em `Action` (`actions.rs`) + braço em `YtmApp::handle_action`; diálogo novo = `Dialog`/`DialogAction` + `handle_dialog`.
-- Popups com submenu: `PopupCloseBehavior::CloseOnClickOutside` + `widgets::close_menus`.
+- egui 0.37: painéis por `egui::Panel::{top,bottom,left,right}(…).show(ui, …)` dentro de `App::ui`; popups por `egui::Popup` (`CloseOnClickOutside` + `widgets::close_menus` nos itens com submenu).
 - Ações otimistas (Gostei, voto) aplicam na hora e desfazem com o valor anterior se a API recusar.
 - Modais altos: rolagem com `altura da tela − 190` (200–470 px) para caber em 900×560.
 
 ## Testes
-- `egui_kittest` (`cargo test layout_`, `v11_`, `v112_`, `v113_`, `v12_`); spinners repintam sempre: `run_steps`, não `run`. Seções abaixo da dobra precisam de `MouseWheel` antes do clique.
+- `egui_kittest` 0.37 (`cargo test layout_`, `v11_`, `v112_`, `v113_`, `v12_`, `v13_`); spinners repintam sempre: `run_steps`, não `run`. `click()` é clique de ponteiro (precisa estar visível): use `click_accesskit()`; eventos por `h.event(…)`.
 - Sem mouse real: nunca cliques por PostMessage nem captura de tela inteira; auditoria visual só por `--shots` (PrintWindow).

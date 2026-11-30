@@ -71,7 +71,7 @@ impl SearchBar {
             .desired_width(width)
             .margin(egui::Margin::symmetric(14, 9))
             .char_limit(200);
-        let resp = ui.add(edit);
+        let resp = ui.name_inputs("Pesquisar", |ui| ui.add(edit));
         if std::mem::take(&mut self.focus_request) {
             resp.request_focus();
         }

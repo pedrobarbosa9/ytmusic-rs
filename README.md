@@ -6,7 +6,7 @@ Cliente desktop nativo e leve para o YouTube Music no Windows, escrito em Rust. 
 
 ## Instalação (Windows 10/11 x64)
 
-1. Baixe `ytmusic-rs-v1.2.0-windows-x64.zip` na página de [Releases](https://github.com/pedrobarbosa9/ytmusic-rs/releases) (e, se quiser, confira o `.sha256`).
+1. Baixe `ytmusic-rs-v1.3.0-windows-x64.zip` na página de [Releases](https://github.com/pedrobarbosa9/ytmusic-rs/releases) (e, se quiser, confira o `.sha256`).
 2. Extraia numa pasta qualquer (ex.: `C:\Programas\ytmusic-rs`).
 3. Abra o `ytmusic-rs.exe`. Pronto: nada para instalar.
 4. (Opcional) **Configurações › Janela e bandeja do sistema**: **Criar atalho no Menu Iniciar** e **Iniciar com o Windows (minimizado na bandeja)**.
@@ -24,6 +24,8 @@ ytmusic-rs\
 ```
 
 **Manter funcionando:** o YouTube muda o player de tempos em tempos. Se as músicas pararem de tocar, abra **Configurações › Extração de áudio (yt-dlp) › Atualizar yt-dlp**. O próprio yt-dlp baixa a versão nova do GitHub e confere as somas assinadas. A versão em uso aparece na mesma tela.
+
+**Versões novas do app:** **Configurações › Sistema e diagnóstico › Verificar atualizações do app** consulta a última release no GitHub; com **Verificar novas versões automaticamente** ligado, a consulta acontece sozinha uma vez por dia e uma versão nova aparece como um aviso discreto (⬆ vX.Y.Z) na barra superior. Nada é baixado nem instalado sozinho: o aviso só abre a página da release.
 
 **Uso 100% portátil:** a pasta pode ir para um pendrive. Para levar também os dados (banco, downloads offline e sessão), defina `YTMUSIC_DATA_DIR`:
 
@@ -52,13 +54,15 @@ Os programas são procurados nesta ordem: a pasta do `ytmusic-rs.exe`, o `PATH` 
 - Títulos em japonês, coreano e chinês (ex.: "宇多田ヒカル - First Love") usam as fontes do próprio Windows (Yu Gothic/Meiryo, Malgun Gothic, Microsoft YaHei), carregadas sem aumentar o uso de memória.
 - Player igual ao site: uma música avulsa vira rádio infinito, automix ao fim de álbuns, chips da fila ("Descobrir", "Em alta"...), arrastar para reordenar, aleatório, repetir (fila ou faixa), Gostei/Não gostei e alternância Música ↔ Vídeo mantendo a posição.
 - Painel com **A seguir**, **Letras** (oficial do YouTube Music ou LRCLIB, sincronizada com clique para pular) e **Relacionados**. As letras ficam guardadas no banco local: abrem na hora da segunda vez e funcionam sem internet (as faixas baixadas levam a letra junto). Títulos de videoclipe como "Artista - Música (Official Video) [HD] ft. Fulano" são limpos numa segunda busca no LRCLIB.
-- **Modo offline**: baixe faixas ou fixe álbuns e playlists inteiros. O player mostra **⬇ Offline** quando toca do disco e **Streaming** quando toca pela internet.
+- **Estatísticas e histórico local** (**Biblioteca › Estatísticas**): **mais tocadas** (últimos 7 dias, últimos 30 dias ou todo o período), **artistas mais ouvidos** e o **histórico local pesquisável** com tudo o que tocou neste computador. Funciona 100% offline, sem login, e mesmo com o histórico da conta Google pausado ou com "Registrar histórico" desligado; clique para tocar ou use o menu para enfileirar.
+- **Modo offline**: baixe faixas ou fixe álbuns e playlists inteiros, em **AAC/M4A** (compatibilidade máxima) ou **Opus/WebM** (cerca de metade do espaço; medido: 2,9 MB contra 5,6 MB na mesma faixa), escolhido em **Configurações › Modo offline**. Ao fixar uma playlist ou um álbum, a aba **Downloads** mostra o progresso do lote (**"Baixando 14 de 80…"**, a faixa atual e os MB) com o botão **Cancelar lote**. Nas Configurações, a barra de armazenamento separa **Músicas offline** e **Cache de capas**, com **Limpar cache de capas** e **Remover faixas não-fixadas**. O player mostra **⬇ Offline** quando toca do disco e **Streaming** quando toca pela internet.
 - **Início rápido**: ao abrir um álbum ou playlist, a URL da primeira faixa (e os dados de volume do YouTube) são preparados em segundo plano (uma de cada vez, só depois de a tela assentar), e ao começar um rádio a segunda faixa já fica pronta. Medido ao vivo: do clique ao som em **~0,05 s** com a faixa preparada, contra ~2,7 s a frio. Clicar enquanto a pré-resolução ainda roda aproveita o mesmo processo do yt-dlp. O áudio chega em fluxo contínuo e o decodificador começa com os primeiros 16 KB.
 - **Saída de áudio, equalizador e crossfade** (**Configurações › Áudio**): escolha o dispositivo (DAC, fone USB, Voicemeeter, Elgato Wave Link…) ou **Padrão do sistema**, com troca na hora; **equalizador de 10 bandas** (31 Hz a 16 kHz, ±12 dB) com pré-amplificação e os presets Flat, Bass Boost, Vocal, Acústico e Personalizado (salvos no banco local), aplicado antes do limitador; **crossfade** de 0 a 5 s, só no aleatório e no rádio/mix (álbuns e playlists em ordem continuam sem lacuna).
 - Reprodução gapless (a próxima faixa é preparada ~20 s antes do fim), normalização de volume e o melhor formato que o YouTube entrega em cada qualidade: **Alta** (Opus ou AAC 256 kbps com Premium; sem Premium, Opus ~130–160 kbps), **Média** (Opus ~130–160 kbps, ou AAC 128 kbps) e **Economia** (Opus ~50–70 kbps, metade dos dados, 48 kHz em banda cheia). O decodificador abre Opus (WebM/Ogg), AAC-LC (M4A), Vorbis, MP3 e FLAC. Se o formato escolhido não abrir, a faixa toca na hora pelo AAC 128 kbps, sem erro na tela.
-- **Rede instável, VPN e proxy**: respostas 502/503/504 e conexões derrubadas são refeitas sozinhas (2 novas tentativas curtas, no YouTube Music e no download do áudio; o yt-dlp repete forçando IPv4). Quando não passa, a tela explica em português (erro de gateway, conexão lenta, proxy, certificado recusado) e sugere trocar o servidor da VPN.
+- **Rede instável, VPN e proxy**: respostas 502/503/504 e conexões derrubadas são refeitas sozinhas (2 novas tentativas curtas, no YouTube Music e no download do áudio; o yt-dlp repete forçando IPv4). Numa **troca de Wi-Fi ou micro-queda** no meio da música, o streaming espera a rede voltar por até **20 s** (ajustável em **Configurações › Reprodução**, 0–120 s) e retoma o download do byte exato onde parou; uma conexão parada por 8 s conta como queda. Quando não passa, a tela explica em português (erro de gateway, conexão lenta, proxy, certificado recusado) e sugere trocar o servidor da VPN.
 - **Nightbot Song Request**: o app vira o player dos pedidos do chat (sem o player do Nightbot aberto no navegador). Veja abaixo.
-- **Temas**: YouTube Music Dark (padrão), OLED Preto Puro, Meia-Noite, Alto Contraste e temas próprios em JSON, com troca instantânea.
+- **Temas**: YouTube Music Dark (padrão), OLED Preto Puro, Meia-Noite, Alto Contraste e temas próprios em JSON, com troca instantânea, **cor de destaque** própria sobre qualquer tema e **Duplicar tema atual como JSON**.
+- **Diagnóstico**: **Configurações › Sistema e diagnóstico** mostra as versões exatas em uso (ytmusic-rs, yt-dlp, deno/node e libopus), **Abrir pasta de logs** e **Copiar resumo de diagnóstico** (versões, preferências técnicas e os últimos avisos do log, sem conta, cookies, tokens, IPs nem caminhos com o seu nome de usuário).
 - **Integração com o Windows**: controles de mídia do sistema (overlay e teclas físicas), ícone na bandeja com a **música atual no topo do menu** e **Pausar/Reproduzir** conforme o estado, fechar ou minimizar para a bandeja (a interface hiberna e a música continua), iniciar com o Windows já na bandeja e atalho no Menu Iniciar.
 - **Fechar pela primeira vez**: o X pergunta se é para **Minimizar para a bandeja** ou **Sair do aplicativo**, com **Lembrar minha escolha** (dá para mudar depois em Configurações).
 - **Janela e mini-player lembram posição e tamanho** (conferidos contra os monitores conectados: um monitor desligado nunca deixa a janela fora da tela). O mini-player tem barra de progresso que dá para clicar ou arrastar, **Gostei** rápido, "sempre no topo" e a opção **opacidade reduzida quando sem foco**.
@@ -98,7 +102,7 @@ Para overlays (OBS → Texto de arquivo), ligue **Gravar a faixa atual em now_pl
 
 ### Temas
 
-**Configurações › Aparência › Tema** troca na hora (Cancelar volta ao anterior). Para criar um tema, use **Abrir pasta de temas** (`%APPDATA%\ytmusic-rs\themes`) e crie um `.json` como o `exemplo-ambar.json` que já vem lá:
+**Configurações › Aparência › Tema** troca na hora (Cancelar volta ao anterior). **Cor de destaque** aplica uma cor própria sobre qualquer tema (8 cores rápidas ou o seletor de cor; **Cor do tema** volta à original), sem editar arquivos. **Duplicar tema atual como JSON** grava `%APPDATA%\ytmusic-rs\themes\<tema>-copia.json` com todas as cores do tema atual (inclusive o destaque escolhido), seleciona a cópia e mostra o arquivo no Explorer: edite e escolha o tema de novo para recarregar. Para criar um tema do zero, use **Abrir pasta de temas** e crie um `.json` como o `exemplo-ambar.json` que já vem lá:
 
 ```json
 { "name": "Meu tema", "base": "midnight", "colors": { "accent": "#ff8800", "row_hover": "#ffffff14" } }
@@ -133,7 +137,8 @@ Para overlays (OBS → Texto de arquivo), ligue **Gravar a faixa atual em now_pl
 - O pool comunitário guarda no banco local só título, artista, duração e o nome de exibição de quem pediu; nada disso sai do computador.
 - O yt-dlp roda sem cookies. Só quando uma faixa exige conta é que os cookies vão pelo **stdin** do processo, nunca em arquivo ou na linha de comando.
 - Conexões apenas por HTTPS (rustls, com as autoridades certificadoras da Mozilla embutidas, não as do Windows) e só para domínios do YouTube/Google, do LRCLIB (letras) e, se você conectar, da API do Nightbot. Certificado inválido nunca é aceito: uma VPN, proxy ou antivírus que intercepte o HTTPS faz a conexão falhar com o aviso "Conexão segura recusada". O proxy das variáveis `HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` é respeitado (túnel com o HTTPS ponta a ponta). As miniaturas vêm apenas dos CDNs de imagem do Google (e, para a arte dos mixes personalizados, de `music.youtube.com/image/`).
-- O histórico de reprodução vai para a sua conta só se "Registrar histórico" estiver ligado nas Configurações.
+- O histórico de reprodução vai para a sua conta só se "Registrar histórico" estiver ligado nas Configurações. O histórico local (aba Estatísticas) fica só no banco do computador.
+- **Verificador de atualização**: o único endereço do GitHub que o app consulta é `https://api.github.com/repos/pedrobarbosa9/ytmusic-rs/releases/latest` (allowlist exata, sem cookies nem dados da conta; só o `User-Agent` `ytmusic-rs/<versão>` que a API exige). A consulta automática vem **desligada**; o botão consulta só quando clicado.
 - Mensagens de erro e o log nunca mostram URLs assinadas, IPs (servidor de VPN/proxy, IP público), credenciais de proxy, cookies ou tokens.
 - "Iniciar com o Windows" grava só o valor `ytmusic-rs` em `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (sem administrador), com o caminho do programa entre aspas; desligar apaga o valor. O atalho do Menu Iniciar é criado pela API do Windows (sem PowerShell) na pasta "Programas" do seu usuário.
 - Dados locais: `%LOCALAPPDATA%\ytmusic-rs` (banco, cache de capas, downloads offline, log).
@@ -159,7 +164,9 @@ Para overlays (OBS → Texto de arquivo), ligue **Gravar a faixa atual em now_pl
 | Sem som depois de trocar a saída de áudio | O dispositivo foi desconectado: o app volta para o padrão do sistema sozinho; escolha de novo em **Configurações › Áudio** quando ele voltar. |
 | O crossfade não acontece num álbum | É de propósito: crossfade só no aleatório e no rádio/mix; álbuns e playlists em ordem ficam sem lacuna (gapless). |
 | A janela abriu no lugar errado depois de mudar de monitor | A posição salva só é usada se a barra de título cair num monitor conectado; senão a janela abre no centro. |
-| Logs para relatar um problema | `%LOCALAPPDATA%\ytmusic-rs\ytmusic-rs.log` (sem cookies nem tokens). |
+| A música para ao trocar de Wi-Fi | A espera por reconexão (padrão 20 s) cobre trocas rápidas; para redes que demoram mais, aumente em **Configurações › Reprodução › Reconexão em quedas de rede**. |
+| Downloads offline ocupando muito espaço | Mude o formato para **Opus/WebM** (vale para os novos downloads) e use **Remover faixas não-fixadas**/**Limpar cache de capas** em **Configurações › Modo offline**. |
+| Logs para relatar um problema | **Configurações › Sistema e diagnóstico › Abrir pasta de logs** (`%LOCALAPPDATA%\ytmusic-rs\ytmusic-rs.log`, sem cookies nem tokens) e **Copiar resumo de diagnóstico** para colar no relato. |
 
 ## Consumo de recursos (release, Ryzen 7 5700X, RTX 5060 Ti, Windows 11)
 
@@ -187,7 +194,8 @@ A arquitetura, os contratos internos e as decisões técnicas estão em [`CLAUDE
 
 ## Limitações
 
-- O HE-AAC (itag 139) não é usado, porque o decodificador não tem SBR. Os downloads offline são sempre AAC/M4A (Alta: 256 kbps se a conta tiver, senão 128 kbps).
+- O HE-AAC (itag 139) não é usado, porque o decodificador não tem SBR. Downloads offline em AAC/M4A: Alta = 256 kbps se a conta tiver, senão 128 kbps; em Opus/WebM: Alta = itag 251 (~130–160 kbps), Média = 250 (~70 kbps), Economia = 249 (~50 kbps). Trocar o formato não converte os arquivos já baixados.
+- As estatísticas contam uma reprodução por faixa iniciada (inclusive as puladas) e o "tempo de música" soma a duração das faixas, então é aproximado.
 - O "Gostei" das linhas vem com a página: uma curtida feita em outro aparelho aparece ao recarregar a tela. A busca informa só "curtida" ou "não curtida" (o "Não gostei" aparece nas outras listas).
 - A alternância Música ↔ Vídeo depende de o YouTube Music oferecer a versão vinculada para a conta/região.
 - Playlists colaborativas: o convite de colaboradores fica no site (o botão **Gerenciar colaboração** abre a playlist lá); o painel "Colaborar" é carregado sob demanda pelo cliente web e não tem endpoint público na resposta da playlist. Os votos chegam com a página: votos de outras pessoas aparecem ao recarregar.

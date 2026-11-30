@@ -190,8 +190,11 @@ fn stats(ui: &mut Ui, st: &PageState, cx: &mut Ctx, out: &mut Vec<Action>) {
     ui.label(egui::RichText::new(STATS_HISTORY).font(theme::font_bold(20.0)));
     ui.label(
         egui::RichText::new(format!(
-            "{} faixas tocadas neste computador (a mais recente primeiro). Funciona offline e não depende do histórico da conta.",
-            s.history.tracks.len()
+            "{} neste computador (a mais recente primeiro). Funciona offline e não depende do histórico da conta.",
+            match s.history.tracks.len() {
+                1 => "1 faixa tocada".to_owned(),
+                n => format!("{n} faixas tocadas"),
+            }
         ))
         .font(theme::font(12.0))
         .color(theme::text_dim()),

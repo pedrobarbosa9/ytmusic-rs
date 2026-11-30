@@ -478,3 +478,17 @@ fn layout_themes_and_nightbot_request() {
     assert_eq!(h.state().ctx.global_style().visuals.panel_fill, theme::Palette::DEFAULT.bg);
     assert!(problems.is_empty(), "problemas de layout:\n{}", problems.join("\n"));
 }
+
+/// v1.3: o aviso de versão nova (⬆ vX.Y.Z) cabe na barra superior sem cobrir a busca.
+#[test]
+fn layout_update_notice_fits_top_bar() {
+    let mut problems = Vec::new();
+    for size in [[900.0, 560.0], [1280.0, 720.0]] {
+        let mut h = app_harness(Variant { size, ppp: 1.0, panel: false, deps_banner: false });
+        h.state_mut().app_update = crate::api::github::parse_release(br#"{"tag_name":"v9.9.9"}"#).unwrap();
+        h.run_steps(3);
+        h.get_by_label("⬆ v9.9.9");
+        problems.extend(audit(&h, &format!("aviso de versão {size:?}"), false));
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}

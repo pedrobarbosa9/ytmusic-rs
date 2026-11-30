@@ -1,6 +1,6 @@
 # ytmusic-rs — guia rápido
 
-Cliente desktop nativo do YouTube Music em Rust, só para **Windows** (x64, CRT estático). InnerTube `WEB_REMIX` + egui 0.31/glow + symphonia/libopus + cpal (saída escolhida, EQ de 10 bandas, crossfade) + yt-dlp/deno + integração do Windows (SMTC, bandeja, atalhos globais, autostart) + Nightbot Song Request (atrás do trait `SongRequestProvider`) + arquivos para o OBS. **v1.2.0** em `github.com/pedrobarbosa9/ytmusic-rs`, branch `main`. **UI, mensagens, comentários e commits em pt-BR.**
+Cliente desktop nativo do YouTube Music em Rust, só para **Windows** (x64, CRT estático). InnerTube `WEB_REMIX` + egui 0.37/glow + symphonia/libopus + cpal (saída escolhida, EQ de 10 bandas, crossfade) + yt-dlp/deno + integração do Windows (SMTC, bandeja, atalhos globais, autostart) + Nightbot Song Request (atrás do trait `SongRequestProvider`) + arquivos para o OBS + estatísticas locais, offline AAC/Opus, diagnóstico e verificador de atualização. **v1.3.0** em `github.com/pedrobarbosa9/ytmusic-rs`, branch `main`. **UI, mensagens, comentários e commits em pt-BR.**
 
 ## Contexto sob demanda
 
@@ -41,7 +41,7 @@ Regras por caminho (carregadas sozinhas ao tocar nos arquivos): `.claude/rules/{
 
 - Preserve a arquitetura e os contratos do §3: interação nova = variante em `Action` + braço em `YtmApp::handle_action`; preferência nova = campo em `Settings` + `Default` + `Store::settings`/`save_settings` + teste `settings_roundtrip`.
 - Confirme símbolos e assinaturas no código antes de editar; não confie só no mapa.
-- Evite dependências novas. Versões fixadas por motivo (§7): `tray-icon 0.21`, `global-hotkey 0.7`, `souvlaki 0.9`, egui 0.31, `symphonia-adapter-libopus 0.2.9`.
+- Evite dependências novas. Versões fixadas por motivo (§7): `tray-icon 0.21`, `global-hotkey 0.7`, `souvlaki 0.9`, `symphonia-adapter-libopus 0.2.9`; egui/eframe/kittest 0.37 com `egui/monochrome_emoji_fonts` (sem ele os ícones viram tofu). Único endpoint do GitHub no app: `validate::UPDATE_URL`.
 - Textos de UI em pt-BR; cores só por `theme::<cor>()`; fontes só por `theme::font*` (9 tamanhos).
 - Mudou contrato, esquema, endpoint ou aprendeu uma causa-raiz? Atualize a seção do mapa no mesmo commit. Mudou muito um arquivo? Atualize a linha dele no §2.
 - GUI sem mouse real: o usuário usa o PC durante os testes. Use `egui_kittest`, `--soak` ou `--shots` (PrintWindow), nunca cliques/capturas de tela inteira.
@@ -49,14 +49,14 @@ Regras por caminho (carregadas sozinhas ao tocar nos arquivos): `.claude/rules/{
 ## Comandos principais
 
 ```powershell
-cargo test                                           # 221 offline; os 40 #[ignore] exigem rede, yt-dlp, dispositivo de áudio ou CONTA REAL
+cargo test                                           # 238 offline; os 42 #[ignore] exigem rede, yt-dlp, dispositivo de áudio ou CONTA REAL
 cargo clippy --all-targets -- -D warnings            # obrigatório limpo
 cargo build --release                                # com Opus (precisa do cmake do VS Build Tools 2022)
 cargo build --release --no-default-features          # sem libopus/cmake (Economia volta ao AAC-LC)
 ```
 
 - Testes ao vivo: `cargo test <nome> -- --ignored --nocapture` (lista completa no §1). Os `live_auth*` mexem na conta real do usuário (desfazem as mutações): só rode quando pedido.
-- Filtros úteis: `qa_`, `nightbot`, `layout_`, `v12_`, `retry`.
+- Filtros úteis: `qa_`, `nightbot`, `layout_`, `v12_`, `v13_`, `retry`, `local_stats`, `offline`.
 - Release: skill `release-windows` (sempre com `YTMUSIC_DISCORD_APP_ID=1576937265693855836` no ambiente).
 - Shell desta máquina: heredoc com crases quebra o wrapper do Bash — para edições por script, grave um `.py` com Write; `.ps1` com acentos precisa de BOM UTF-8; nunca compile dentro do scratchpad (caminho > 260 quebra o cmake).
 

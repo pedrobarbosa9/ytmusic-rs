@@ -231,14 +231,16 @@ fn filter_bar(ui: &mut Ui, tracks: &[crate::models::Track], focus: bool) -> std:
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
         if f.open {
-            let edit = ui.add(
-                egui::TextEdit::singleline(&mut f.query)
-                    .id(id.with("edit"))
-                    .hint_text(FILTER_HINT)
-                    .margin(egui::vec2(8.0, 7.0))
-                    .desired_width(300.0)
-                    .char_limit(80),
-            );
+            let edit = ui.name_inputs("Filtrar a lista", |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut f.query)
+                        .id(id.with("edit"))
+                        .hint_text(FILTER_HINT)
+                        .margin(egui::vec2(8.0, 7.0))
+                        .desired_width(300.0)
+                        .char_limit(80),
+                )
+            });
             if focus {
                 edit.request_focus();
             }

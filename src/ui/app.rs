@@ -1978,8 +1978,10 @@ impl YtmApp {
                         out.push(Action::Navigate(Route::Home));
                     }
 
-                    let search_w = (ui.available_width() - 260.0).clamp(200.0, 560.0);
-                    ui.add_space(((ui.available_width() - search_w) / 2.0 - 120.0).max(16.0));
+                    // Aviso de versão nova à direita: a busca encolhe para não ficar por baixo.
+                    let extra = if self.app_update.is_some() { 96.0 } else { 0.0 };
+                    let search_w = (ui.available_width() - 260.0 - extra).clamp(200.0, 560.0);
+                    ui.add_space(((ui.available_width() - search_w) / 2.0 - 120.0 - extra).max(16.0));
                     let events = self.search.show(ui, search_w, &mut self.thumbs);
                     self.handle_search_events(events);
 
