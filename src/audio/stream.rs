@@ -69,6 +69,11 @@ impl StreamFile {
         self.cv.notify_all();
     }
 
+    /// Erro do download (HTTP 403, conexão perdida...), se houve.
+    pub fn download_error(&self) -> Option<String> {
+        self.st.lock().unwrap().error.clone()
+    }
+
     pub fn reader(self: &Arc<Self>, shared: Arc<Shared>, epoch: u64) -> io::Result<StreamReader> {
         Ok(StreamReader { file: File::open(&self.path)?, file_pos: 0, pos: 0, sf: self.clone(), shared, epoch })
     }
@@ -97,6 +102,14 @@ fn parse_total(resp: &reqwest::Response) -> Option<u64> {
     } else {
         resp.content_length()
     }
+}
+
+/// Áudio/vídeo ou binário genérico. HTML/JSON/texto = página de erro ou de
+/// consentimento no lugar do arquivo de mídia.
+fn is_media_type(v: Option<&reqwest::header::HeaderValue>) -> bool {
+    let Some(ct) = v.and_then(|v| v.to_str().ok()) else { return true };
+    let ct = ct.trim().to_ascii_lowercase();
+    ct.starts_with("audio/") || ct.starts_with("video/") || ct.starts_with("application/octet-stream") || ct.is_empty()
 }
 
 async fn download(http: reqwest::Client, url: String, mut file: File, weak: Weak<StreamFile>) {
@@ -154,9 +167,26 @@ async fn download(http: reqwest::Client, url: String, mut file: File, weak: Weak
                 continue;
             }
         };
+        // Redirecionamento que a política recusou (host fora da allowlist) chega aqui
+        // como resposta 3xx sem corpo: antes virava "arquivo vazio" e a sondagem do
+        // symphonia acusava "formato não suportado". Agora é erro do download.
+        if !resp.status().is_success() {
+            let to = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|l| l.to_str().ok())
+                .and_then(crate::util::validate::https_host)
+                .unwrap_or_else(|| "destino desconhecido".into());
+            fail(&weak, format!("download falhou: HTTP {} (redirecionamento para {to} recusado)", resp.status().as_u16()));
+            return;
+        }
+        if offset == 0 && !is_media_type(resp.headers().get(reqwest::header::CONTENT_TYPE)) {
+            fail(&weak, "download falhou: o servidor de mídia não respondeu com áudio".into());
+            return;
+        }
         let ignored_range = resp.status() == reqwest::StatusCode::OK;
         if total.is_none() {
-            total = parse_total(&resp);
+            total = parse_total(&resp).filter(|&t| t > 0);
             if let (Some(sf), Some(t)) = (weak.upgrade(), total) {
                 sf.update(|s| s.total = Some(t));
             }

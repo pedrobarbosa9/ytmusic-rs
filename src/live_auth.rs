@@ -78,7 +78,7 @@ async fn live_auth_like_dislike_roundtrip() {
 async fn live_auth_temp_playlist_lifecycle() {
     let (api, _) = api().await;
     let id = api
-        .create_playlist("ytmusic-rs teste temporário", "Criada e excluída pelos testes automáticos.", Privacy::Private, &[])
+        .create_playlist("ytmusic-rs teste temporário", "Criada e excluída pelos testes automáticos.", Privacy::Private, &[], false)
         .await
         .expect("criar");
     println!("playlist temporária criada: {id}");
@@ -104,6 +104,57 @@ async fn live_auth_temp_playlist_lifecycle() {
     api.delete_playlist(&id).await.expect("excluir playlist temporária");
     println!("playlist temporária excluída");
     result.expect("ciclo da playlist");
+}
+
+/// Playlist colaborativa de verdade: criada com `params` "KAE=" (o "Collab" do site),
+/// com uma faixa, aparece com o selo e "Adicionado por" em cada faixa; a comum, sem.
+/// Também lê a playlist colaborativa já existente na conta, se houver. Tudo é excluído no fim.
+#[tokio::test]
+#[ignore]
+async fn live_auth_collaborative_playlist() {
+    let (api, _) = api().await;
+    let mut created = Vec::new();
+    let result: anyhow::Result<()> = async {
+        for collab in [true, false] {
+            let id = api
+                .create_playlist("ytmusic-rs teste colaborativa", "Criada e excluída pelos testes automáticos.", Privacy::Private, &[], collab)
+                .await?;
+            created.push(id.clone());
+            api.add_to_playlist(&id, &[SONG.to_owned()]).await?;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let page = api.browse(&BrowseTarget::new(format!("VL{id}"))).await?;
+            let h = page.header.as_ref().expect("cabeçalho");
+            let added: Vec<bool> = page.tracks.iter().map(|t| t.added_by.is_some()).collect();
+            println!("collab={collab}: selo={} colaboradores={} faixas com autor={added:?}", h.collaborative, h.collaborators);
+            anyhow::ensure!(!page.tracks.is_empty(), "faixa não apareceu");
+            anyhow::ensure!(added.iter().all(|&a| a == collab), "\"Adicionado por\" só na colaborativa");
+            anyhow::ensure!(h.collaborative == collab, "selo de colaborativa");
+            anyhow::ensure!(h.strapline.is_some(), "dono no cabeçalho");
+        }
+        Ok(())
+    }
+    .await;
+    for id in &created {
+        api.delete_playlist(id).await.expect("excluir playlist temporária");
+    }
+    println!("{} playlist(s) temporária(s) excluída(s)", created.len());
+    result.expect("playlist colaborativa");
+
+    // Playlist colaborativa já existente na biblioteca (a do usuário ou uma em que ele colabora).
+    let lib = api.library(crate::models::LibraryTab::Playlists, LibrarySort::RecentlyAdded).await.expect("biblioteca");
+    for item in lib.sections.iter().flat_map(|s| s.items.iter()).take(25) {
+        let Some(b) = &item.browse else { continue };
+        if !b.browse_id.starts_with("VLPL") {
+            continue;
+        }
+        let page = api.browse(b).await.expect("playlist");
+        if let Some(h) = page.header.as_ref().filter(|h| h.collaborative) {
+            let with_author = page.tracks.iter().filter(|t| t.added_by.is_some()).count();
+            println!("colaborativa existente: {} faixas, {with_author} com autor, {} avatares", page.tracks.len(), h.collaborators);
+            assert!(with_author > 0);
+            break;
+        }
+    }
 }
 
 #[tokio::test]
@@ -245,4 +296,45 @@ fn live_auth_controller_switch_end_to_end() {
     player.engine().stop();
     let _ = std::fs::remove_dir_all(dir);
     assert!(after.abs_diff(want) < 3_000, "posição não foi mantida ao alternar");
+}
+
+/// Toda capa da Início logada (inclusive mixes personalizados) passa na allowlist e baixa.
+#[tokio::test]
+#[ignore]
+async fn live_auth_home_covers() {
+    let (api, _) = api().await;
+    let home = api.home(None).await.expect("início");
+    let items: Vec<_> = home.sections.iter().flat_map(|s| s.items.iter()).collect();
+    let missing: Vec<&str> = items.iter().filter(|i| i.thumbnail.is_none()).map(|i| i.title.as_str()).collect();
+    let blocked: Vec<&str> = items
+        .iter()
+        .filter_map(|i| i.thumbnail.as_deref())
+        .filter(|u| !crate::util::validate::is_allowed_image_url(u))
+        .collect();
+    let mixart: Vec<&str> = items.iter().filter_map(|i| i.thumbnail.as_deref()).filter(|u| u.contains("/image/mixart")).collect();
+    println!("Início: {} itens, {} sem capa, {} fora da allowlist, {} mixes com arte gerada", items.len(), missing.len(), blocked.len(), mixart.len());
+    assert!(missing.is_empty() && blocked.is_empty(), "sem capa: {}; bloqueadas: {}", missing.len(), blocked.len());
+    if let Some(u) = mixart.first() {
+        let r = crate::api::build_http_client().unwrap().get(*u).send().await.expect("capa do mix");
+        let ct = r.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
+        let bytes = r.bytes().await.unwrap();
+        println!("arte do mix: {ct}, {} bytes", bytes.len());
+        assert!(ct.starts_with("image/") && bytes.len() > 1000);
+    }
+}
+
+/// Despeja respostas cruas (Início logada, biblioteca de playlists) em `YTM_DUMP_DIR`
+/// para inspecionar estruturas novas (mixes, playlists colaborativas). Nunca versionar.
+/// `$env:YTM_DUMP_DIR="..."; cargo test live_auth_dump -- --ignored --nocapture`
+#[tokio::test]
+#[ignore]
+async fn live_auth_dump_raw() {
+    let Some(dir) = std::env::var_os("YTM_DUMP_DIR").map(std::path::PathBuf::from) else { return };
+    let (api, _) = api().await;
+    let ids: Vec<String> = std::env::var("YTM_DUMP_IDS").unwrap_or("FEmusic_home,FEmusic_liked_playlists".into()).split(',').map(str::to_owned).collect();
+    for id in ids {
+        let v = api.browse_raw(&id, None).await.expect("browse");
+        std::fs::write(dir.join(format!("{id}.json")), serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+        println!("{id}: gravado");
+    }
 }

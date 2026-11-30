@@ -10,7 +10,7 @@ use crate::models::{fmt_duration, AudioQuality, NightbotFallback, PoolEntry, Pri
 // Um diálogo aberto por vez (`Option<Dialog>` no app): o tamanho do maior não pesa.
 #[allow(clippy::large_enum_variant)]
 pub enum Dialog {
-    Create { title: String, description: String, privacy: Privacy, video_ids: Vec<String>, busy: bool, error: Option<String> },
+    Create { title: String, description: String, privacy: Privacy, video_ids: Vec<String>, collaborative: bool, busy: bool, error: Option<String> },
     Edit { playlist_id: String, title: String, description: String, busy: bool, error: Option<String> },
     Delete { playlist_id: String, title: String, busy: bool, error: Option<String> },
     /// `label` = o que será adicionado; `filter` = busca rápida nas playlists.
@@ -29,7 +29,7 @@ pub struct NightbotPanel {
     pub user: Option<String>,
     /// Client Secret digitado (só vai para o arquivo DPAPI; zerado ao fechar).
     pub secret: String,
-    /// Janela de autorização aberta.
+    /// Autorização aberta no navegador, esperando o retorno no loopback.
     pub busy: bool,
     pub error: Option<String>,
     /// Músicas no pool comunitário (atualizado a cada frame).
@@ -53,6 +53,9 @@ impl Drop for NightbotPanel {
 
 pub const NIGHTBOT_CONNECT: &str = "Conectar Nightbot";
 pub const NIGHTBOT_DISCONNECT: &str = "Desconectar";
+pub const NIGHTBOT_CANCEL: &str = "Cancelar conexão";
+pub const NIGHTBOT_COPY_REDIRECT: &str = "Copiar URL de redirecionamento";
+pub const NIGHTBOT_CREATE_APP: &str = "Criar app no Nightbot";
 pub const THEMES_FOLDER: &str = "Abrir pasta de temas";
 /// Interruptor do pool comunitário (A seguir e Configurações).
 pub const POOL_TOGGLE: &str = "Repetir pedidos concluídos aleatoriamente quando a fila acabar";
@@ -107,7 +110,7 @@ impl Dialog {
 
 pub enum DialogAction {
     Close,
-    Create { title: String, description: String, privacy: Privacy, video_ids: Vec<String> },
+    Create { title: String, description: String, privacy: Privacy, video_ids: Vec<String>, collaborative: bool },
     Edit { playlist_id: String, title: String, description: String },
     Delete { playlist_id: String },
     AddTo { playlist_id: String, video_ids: Vec<String> },
@@ -118,8 +121,12 @@ pub enum DialogAction {
     /// Tema escolhido no seletor: aplicado na hora (Cancelar volta ao salvo).
     PreviewTheme(String),
     OpenThemesFolder,
-    /// Abre a janela de autorização do Nightbot (OAuth).
+    /// Abre a autorização do Nightbot no navegador padrão e espera o retorno no loopback.
     NightbotConnect { client_id: String, client_secret: String, redirect: String },
+    /// Desiste da autorização em andamento (o listener loopback fecha na hora).
+    NightbotCancel,
+    /// Copia o Redirect URI para colar no app do Nightbot.
+    CopyNightbotRedirect(String),
     NightbotDisconnect,
     /// Página de apps do Nightbot (criar Client ID/Secret).
     OpenNightbotApps,
@@ -129,6 +136,8 @@ pub enum DialogAction {
 }
 
 pub const SETTINGS_SAVE: &str = "Salvar";
+/// Interruptor do diálogo "Nova playlist" (o "Collab" do site).
+pub const COLLAB_TOGGLE: &str = "Playlist colaborativa (outras pessoas podem adicionar músicas)";
 
 pub const ADD_FILTER_HINT: &str = "Buscar playlists";
 pub const NEW_PLAYLIST: &str = "➕  Nova playlist";
@@ -330,7 +339,12 @@ fn nightbot_section(ui: &mut egui::Ui, draft: &mut Settings, nb: &mut NightbotPa
             });
         }
         None => {
-            hint(ui, "Crie um aplicativo em nightbot.tv/account/applications com o Redirect URI abaixo e cole o Client ID e o Client Secret.");
+            hint(
+                ui,
+                "1) Em nightbot.tv/account/applications, clique em \"New App\" e cole o Redirect URI abaixo (exatamente igual). \
+                 2) Abra o app, clique em \"New Secret\" e cole o Client ID e o Client Secret aqui. \
+                 3) \"Conectar Nightbot\" abre a autorização no seu navegador padrão, onde você já está logado na Twitch/YouTube.",
+            );
             egui::Grid::new("nightbot-app").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                 ui.label("Client ID");
                 ui.add(egui::TextEdit::singleline(&mut draft.nightbot_client_id).desired_width(240.0).char_limit(128));
@@ -348,12 +362,27 @@ fn nightbot_section(ui: &mut egui::Ui, draft: &mut Settings, nb: &mut NightbotPa
                 ui.add(egui::TextEdit::singleline(&mut draft.nightbot_redirect).desired_width(240.0).char_limit(300));
                 ui.end_row();
             });
+            let redirect_error = crate::nightbot::oauth::validate_redirect(&draft.nightbot_redirect).err();
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new(egui::RichText::new(NIGHTBOT_COPY_REDIRECT).strong())).clicked() {
+                    action = Some(DialogAction::CopyNightbotRedirect(draft.nightbot_redirect.trim().to_owned()));
+                }
+                if draft.nightbot_redirect.trim() != crate::models::NIGHTBOT_REDIRECT && ui.button("Usar o padrão").clicked() {
+                    draft.nightbot_redirect = crate::models::NIGHTBOT_REDIRECT.into();
+                }
+            });
+            if let Some(e) = &redirect_error {
+                ui.add(egui::Label::new(egui::RichText::new(e.to_string()).font(theme::font(12.0)).color(theme::error())).wrap());
+            }
             ui.horizontal(|ui| {
                 if nb.busy {
                     ui.add(egui::Spinner::new().size(16.0));
-                    ui.label(egui::RichText::new("Autorize na janela do Nightbot…").font(theme::font(13.0)).color(theme::text_dim()));
+                    ui.label(egui::RichText::new("Autorize no navegador que abriu…").font(theme::font(13.0)).color(theme::text_dim()));
+                    if ui.button(NIGHTBOT_CANCEL).clicked() {
+                        action = Some(DialogAction::NightbotCancel);
+                    }
                 } else {
-                    let ready = !draft.nightbot_client_id.trim().is_empty() && !nb.secret.trim().is_empty();
+                    let ready = !draft.nightbot_client_id.trim().is_empty() && !nb.secret.trim().is_empty() && redirect_error.is_none();
                     if ui.add_enabled(ready, egui::Button::new(NIGHTBOT_CONNECT)).clicked() {
                         action = Some(DialogAction::NightbotConnect {
                             client_id: draft.nightbot_client_id.trim().to_owned(),
@@ -361,7 +390,7 @@ fn nightbot_section(ui: &mut egui::Ui, draft: &mut Settings, nb: &mut NightbotPa
                             redirect: draft.nightbot_redirect.trim().to_owned(),
                         });
                     }
-                    if ui.button("Criar app no Nightbot").clicked() {
+                    if ui.button(NIGHTBOT_CREATE_APP).clicked() {
                         action = Some(DialogAction::OpenNightbotApps);
                     }
                 }
@@ -533,7 +562,7 @@ pub fn show(ctx: &egui::Context, dialog: &mut Dialog, playlists: &[(String, Stri
     let modal = egui::Modal::new(egui::Id::new("playlist-dialog")).show(ctx, |ui| {
         ui.set_width(420.0);
         match dialog {
-            Dialog::Create { title, description, privacy, video_ids, busy, error } => {
+            Dialog::Create { title, description, privacy, video_ids, collaborative, busy, error } => {
                 header(ui, "Nova playlist");
                 ui.label("Título");
                 ui.add(egui::TextEdit::singleline(title).desired_width(f32::INFINITY).char_limit(150));
@@ -547,6 +576,10 @@ pub fn show(ctx: &egui::Context, dialog: &mut Dialog, playlists: &[(String, Stri
                         }
                     });
                 });
+                ui.checkbox(collaborative, COLLAB_TOGGLE);
+                if *collaborative {
+                    hint(ui, "Convide pessoas pelo link em \"Gerenciar colaboração\" na página da playlist.");
+                }
                 if !video_ids.is_empty() {
                     ui.label(egui::RichText::new(format!("{} música(s) serão adicionadas", video_ids.len())).color(theme::text_dim()));
                 }
@@ -557,6 +590,7 @@ pub fn show(ctx: &egui::Context, dialog: &mut Dialog, playlists: &[(String, Stri
                         description: description.clone(),
                         privacy: *privacy,
                         video_ids: video_ids.clone(),
+                        collaborative: *collaborative,
                     });
                 } else if cancel {
                     action = Some(DialogAction::Close);

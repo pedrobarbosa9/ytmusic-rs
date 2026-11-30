@@ -257,6 +257,10 @@ impl DecoderThread {
     }
 }
 
+/// Início da mensagem quando a sondagem do symphonia recusa o arquivo (o controlador
+/// tenta de novo com AAC-LC/M4A, itag 140).
+pub const UNSUPPORTED_FORMAT: &str = "formato de áudio não suportado";
+
 /// Codecs do symphonia + Opus (libopus estático, recurso `opus`).
 pub(crate) fn codecs() -> &'static symphonia::core::codecs::CodecRegistry {
     static REG: std::sync::OnceLock<symphonia::core::codecs::CodecRegistry> = std::sync::OnceLock::new();
@@ -281,9 +285,20 @@ fn open_track(
     let mss = MediaSourceStream::new(Box::new(reader), Default::default());
     let mut hint = Hint::new();
     hint.with_extension("m4a");
-    let probed = symphonia::default::get_probe()
-        .format(&hint, mss, &FormatOptions { enable_gapless: true, ..Default::default() }, &MetadataOptions::default())
-        .context("formato de áudio não suportado")?;
+    let probed = match symphonia::default::get_probe().format(
+        &hint,
+        mss,
+        &FormatOptions { enable_gapless: true, ..Default::default() },
+        &MetadataOptions::default(),
+    ) {
+        Ok(p) => p,
+        // A sondagem para no primeiro erro de leitura e diz "formato não suportado":
+        // um 403 do googlevideo no início do download apareceria como formato inválido.
+        Err(e) => match stream.download_error() {
+            Some(dl) => return Err(anyhow!("{dl}")),
+            None => return Err(anyhow!(e).context(UNSUPPORTED_FORMAT)),
+        },
+    };
     let format = probed.format;
     let track = format
         .tracks()
@@ -521,6 +536,101 @@ mod live_tests {
             assert!(rate >= 44_100, "{}: só AAC-LC de banda cheia (HE-AAC perderia o SBR)", q.label());
             assert!((decoded_s - ts_s).abs() < 1.0, "tempo decodificado diverge dos timestamps (SBR?)");
         }
+    }
+
+    /// Pipeline real completo como o app: faixas da Início -> yt-dlp (anônimo e, se houver
+    /// sessão salva, com a conta) -> download progressivo -> sondagem e 3 s decodificados,
+    /// nas 3 qualidades. `cargo test live_pipeline -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_pipeline_all_qualities() {
+        use crate::models::AudioQuality;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let store = Arc::new(crate::cache::store::Store::in_memory(1).unwrap());
+        // `YTMUSIC_TEST_YTDLP`/`YTMUSIC_TEST_DENO` = layout do pacote da Release (deno ao lado do yt-dlp).
+        let resolver = match (std::env::var("YTMUSIC_TEST_YTDLP"), std::env::var("YTMUSIC_TEST_DENO")) {
+            (Ok(y), Ok(d)) => {
+                println!("ferramentas do pacote: {y}");
+                let tools = crate::audio::resolver::Tools { ytdlp: Some(y.into()), js_runtime: Some(format!("deno:{d}")) };
+                crate::audio::resolver::Resolver::with_tools(store, tools)
+            }
+            _ => crate::audio::resolver::Resolver::new(store),
+        };
+        let http = crate::api::build_http_client().unwrap();
+        let api = crate::api::innertube::InnerTube::new(http.clone(), "pt", "BR");
+        let ids: Vec<String> = rt.block_on(async {
+            api.bootstrap().await.expect("bootstrap");
+            let home = api.home(None).await.expect("início");
+            let mut ids: Vec<String> = home.sections.iter().flat_map(|s| s.items.iter()).filter_map(|i| i.video_id.clone()).collect();
+            // A Início anônima às vezes só traz playlists/álbuns: completa com a busca.
+            for q in ["Queen Bohemian Rhapsody", "宇多田ヒカル First Love", "Anitta Envolver"] {
+                if ids.len() >= 4 {
+                    break;
+                }
+                if let Ok(r) = api.search(q, None).await {
+                    ids.extend(r.items.iter().filter_map(|i| i.video_id.clone()).take(1));
+                }
+            }
+            ids.dedup();
+            ids.truncate(4);
+            ids
+        });
+        assert!(!ids.is_empty(), "Início sem faixas");
+        let session = crate::auth::session::load();
+        println!("faixas da Início: {}; sessão salva: {}", ids.len(), session.is_some());
+        // Abre e decodifica 3 s; erro = texto (como o controlador veria).
+        let attempt = |url: &str, dur: Option<Duration>, tag: u64| -> std::result::Result<(u32, u16, u64), String> {
+            let sf = StreamFile::start(rt.handle(), &http, url.to_owned(), &std::env::temp_dir(), tag).map_err(|e| e.to_string())?;
+            let mut at = open_track(1, sf, 0, dur, 1.0, &shared()).map_err(|e| format!("{e:#}"))?;
+            let mut frames = 0u64;
+            while frames < 3 * at.rate as u64 {
+                match decode_chunk(&mut at, 0) {
+                    Ok(Step::Chunk(c)) => frames += (c.data.len() / c.channels as usize) as u64,
+                    Ok(Step::Eof) => break,
+                    Err(e) => return Err(format!("decodificação: {e:#}")),
+                }
+            }
+            Ok((at.rate, at.channels, frames))
+        };
+        let itag = |u: &str| u.split(['?', '&']).find_map(|kv| kv.strip_prefix("itag=")).unwrap_or("?").to_owned();
+        let mut failures = Vec::new();
+        let mut first_try_failed = 0;
+        let mut runs = 0;
+        for (n, id) in ids.iter().enumerate() {
+            for q in AudioQuality::ALL {
+                for authed in [false, true] {
+                    let s = if authed { match session.as_ref() { Some(s) => Some(s), None => continue } } else { None };
+                    runs += 1;
+                    let tag = format!("faixa {n} {:<8} {}", q.label(), if authed { "logado " } else { "anônimo" });
+                    let first = rt
+                        .block_on(resolver.run_for_test(id, q, s))
+                        .map_err(|e| format!("yt-dlp: {e:#}"))
+                        .and_then(|r| attempt(&r.url, r.duration, 900 + n as u64).map(|ok| (itag(&r.url), r.ext.clone(), ok)));
+                    let result = match first {
+                        Ok(ok) => Ok(ok),
+                        Err(e) => {
+                            // Mesma política do controlador: uma nova tentativa pelo plano B (AAC-LC 140).
+                            first_try_failed += 1;
+                            println!("{tag}: 1ª tentativa falhou ({e}); plano B");
+                            resolver.invalidate(id);
+                            rt.block_on(resolver.resolve_fallback(id, s))
+                                .map_err(|e| format!("plano B yt-dlp: {e:#}"))
+                                .and_then(|r| attempt(&r.url, r.duration, 950 + n as u64).map(|ok| (itag(&r.url), r.ext.clone(), ok)))
+                        }
+                    };
+                    match result {
+                        Ok((itag, ext, (rate, ch, frames))) => println!("{tag}: itag {itag:>3} ext {ext}: {rate} Hz {ch} ch, {frames} frames"),
+                        Err(e) => {
+                            println!("{tag}: FALHOU: {e}");
+                            failures.push(format!("{tag}: {e}"));
+                        }
+                    }
+                }
+            }
+        }
+        println!("{runs} combinações; 1ª tentativa falhou em {first_try_failed} (recuperadas pelo plano B: {})", first_try_failed - failures.len().min(first_try_failed));
+        assert!(failures.iter().all(|f| !f.contains(UNSUPPORTED_FORMAT)), "nenhum \"formato não suportado\"");
+        assert!(failures.is_empty(), "falhas: {failures:#?}");
     }
 
     /// yt-dlp -> download progressivo -> symphonia -> seek. `cargo test -- --ignored live_`

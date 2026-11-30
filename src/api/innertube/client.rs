@@ -21,6 +21,10 @@ use crate::util::validate::{is_safe_token, is_video_id};
 
 pub const YTM_ORIGIN: &str = "https://music.youtube.com";
 
+/// `params` do `playlist/create` (valores do `createPlaylistDialogRenderer` de 29/11/2026).
+const COLLAB_ENABLED_PARAMS: &str = "KAE=";
+const COLLAB_DISABLED_PARAMS: &str = "KAA=";
+
 /// Cliente InnerTube compartilhado (thread-safe; a sessão pode ser trocada em runtime).
 pub struct InnerTube {
     http: reqwest::Client,
@@ -248,6 +252,16 @@ impl InnerTube {
         parser::parse_page(&v)
     }
 
+    /// Testes ao vivo: resposta crua de `browse` (para inspecionar estruturas novas).
+    #[cfg(test)]
+    pub(crate) async fn browse_raw(&self, browse_id: &str, params: Option<&str>) -> Result<Value> {
+        let mut body = json!({ "browseId": browse_id });
+        if let Some(p) = params {
+            body["params"] = json!(p);
+        }
+        self.post("browse", body, &[]).await
+    }
+
     /// Página inicial; `params` = chip de humor/atividade selecionado.
     pub async fn home(&self, params: Option<&str>) -> Result<Page> {
         self.browse(&BrowseTarget::with_params("FEmusic_home", params.map(str::to_owned))).await
@@ -457,18 +471,22 @@ impl InnerTube {
         Ok(v)
     }
 
+    /// `collaborative`: playlist conjunta (o diálogo oficial manda `params` =
+    /// `createPlaylistParamsCollaborationEnabled`, "KAE=", em vez de "KAA=").
     pub async fn create_playlist(
         &self,
         title: &str,
         description: &str,
         privacy: Privacy,
         video_ids: &[String],
+        collaborative: bool,
     ) -> Result<String> {
         let title = validate_title(title)?;
         let mut body = json!({
             "title": title,
             "description": strip_tags(description),
             "privacyStatus": privacy.api(),
+            "params": if collaborative { COLLAB_ENABLED_PARAMS } else { COLLAB_DISABLED_PARAMS },
         });
         if !video_ids.is_empty() {
             ensure!(video_ids.iter().all(|v| is_video_id(v)), "videoId inválido");
@@ -476,6 +494,13 @@ impl InnerTube {
         }
         let v = self.mutate("playlist/create", body).await?;
         parser::parse_created_playlist(&v).ok_or_else(|| anyhow!("playlist criada sem id"))
+    }
+
+    /// Página da playlist no site (o painel "Colaborar" com o link de convite só
+    /// existe lá: o conteúdo dele é carregado sob demanda pelo cliente web).
+    pub fn playlist_web_url(playlist_id: &str) -> Option<String> {
+        let id = playlist_id.strip_prefix("VL").unwrap_or(playlist_id);
+        is_safe_token(id).then(|| format!("https://music.youtube.com/playlist?list={id}"))
     }
 
     pub async fn edit_playlist(

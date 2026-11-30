@@ -6,11 +6,11 @@ Cliente desktop nativo e leve para o YouTube Music no Windows, escrito em Rust. 
 
 ## Instalação (Windows 10/11 x64)
 
-1. Baixe `ytmusic-rs-v1.1.1-windows-x64.zip` na página de [Releases](https://github.com/pedrobarbosa9/ytmusic-rs/releases) (e, se quiser, confira o `.sha256`).
+1. Baixe `ytmusic-rs-v1.1.2-windows-x64.zip` na página de [Releases](https://github.com/pedrobarbosa9/ytmusic-rs/releases) (e, se quiser, confira o `.sha256`).
 2. Extraia numa pasta qualquer (ex.: `C:\Programas\ytmusic-rs`).
 3. Abra o `ytmusic-rs.exe`. Pronto: nada para instalar.
 
-O pacote é **autossuficiente**: traz o `yt-dlp.exe` (extração do áudio) e o `deno.exe` (runtime JS que o yt-dlp usa para faixas que exigem conta e para a qualidade Alta de 256 kbps), ambos binários oficiais com o SHA-256 conferido. O `ytmusic-rs.exe` usa o CRT estático, então também não precisa do Visual C++ Redistributable. O único componente do sistema usado é o WebView2 da janela de login, que já vem no Windows 10/11 atualizado.
+O pacote é **autossuficiente**: traz o `yt-dlp.exe` (extração do áudio) e o `deno.exe` (runtime JS que o yt-dlp usa para faixas que exigem conta e para a qualidade Alta de 256 kbps), ambos binários oficiais com o SHA-256 conferido. O `ytmusic-rs.exe` usa o CRT estático, então também não precisa do Visual C++ Redistributable. O único componente do sistema usado é o WebView2 da janela de login do Google, que já vem no Windows 10/11 atualizado (o Nightbot usa o navegador padrão).
 
 ```
 ytmusic-rs\
@@ -35,7 +35,7 @@ Os programas são procurados nesta ordem: a pasta do `ytmusic-rs.exe`, o `PATH` 
 ## Login
 
 - **Entrar com o Google**: abre uma janela segura num processo separado. Ao terminar, só os cookies da sessão do YouTube ficam salvos, criptografados com DPAPI (só a sua conta do Windows consegue ler). O perfil temporário do navegador é apagado.
-- **Importar do navegador**: o Firefox é lido direto da memória. Os outros navegadores são lidos pelo yt-dlp.
+- **Importar do navegador**: o Firefox é lido de forma nativa, **mesmo aberto** (o `cookies.sqlite` e o `-wal` são copiados com leitura compartilhada para uma pasta privada, lidos e apagados na hora). Os outros navegadores são lidos pelo yt-dlp.
 - **cookies.txt**: arquivo no formato Netscape.
 - Quando a sessão expira, aparece um aviso com o botão "Renovar login", e a música não para.
 
@@ -43,10 +43,13 @@ Os programas são procurados nesta ordem: a pasta do `ytmusic-rs.exe`, o `PATH` 
 
 - Início com chips de humor e rolagem infinita, Explorar, páginas de artista, álbum e playlist, busca com autocomplete, histórico, melhor resultado e filtros.
 - Biblioteca da conta (playlists, curtidas, álbuns, artistas, histórico) e edição de playlists.
+- **Playlists colaborativas**: selo "Playlist colaborativa" com o número de colaboradores, **Adicionado por** em cada faixa (como no site), criação de playlist colaborativa no diálogo "Nova playlist" e o botão **Gerenciar colaboração**, que abre a playlist no YouTube Music para convidar pessoas pelo link.
+- Capas dos mixes personalizados ("Minha Supermix", mixes por tema e de descobertas).
+- Títulos em japonês, coreano e chinês (ex.: "宇多田ヒカル - First Love") usam as fontes do próprio Windows (Yu Gothic/Meiryo, Malgun Gothic, Microsoft YaHei), carregadas sem aumentar o uso de memória.
 - Player igual ao site: uma música avulsa vira rádio infinito, automix ao fim de álbuns, chips da fila ("Descobrir", "Em alta"...), arrastar para reordenar, aleatório, repetir (fila ou faixa), Gostei/Não gostei e alternância Música ↔ Vídeo mantendo a posição.
 - Painel com **A seguir**, **Letras** (oficial do YouTube Music ou LRCLIB, sincronizada com clique para pular) e **Relacionados**. As letras ficam guardadas no banco local: abrem na hora da segunda vez e funcionam sem internet (as faixas baixadas levam a letra junto). Títulos de videoclipe como "Artista - Música (Official Video) [HD] ft. Fulano" são limpos numa segunda busca no LRCLIB.
 - **Modo offline**: baixe faixas ou fixe álbuns e playlists inteiros. O player mostra **⬇ Offline** quando toca do disco e **Streaming** quando toca pela internet.
-- Reprodução gapless (a próxima faixa é preparada ~20 s antes do fim), normalização de volume e qualidade Alta (AAC 256 kbps, Premium) / Média (AAC 128 kbps) / **Economia (Opus ~70 kbps, metade dos dados, 48 kHz em banda cheia)**.
+- Reprodução gapless (a próxima faixa é preparada ~20 s antes do fim), normalização de volume e qualidade Alta (AAC 256 kbps, Premium) / Média (AAC 128 kbps) / **Economia (Opus ~70 kbps, metade dos dados, 48 kHz em banda cheia)**. Se o formato escolhido não abrir, a faixa toca na hora pelo AAC 128 kbps, sem erro na tela.
 - **Nightbot Song Request**: o app vira o player dos pedidos do chat (sem o player do Nightbot aberto no navegador). Veja abaixo.
 - **Temas**: YouTube Music Dark (padrão), OLED Preto Puro, Meia-Noite, Alto Contraste e temas próprios em JSON, com troca instantânea.
 - **Integração com o Windows**: controles de mídia do sistema (overlay e teclas físicas), ícone na bandeja, fechar ou minimizar para a bandeja (a interface hiberna e a música continua) e mini-player sempre no topo.
@@ -57,8 +60,8 @@ Os programas são procurados nesta ordem: a pasta do `ytmusic-rs.exe`, o `PATH` 
 
 ### Nightbot Song Request (pedidos do chat)
 
-1. Em [nightbot.tv/account/applications](https://nightbot.tv/account/applications), crie um aplicativo com o Redirect URI `http://localhost:53682/callback` e gere um Client Secret.
-2. No app: **Configurações › Nightbot Song Request**, cole o Client ID e o Client Secret e clique em **Conectar Nightbot**. Uma janela segura abre a autorização do Nightbot e fecha sozinha ao terminar (nenhum servidor local é aberto; o token fica criptografado com DPAPI em `%APPDATA%\ytmusic-rs\nightbot.dat` e é renovado automaticamente).
+1. Em [nightbot.tv/account/applications](https://nightbot.tv/account/applications), clique em **New App**, dê um nome e cole em Redirect URI exatamente `http://127.0.0.1:48912/callback` (o botão **Copiar URL de redirecionamento** das Configurações copia esse valor). Depois abra o app, clique em **New Secret** e copie o Client ID e o Client Secret.
+2. No app: **Configurações › Nightbot Song Request**, cole o Client ID e o Client Secret e clique em **Conectar Nightbot**. A autorização abre no **seu navegador padrão** (onde você já está logado na Twitch/YouTube); ao autorizar, o navegador volta para `127.0.0.1:48912`, onde o app escuta só até receber essa resposta (prazo de 5 minutos, botão **Cancelar conexão**). O token fica criptografado com DPAPI em `%APPDATA%\ytmusic-rs\nightbot.dat` e é renovado automaticamente. Quem já tinha cadastrado `http://localhost:53682/callback` pode manter: qualquer `http://127.0.0.1:<porta>/…` ou `http://localhost:<porta>/…` funciona, desde que seja igual nos dois lugares.
 3. Ligue o **Modo Nightbot** (nas Configurações ou no botão da aba **A seguir**).
 
 Com o modo ligado, o app consulta a fila do Nightbot a cada 6 s (ajustável de 5 a 30 s, com espera progressiva se a rede falhar): os pedidos tocam logo depois da música atual, na ordem do chat, e a fila e o player mostram **Pedido por @usuario**. Quando um pedido termina, ou quando você clica em Próxima, ele sai da fila do Nightbot. Sem pedidos, a fila/rádio do YouTube Music continua, ou a playlist reserva do Nightbot, se você escolher. Remover um pedido da fila do app também o remove do Nightbot. Feche o player do Nightbot no navegador para não tocar em dobro.
@@ -101,10 +104,10 @@ Para overlays (OBS → Texto de arquivo), ligue **Gravar a faixa atual em now_pl
 ## Privacidade e segurança
 
 - A sessão fica só em `%APPDATA%\ytmusic-rs\session.dat`, criptografada com DPAPI e com permissão de acesso apenas para o seu usuário. Um `session.dat` gravado por uma versão antiga recebe essa permissão automaticamente ao abrir o app, sem novo login. Nada de cookies em logs ou mensagens de erro.
-- O token do Nightbot (e o Client Secret) ficam só em `nightbot.dat`, com DPAPI e a mesma permissão restrita. "Desconectar" revoga o token no Nightbot e apaga o arquivo. A autorização usa um `state` aleatório conferido antes da troca do código; a API do Nightbot não documenta PKCE e exige o Client Secret.
+- O token do Nightbot (e o Client Secret) ficam só em `nightbot.dat`, com DPAPI e a mesma permissão restrita. "Desconectar" revoga o token no Nightbot e apaga o arquivo. A autorização acontece no navegador do sistema; o app só abre a porta de retorno em `127.0.0.1` durante a conexão, aceita apenas a resposta com o `state` aleatório gerado para ela (e com `Host` de loopback) e fecha a porta em seguida. A API do Nightbot não documenta PKCE e exige o Client Secret.
 - O pool comunitário guarda no banco local só título, artista, duração e o nome de exibição de quem pediu; nada disso sai do computador.
 - O yt-dlp roda sem cookies. Só quando uma faixa exige conta é que os cookies vão pelo **stdin** do processo, nunca em arquivo ou na linha de comando.
-- Conexões apenas por HTTPS (rustls) e só para domínios do YouTube/Google, do LRCLIB (letras) e, se você conectar, da API do Nightbot. As miniaturas vêm apenas dos CDNs de imagem do Google.
+- Conexões apenas por HTTPS (rustls) e só para domínios do YouTube/Google, do LRCLIB (letras) e, se você conectar, da API do Nightbot. As miniaturas vêm apenas dos CDNs de imagem do Google (e, para a arte dos mixes personalizados, de `music.youtube.com/image/`).
 - O histórico de reprodução vai para a sua conta só se "Registrar histórico" estiver ligado nas Configurações.
 - Dados locais: `%LOCALAPPDATA%\ytmusic-rs` (banco, cache de capas, downloads offline, log).
 
@@ -117,6 +120,10 @@ Para overlays (OBS → Texto de arquivo), ligue **Gravar a faixa atual em now_pl
 | Parou de tocar tudo de repente | O YouTube muda com frequência: **Configurações › Atualizar yt-dlp**. (Instalado pelo winget? `winget upgrade yt-dlp.yt-dlp`.) |
 | "Sem conexão com a internet" | As músicas baixadas continuam tocando em **Biblioteca › Downloads**. |
 | Janela de login não abre | Instale o WebView2 Runtime da Microsoft. |
+| "Não há suporte para seu navegador" ao conectar o Nightbot | Era a janela embutida da v1.1.1; a partir da v1.1.2 a autorização abre no navegador padrão. |
+| "A porta 48912 já está em uso" | Outro programa usa a porta: feche-o ou troque a porta do Redirect URI nas Configurações **e** no app do Nightbot. |
+| "Formato de áudio não suportado" | Corrigido na v1.1.2: era o servidor de mídia recusando (403) as URLs que o yt-dlp do pacote gerava sem login, mostrado como erro de formato. Se uma faixa ainda falhar ao abrir, o app tenta de novo pelo AAC 128 kbps; persistindo, **Configurações › Atualizar yt-dlp** e envie o log. |
+| Importar do Firefox falha | Na v1.1.2 a importação funciona com o Firefox aberto; confira se você está logado no YouTube nesse perfil do Firefox (o perfil usado é o mais recente). |
 | Pedidos do Nightbot não aparecem | Confira em **A seguir** se o Modo Nightbot está ligado e se há erro ao lado do botão; "Sessão do Nightbot expirou" = conecte de novo nas Configurações. |
 | O pool não toca quando a fila esvazia | O interruptor do pool precisa estar ligado junto com o Modo Nightbot, e o pool precisa ter músicas (só entram pedidos que tocaram até o fim). |
 | Logs para relatar um problema | `%LOCALAPPDATA%\ytmusic-rs\ytmusic-rs.log` (sem cookies nem tokens). |
@@ -151,6 +158,7 @@ A arquitetura, os contratos internos e as decisões técnicas estão em [`CLAUDE
 - A alternância Música ↔ Vídeo depende de o YouTube Music oferecer a versão vinculada para a conta/região.
 - O Discord Rich Presence exige um Application ID criado pelo próprio usuário no portal de desenvolvedores do Discord.
 - Os itens do menu da bandeja são fixos (o rótulo "Reproduzir/Pausar" não muda com o estado).
+- Playlists colaborativas: o convite de colaboradores e a votação nas faixas ficam no site (o botão **Gerenciar colaboração** abre a playlist lá); o painel "Colaborar" é carregado sob demanda pelo cliente web e não tem endpoint público na resposta da playlist.
 - Somente Windows 10/11 x64.
 
 ## Licença

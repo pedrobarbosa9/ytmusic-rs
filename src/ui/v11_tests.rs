@@ -88,14 +88,35 @@ fn settings_nightbot_connect_requires_credentials() {
         }
         _ => panic!("esperava NightbotConnect"),
     }
-    // Autorizando: spinner no lugar do botão; erro aparece na seção.
+    // Copiar o Redirect URI (para colar no app do Nightbot).
     h.state_mut().action = None;
+    h.get_by_label(dialogs::NIGHTBOT_COPY_REDIRECT).click();
+    h.run();
+    assert!(matches!(&h.state().action, Some(DialogAction::CopyNightbotRedirect(u)) if u == crate::models::NIGHTBOT_REDIRECT));
+    h.get_by_label_contains("nightbot.tv/account/applications");
+    // Redirect HTTPS (não chega a este PC): erro na hora e botão desabilitado; "Usar o padrão" corrige.
+    h.state_mut().action = None;
+    if let Dialog::Settings { draft, .. } = &mut h.state_mut().dialog {
+        draft.nightbot_redirect = "https://exemplo.com/cb".into();
+    }
+    h.run_steps(2);
+    h.get_by_label_contains("http://127.0.0.1:<porta>/callback");
+    h.get_by_label(dialogs::NIGHTBOT_CONNECT).click();
+    h.run();
+    assert!(h.state().action.is_none(), "Redirect URI inválido desabilita o botão");
+    h.get_by_label("Usar o padrão").click();
+    h.run_steps(2);
+    assert!(matches!(&h.state().dialog, Dialog::Settings { draft, .. } if draft.nightbot_redirect == crate::models::NIGHTBOT_REDIRECT));
+    // Autorizando: spinner + Cancelar no lugar do botão; erro aparece na seção.
     if let Dialog::Settings { nightbot, .. } = &mut h.state_mut().dialog {
         nightbot.busy = true;
     }
     h.run_steps(2);
     assert!(h.query_by_label(dialogs::NIGHTBOT_CONNECT).is_none());
-    h.get_by_label_contains("Autorize na janela do Nightbot");
+    h.get_by_label_contains("Autorize no navegador");
+    h.get_by_label(dialogs::NIGHTBOT_CANCEL).click();
+    h.run_steps(2);
+    assert!(matches!(h.state().action, Some(DialogAction::NightbotCancel)));
     if let Dialog::Settings { nightbot, .. } = &mut h.state_mut().dialog {
         nightbot.busy = false;
         nightbot.error = Some("autorização negada no Nightbot".into());

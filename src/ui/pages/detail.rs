@@ -140,6 +140,20 @@ pub fn virtual_track_list(
     });
 }
 
+pub const COLLAB_MANAGE: &str = "👥  Gerenciar colaboração";
+
+/// "Playlist colaborativa • 4 colaboradores" (contando quem adicionou as faixas carregadas).
+pub fn collab_badge(h: &PageHeader, p: &Page) -> String {
+    let mut names: Vec<&str> = p.tracks.iter().filter_map(|t| t.added_by.as_deref()).collect();
+    names.sort_unstable();
+    names.dedup();
+    let n = names.len().max(h.collaborators);
+    match n {
+        0 | 1 => "👥  Playlist colaborativa".to_owned(),
+        n => format!("👥  Playlist colaborativa  •  {n} colaboradores"),
+    }
+}
+
 fn collection_header(ui: &mut Ui, p: &Page, h: &PageHeader, browse: Option<BrowseTarget>, cx: &mut Ctx, out: &mut Vec<Action>) {
     let width = ui.available_width();
     let cover = 240.0_f32.min(width * 0.3);
@@ -163,6 +177,9 @@ fn collection_header(ui: &mut Ui, p: &Page, h: &PageHeader, browse: Option<Brows
             }
         }
         y = r.bottom() + 6.0;
+    }
+    if h.collaborative {
+        y = text_line(ui, pos2(x, y), &collab_badge(h, p), theme::font_bold(13.0), theme::accent(), w).bottom() + 6.0;
     }
     for line in [&h.subtitle, &h.second_subtitle] {
         if !line.is_empty() {
@@ -210,6 +227,9 @@ fn collection_header(ui: &mut Ui, p: &Page, h: &PageHeader, browse: Option<Brows
                 }
             }
             if let Some(pid) = &h.library_playlist_id {
+                if h.owned && h.collaborative && widgets::pill(ui, COLLAB_MANAGE, false).on_hover_text("Convidar e gerenciar colaboradores no site").clicked() {
+                    out.push(Action::ManageCollaboration(pid.clone()));
+                }
                 if h.owned {
                     if widgets::pill(ui, "✏  Editar", false).clicked() {
                         out.push(Action::OpenEditPlaylist {

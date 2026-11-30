@@ -1172,6 +1172,7 @@ impl YtmApp {
                         description: String::new(),
                         privacy: Privacy::Private,
                         video_ids,
+                        collaborative: false,
                         busy: false,
                         error: None,
                     });
@@ -1224,6 +1225,13 @@ impl YtmApp {
             Action::OpenUrl(url) => {
                 self.ctx.open_url(egui::OpenUrl::new_tab(url));
             }
+            Action::ManageCollaboration(playlist_id) => match InnerTube::playlist_web_url(&playlist_id) {
+                Some(url) => {
+                    self.ctx.open_url(egui::OpenUrl::new_tab(url));
+                    self.toast("Abrindo a playlist no YouTube Music: use \"Colaborar\" para convidar pessoas");
+                }
+                None => self.toast("Playlist inválida"),
+            },
             Action::ToggleMini => {
                 let on = self.mini.is_none();
                 let ctx = self.ctx.clone();
@@ -1303,6 +1311,21 @@ impl YtmApp {
                     AppMsg::Nightbot(r)
                 }));
             }
+            DialogAction::NightbotCancel => {
+                // Abortar a tarefa derruba o listener loopback junto (porta liberada na hora).
+                if let Some(t) = self.nightbot_task.take() {
+                    t.abort();
+                }
+                if let Some(Dialog::Settings { nightbot, .. }) = &mut self.dialog {
+                    nightbot.busy = false;
+                    nightbot.error = None;
+                }
+                self.toast("Conexão com o Nightbot cancelada");
+            }
+            DialogAction::CopyNightbotRedirect(url) => {
+                self.ctx.copy_text(url);
+                self.toast("URL de redirecionamento copiada: cole no app do Nightbot");
+            }
             DialogAction::NightbotDisconnect => {
                 self.nightbot.send(NbCmd::Disconnect);
                 nightbot::token::delete();
@@ -1349,8 +1372,8 @@ impl YtmApp {
                     self.toast("Configurações salvas");
                 }
             }
-            DialogAction::Create { title, description, privacy, video_ids } => self.mutate(async move {
-                api.create_playlist(&title, &description, privacy, &video_ids).await.map(Mutation::Created)
+            DialogAction::Create { title, description, privacy, video_ids, collaborative } => self.mutate(async move {
+                api.create_playlist(&title, &description, privacy, &video_ids, collaborative).await.map(Mutation::Created)
             }),
             DialogAction::Edit { playlist_id, title, description } => self.mutate(async move {
                 api.edit_playlist(&playlist_id, Some(&title), Some(&description), None).await.map(|_| Mutation::Edited)
@@ -1367,6 +1390,7 @@ impl YtmApp {
                     description: String::new(),
                     privacy: Privacy::Private,
                     video_ids,
+                    collaborative: false,
                     busy: false,
                     error: None,
                 });

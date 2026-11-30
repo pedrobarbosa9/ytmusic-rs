@@ -3,7 +3,7 @@
 //!
 //! - [`api`]: cliente HTTP da API v1 + OAuth (troca/renovação/revogação).
 //! - [`token`]: `nightbot.dat` (DPAPI + ACL só do usuário).
-//! - [`oauth`]: janela WebView2 efêmera que captura o código de autorização.
+//! - [`oauth`]: autorização no navegador padrão + listener loopback efêmero em 127.0.0.1.
 //! - [`sync`]: tarefa tokio do Modo Nightbot (polling, prioridade na fila, conclusão).
 //!
 //! O usuário cria um app em nightbot.tv/account/applications (Redirect URI

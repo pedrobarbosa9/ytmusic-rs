@@ -15,7 +15,7 @@ pub fn is_safe_token(s: &str) -> bool {
 /// (WHATWG: `\` vira `/`, host em minúsculas, IDNA). Recusa credenciais na
 /// URL e portas diferentes de 443. Cortar a string à mão deixava passar
 /// `https://evil.com\.googlevideo.com/` (o host real é evil.com).
-fn https_host(url: &str) -> Option<String> {
+pub(crate) fn https_host(url: &str) -> Option<String> {
     // O parser corrige espaços/controles silenciosamente; aqui é recusa.
     if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return None;
@@ -35,9 +35,18 @@ fn host_in(host: &str, domains: &[&str]) -> bool {
 const IMAGE_HOSTS: &[&str] = &["googleusercontent.com", "ggpht.com", "ytimg.com", "gstatic.com"];
 const STREAM_HOSTS: &[&str] = &["googlevideo.com", "youtube.com"];
 
-/// Só baixa miniaturas por HTTPS dos CDNs de imagem do Google/YouTube.
+/// Só baixa miniaturas por HTTPS dos CDNs de imagem do Google/YouTube. Exceção:
+/// a arte gerada dos mixes personalizados ("Minha Supermix", "Mix de descobertas",
+/// mixes por tema) vem de `https://music.youtube.com/image/mixart?r=…`; nesse host
+/// só o caminho `/image/` é imagem.
 pub fn is_allowed_image_url(url: &str) -> bool {
-    https_host(url).is_some_and(|h| host_in(&h, IMAGE_HOSTS))
+    match https_host(url) {
+        Some(h) if h == "music.youtube.com" => {
+            reqwest::Url::parse(url).is_ok_and(|u| u.path().starts_with("/image/") && !u.path().contains(".."))
+        }
+        Some(h) => host_in(&h, IMAGE_HOSTS),
+        None => false,
+    }
 }
 
 /// URLs de mídia devolvidas pelo yt-dlp devem ser HTTPS do googlevideo
@@ -99,6 +108,20 @@ mod tests {
         assert!(is_allowed_redirect(&reqwest::Url::parse("https://consent.youtube.com/m?x").unwrap()));
         assert!(!is_allowed_redirect(&reqwest::Url::parse("https://evil.com/").unwrap()));
         assert!(!is_allowed_redirect(&reqwest::Url::parse("http://www.youtube.com/").unwrap()));
+        // Arte dos mixes personalizados: só `music.youtube.com/image/…`.
+        assert!(is_allowed_image_url("https://music.youtube.com/image/mixart?r=EMgBGMgBMh4ICBAFGgkvbS8wMmt4N3Qa"));
+        assert!(is_allowed_image_url("https://yt3.googleusercontent.com/abc=w544-h544"));
+        assert!(is_allowed_image_url("https://lh3.googleusercontent.com/abc=w226"));
+        for bad in [
+            "https://music.youtube.com/youtubei/v1/browse",
+            "https://music.youtube.com/watch?v=x",
+            "http://music.youtube.com/image/mixart?r=x",
+            "https://www.youtube.com/image/mixart?r=x",
+            "https://music.youtube.com.evil.com/image/x",
+            "https://music.youtube.com/image/../youtubei/v1/browse",
+        ] {
+            assert!(!is_allowed_image_url(bad), "{bad}");
+        }
         assert!(is_safe_token("VLPLB7ytXqZFMkM"));
         assert!(!is_safe_token("a b"));
     }

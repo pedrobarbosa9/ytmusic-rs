@@ -600,50 +600,59 @@ fn nightbot_rate_limit_malformed_json_and_dropped_connection() {
     r.wait("sem erro no fim", |r| r.handle.status().error.is_none());
 }
 
-/// Processo filho real (`--nightbot-webview`, WebView2 invisível) contra o OAuth
-/// local: o redirect é interceptado, o `state` confere, o código vira tokens, a
-/// gravação DPAPI não tem texto puro e o perfil temporário some. `state` forjado
-/// e autorização negada falham sem trocar código.
-///
-/// Precisa do binário de depuração: `cargo build`, depois
-/// `cargo test e2e_nightbot_oauth -- --ignored --nocapture`.
+/// "Navegador" de teste: segue o 302 do servidor OAuth local até o listener loopback
+/// do app (como o navegador padrão faria) numa thread separada.
+fn fake_browser(url: &str) -> anyhow::Result<()> {
+    let url = url.to_owned();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _ = rt.block_on(async { reqwest::Client::new().get(&url).send().await?.text().await });
+    });
+    Ok(())
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+/// OAuth de ponta a ponta pelo loopback: o navegador (de teste) segue o 302 do
+/// servidor OAuth local até `127.0.0.1:<porta>/callback`, o `state` confere, o
+/// código vira tokens, a gravação DPAPI não tem texto puro e a porta fica livre.
+/// `state` forjado não encerra a espera (só o prazo) e negação falha sem trocar código.
 #[test]
-#[ignore]
-fn e2e_nightbot_oauth_webview_child() {
-    let exe = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/debug/ytmusic-rs.exe");
-    assert!(exe.exists(), "rode `cargo build` antes (falta {})", exe.display());
+fn nightbot_oauth_loopback_end_to_end() {
     let mock = Arc::new(Mutex::new(Mock::new()));
     mock.lock().unwrap().valid_token.clear();
     let base = serve(mock.clone());
     let authorize = format!("{base}/oauth2/authorize");
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let api = NightbotApi::new(reqwest::Client::new(), base.clone());
-    let redirect = "http://localhost:53682/callback"; // ninguém escuta: a navegação é cancelada no filho
-    let profile = std::env::temp_dir().join(format!("ytmusic-rs-login-nb{}", std::process::id()));
+    let port = free_port();
+    let redirect = format!("http://127.0.0.1:{port}/callback");
+    let connect = |timeout: Duration| {
+        rt.block_on(super::oauth::connect_via(&api, &fake_browser, &authorize, timeout, "cid", "segredo-123", &redirect))
+    };
 
     let t0 = Instant::now();
-    let a = rt.block_on(super::oauth::connect_via(&api, &exe, &authorize, "cid", "segredo-123", redirect)).unwrap();
+    let a = connect(Duration::from_secs(20)).unwrap();
     println!("autorizado em {:?}", t0.elapsed());
     assert_eq!((a.access_token.as_str(), a.refresh_token.as_str(), a.user.as_str()), ("tok1", "ref1", "MeuCanal"));
-    assert_eq!((a.client_id.as_str(), a.client_secret.as_str(), a.redirect_uri.as_str()), ("cid", "segredo-123", redirect));
+    assert_eq!((a.client_id.as_str(), a.client_secret.as_str(), a.redirect_uri.as_str()), ("cid", "segredo-123", redirect.as_str()));
     {
         let m = mock.lock().unwrap();
         let q = &m.authorize_queries[0];
         let state = form_value(q, "state").unwrap();
         assert!(state.len() == 32 && state.bytes().all(|b| b.is_ascii_hexdigit()), "state {state}");
         assert_eq!(form_value(q, "scope").as_deref(), Some(super::api::SCOPES));
+        assert_eq!(form_value(q, "redirect_uri").as_deref(), Some(redirect.as_str()));
         assert!(!q.contains("segredo"), "segredo nunca vai para a URL de autorização");
         assert_eq!(m.token_bodies.len(), 1);
         assert!(m.token_bodies[0].contains("code=code1") && m.token_bodies[0].contains("client_secret=segredo-123"));
         let log: Vec<&String> = m.log.iter().filter(|l| !l.contains("favicon")).collect();
         assert_eq!(log, ["GET /oauth2/authorize", "POST /oauth2/token", "GET /1/me"]);
     }
-    // Perfil do WebView2 apagado (em outra thread, com novas tentativas).
-    let t = Instant::now();
-    while profile.exists() && t.elapsed() < Duration::from_secs(15) {
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    assert!(!profile.exists(), "perfil temporário do WebView2 ficou em {}", profile.display());
+    // Listener encerrado logo depois do retorno válido.
+    std::net::TcpListener::bind(("127.0.0.1", port)).expect("porta do loopback liberada");
 
     // Gravação DPAPI do resultado.
     let dir = std::env::temp_dir().join(format!("ytm-nb-e2e-{}", std::process::id()));
@@ -658,14 +667,17 @@ fn e2e_nightbot_oauth_webview_child() {
     assert_eq!(super::token::load_from(&file).as_ref(), Some(&a));
     std::fs::remove_dir_all(&dir).unwrap();
 
-    // `state` forjado e negação: nada de troca de código.
-    for (mode, expect) in [(Authorize::WrongState, "state"), (Authorize::Denied, "negada")] {
-        mock.lock().unwrap().authorize = mode;
-        let err = rt.block_on(super::oauth::connect_via(&api, &exe, &authorize, "cid", "segredo-123", redirect)).unwrap_err();
-        assert!(err.to_string().contains(expect), "{mode:?}: {err}");
-    }
+    // `state` forjado: ignorado (400), a espera continua até o prazo; negação com o
+    // `state` certo encerra na hora. Nenhum dos dois troca código.
+    mock.lock().unwrap().authorize = Authorize::WrongState;
+    let err = connect(Duration::from_secs(2)).unwrap_err();
+    assert!(err.to_string().contains("tempo esgotado"), "state forjado: {err}");
+    mock.lock().unwrap().authorize = Authorize::Denied;
+    let t0 = Instant::now();
+    let err = connect(Duration::from_secs(20)).unwrap_err();
+    assert!(err.to_string().contains("negada") && t0.elapsed() < Duration::from_secs(5), "negação: {err}");
     assert_eq!(mock.lock().unwrap().token_bodies.len(), 1, "nenhuma troca de código depois da 1ª");
-    // Página fora da allowlist: o filho recusa (sem variável de teste não abre nem o servidor local).
-    let bad = rt.block_on(super::oauth::connect_via(&api, &exe, "https://exemplo.com/oauth2/authorize", "cid", "s", redirect));
-    assert!(bad.is_err());
+    // Redirect URI que não é loopback: recusado antes de abrir o navegador.
+    let bad = rt.block_on(super::oauth::connect_via(&api, &fake_browser, &authorize, Duration::from_secs(1), "cid", "s", "https://exemplo.com/cb"));
+    assert!(bad.unwrap_err().to_string().contains("127.0.0.1"));
 }

@@ -429,6 +429,71 @@ fn try_font(defs: &mut FontDefinitions, key: &str, file: &str) -> bool {
     }
 }
 
+/// Fontes CJK do Windows usadas como último recurso (japonês, coreano, chinês),
+/// na ordem de preferência de cada script. `index` = face dentro do `.ttc`.
+const CJK_FONTS: &[(&str, &[&str])] = &[
+    ("cjk-ja", &["YuGothR.ttc", "YuGothM.ttc", "meiryo.ttc", "msgothic.ttc"]),
+    ("cjk-ko", &["malgun.ttf", "gulim.ttc"]),
+    ("cjk-zh", &["msyh.ttc", "simsun.ttc"]),
+];
+/// Teto por arquivo (os maiores do Windows 11 têm ~20 MB).
+const CJK_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Mapeia um arquivo de `%WINDIR%\Fonts` somente leitura e devolve os bytes por
+/// toda a vida do processo. Diferente de `std::fs::read`, as páginas são
+/// compartilhadas com o sistema e só entram na memória quando um glifo é
+/// desenhado: as fontes CJK (10–20 MB cada) não aumentam o privado do app.
+/// O egui usa bytes `'static` sem copiar (`FontRef`); a escala continua com os
+/// mesmos 9 tamanhos, então o atlas só ganha os glifos realmente exibidos.
+#[cfg(windows)]
+fn map_system_font(file: &str) -> Option<&'static [u8]> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Memory::{CreateFileMappingW, MapViewOfFile, FILE_MAP_READ, PAGE_READONLY};
+    let dir = std::env::var_os("WINDIR").map(std::path::PathBuf::from).unwrap_or_else(|| "C:\\Windows".into());
+    let path = dir.join("Fonts").join(file);
+    // Só arquivo comum (nada de link simbólico apontando para outro lugar).
+    let meta = std::fs::symlink_metadata(&path).ok().filter(|m| m.is_file())?;
+    let len = meta.len();
+    if !(1024..=CJK_MAX_BYTES).contains(&len) {
+        return None;
+    }
+    let f = std::fs::File::open(&path).ok()?;
+    // SAFETY: handle de arquivo válido aberto para leitura; mapeamento somente leitura
+    // do arquivo inteiro. A vista fica mapeada até o processo sair (fontes do egui
+    // vivem o processo todo) e o handle do mapeamento pode fechar depois de mapear.
+    unsafe {
+        let map = CreateFileMappingW(f.as_raw_handle() as _, std::ptr::null(), PAGE_READONLY, 0, 0, std::ptr::null());
+        if map.is_null() {
+            return None;
+        }
+        let view = MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0);
+        CloseHandle(map);
+        if view.Value.is_null() {
+            return None;
+        }
+        Some(std::slice::from_raw_parts(view.Value as *const u8, len as usize))
+    }
+}
+
+#[cfg(not(windows))]
+fn map_system_font(_file: &str) -> Option<&'static [u8]> {
+    None
+}
+
+/// Registra as fontes CJK presentes e devolve as chaves, em ordem de fallback.
+fn install_cjk(defs: &mut FontDefinitions) -> Vec<String> {
+    let mut keys = Vec::new();
+    for (key, files) in CJK_FONTS {
+        if let Some((file, bytes)) = files.iter().find_map(|f| map_system_font(f).map(|b| (*f, b))) {
+            defs.font_data.insert((*key).to_owned(), Arc::new(FontData::from_static(bytes)));
+            tracing::debug!("fonte {key}: {file}");
+            keys.push((*key).to_owned());
+        }
+    }
+    keys
+}
+
 /// Fontes + estilo + tema padrão (chamado uma vez ao abrir; o app aplica o
 /// tema salvo logo depois com [`apply`]).
 pub fn install(ctx: &egui::Context) {
@@ -446,6 +511,11 @@ pub fn install(ctx: &egui::Context) {
     } else if let Some(first) = regular.first().cloned() {
         bold_family.insert(0, first);
     }
+    // Japonês/coreano/chinês por último: só caem nelas os glifos que a Segoe UI e
+    // as fontes do egui não têm (títulos como "宇多田ヒカル - First Love").
+    let cjk = install_cjk(&mut defs);
+    regular.extend(cjk.iter().cloned());
+    bold_family.extend(cjk);
     defs.families.insert(FontFamily::Proportional, regular);
     defs.families.insert(bold(), bold_family);
     ctx.set_fonts(defs);

@@ -411,6 +411,10 @@ enum Fault {
     NoContentRange,
     /// 206 sem corpo.
     Empty206,
+    /// 302 para um host que a política de redirecionamento recusa (IP literal).
+    RedirectRefused,
+    /// 200 com uma página HTML (consentimento/erro) no lugar da mídia.
+    HtmlPage,
 }
 
 fn payload() -> Arc<Vec<u8>> {
@@ -458,6 +462,15 @@ fn handle(mut c: TcpStream, fault: Fault, n: u32, data: &[u8]) {
         Fault::FlakyThenOk if n == 1 => return status(&mut c, "429 Too Many Requests"),
         Fault::Forbidden => return status(&mut c, "403 Forbidden"),
         Fault::AlwaysError => return status(&mut c, "500 Internal Server Error"),
+        Fault::RedirectRefused => {
+            let _ = write!(c, "HTTP/1.1 302 Found\r\nLocation: https://203.0.113.9/videoplayback?sig=x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
+        Fault::HtmlPage => {
+            let body = "<html><body>consent</body></html>";
+            let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            return;
+        }
         Fault::Empty206 => {
             let _ = write!(c, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", data.len());
             return;
@@ -504,8 +517,9 @@ fn download(fault: Fault) -> (std::io::Result<Vec<u8>>, Duration, u32) {
     let data = payload();
     let (url, hits) = serve(fault, data.clone());
     let dir = std::env::temp_dir().join(format!("ytm-qa-stream-{}-{fault:?}", std::process::id()));
-    // Cliente sem `https_only` (o servidor de teste é HTTP local).
-    let http = reqwest::Client::new();
+    // Cliente sem `https_only` (o servidor de teste é HTTP local) e sem seguir
+    // redirecionamentos (o efeito da allowlist do app ao recusar um destino).
+    let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
     let t0 = Instant::now();
     let sf = crate::audio::stream::StreamFile::start(rt.handle(), &http, url, &dir, 1).unwrap();
     let mut reader = sf.reader(shared(), 0).unwrap();
@@ -534,15 +548,25 @@ fn qa_stream_recovers_from_transient_failures() {
 
 #[test]
 fn qa_stream_fails_cleanly_without_hanging() {
-    for (fault, max) in [(Fault::Forbidden, 2.0), (Fault::AlwaysError, 8.0), (Fault::Empty206, 8.0)] {
+    for (fault, max) in [
+        (Fault::Forbidden, 2.0),
+        (Fault::AlwaysError, 8.0),
+        (Fault::Empty206, 8.0),
+        (Fault::RedirectRefused, 2.0),
+        (Fault::HtmlPage, 2.0),
+    ] {
         let (r, took, hits) = download(fault);
         println!("{fault:?}: {:?} em {:.1} s, {hits} pedido(s)", r.as_ref().err().map(|e| e.to_string()), took.as_secs_f32());
         assert!(r.is_err(), "{fault:?} deveria falhar");
         assert!(took.as_secs_f32() < max, "{fault:?} demorou {:.1} s", took.as_secs_f32());
-        if fault == Fault::Forbidden {
-            assert_eq!(hits, 1, "403 não é repetido: o controlador resolve outra URL");
+        if matches!(fault, Fault::Forbidden | Fault::RedirectRefused | Fault::HtmlPage) {
+            assert_eq!(hits, 1, "{fault:?} não é repetido: o controlador resolve outra URL");
         }
         let msg = r.unwrap_err().to_string();
+        if fault == Fault::RedirectRefused {
+            assert!(msg.contains("302") && msg.contains("destino desconhecido"), "IP literal nunca vira host: {msg}");
+            assert!(!msg.contains("203.0.113.9") && !msg.contains("sig="), "{msg}");
+        }
         assert!(!msg.contains("127.0.0.1"), "URL fora das mensagens: {msg}");
     }
 }

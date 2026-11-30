@@ -106,6 +106,11 @@ fn parse_two_column(v: &Value) -> Page {
             }
         }
     }
+    // Colaborativa recém-criada só tem o avatar do dono no `facepile`, mas cada
+    // faixa já traz quem a adicionou.
+    if page.tracks.iter().any(|t| t.added_by.is_some()) {
+        header.collaborative = true;
+    }
     page.title = Some(header.title.clone());
     page.header = Some(header);
     page
@@ -177,7 +182,34 @@ fn parse_responsive_header(h: &Value) -> PageHeader {
         }
     }
     header.library_playlist_id = header.play.as_ref().and_then(|p| p.playlist_id.clone());
+    // `facepile` (2026): playlist comum = 1 avatar + nome do dono (que saiu do
+    // `straplineTextOne`); colaborativa = vários avatares e "…" no lugar do nome.
+    if let Some(fp) = nav(h, &["facepile", "avatarStackViewModel"]) {
+        let avatars = nav_arr(fp, &["avatars"]).len();
+        let owner = nav_str(fp, &["text", "content"]).map(str::trim).filter(|t| !t.is_empty());
+        if header.strapline.is_none() {
+            header.strapline = owner.map(clean_label);
+        }
+        if avatars > 1 || (owner.is_none() && fp.get("decoratedText").is_some()) {
+            header.collaborative = true;
+            header.collaborators = avatars;
+        }
+    }
     header
+}
+
+/// Nome vindo do servidor para exibir: sem caracteres de controle, até 60 caracteres.
+fn clean_label(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).take(60).collect::<String>().trim().to_owned()
+}
+
+/// Playlist colaborativa: quem adicionou a faixa (`contributorsAvatars`).
+fn added_by(r: &Value) -> Option<String> {
+    nav_arr(r, &["contributorsAvatars", "avatarStackViewModel", "avatars"])
+        .first()
+        .and_then(|a| nav_str(a, &["avatarViewModel", "accessibilityText"]))
+        .map(clean_label)
+        .filter(|s| !s.is_empty())
 }
 
 fn legacy_continuation(owner: &Value) -> Option<Continuation> {
@@ -252,6 +284,21 @@ pub fn parse_section(row: &Value) -> Option<Section> {
         SectionLayout::Carousel
     };
     Some(Section { title: title.unwrap_or_default(), strapline, layout, items, more: section_more(shelf) })
+}
+
+/// Miniatura de um item em qualquer das formas que o InnerTube usa: two-row
+/// (`thumbnailRenderer.musicThumbnailRenderer`), lista responsiva
+/// (`thumbnail.musicThumbnailRenderer`), capa quadrada recortada
+/// (`croppedSquareThumbnailRenderer`, mixes/podcasts) ou `thumbnail.thumbnails` direto.
+fn item_thumbnail(r: &Value) -> Option<String> {
+    const PATHS: &[&[&str]] = &[
+        &["thumbnailRenderer", "musicThumbnailRenderer", "thumbnail", "thumbnails"],
+        &["thumbnail", "musicThumbnailRenderer", "thumbnail", "thumbnails"],
+        &["thumbnailRenderer", "croppedSquareThumbnailRenderer", "thumbnail", "thumbnails"],
+        &["thumbnail", "croppedSquareThumbnailRenderer", "thumbnail", "thumbnails"],
+        &["thumbnail", "thumbnails"],
+    ];
+    PATHS.iter().find_map(|p| best_thumbnail(nav_arr(r, p)))
 }
 
 /// Qualquer item de carrossel/lista/grade.
@@ -428,7 +475,7 @@ fn parse_two_row(r: &Value) -> Option<MediaItem> {
         title,
         subtitle: runs_joined(sub_runs),
         artists: artists_from_runs(sub_runs),
-        thumbnail: best_thumbnail(nav_arr(r, &["thumbnailRenderer", "musicThumbnailRenderer", "thumbnail", "thumbnails"])),
+        thumbnail: item_thumbnail(r),
         kind,
         video_id,
         browse,
@@ -494,7 +541,7 @@ fn parse_responsive(r: &Value) -> Option<MediaItem> {
         title,
         subtitle: sub_parts.join(" • "),
         artists,
-        thumbnail: best_thumbnail(nav_arr(r, &["thumbnail", "musicThumbnailRenderer", "thumbnail", "thumbnails"])),
+        thumbnail: item_thumbnail(r),
         kind,
         play: play.or_else(|| {
             video_id.as_ref().map(|v| PlayTarget { video_id: Some(v.clone()), ..Default::default() })
@@ -517,7 +564,7 @@ fn parse_multi_row(r: &Value) -> Option<MediaItem> {
         title,
         subtitle: r.get("subtitle").and_then(text_of).unwrap_or_default(),
         artists: String::new(),
-        thumbnail: best_thumbnail(nav_arr(r, &["thumbnail", "musicThumbnailRenderer", "thumbnail", "thumbnails"])),
+        thumbnail: item_thumbnail(r),
         kind: ItemKind::Episode,
         play,
         video_id: Some(video_id),
@@ -622,7 +669,7 @@ fn parse_track(r: &Value, fallback_artist: Option<&str>, fallback_thumb: Option<
         artist,
         album,
         duration,
-        thumbnail: best_thumbnail(nav_arr(r, &["thumbnail", "musicThumbnailRenderer", "thumbnail", "thumbnails"]))
+        thumbnail: item_thumbnail(r)
             .or_else(|| fallback_thumb.map(str::to_owned)),
         set_video_id: nav_str(r, &["playlistItemData", "playlistSetVideoId"]).map(str::to_owned),
         is_video: kind_from_watch(watch) == ItemKind::Video,
@@ -630,6 +677,7 @@ fn parse_track(r: &Value, fallback_artist: Option<&str>, fallback_thumb: Option<
         artists,
         album_id,
         request: None,
+        added_by: added_by(r),
     })
 }
 
@@ -734,7 +782,7 @@ fn parse_top_result(card: &Value) -> Option<TopResult> {
         title,
         subtitle: runs_joined(sub_runs),
         artists: artists_from_runs(sub_runs),
-        thumbnail: best_thumbnail(nav_arr(card, &["thumbnail", "musicThumbnailRenderer", "thumbnail", "thumbnails"])),
+        thumbnail: item_thumbnail(card),
         kind,
         play: play.or_else(|| video_id.as_ref().map(|v| PlayTarget { video_id: Some(v.clone()), ..Default::default() })),
         video_id,
@@ -896,6 +944,7 @@ fn parse_panel_video(r: &Value) -> Option<Track> {
         is_video: kind_from_watch(watch) == ItemKind::Video,
         counterpart: None,
         request: None,
+        added_by: None,
     })
 }
 
@@ -1209,6 +1258,98 @@ mod tests {
         assert_eq!(c.tracks.len(), 1);
         assert_eq!(c.tracks[0].set_video_id.as_deref(), Some("S1"));
         assert_eq!(c.continuation, Some(Continuation::Command("NEXT".into())));
+    }
+
+    /// Mixes personalizados da Início logada ("Minha Supermix", mixes por tema): a capa
+    /// é gerada em `music.youtube.com/image/mixart` (estrutura da resposta real de 29/11/2026).
+    #[test]
+    fn personalized_mix_cards_keep_their_cover() {
+        let mix = |title: &str, art: &str| {
+            serde_json::json!({"musicTwoRowItemRenderer": {
+                "aspectRatio": "MUSIC_TWO_ROW_ITEM_THUMBNAIL_ASPECT_RATIO_SQUARE",
+                "navigationEndpoint": {"browseEndpoint": {"browseId": "VLRDTMAK5uy_teste123",
+                    "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_PLAYLIST"}}}},
+                "title": {"runs": [{"text": title}]},
+                "subtitle": {"runs": [{"text": "Artista A, Artista B"}]},
+                "thumbnailRenderer": {"musicThumbnailRenderer": {"thumbnail": {"thumbnails": [
+                    {"url": format!("https://music.youtube.com/image/mixart?r={art}200"), "width": 200, "height": 200},
+                    {"url": format!("https://music.youtube.com/image/mixart?r={art}600"), "width": 600, "height": 600}]}}}
+            }})
+        };
+        for (title, art) in [("Minha Supermix", "EMgBGMgBMiMIARo"), ("Mix de descobertas", "EMgBGMgBMh4ICBA")] {
+            let item = parse_item(&mix(title, art)).expect("card");
+            let thumb = item.thumbnail.expect("capa do mix");
+            assert!(thumb.ends_with("200"), "menor ≥ 200 px: {thumb}");
+            assert!(crate::util::validate::is_allowed_image_url(&thumb), "{thumb}");
+        }
+        // Capa quadrada recortada (podcasts/mixes em lista) e `thumbnail.thumbnails` direto.
+        let cropped = serde_json::json!({"musicTwoRowItemRenderer": {
+            "navigationEndpoint": {"browseEndpoint": {"browseId": "VLRDTMAK5uy_x",
+                "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_PLAYLIST"}}}},
+            "title": {"runs": [{"text": "Replay Mix"}]},
+            "thumbnailRenderer": {"croppedSquareThumbnailRenderer": {"thumbnail": {"thumbnails": [
+                {"url": "https://yt3.ggpht.com/abc=s226", "width": 226}]}}}
+        }});
+        assert_eq!(parse_item(&cropped).unwrap().thumbnail.as_deref(), Some("https://yt3.ggpht.com/abc=s226"));
+    }
+
+    /// Playlist colaborativa (estrutura real de 29/11/2026): `facepile` com vários avatares
+    /// e `contributorsAvatars` por faixa; a comum tem 1 avatar e o nome do dono.
+    #[test]
+    fn collaborative_playlist_header_and_rows() {
+        let avatar = |name: Option<&str>| {
+            let mut a = serde_json::json!({"avatarViewModel": {"avatarImageSize": "AVATAR_SIZE_XS",
+                "image": {"sources": [{"url": "https://yt3.ggpht.com/a=s48"}]}}});
+            if let Some(n) = name {
+                a["avatarViewModel"]["accessibilityText"] = serde_json::json!(n);
+            }
+            a
+        };
+        let row = |id: &str, who: Option<&str>| {
+            let mut r = serde_json::json!({"musicResponsiveListItemRenderer": {
+                "flexColumns": [{"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Faixa"}]}}},
+                                {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Artista"}]}}}],
+                "playlistItemData": {"videoId": id, "playlistSetVideoId": "S"}}});
+            if let Some(w) = who {
+                r["musicResponsiveListItemRenderer"]["contributorsAvatars"] =
+                    serde_json::json!({"avatarStackViewModel": {"avatars": [avatar(Some(w))]}});
+            }
+            r
+        };
+        let page = |facepile: serde_json::Value, rows: Vec<serde_json::Value>| {
+            serde_json::json!({"contents": {"twoColumnBrowseResultsRenderer": {
+                "tabs": [{"tabRenderer": {"content": {"sectionListRenderer": {"contents": [
+                    {"musicEditablePlaylistDetailHeaderRenderer": {"playlistId": "PLteste", "header": {"musicResponsiveHeaderRenderer": {
+                        "title": {"runs": [{"text": "Minha lista"}]}, "facepile": facepile}}}}]}}}}],
+                "secondaryContents": {"sectionListRenderer": {"contents": [{"musicPlaylistShelfRenderer": {"contents": rows}}]}}}}})
+        };
+        let collab = parse_page(&page(
+            serde_json::json!({"avatarStackViewModel": {"avatars": [avatar(None), avatar(None), avatar(None)], "decoratedText": {"content": " "}}}),
+            vec![row("dQw4w9WgXcQ", Some("Fulano")), row("jNQXAC9IVRw", Some("Ciclano\u{7}"))],
+        ))
+        .unwrap();
+        let h = collab.header.as_ref().unwrap();
+        assert!(h.collaborative && h.collaborators == 3 && h.owned);
+        assert_eq!(collab.tracks[0].added_by.as_deref(), Some("Fulano"));
+        assert_eq!(collab.tracks[1].added_by.as_deref(), Some("Ciclano"), "sem caracteres de controle");
+
+        let normal = parse_page(&page(
+            serde_json::json!({"avatarStackViewModel": {"avatars": [avatar(None)], "text": {"content": "Dono da Lista"}}}),
+            vec![row("dQw4w9WgXcQ", None)],
+        ))
+        .unwrap();
+        let h = normal.header.as_ref().unwrap();
+        assert!(!h.collaborative);
+        assert_eq!(h.strapline.as_deref(), Some("Dono da Lista"), "dono vem do facepile");
+        assert!(normal.tracks[0].added_by.is_none());
+
+        // Recém-criada: só o avatar do dono, mas as faixas já têm autor.
+        let fresh = parse_page(&page(
+            serde_json::json!({"avatarStackViewModel": {"avatars": [avatar(None)], "text": {"content": "Dono"}}}),
+            vec![row("dQw4w9WgXcQ", Some("Dono"))],
+        ))
+        .unwrap();
+        assert!(fresh.header.as_ref().unwrap().collaborative);
     }
 
     #[test]

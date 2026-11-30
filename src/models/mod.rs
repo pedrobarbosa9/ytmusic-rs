@@ -168,6 +168,10 @@ pub struct PageHeader {
     pub channel_id: Option<String>,
     pub subscribed: Option<bool>,
     pub subscribers: Option<String>,
+    /// Playlist colaborativa (outras pessoas adicionam faixas).
+    pub collaborative: bool,
+    /// Avatares de colaboradores no cabeçalho (o YouTube mostra até 4 e "…").
+    pub collaborators: usize,
 }
 
 /// Página navegável (feed, artista, álbum, playlist, categoria, biblioteca).
@@ -250,6 +254,8 @@ pub struct Track {
     pub album_id: Option<String>,
     /// Pedido do chat (Nightbot Song Request): quem pediu e o id na fila de lá.
     pub request: Option<SongRequest>,
+    /// Playlist colaborativa: quem adicionou a faixa (nome exibido pelo YouTube Music).
+    pub added_by: Option<String>,
 }
 
 /// Origem de uma faixa vinda do Nightbot.
@@ -618,9 +624,9 @@ impl NightbotFallback {
     }
 }
 
-/// Redirect URI padrão sugerido ao criar o app no Nightbot (a navegação para ele é
-/// interceptada pela janela de login; não precisa haver servidor na porta).
-pub const NIGHTBOT_REDIRECT: &str = "http://localhost:53682/callback";
+/// Redirect URI padrão para cadastrar no app do Nightbot: o retorno da autorização
+/// (no navegador padrão) chega ao listener loopback efêmero do app nesta porta.
+pub const NIGHTBOT_REDIRECT: &str = "http://127.0.0.1:48912/callback";
 
 impl Default for Settings {
     fn default() -> Self {

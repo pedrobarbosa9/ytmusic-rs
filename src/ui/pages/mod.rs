@@ -1,6 +1,6 @@
 //! Telas. Cada uma desenha a partir do [`PageState`] e emite [`Action`]s.
 
-mod detail;
+pub(crate) mod detail;
 mod feed;
 mod library;
 mod search;

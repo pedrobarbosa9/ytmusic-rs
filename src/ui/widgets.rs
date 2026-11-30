@@ -375,6 +375,11 @@ pub fn list_row(ui: &mut Ui, item: &MediaItem, thumbs: &mut ThumbCache, playing:
     }
 }
 
+/// "Adicionado por Fulano" (faixas de playlist colaborativa).
+pub fn added_by_label(who: &str) -> String {
+    format!("Adicionado por {who}")
+}
+
 /// Linha de faixa (álbum/playlist/curtidas): índice, capa, título, artista, álbum, duração, menu.
 #[allow(clippy::too_many_arguments)]
 pub fn track_row(
@@ -410,7 +415,12 @@ pub fn track_row(
     let album_w = avail - title_w - artist_w;
     let color = if playing { theme::accent() } else { theme::text() };
     text_line(ui, pos2(x, cy - 9.0), &t.title, theme::font_bold(14.5), color, title_w - 12.0);
-    text_line(ui, pos2(x + title_w, cy - 9.0), &t.artist, theme::font(14.0), theme::text_dim(), artist_w - 12.0);
+    // Playlist colaborativa: artista na linha de cima, quem adicionou embaixo (como no site).
+    let artist_y = if t.added_by.is_some() { cy - 17.0 } else { cy - 9.0 };
+    text_line(ui, pos2(x + title_w, artist_y), &t.artist, theme::font(14.0), theme::text_dim(), artist_w - 12.0);
+    if let Some(who) = &t.added_by {
+        text_line(ui, pos2(x + title_w, cy + 2.0), &added_by_label(who), theme::font(12.0), theme::text_dim(), artist_w - 12.0);
+    }
     if let Some(a) = &t.album {
         text_line(ui, pos2(x + title_w + artist_w, cy - 9.0), a, theme::font(14.0), theme::text_dim(), album_w - 12.0);
     }

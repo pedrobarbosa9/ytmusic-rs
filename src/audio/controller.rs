@@ -222,6 +222,7 @@ impl PlayerHandle {
             warmed: None,
             resolve_task: None,
             recovered: None,
+            aac_fallback: None,
             ended: false,
             radio_seeded: None,
         };
@@ -323,6 +324,9 @@ struct Ctl {
     resolve_task: Option<tokio::task::AbortHandle>,
     /// Última recuperação automática (URL expirada no meio da faixa): uma por faixa a cada minuto.
     recovered: Option<(String, std::time::Instant)>,
+    /// videoId tocado pelo plano B (AAC-LC, itag 140) porque o stream da qualidade
+    /// escolhida não abriu (sondagem do symphonia, download sem áudio, formato ausente).
+    aac_fallback: Option<String>,
     /// A fila terminou (última faixa acabou sem próxima): um pedido novo começa a tocar.
     ended: bool,
     /// videoId do pedido usado para semear o rádio ao fim de uma fila só de pedidos.
@@ -938,6 +942,9 @@ impl Ctl {
         let Some(track) = self.view().queue.items.get(idx).cloned() else { return };
         self.ended = false;
         self.view().resume_at = None;
+        if self.aac_fallback.as_deref() != Some(track.video_id.as_str()) {
+            self.aac_fallback = None;
+        }
         if let Some(old) = self.current.take() {
             self.end_telemetry(self.engine.status().position.as_secs_f64(), false);
             // Metadados só valem para o slot que tocava.
@@ -986,6 +993,7 @@ impl Ctl {
         let settings = self.settings.clone();
         let tx = self.tx.clone();
         let want_meta = settings.normalize || (settings.report_history && api.logged_in());
+        let fallback = !preload && self.aac_fallback.as_deref() == Some(track.video_id.as_str());
         let task = tokio::spawn(async move {
             let video_id = track.video_id.clone();
             // 1) Arquivo offline: toca sem rede; metadados (telemetria) chegam depois.
@@ -1020,7 +1028,15 @@ impl Ctl {
                     Err(_) => None,
                 }
             };
-            let (resolved, meta) = tokio::join!(resolver.resolve(&video_id, settings.quality, session.as_deref()), meta_fut);
+            let resolve = async {
+                if fallback {
+                    tracing::info!("{video_id}: tocando pelo plano B (AAC-LC 140)");
+                    resolver.resolve_fallback(&video_id, session.as_deref()).await
+                } else {
+                    resolver.resolve(&video_id, settings.quality, session.as_deref()).await
+                }
+            };
+            let (resolved, meta) = tokio::join!(resolve, meta_fut);
             let result = resolved.map(|r| Prepared {
                 gain: normalization_gain(meta.as_ref().and_then(|m| m.loudness_lufs), settings.normalize),
                 source: MediaSource::Url(r.url),
@@ -1080,7 +1096,19 @@ impl Ctl {
                 self.announce(idx);
                 self.preload_next();
             }
-            Err(e) => self.fail(idx, redact::error(&e)),
+            Err(e) => {
+                let msg = redact::error(&e);
+                // Formato da qualidade escolhida indisponível/inválido: uma tentativa com
+                // AAC-LC antes de desistir (sem yt-dlp ou sem login, o plano B não ajuda).
+                let hopeless = msg.contains(crate::audio::resolver::YTDLP_MISSING) || msg.contains("faça login");
+                if !hopeless && self.aac_fallback.as_deref() != Some(video_id.as_str()) {
+                    tracing::info!("{video_id}: resolução falhou ({msg}); tentando AAC-LC");
+                    self.aac_fallback = Some(video_id);
+                    self.play_index(idx);
+                    return;
+                }
+                self.fail(idx, msg)
+            }
         }
     }
 
@@ -1200,6 +1228,15 @@ impl Ctl {
                     let recent = |r: &Option<(String, std::time::Instant)>| {
                         r.as_ref().is_some_and(|(v, t)| Some(v) == video_id.as_ref() && t.elapsed() < Duration::from_secs(60))
                     };
+                    let at_start = self.engine.status().position < Duration::from_secs(1);
+                    // O stream escolhido nem abriu (sondagem do symphonia recusou, download
+                    // devolveu algo que não é áudio): plano B com AAC-LC, uma vez por faixa.
+                    if at_start && video_id.is_some() && self.aac_fallback != video_id {
+                        tracing::info!("{} não abriu ({}); tentando AAC-LC", video_id.as_deref().unwrap_or(""), redact::redact(&msg));
+                        self.aac_fallback = video_id;
+                        self.play_index(s.idx);
+                        return;
+                    }
                     if was_current && video_id.is_some() && !recent(&self.recovered) {
                         let pos = self.engine.status().position;
                         tracing::info!("stream interrompido ({}); resolvendo de novo", redact::redact(&msg));
@@ -1316,6 +1353,31 @@ mod live_tests {
 
     fn t(id: &str) -> Track {
         Track { video_id: id.into(), title: id.into(), ..Default::default() }
+    }
+
+    /// Stream primário que não abre (aqui: uma página que não é áudio) -> o controlador
+    /// toca a mesma faixa pelo plano B AAC-LC sem erro na tela e sem pular a fila.
+    /// `cargo test live_controller_aac_fallback -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_controller_aac_fallback() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let api = Arc::new(InnerTube::new(crate::api::build_http_client().unwrap(), "pt", "BR"));
+        let store = Arc::new(crate::cache::store::Store::in_memory(1).unwrap());
+        let resolver = Arc::new(Resolver::new(store.clone()));
+        // HTML do próprio YouTube no lugar do áudio: download "sem áudio" -> não abre.
+        resolver.set_primary_override(Some("https://www.youtube.com/robots.txt".into()));
+        let dir = std::env::temp_dir().join(format!("ytm-live-fb-{}", std::process::id()));
+        let offline = Offline::new(store, dir.clone(), api.clone(), resolver.clone(), rt.handle().clone(), Arc::new(|| {}));
+        let settings = Settings { report_history: false, normalize: false, ..Default::default() };
+        let p = PlayerHandle::spawn(rt.handle(), api, resolver, offline, settings, Arc::new(|| {}));
+        p.engine().set_volume(0.0);
+        p.send(PlayerCmd::PlayTracks { tracks: vec![t("dQw4w9WgXcQ"), t("jNQXAC9IVRw")], start: 0, shuffle: false, playlist_id: None });
+        wait("tocando pelo plano B", 60, &|| p.engine().status().state == PlaybackState::Playing && p.engine().status().position > Duration::from_secs(1));
+        let v = p.view().clone();
+        assert_eq!(v.queue.index, Some(0), "mesma faixa, sem pular");
+        assert!(v.error.is_none(), "sem erro na tela: {:?}", v.error);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Eventos já emitidos, como "Finished:<id>" / "TrackChanged:<id>" / "Stopped".

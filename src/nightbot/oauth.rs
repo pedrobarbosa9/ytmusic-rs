@@ -1,31 +1,39 @@
-//! "Conectar Nightbot": OAuth 2 (authorization code) numa janela WebView2
-//! efêmera, no mesmo padrão do login do Google.
+//! "Conectar Nightbot": OAuth 2 (authorization code) pelo **navegador padrão do
+//! sistema** + um listener **loopback efêmero** em `127.0.0.1` (RFC 8252 §7.3).
 //!
-//! O app executa o próprio binário com `--nightbot-webview <perfil> <url> <redirect>`.
-//! O filho abre a página de autorização do Nightbot e **intercepta a navegação**
-//! para o Redirect URI cadastrado (nenhum servidor local escuta a porta): escreve
-//! só a query (`code`, `state` ou `error`) em stdout e fecha. O pai confere o
-//! `state` (anti-CSRF, 128 bits do `BCryptGenRandom`), troca o código pelos
-//! tokens com o `client_secret` e grava tudo com DPAPI. O perfil temporário do
-//! WebView2 (cookies da Twitch/YouTube) tem ACL só do usuário e é apagado ao fim.
+//! Por que não uma WebView embutida: o login da Twitch recusa o WebView2
+//! ("Não há suporte para seu navegador no momento"). No navegador do usuário a
+//! sessão da Twitch/YouTube já existe e nada dela passa pelo app.
+//!
+//! Fluxo: o app valida o Redirect URI (`http://127.0.0.1:<porta>/…` ou
+//! `localhost`), abre o socket **antes** de abrir o navegador (porta ocupada =
+//! erro claro), abre a página oficial de autorização e espera **uma** requisição
+//! `GET <caminho>?code=…&state=…` com o `state` aleatório (128 bits do
+//! `BCryptGenRandom`). Requisições com outro caminho, outro `Host` ou outro
+//! `state` recebem 404/400 e não encerram a espera; o resto (erro do Nightbot ou
+//! código válido) responde uma página curta e **fecha o listener na hora**.
+//! Prazo de [`AUTH_TIMEOUT`]; "Cancelar" aborta a tarefa (o socket fecha junto).
+//! O código vira tokens com o `client_secret` e tudo vai para o `nightbot.dat`
+//! (DPAPI). Buffers com o código são zerados.
 
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use zeroize::Zeroize;
 
 use super::api::{authorize_url, NightbotApi, AUTHORIZE_URL};
 use super::token::NightbotAuth;
 use crate::util::validate::is_safe_token;
 
-pub const NIGHTBOT_ARG: &str = "--nightbot-webview";
-const OUTPUT_MARKER: &str = "YTM_NIGHTBOT:";
-/// Só em builds de depuração (testes E2E): página de autorização num servidor
-/// local `http://127.0.0.1:<porta>/…`. O executável de release ignora a variável.
-pub const TEST_AUTHORIZE_ENV: &str = "YTMUSIC_TEST_NIGHTBOT_AUTHORIZE";
+/// Tempo máximo esperando o usuário autorizar no navegador.
+pub const AUTH_TIMEOUT: Duration = Duration::from_secs(300);
+/// Tempo para cada conexão mandar a requisição inteira.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// Cabeçalho da requisição de retorno (o navegador manda bem menos).
+const MAX_REQUEST: usize = 8 * 1024;
 
 /// Mesmo esquema, host, porta e caminho, e nada de credenciais/fragmento.
 fn same_endpoint(url: &reqwest::Url, base: &reqwest::Url) -> bool {
@@ -38,38 +46,52 @@ fn same_endpoint(url: &reqwest::Url, base: &reqwest::Url) -> bool {
         && url.fragment().is_none()
 }
 
-/// O filho só abre a página de autorização do Nightbot (ou, em depuração, a do
-/// servidor de teste local indicado pelo pai).
+/// O navegador só recebe a página de autorização oficial do Nightbot.
 pub fn authorize_allowed(url: &str) -> bool {
     let Ok(u) = reqwest::Url::parse(url) else { return false };
-    if same_endpoint(&u, &reqwest::Url::parse(AUTHORIZE_URL).expect("URL fixa")) {
-        return true;
-    }
-    #[cfg(debug_assertions)]
-    if let Some(base) = std::env::var(TEST_AUTHORIZE_ENV).ok().and_then(|b| reqwest::Url::parse(&b).ok()) {
-        return base.scheme() == "http" && base.host_str() == Some("127.0.0.1") && same_endpoint(&u, &base);
-    }
-    false
+    same_endpoint(&u, &reqwest::Url::parse(AUTHORIZE_URL).expect("URL fixa"))
 }
 
-fn test_mode() -> bool {
-    cfg!(debug_assertions) && std::env::var_os(TEST_AUTHORIZE_ENV).is_some()
+/// Destino de loopback de um Redirect URI válido.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Loopback {
+    pub port: u16,
+    /// Caminho sem a barra final (`/callback`).
+    pub path: String,
+    /// `localhost` (o navegador pode tentar `::1` antes de `127.0.0.1`).
+    pub localhost: bool,
 }
 
-/// Redirect URI aceito: `http://localhost`/`127.0.0.1` (qualquer porta) ou HTTPS,
-/// sem credenciais nem fragmento.
+/// Redirect URI aceito: `http://127.0.0.1:<porta>/<caminho>` (ou `localhost`/`[::1]`),
+/// porta explícita ≥ 1024, sem credenciais, query nem fragmento. HTTPS não serve:
+/// o retorno precisa chegar a este computador.
 pub fn validate_redirect(s: &str) -> Result<String> {
+    loopback_of(s).map(|_| s.trim().to_owned())
+}
+
+pub fn loopback_of(s: &str) -> Result<Loopback> {
+    const HELP: &str = "Redirect URI deve ser http://127.0.0.1:<porta>/callback (copie o das Configurações)";
     let s = s.trim();
     if s.chars().any(|c| c.is_whitespace() || c.is_control()) || s.len() > 300 {
-        bail!("Redirect URI inválido");
+        bail!("{HELP}");
     }
-    let u = reqwest::Url::parse(s).map_err(|_| anyhow!("Redirect URI inválido"))?;
-    let local = matches!(u.host_str(), Some("localhost") | Some("127.0.0.1"));
-    let ok_scheme = u.scheme() == "https" || (u.scheme() == "http" && local);
-    if !ok_scheme || !u.username().is_empty() || u.password().is_some() || u.fragment().is_some() || u.host_str().is_none() {
-        bail!("Redirect URI deve ser http://localhost:<porta>/… ou https://…");
+    let u = reqwest::Url::parse(s).map_err(|_| anyhow!("{HELP}"))?;
+    let localhost = u.host_str() == Some("localhost");
+    let loopback = localhost || matches!(u.host_str(), Some("127.0.0.1") | Some("[::1]"));
+    let port = u.port().filter(|&p| p >= 1024);
+    if u.scheme() != "http"
+        || !loopback
+        || port.is_none()
+        || !u.username().is_empty()
+        || u.password().is_some()
+        || u.query().is_some()
+        || u.fragment().is_some()
+    {
+        bail!("{HELP}");
     }
-    Ok(s.to_owned())
+    let path = u.path().trim_end_matches('/');
+    let path = if path.is_empty() { "/".to_owned() } else { path.to_owned() };
+    Ok(Loopback { port: port.unwrap_or_default(), path, localhost })
 }
 
 pub fn validate_client(client_id: &str, client_secret: &str) -> Result<()> {
@@ -81,15 +103,6 @@ pub fn validate_client(client_id: &str, client_secret: &str) -> Result<()> {
         bail!("Client Secret inválido");
     }
     Ok(())
-}
-
-/// A URL navegada é o Redirect URI (mesmo esquema, host, porta e caminho)?
-pub fn is_redirect(uri: &str, redirect: &str) -> bool {
-    let (Ok(a), Ok(b)) = (reqwest::Url::parse(uri), reqwest::Url::parse(redirect)) else { return false };
-    a.scheme() == b.scheme()
-        && a.host_str() == b.host_str()
-        && a.port_or_known_default() == b.port_or_known_default()
-        && a.path().trim_end_matches('/') == b.path().trim_end_matches('/')
 }
 
 /// `state` anti-CSRF: 16 bytes aleatórios do sistema em hex.
@@ -119,12 +132,31 @@ fn fallback_random(buf: &mut [u8; 16]) {
     buf.copy_from_slice(&h.finalize()[..16]);
 }
 
-/// Query do redirect → (`code`, `state`) ou erro do Nightbot (`access_denied`).
-pub fn parse_callback(query: &str, expected_state: &str) -> Result<String> {
+/// O que fazer com uma requisição recebida no listener.
+#[derive(Debug, PartialEq, Eq)]
+enum Callback {
+    /// Não é o retorno esperado (outro caminho, `Host` estranho, `state` errado): segue esperando.
+    Ignore(&'static str),
+    /// Retorno do Nightbot com o `state` certo: código ou erro.
+    Done(std::result::Result<String, String>),
+}
+
+/// Query do redirect com o `state` já conferido → código ou erro do Nightbot.
+#[cfg(test)]
+fn parse_callback(query: &str, expected_state: &str) -> Result<String> {
+    match classify_query(query, expected_state) {
+        Callback::Done(Ok(code)) => Ok(code),
+        Callback::Done(Err(e)) => Err(anyhow!(e)),
+        Callback::Ignore(_) => bail!("resposta do Nightbot não confere (state inválido)"),
+    }
+}
+
+fn classify_query(query: &str, expected_state: &str) -> Callback {
     let mut code = None;
     let mut state = None;
     let mut error = None;
-    for (k, v) in reqwest::Url::parse(&format!("http://x/?{query}")).map_err(|_| anyhow!("resposta inválida"))?.query_pairs() {
+    let Ok(url) = reqwest::Url::parse(&format!("http://x/?{query}")) else { return Callback::Ignore("query inválida") };
+    for (k, v) in url.query_pairs() {
         match k.as_ref() {
             "code" => code = Some(v.into_owned()),
             "state" => state = Some(v.into_owned()),
@@ -132,149 +164,195 @@ pub fn parse_callback(query: &str, expected_state: &str) -> Result<String> {
             _ => {}
         }
     }
-    if let Some(e) = error {
-        if e == "access_denied" {
-            bail!("autorização negada no Nightbot");
-        }
-        bail!("o Nightbot recusou a autorização ({e})");
-    }
+    // Sem o `state` certo nada encerra a espera (nem um "erro" forjado por outra página).
     if state.as_deref() != Some(expected_state) {
-        bail!("resposta do Nightbot não confere (state inválido)");
+        if let Some(c) = code.as_mut() {
+            c.zeroize();
+        }
+        return Callback::Ignore("state inválido");
+    }
+    if let Some(e) = error {
+        return Callback::Done(Err(if e == "access_denied" {
+            "autorização negada no Nightbot".into()
+        } else {
+            format!("o Nightbot recusou a autorização ({e})")
+        }));
     }
     let code = code.filter(|c| !c.is_empty() && c.len() <= 512 && !c.chars().any(|ch| ch.is_whitespace() || ch.is_control()));
-    code.ok_or_else(|| anyhow!("o Nightbot não enviou o código de autorização"))
+    Callback::Done(code.ok_or_else(|| "o Nightbot não enviou o código de autorização".into()))
 }
 
-// ---------------------------------------------------------------------------
-// Processo filho
-// ---------------------------------------------------------------------------
-
-pub fn run_auth_window(profile_dir: PathBuf, url: String, redirect: String) -> Result<()> {
-    use tao::dpi::LogicalSize;
-    use tao::event::{Event, StartCause, WindowEvent};
-    use tao::event_loop::{ControlFlow, EventLoop};
-    use tao::window::WindowBuilder;
-    use wry::{WebContext, WebViewBuilder};
-
-    if !authorize_allowed(&url) || validate_redirect(&redirect).is_err() {
-        bail!("argumentos inválidos");
+/// Analisa a requisição HTTP crua do navegador.
+fn classify_request(raw: &[u8], lb: &Loopback, expected_state: &str) -> Callback {
+    let Ok(text) = std::str::from_utf8(raw) else { return Callback::Ignore("requisição inválida") };
+    let mut lines = text.split("\r\n");
+    let mut first = lines.next().unwrap_or("").split(' ');
+    let (Some("GET"), Some(target), Some(version)) = (first.next(), first.next(), first.next()) else {
+        return Callback::Ignore("método não suportado");
+    };
+    if !version.starts_with("HTTP/1.") || !target.starts_with('/') {
+        return Callback::Ignore("requisição inválida");
     }
-    // Teste E2E (só depuração): janela invisível e sem foco, para não atrapalhar quem usa o PC.
-    let quiet = test_mode();
-    let event_loop = EventLoop::new();
-    let window = WindowBuilder::new()
-        .with_title("Conectar Nightbot — YT Music")
-        .with_inner_size(LogicalSize::new(560.0, 760.0))
-        .with_visible(!quiet)
-        .with_focused(!quiet)
-        .build(&event_loop)
-        .context("não foi possível criar a janela do Nightbot")?;
-
-    let captured: Arc<Mutex<Option<String>>> = Arc::default();
-    let sink = captured.clone();
-    let target = redirect.clone();
-    let mut web_context = WebContext::new(Some(profile_dir));
-    let _webview = WebViewBuilder::with_web_context(&mut web_context)
-        .with_url(&url)
-        .with_user_agent(crate::api::USER_AGENT)
-        // Chegou ao Redirect URI: guarda a query e cancela a navegação (nada sai para a porta local).
-        .with_navigation_handler(move |mut uri: String| {
-            if is_redirect(&uri, &target) {
-                let query = reqwest::Url::parse(&uri).ok().and_then(|u| u.query().map(str::to_owned)).unwrap_or_default();
-                uri.zeroize(); // tem o código de autorização
-                if let Ok(mut c) = sink.lock() {
-                    *c = Some(query);
-                }
-                return false;
-            }
-            true
-        })
-        .build(&window)
-        .context("não foi possível iniciar o WebView2 (o runtime está instalado?)")?;
-    if !quiet {
-        window.set_focus();
+    // `Host` precisa ser o próprio loopback na porta certa (defesa contra DNS rebinding).
+    let host = lines.find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("host")).map(|(_, v)| v.trim()));
+    let port = lb.port.to_string();
+    let host_ok = host.is_some_and(|h| {
+        h.rsplit_once(':').is_some_and(|(name, p)| p == port && matches!(name, "127.0.0.1" | "localhost" | "[::1]"))
+    });
+    if !host_ok {
+        return Callback::Ignore("Host inválido");
     }
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let path = path.trim_end_matches('/');
+    let path = if path.is_empty() { "/" } else { path };
+    if path != lb.path {
+        return Callback::Ignore("caminho desconhecido");
+    }
+    classify_query(query, expected_state)
+}
 
-    let poll = Duration::from_millis(200);
-    event_loop.run(move |event, _, control_flow| {
-        let _ = &web_context;
-        *control_flow = ControlFlow::WaitUntil(Instant::now() + poll);
-        match event {
-            Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
-                let taken = captured.lock().ok().and_then(|mut c| c.take());
-                if let Some(mut q) = taken {
-                    use std::io::Write;
-                    let mut out = std::io::stdout().lock();
-                    let _ = writeln!(out, "{OUTPUT_MARKER}{q}");
-                    let _ = out.flush();
-                    q.zeroize();
-                    *control_flow = ControlFlow::Exit;
-                }
+fn page(title: &str, body: &str) -> String {
+    format!(
+        "<!doctype html><html lang=\"pt-BR\"><head><meta charset=\"utf-8\"><title>{title}</title>\
+         <style>body{{font-family:Segoe UI,sans-serif;background:#0f0f0f;color:#f1f1f1;display:flex;\
+         align-items:center;justify-content:center;height:100vh;margin:0}}main{{max-width:440px;text-align:center}}\
+         h1{{font-size:22px}}p{{color:#aaa}}</style></head><body><main><h1>{title}</h1><p>{body}</p></main></body></html>"
+    )
+}
+
+async fn respond(stream: &mut TcpStream, status: &str, html: &str) {
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\
+         Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\n\
+         Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\nConnection: close\r\n\r\n",
+        html.len()
+    );
+    let _ = stream.write_all(head.as_bytes()).await;
+    let _ = stream.write_all(html.as_bytes()).await;
+    let _ = stream.shutdown().await;
+}
+
+/// Lê uma requisição (até o fim do cabeçalho) e decide o que fazer com ela.
+async fn handle(mut stream: TcpStream, lb: &Loopback, state: &str) -> Callback {
+    let mut raw = Vec::with_capacity(1024);
+    let mut buf = [0u8; 1024];
+    let read = tokio::time::timeout(REQUEST_TIMEOUT, async {
+        while !raw.windows(4).any(|w| w == b"\r\n\r\n") && raw.len() < MAX_REQUEST {
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => return false,
+                Ok(n) => raw.extend_from_slice(&buf[..n]),
             }
-            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
-                *control_flow = ControlFlow::ExitWithCode(2);
-            }
-            _ => {}
         }
+        true
     })
+    .await
+    .unwrap_or(false);
+    buf.zeroize();
+    if !read {
+        raw.zeroize();
+        return Callback::Ignore("requisição incompleta"); // conexão especulativa do navegador
+    }
+    let verdict = classify_request(&raw, lb, state);
+    raw.zeroize();
+    match &verdict {
+        Callback::Ignore("caminho desconhecido") => {
+            respond(&mut stream, "404 Not Found", &page("Página não encontrada", "Esta porta só recebe o retorno do Nightbot.")).await
+        }
+        Callback::Ignore(why) => respond(&mut stream, "400 Bad Request", &page("Requisição recusada", why)).await,
+        Callback::Done(Ok(_)) => {
+            respond(&mut stream, "200 OK", &page("Nightbot conectado", "Pode fechar esta aba e voltar ao YT Music.")).await
+        }
+        Callback::Done(Err(e)) => respond(&mut stream, "200 OK", &page("Nightbot não conectado", e)).await,
+    }
+    verdict
 }
 
-// ---------------------------------------------------------------------------
-// Processo pai
-// ---------------------------------------------------------------------------
+/// Abre o(s) socket(s) do loopback. `localhost` tenta também `[::1]` (o navegador
+/// pode preferir IPv6); `127.0.0.1` é obrigatório.
+async fn bind(lb: &Loopback) -> Result<(TcpListener, Option<TcpListener>)> {
+    let v4 = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, lb.port))).await.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AddrInUse {
+            anyhow!("a porta {} já está em uso por outro programa; feche-o ou troque a porta do Redirect URI (aqui e no app do Nightbot)", lb.port)
+        } else {
+            anyhow!("não foi possível escutar em 127.0.0.1:{}: {e}", lb.port)
+        }
+    })?;
+    let v6 = if lb.localhost { TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, lb.port))).await.ok() } else { None };
+    Ok((v4, v6))
+}
 
-/// Abre a janela de autorização e devolve as credenciais prontas para salvar.
+/// Espera o retorno válido no loopback (o socket fecha ao sair, com sucesso ou não).
+async fn wait_callback(v4: TcpListener, v6: Option<TcpListener>, lb: &Loopback, state: &str, timeout: Duration) -> Result<String> {
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+    loop {
+        let accepted = tokio::select! {
+            _ = &mut deadline => bail!("tempo esgotado esperando a autorização no navegador"),
+            r = v4.accept() => r,
+            r = async { v6.as_ref().expect("checado").accept().await }, if v6.is_some() => r,
+        };
+        let Ok((stream, peer)) = accepted else { continue };
+        if !peer.ip().is_loopback() {
+            continue;
+        }
+        match handle(stream, lb, state).await {
+            Callback::Done(Ok(code)) => return Ok(code),
+            Callback::Done(Err(e)) => bail!("{e}"),
+            Callback::Ignore(why) => tracing::debug!("loopback do Nightbot: requisição ignorada ({why})"),
+        }
+    }
+}
+
+/// Abre a página de autorização oficial no navegador padrão (`ShellExecuteW`, sem shell).
+pub fn open_in_browser(url: &str) -> Result<()> {
+    if !authorize_allowed(url) {
+        bail!("URL de autorização inesperada");
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        let (verb, target) = (wide("open"), wide(url));
+        // SAFETY: strings UTF-16 terminadas em zero que vivem até o fim da chamada.
+        let r = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), target.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
+        if r as isize <= 32 {
+            bail!("não foi possível abrir o navegador padrão (código {})", r as isize);
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    bail!("abrir o navegador só é suportado no Windows")
+}
+
+/// Abre o navegador, espera a autorização e devolve as credenciais prontas para salvar.
 pub async fn connect(api: &NightbotApi, client_id: &str, client_secret: &str, redirect_uri: &str) -> Result<NightbotAuth> {
-    let exe = std::env::current_exe().context("caminho do executável")?;
-    connect_via(api, &exe, AUTHORIZE_URL, client_id, client_secret, redirect_uri).await
+    connect_via(api, &open_in_browser, AUTHORIZE_URL, AUTH_TIMEOUT, client_id, client_secret, redirect_uri).await
 }
 
-/// [`connect`] com o executável do filho e a página de autorização escolhidos
-/// (o teste E2E usa o binário de depuração e um servidor OAuth local).
+/// [`connect`] com o "navegador" e a página de autorização escolhidos (os testes
+/// usam um cliente HTTP que segue o 302 do servidor OAuth local até o loopback).
 pub(crate) async fn connect_via(
     api: &NightbotApi,
-    exe: &Path,
+    open: &(dyn Fn(&str) -> Result<()> + Sync),
     authorize: &str,
+    timeout: Duration,
     client_id: &str,
     client_secret: &str,
     redirect_uri: &str,
 ) -> Result<NightbotAuth> {
     validate_client(client_id, client_secret)?;
     let redirect = validate_redirect(redirect_uri)?;
+    let lb = loopback_of(&redirect)?;
     let client_id = client_id.trim();
     let state = random_state();
     let url = authorize_url(authorize, client_id, &redirect, &state);
 
-    let profile = crate::auth::webview::temp_profile("nb")?;
-    let mut cmd = tokio::process::Command::new(exe);
-    cmd.arg(NIGHTBOT_ARG)
-        .arg(profile.path())
-        .arg(&url)
-        .arg(&redirect)
-        .env_remove(TEST_AUTHORIZE_ENV)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    if authorize != AUTHORIZE_URL {
-        cmd.env(TEST_AUTHORIZE_ENV, authorize);
-    }
-    let mut output = cmd.output().await.context("falha ao abrir a janela do Nightbot")?;
-    let query = output
-        .stdout
-        .split(|&b| b == b'\n')
-        .find_map(|l| l.strip_prefix(OUTPUT_MARKER.as_bytes()))
-        .map(|l| String::from_utf8_lossy(l.trim_ascii()).into_owned());
-    output.stdout.zeroize();
-    let Some(mut query) = query else {
-        if output.status.code() == Some(2) {
-            bail!("conexão com o Nightbot cancelada");
-        }
-        bail!("a janela do Nightbot terminou sem autorizar ({})", output.status);
-    };
-    let code = parse_callback(&query, &state);
-    query.zeroize();
-    let mut code = code?;
+    // Socket aberto antes do navegador: o retorno nunca encontra a porta fechada.
+    let (v4, v6) = bind(&lb).await?;
+    open(&url).context("abrindo a autorização do Nightbot")?;
+    tracing::info!("autorização do Nightbot aberta no navegador; esperando o retorno em 127.0.0.1:{}", lb.port);
+    let mut code = wait_callback(v4, v6, &lb, &state, timeout).await?;
 
     let mut auth = NightbotAuth {
         client_id: client_id.to_owned(),
@@ -301,17 +379,31 @@ mod tests {
 
     #[test]
     fn redirect_rules() {
-        assert!(validate_redirect("http://localhost:53682/callback").is_ok());
-        assert!(validate_redirect("http://127.0.0.1:8080/").is_ok());
-        assert!(validate_redirect("https://exemplo.com/cb").is_ok());
-        for bad in ["http://exemplo.com/cb", "ftp://localhost/", "http://user:pw@localhost/", "http://localhost/#x", "javascript:alert(1)", "http://local host/", ""] {
+        assert_eq!(
+            loopback_of("http://127.0.0.1:48912/callback").unwrap(),
+            Loopback { port: 48912, path: "/callback".into(), localhost: false }
+        );
+        assert!(loopback_of("http://localhost:53682/callback/").unwrap().localhost);
+        assert_eq!(loopback_of("http://127.0.0.1:8080/").unwrap().path, "/");
+        assert!(validate_redirect(crate::models::NIGHTBOT_REDIRECT).is_ok());
+        for bad in [
+            "https://exemplo.com/cb",
+            "http://exemplo.com:8080/cb",
+            "https://127.0.0.1:48912/callback",
+            "http://127.0.0.1/callback",
+            "http://127.0.0.1:80/callback",
+            "http://127.0.0.1:48912/callback?x=1",
+            "ftp://localhost:2121/",
+            "http://user:pw@localhost:8080/",
+            "http://localhost:8080/#x",
+            "http://localhost.evil.com:8080/",
+            "http://127.0.0.2:8080/",
+            "javascript:alert(1)",
+            "http://local host:8080/",
+            "",
+        ] {
             assert!(validate_redirect(bad).is_err(), "{bad}");
         }
-        assert!(is_redirect("http://localhost:53682/callback?code=abc&state=x", "http://localhost:53682/callback"));
-        assert!(is_redirect("http://localhost:53682/callback/?code=abc", "http://localhost:53682/callback"));
-        assert!(!is_redirect("http://localhost:53683/callback?code=abc", "http://localhost:53682/callback"));
-        assert!(!is_redirect("https://nightbot.tv/callback?code=abc", "http://localhost:53682/callback"));
-        assert!(!is_redirect("http://localhost.evil.com:53682/callback", "http://localhost:53682/callback"));
     }
 
     #[test]
@@ -322,10 +414,29 @@ mod tests {
         assert!(parse_callback("error=access_denied&state=s1", "s1").unwrap_err().to_string().contains("negada"));
         assert!(parse_callback("state=s1", "s1").is_err(), "sem código");
         assert!(parse_callback("code=a%20b&state=s1", "s1").is_err(), "espaço no código");
+        // Erro com state errado não encerra a espera (outra página não derruba o fluxo).
+        assert_eq!(classify_query("error=access_denied&state=forjado", "s1"), Callback::Ignore("state inválido"));
     }
 
     #[test]
-    fn child_only_opens_the_nightbot_authorize_page() {
+    fn loopback_request_filter() {
+        let lb = loopback_of("http://127.0.0.1:48912/callback").unwrap();
+        let req = |target: &str, host: &str| format!("GET {target} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: x\r\n\r\n");
+        let ok = req("/callback?code=C1&state=s1", "127.0.0.1:48912");
+        assert_eq!(classify_request(ok.as_bytes(), &lb, "s1"), Callback::Done(Ok("C1".into())));
+        assert_eq!(classify_request(req("/callback/?code=C1&state=s1", "localhost:48912").as_bytes(), &lb, "s1"), Callback::Done(Ok("C1".into())));
+        assert_eq!(classify_request(req("/favicon.ico", "127.0.0.1:48912").as_bytes(), &lb, "s1"), Callback::Ignore("caminho desconhecido"));
+        assert_eq!(classify_request(req("/callback?code=C1&state=s2", "127.0.0.1:48912").as_bytes(), &lb, "s1"), Callback::Ignore("state inválido"));
+        // DNS rebinding: outro nome apontando para 127.0.0.1.
+        assert_eq!(classify_request(req("/callback?code=C1&state=s1", "evil.com:48912").as_bytes(), &lb, "s1"), Callback::Ignore("Host inválido"));
+        assert_eq!(classify_request(req("/callback?code=C1&state=s1", "127.0.0.1:1").as_bytes(), &lb, "s1"), Callback::Ignore("Host inválido"));
+        let post = "POST /callback?code=C1&state=s1 HTTP/1.1\r\nHost: 127.0.0.1:48912\r\n\r\n";
+        assert_eq!(classify_request(post.as_bytes(), &lb, "s1"), Callback::Ignore("método não suportado"));
+        assert_eq!(classify_request(b"\xff\xfe\r\n\r\n", &lb, "s1"), Callback::Ignore("requisição inválida"));
+    }
+
+    #[test]
+    fn browser_only_gets_the_nightbot_authorize_page() {
         assert!(authorize_allowed("https://api.nightbot.tv/oauth2/authorize?response_type=code&client_id=x"));
         for bad in [
             "https://api.nightbot.tv/oauth2/authorize/../../1/me?x",
@@ -339,6 +450,7 @@ mod tests {
             "",
         ] {
             assert!(!authorize_allowed(bad), "{bad}");
+            assert!(open_in_browser(bad).is_err(), "{bad}");
         }
     }
 
@@ -352,5 +464,28 @@ mod tests {
         assert!(validate_client("abc 123", "segredo").is_err());
         assert!(validate_client("abc", "").is_err());
         assert!(validate_client("abc", "com espaço").is_err());
+    }
+
+    /// Porta ocupada = erro claro antes de abrir o navegador; prazo esgotado = erro e porta livre.
+    #[test]
+    fn loopback_port_in_use_and_timeout() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let api = NightbotApi::new(reqwest::Client::new(), "http://127.0.0.1:9");
+        let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = busy.local_addr().unwrap().port();
+        let redirect = format!("http://127.0.0.1:{port}/callback");
+        let opened = std::sync::atomic::AtomicBool::new(false);
+        let open = |_: &str| -> Result<()> {
+            opened.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        };
+        let e = rt.block_on(connect_via(&api, &open, AUTHORIZE_URL, Duration::from_secs(1), "cid", "s", &redirect)).unwrap_err();
+        assert!(e.to_string().contains("já está em uso"), "{e}");
+        assert!(!opened.load(std::sync::atomic::Ordering::SeqCst), "navegador não abre com a porta ocupada");
+        drop(busy);
+        let t0 = Instant::now();
+        let e = rt.block_on(connect_via(&api, &open, AUTHORIZE_URL, Duration::from_millis(300), "cid", "s", &redirect)).unwrap_err();
+        assert!(e.to_string().contains("tempo esgotado") && t0.elapsed() < Duration::from_secs(3), "{e}");
+        std::net::TcpListener::bind(("127.0.0.1", port)).expect("porta liberada depois do prazo");
     }
 }

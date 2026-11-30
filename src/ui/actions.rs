@@ -51,6 +51,9 @@ pub enum Action {
     SetSubscribed { channel_id: String, subscribed: bool },
     SetLike { video_id: String, status: LikeStatus },
     OpenCreatePlaylist { video_ids: Vec<String> },
+    /// Playlist colaborativa: abre a página dela no site, onde fica o painel
+    /// "Colaborar" (link de convite, quem pode votar).
+    ManageCollaboration(String),
     OpenEditPlaylist { playlist_id: String, title: String, description: String },
     OpenDeletePlaylist { playlist_id: String, title: String },
     /// Modal "Adicionar à playlist" (`label` = o que será adicionado).

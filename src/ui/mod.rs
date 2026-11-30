@@ -10,6 +10,8 @@ mod panel;
 mod phase4_tests;
 #[cfg(test)]
 mod v11_tests;
+#[cfg(test)]
+mod v112_tests;
 mod player_bar;
 mod queue;
 mod router;
