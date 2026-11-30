@@ -43,6 +43,11 @@ macro_rules! palette {
                     _ => None,
                 }
             }
+
+            /// (chave, cor) de todos os campos, na ordem da paleta (JSON de temas).
+            pub fn entries(&self) -> Vec<(&'static str, Color32)> {
+                vec![$( (stringify!($field), self.$field), )*]
+            }
         }
 
         $(
@@ -232,6 +237,121 @@ pub fn presets() -> [(&'static str, &'static str, Palette); 4] {
         ("midnight", "Meia-Noite", midnight),
         ("high-contrast", "Alto Contraste", contrast),
     ]
+}
+
+// ---- cor de destaque sobre qualquer tema (v1.3) ------------------------------------
+
+/// Paleta rápida das Configurações: (nome, `#RRGGBB`). Valores escolhíveis pelo
+/// usuário (gravados em `accent`), não cores da interface.
+pub const ACCENT_SWATCHES: [(&str, &str); 8] = [
+    ("Vermelho", "#ff0033"),
+    ("Laranja", "#ff7a1a"),
+    ("Âmbar", "#ffb300"),
+    ("Verde", "#22c55e"),
+    ("Turquesa", "#14b8a6"),
+    ("Azul", "#3b82f6"),
+    ("Roxo", "#8b5cf6"),
+    ("Rosa", "#ec4899"),
+];
+
+pub use crate::models::clean_accent;
+
+/// `#rrggbb` de uma cor (alfa ignorado).
+pub fn to_hex_rgb(c: Color32) -> String {
+    let [r, g, b, _] = c.to_srgba_unmultiplied();
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+/// `#rrggbb` ou `#rrggbbaa` (alfa não multiplicado, o formato dos temas JSON).
+fn to_hex(c: Color32) -> String {
+    let [r, g, b, a] = c.to_srgba_unmultiplied();
+    if a == 255 {
+        format!("#{r:02x}{g:02x}{b:02x}")
+    } else {
+        format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
+    }
+}
+
+/// Aplica a cor de destaque escolhida sobre a paleta: `accent` e a seleção de
+/// texto (35% do destaque sobre o fundo, como no tema padrão). Vazio = sem mudança.
+pub fn with_accent(mut p: Palette, accent: &str) -> Palette {
+    if let Some(c) = parse_hex(&clean_accent(accent)) {
+        p.accent = c;
+        let mix = |a: u8, b: u8| ((a as f32) * 0.35 + (b as f32) * 0.65).round() as u8;
+        p.selection = rgb(mix(c.r(), p.bg.r()), mix(c.g(), p.bg.g()), mix(c.b(), p.bg.b()));
+    }
+    p
+}
+
+/// [`resolve`] + [`with_accent`]: a paleta que a interface usa.
+pub fn resolve_accent(id: &str, accent: &str, dir: &Path) -> Palette {
+    with_accent(resolve(id, dir), accent)
+}
+
+/// JSON de tema completo (todas as chaves), aceito por [`parse_theme`].
+pub fn theme_json(name: &str, base: &str, p: &Palette) -> String {
+    let q = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into());
+    let mut out = format!("{{\n  \"name\": {},\n  \"base\": {},\n  \"colors\": {{\n", q(name), q(base));
+    let entries = p.entries();
+    for (i, (k, c)) in entries.iter().enumerate() {
+        let comma = if i + 1 < entries.len() { "," } else { "" };
+        out.push_str(&format!("    \"{k}\": \"{}\"{comma}\n", to_hex(*c)));
+    }
+    out.push_str("  }\n}\n");
+    out
+}
+
+/// Nome de arquivo seguro a partir do nome do tema (ASCII minúsculo, `-`).
+fn slug(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars() {
+        let c = match c {
+            'á' | 'à' | 'â' | 'ã' | 'ä' | 'Á' | 'À' | 'Â' | 'Ã' => 'a',
+            'é' | 'ê' | 'É' | 'Ê' => 'e',
+            'í' | 'Í' => 'i',
+            'ó' | 'ô' | 'õ' | 'Ó' | 'Ô' | 'Õ' => 'o',
+            'ú' | 'ü' | 'Ú' => 'u',
+            'ç' | 'Ç' => 'c',
+            c => c,
+        };
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+        if out.len() >= 40 {
+            break;
+        }
+    }
+    let out = out.trim_matches('-').to_owned();
+    if out.is_empty() {
+        "tema".into()
+    } else {
+        out
+    }
+}
+
+/// "Duplicar tema atual como JSON": grava `<nome>-copia[-N].json` na pasta de
+/// temas (nunca sobrescreve; destino que é link é recusado) com a paleta atual
+/// inteira, inclusive a cor de destaque escolhida. Devolve (caminho, id do tema).
+pub fn duplicate_theme(id: &str, accent: &str, dir: &Path) -> anyhow::Result<(std::path::PathBuf, String)> {
+    let name = available(dir).into_iter().find(|e| e.id == id).map(|e| e.name).unwrap_or_else(|| "Tema".into());
+    let palette = resolve_accent(id, accent, dir);
+    let base = if preset(id).is_some() { id } else { DEFAULT_THEME };
+    let copy_name: String = format!("{name} (cópia)").chars().take(MAX_NAME).collect();
+    let stem = format!("{}-copia", slug(&name));
+    std::fs::create_dir_all(dir)?;
+    for n in 1..100 {
+        let file = if n == 1 { format!("{stem}.json") } else { format!("{stem}-{n}.json") };
+        let path = dir.join(&file);
+        if std::fs::symlink_metadata(&path).is_ok() {
+            continue;
+        }
+        crate::util::fsx::write_atomic(&path, theme_json(&copy_name, base, &palette).as_bytes())?;
+        let stem = file.trim_end_matches(".json").to_owned();
+        return Ok((path, format!("file:{stem}")));
+    }
+    anyhow::bail!("já existem 99 cópias deste tema")
 }
 
 // ---- temas do usuário (JSON) ----------------------------------------------------------
@@ -565,6 +685,47 @@ pub fn apply(ctx: &egui::Context, p: Palette) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accent_override_and_theme_json_roundtrip() {
+        assert_eq!(clean_accent(" #22C55E "), "#22c55e");
+        for bad in ["", "22c55e", "#22c55", "#22c55e80", "#gggggg", "red"] {
+            assert_eq!(clean_accent(bad), "", "{bad}");
+        }
+        let d = Palette::DEFAULT;
+        assert_eq!(with_accent(d, ""), d, "vazio = cor do tema");
+        let green = with_accent(d, "#22c55e");
+        assert_eq!(green.accent, rgb(0x22, 0xc5, 0x5e));
+        assert_ne!(green.selection, d.selection);
+        assert_eq!(green.bg, d.bg, "só destaque e seleção mudam");
+        // O destaque padrão sobre o próprio tema dá a mesma seleção (±1 por arredondamento).
+        let same = with_accent(d, "#ff0033");
+        assert!((same.selection.r() as i32 - d.selection.r() as i32).abs() <= 2);
+        for (id, name, pal) in presets() {
+            let json = theme_json(name, id, &pal);
+            let (n, parsed, warnings) = parse_theme(&json, "x").unwrap();
+            assert!(warnings.is_empty(), "{id}: {warnings:?}");
+            assert_eq!(n, name);
+            assert_eq!(parsed, pal, "{id}: JSON completo volta idêntico");
+        }
+    }
+
+    #[test]
+    fn duplicate_theme_never_overwrites() {
+        let dir = std::env::temp_dir().join(format!("ytm-theme-dup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (p1, id1) = duplicate_theme("midnight", "#ec4899", &dir).unwrap();
+        let (p2, id2) = duplicate_theme("midnight", "", &dir).unwrap();
+        assert!(p1.ends_with("meia-noite-copia.json"), "{p1:?}");
+        assert!(p2.ends_with("meia-noite-copia-2.json"), "{p2:?}");
+        assert_eq!((id1.as_str(), id2.as_str()), ("file:meia-noite-copia", "file:meia-noite-copia-2"));
+        let first = resolve(&id1, &dir);
+        assert_eq!(first.accent, rgb(0xec, 0x48, 0x99), "o destaque escolhido vai junto");
+        assert_eq!(resolve(&id2, &dir), resolve("midnight", &dir));
+        let names: Vec<String> = available(&dir).into_iter().map(|e| e.name).collect();
+        assert!(names.contains(&"Meia-Noite (cópia)".to_string()), "{names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn default_palette_matches_v1() {

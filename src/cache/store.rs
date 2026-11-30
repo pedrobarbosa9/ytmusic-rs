@@ -14,7 +14,8 @@ use sha1::{Digest, Sha1};
 use super::url_cache::now_unix;
 use crate::audio::eq::{EqPreset, EqSettings};
 use crate::models::{
-    AudioQuality, CloseAction, Hotkeys, Lyrics, NightbotFallback, PoolEntry, SavedPlayer, Settings, Track, MAX_CROSSFADE_SECS,
+    plays_label, relative_when, ArtistStat, AudioQuality, CloseAction, Hotkeys, LocalStats, Lyrics, NightbotFallback, OfflineFormat,
+    Page, PageKind, PoolEntry, SavedPlayer, Settings, StatsPeriod, Track, TrackStat, MAX_CROSSFADE_SECS, MAX_RECONNECT_SECS,
     MAX_REQUEST_MINUTES,
 };
 
@@ -26,6 +27,12 @@ const SEARCH_HISTORY_MAX: i64 = 200;
 pub const LYRICS_MISS_TTL: i64 = 7 * 24 * 3600;
 /// Teto do pool de pedidos do Nightbot (os concluídos há mais tempo saem primeiro).
 pub const POOL_MAX: i64 = 2000;
+/// Estatísticas: mais tocadas / artistas mostrados.
+pub const STATS_TOP: usize = 10;
+/// Histórico local carregado na aba Estatísticas (faixas distintas mais recentes).
+pub const HISTORY_MAX: usize = 2000;
+/// Extensões aceitas para arquivos offline (nada vindo de fora vira nome de arquivo).
+pub const OFFLINE_EXTS: [&str; 2] = ["m4a", "webm"];
 
 pub struct Store {
     conn: Mutex<Connection>,
@@ -99,8 +106,18 @@ impl Store {
              -- Pedidos do Nightbot que tocaram até o fim (pool comunitário).
              CREATE TABLE IF NOT EXISTS nightbot_request_pool(
                  video_id TEXT PRIMARY KEY, title TEXT NOT NULL, artist TEXT NOT NULL,
-                 duration_ms INTEGER, requested_by TEXT, added_at INTEGER NOT NULL);",
+                 duration_ms INTEGER, requested_by TEXT, added_at INTEGER NOT NULL);
+             -- v1.3: estatísticas locais (período e histórico sem varrer a tabela inteira).
+             CREATE INDEX IF NOT EXISTS plays_at ON plays(played_at);
+             CREATE INDEX IF NOT EXISTS plays_video ON plays(video_id, played_at);",
         )?;
+        // v1.3: formato do arquivo offline (`m4a` até a v1.2; `webm` = Opus).
+        let has_ext = conn
+            .prepare("SELECT 1 FROM pragma_table_info('offline_tracks') WHERE name='ext'")?
+            .exists([])?;
+        if !has_ext {
+            conn.execute_batch("ALTER TABLE offline_tracks ADD COLUMN ext TEXT NOT NULL DEFAULT 'm4a';")?;
+        }
         let now = now_unix() as i64;
         conn.execute("DELETE FROM stream_urls WHERE expires_at <= ?1", [now])?;
         let total: i64 = conn.query_row("SELECT COALESCE(SUM(size),0) FROM covers", [], |r| r.get(0))?;
@@ -157,6 +174,20 @@ impl Store {
             self.covers_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
         }
         self.evict_covers_if_needed()
+    }
+
+    /// "Limpar cache de capas": apaga todas (voltam da CDN quando aparecerem).
+    pub fn covers_clear(&self) -> u64 {
+        let freed = self.covers_bytes();
+        let conn = self.conn();
+        if conn.execute("DELETE FROM covers", []).is_ok() {
+            self.covers_bytes.store(0, Ordering::Relaxed);
+            // Devolve o espaço ao disco (o WAL encolhe no checkpoint).
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;");
+            freed
+        } else {
+            0
+        }
     }
 
     pub fn covers_bytes(&self) -> u64 {
@@ -274,6 +305,101 @@ impl Store {
             ],
         );
         let _ = conn.execute("INSERT INTO plays(video_id,played_at) VALUES(?1,?2)", params![t.video_id, now]);
+    }
+
+    // ---- estatísticas locais (v1.3) ----------------------------------------------
+
+    /// Mais tocadas, artistas mais ouvidos e histórico pesquisável, só do SQLite
+    /// local: funciona offline, sem login e com o histórico da conta pausado.
+    pub fn local_stats(&self, period: StatsPeriod, now: i64) -> LocalStats {
+        let since = period.since(now).unwrap_or(i64::MIN);
+        let conn = self.conn();
+        let track_of = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Track> {
+            Ok(Track {
+                video_id: r.get(0)?,
+                title: r.get(1)?,
+                artist: r.get(2)?,
+                album: r.get(3)?,
+                duration: r.get::<_, Option<i64>>(4)?.filter(|&ms| ms > 0).map(|ms| std::time::Duration::from_millis(ms as u64)),
+                thumbnail: r.get(5)?,
+                ..Default::default()
+            })
+        };
+        let (plays, listened_ms) = conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(MAX(COALESCE(t.duration_ms,0),0)),0)
+                 FROM plays p LEFT JOIN tracks t ON t.video_id=p.video_id WHERE p.played_at >= ?1",
+                [since],
+                |r| Ok((r.get::<_, i64>(0)?.max(0) as u64, r.get::<_, i64>(1)?.max(0) as u64)),
+            )
+            .unwrap_or((0, 0));
+        let top_tracks: Vec<TrackStat> = conn
+            .prepare(
+                "SELECT t.video_id,t.title,t.artist,t.album,t.duration_ms,t.thumbnail, COUNT(*) AS n, MAX(p.played_at) AS last
+                 FROM plays p JOIN tracks t ON t.video_id=p.video_id WHERE p.played_at >= ?1
+                 GROUP BY p.video_id ORDER BY n DESC, last DESC LIMIT ?2",
+            )
+            .and_then(|mut st| {
+                st.query_map(params![since, STATS_TOP as i64], |r| {
+                    Ok(TrackStat { track: track_of(r)?, plays: r.get::<_, i64>(6)? as u32, last_played: r.get(7)? })
+                })
+                .map(|rows| rows.flatten().collect())
+            })
+            .unwrap_or_default();
+        // Artistas: agrupa pelo artista principal ("A, B & C" conta para A).
+        let mut artists: std::collections::HashMap<String, (String, u32)> = std::collections::HashMap::new();
+        if let Ok(mut st) = conn.prepare(
+            "SELECT t.artist, COUNT(*) FROM plays p JOIN tracks t ON t.video_id=p.video_id
+             WHERE p.played_at >= ?1 GROUP BY t.artist",
+        ) {
+            if let Ok(rows) = st.query_map([since], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u32))) {
+                for (artist, n) in rows.flatten() {
+                    let main = crate::api::lrclib::clean_artist(&artist);
+                    if main.is_empty() {
+                        continue;
+                    }
+                    let e = artists.entry(main.to_lowercase()).or_insert_with(|| (main.clone(), 0));
+                    e.1 += n;
+                }
+            }
+        }
+        let mut top_artists: Vec<ArtistStat> = artists.into_values().map(|(name, plays)| ArtistStat { name, plays }).collect();
+        top_artists.sort_by(|a, b| b.plays.cmp(&a.plays).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+        top_artists.truncate(STATS_TOP);
+        // Histórico: todas as faixas já tocadas (o período não filtra), a mais recente primeiro.
+        let history: Vec<Track> = conn
+            .prepare(
+                "SELECT t.video_id,t.title,t.artist,t.album,t.duration_ms,t.thumbnail, COUNT(*), MAX(p.played_at) AS last
+                 FROM plays p JOIN tracks t ON t.video_id=p.video_id
+                 GROUP BY p.video_id ORDER BY last DESC LIMIT ?1",
+            )
+            .and_then(|mut st| {
+                st.query_map([HISTORY_MAX as i64], |r| {
+                    let mut t = track_of(r)?;
+                    let n: i64 = r.get(6)?;
+                    let last: i64 = r.get(7)?;
+                    // Coluna "álbum" da lista = quando tocou (o filtro também acha por ela).
+                    let when = relative_when(now, last);
+                    t.album = Some(if n > 1 { format!("{when}  •  {}", plays_label(n as u64)) } else { when });
+                    Ok(t)
+                })
+                .map(|rows| rows.flatten().collect())
+            })
+            .unwrap_or_default();
+        let mut page = Page::empty(PageKind::Playlist);
+        page.title = Some("Histórico local".into());
+        page.tracks = history;
+        LocalStats { period, plays, listened_ms, top_tracks, top_artists, history: page }
+    }
+
+    /// Carimbo de uma reprodução (testes das estatísticas).
+    #[cfg(test)]
+    pub fn record_play_at(&self, t: &Track, at: i64) {
+        self.record_play(t);
+        let _ = self.conn().execute(
+            "UPDATE plays SET played_at=?1 WHERE id=(SELECT MAX(id) FROM plays)",
+            [at],
+        );
     }
 
     // ---- letras -----------------------------------------------------------------
@@ -443,6 +569,12 @@ impl Store {
                 .and_then(|v| v.parse().ok())
                 .map_or(d.crossfade_secs, |v: u8| v.min(MAX_CROSSFADE_SECS)),
             mini_dim: flag("mini_dim", d.mini_dim),
+            offline_format: get("offline_format").map_or(d.offline_format, |v| OfflineFormat::from_key(&v)),
+            reconnect_secs: get("reconnect_secs")
+                .and_then(|v| v.parse().ok())
+                .map_or(d.reconnect_secs, |v: u8| v.min(MAX_RECONNECT_SECS)),
+            accent: get("accent").map_or(d.accent, |v| crate::models::clean_accent(&v)),
+            update_check: flag("update_check", d.update_check),
         }
     }
 
@@ -456,6 +588,8 @@ impl Store {
         let preamp = eq.preamp.to_string();
         let bands = eq.bands.iter().map(i16::to_string).collect::<Vec<_>>().join(",");
         let crossfade = s.crossfade_secs.min(MAX_CROSSFADE_SECS).to_string();
+        let reconnect = s.reconnect_secs.min(MAX_RECONNECT_SECS).to_string();
+        let accent = crate::models::clean_accent(&s.accent);
         let mut pairs: Vec<(&str, &str)> = vec![
             ("quality", s.quality.key()),
             ("normalize", b(s.normalize)),
@@ -483,6 +617,10 @@ impl Store {
             ("eq_preset", s.eq_preset.key()),
             ("crossfade_secs", crossfade.as_str()),
             ("mini_dim", b(s.mini_dim)),
+            ("offline_format", s.offline_format.key()),
+            ("reconnect_secs", reconnect.as_str()),
+            ("accent", accent.as_str()),
+            ("update_check", b(s.update_check)),
         ];
         for (k, _, v) in s.hotkeys.entries() {
             pairs.push((k, v.as_str()));
@@ -490,6 +628,15 @@ impl Store {
         for (k, v) in pairs {
             let _ = conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,?2)", params![k, v]);
         }
+    }
+
+    /// Valor avulso da tabela `settings` (fora do [`Settings`]: carimbos, caches).
+    pub fn setting_get(&self, key: &str) -> Option<String> {
+        self.conn().query_row("SELECT value FROM settings WHERE key=?1", [key], |r| r.get(0)).optional().ok()?
+    }
+
+    pub fn setting_put(&self, key: &str, value: &str) {
+        let _ = self.conn().execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,?2)", params![key, value]);
     }
 
     // ---- geometria das janelas ----------------------------------------------------
@@ -536,12 +683,19 @@ impl Store {
 
     // ---- modo offline ---------------------------------------------------------
 
+    #[cfg(test)]
     pub fn offline_put(&self, t: &Track, size: u64, loudness_lufs: Option<f32>, manual: bool) -> Result<()> {
+        self.offline_put_ext(t, size, loudness_lufs, manual, "m4a")
+    }
+
+    /// Indexa um arquivo offline (`ext` em [`OFFLINE_EXTS`]).
+    pub fn offline_put_ext(&self, t: &Track, size: u64, loudness_lufs: Option<f32>, manual: bool, ext: &str) -> Result<()> {
+        anyhow::ensure!(OFFLINE_EXTS.contains(&ext), "extensão offline inválida");
         self.conn().execute(
-            "INSERT INTO offline_tracks(video_id,title,artist,album,duration_ms,thumbnail,size,loudness_lufs,manual,added_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+            "INSERT INTO offline_tracks(video_id,title,artist,album,duration_ms,thumbnail,size,loudness_lufs,manual,added_at,ext)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
              ON CONFLICT(video_id) DO UPDATE SET size=excluded.size, loudness_lufs=excluded.loudness_lufs,
-                 manual=MAX(manual, excluded.manual)",
+                 manual=MAX(manual, excluded.manual), ext=excluded.ext",
             params![
                 t.video_id,
                 t.title,
@@ -552,7 +706,8 @@ impl Store {
                 size as i64,
                 loudness_lufs.map(f64::from),
                 manual as i64,
-                self.stamp()
+                self.stamp(),
+                ext
             ],
         )?;
         Ok(())
@@ -565,12 +720,32 @@ impl Store {
 
     /// (tamanho, LUFS) de uma faixa baixada.
     pub fn offline_get(&self, video_id: &str) -> Option<(u64, Option<f32>)> {
-        self.conn()
-            .query_row("SELECT size, loudness_lufs FROM offline_tracks WHERE video_id=?1", [video_id], |r| {
-                Ok((r.get::<_, i64>(0)? as u64, r.get::<_, Option<f64>>(1)?.map(|x| x as f32)))
+        self.offline_file(video_id).map(|(size, lufs, _)| (size, lufs))
+    }
+
+    /// (tamanho, LUFS, extensão do arquivo) de uma faixa baixada. Extensão fora de
+    /// [`OFFLINE_EXTS`] (banco editado à mão) = faixa ignorada.
+    pub fn offline_file(&self, video_id: &str) -> Option<(u64, Option<f32>, String)> {
+        let row = self
+            .conn()
+            .query_row("SELECT size, loudness_lufs, ext FROM offline_tracks WHERE video_id=?1", [video_id], |r| {
+                Ok((r.get::<_, i64>(0)? as u64, r.get::<_, Option<f64>>(1)?.map(|x| x as f32), r.get::<_, String>(2)?))
             })
             .optional()
-            .ok()?
+            .ok()??;
+        OFFLINE_EXTS.contains(&row.2.as_str()).then_some(row)
+    }
+
+    /// Faixas baixadas que não pertencem a nenhuma playlist/álbum fixado.
+    pub fn offline_unpinned(&self) -> Vec<String> {
+        let conn = self.conn();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT video_id FROM offline_tracks t
+             WHERE NOT EXISTS (SELECT 1 FROM offline_links l WHERE l.video_id=t.video_id)",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map([], |r| r.get(0)).map(|rows| rows.flatten().collect()).unwrap_or_default()
     }
 
     pub fn offline_tracks(&self) -> Vec<Track> {
@@ -749,12 +924,23 @@ mod tests {
             eq_preset: EqPreset::Custom,
             crossfade_secs: 4,
             mini_dim: true,
+            offline_format: OfflineFormat::Opus,
+            reconnect_secs: 45,
+            accent: "#22c55e".into(),
+            update_check: true,
         };
         store.save_settings(&s);
         assert_eq!(store.settings(), s);
         // Valores fora da faixa (banco editado à mão) voltam limitados.
         let conn = store.conn();
-        for (k, v) in [("eq_bands", "999,-999,0,0,0,0,0,0,0,0"), ("crossfade_secs", "99"), ("nightbot_max_minutes", "9999")] {
+        for (k, v) in [
+            ("eq_bands", "999,-999,0,0,0,0,0,0,0,0"),
+            ("crossfade_secs", "99"),
+            ("nightbot_max_minutes", "9999"),
+            ("reconnect_secs", "250"),
+            ("accent", "red; DROP TABLE"),
+            ("offline_format", "flac"),
+        ] {
             conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,?2)", params![k, v]).unwrap();
         }
         conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('eq_preamp','abc')", []).unwrap();
@@ -764,6 +950,9 @@ mod tests {
         assert_eq!(got.eq.preamp, 0, "texto inválido = padrão");
         assert_eq!(got.crossfade_secs, MAX_CROSSFADE_SECS);
         assert_eq!(got.nightbot_max_minutes, MAX_REQUEST_MINUTES);
+        assert_eq!(got.reconnect_secs, MAX_RECONNECT_SECS);
+        assert_eq!(got.accent, "", "cor inválida = a do tema");
+        assert_eq!(got.offline_format, OfflineFormat::Aac);
         assert_eq!(parse_bands("1,2"), None, "precisa de 10 bandas");
     }
 
@@ -859,6 +1048,78 @@ mod tests {
         assert!(store.offline_remove("bbbbbbbbbbb"));
         assert!(!store.offline_remove("bbbbbbbbbbb"));
         assert_eq!(store.offline_tracks().len(), 2);
+    }
+
+    #[test]
+    fn local_stats_periods_artists_and_history() {
+        let store = Store::in_memory(1).unwrap();
+        let now = 1_800_000_000i64;
+        let t = |id: &str, title: &str, artist: &str| Track {
+            video_id: id.into(),
+            title: title.into(),
+            artist: artist.into(),
+            duration: Some(std::time::Duration::from_secs(200)),
+            ..Default::default()
+        };
+        let empty = store.local_stats(StatsPeriod::All, now);
+        assert_eq!((empty.plays, empty.top_tracks.len(), empty.history.tracks.len()), (0, 0, 0));
+        let a = t("aaaaaaaaaaa", "Velha", "Queen");
+        let b = t("bbbbbbbbbbb", "Nova", "Queen & David Bowie");
+        let c = t("ccccccccccc", "Outra", "Daft Punk, Pharrell Williams");
+        // 3× "Velha" há 40 dias, 2× "Nova" há 3 dias, 1× "Outra" há 1 hora.
+        for _ in 0..3 {
+            store.record_play_at(&a, now - 40 * 86_400);
+        }
+        for _ in 0..2 {
+            store.record_play_at(&b, now - 3 * 86_400);
+        }
+        store.record_play_at(&c, now - 3600);
+
+        let all = store.local_stats(StatsPeriod::All, now);
+        assert_eq!(all.plays, 6);
+        assert_eq!(all.listened_ms, 6 * 200_000);
+        assert_eq!(all.top_tracks[0].track.video_id, "aaaaaaaaaaa");
+        assert_eq!(all.top_tracks[0].plays, 3);
+        // "Queen & David Bowie" conta para Queen.
+        assert_eq!(all.top_artists[0], ArtistStat { name: "Queen".into(), plays: 5 });
+        assert_eq!(all.top_artists[1], ArtistStat { name: "Daft Punk".into(), plays: 1 });
+        // Histórico: distintas, a mais recente primeiro, com "quando" na coluna do álbum.
+        let ids: Vec<&str> = all.history.tracks.iter().map(|t| t.video_id.as_str()).collect();
+        assert_eq!(ids, ["ccccccccccc", "bbbbbbbbbbb", "aaaaaaaaaaa"]);
+        assert_eq!(all.history.tracks[0].album.as_deref(), Some("há 1 h"));
+        assert_eq!(all.history.tracks[1].album.as_deref(), Some("há 3 dias  •  2 reproduções"));
+
+        let week = store.local_stats(StatsPeriod::Week, now);
+        assert_eq!(week.plays, 3, "só os últimos 7 dias");
+        assert_eq!(week.top_tracks[0].track.video_id, "bbbbbbbbbbb");
+        assert_eq!(week.top_artists.iter().map(|a| a.plays).sum::<u32>(), 3);
+        assert_eq!(week.history.tracks.len(), 3, "o histórico não é filtrado pelo período");
+        let month = store.local_stats(StatsPeriod::Month, now);
+        assert_eq!(month.plays, 3);
+        assert!(month.top_tracks.iter().all(|t| t.track.video_id != "aaaaaaaaaaa"));
+    }
+
+    #[test]
+    fn offline_ext_unpinned_and_cover_clear() {
+        let store = Store::in_memory(10_000_000).unwrap();
+        let t = |id: &str| Track { video_id: id.into(), title: id.into(), artist: "a".into(), ..Default::default() };
+        store.offline_put_ext(&t("aaaaaaaaaaa"), 10, None, true, "webm").unwrap();
+        store.offline_put(&t("bbbbbbbbbbb"), 20, None, false).unwrap();
+        assert!(store.offline_put_ext(&t("ccccccccccc"), 1, None, true, "exe").is_err(), "extensão fora da lista");
+        assert_eq!(store.offline_file("aaaaaaaaaaa").map(|f| f.2), Some("webm".into()));
+        assert_eq!(store.offline_file("bbbbbbbbbbb").map(|f| f.2), Some("m4a".into()));
+        store.offline_pin("PL1", "Lista", &["bbbbbbbbbbb".into()]).unwrap();
+        assert_eq!(store.offline_unpinned(), vec!["aaaaaaaaaaa".to_string()]);
+        // Banco editado à mão com uma extensão estranha: a faixa é ignorada.
+        store.conn().execute("UPDATE offline_tracks SET ext='../x' WHERE video_id='aaaaaaaaaaa'", []).unwrap();
+        assert!(store.offline_file("aaaaaaaaaaa").is_none());
+
+        store.cover_put("k1", &[1u8; 500]).unwrap();
+        store.cover_put("k2", &[2u8; 700]).unwrap();
+        assert_eq!(store.covers_bytes(), 1200);
+        assert_eq!(store.covers_clear(), 1200);
+        assert_eq!(store.covers_bytes(), 0);
+        assert!(store.cover_get("k1").is_none());
     }
 
     #[test]

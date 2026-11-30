@@ -7,7 +7,8 @@ use super::theme;
 use super::widgets;
 use crate::audio::eq::{EqPreset, BANDS, MAX_TENTHS};
 use crate::models::{
-    fmt_duration, AudioQuality, CloseAction, NightbotFallback, PoolEntry, Privacy, Settings, MAX_CROSSFADE_SECS, MAX_REQUEST_MINUTES,
+    fmt_duration, AudioQuality, CloseAction, NightbotFallback, OfflineFormat, PoolEntry, Privacy, Settings, MAX_CROSSFADE_SECS,
+    MAX_RECONNECT_SECS, MAX_REQUEST_MINUTES,
 };
 
 // Um diálogo aberto por vez (`Option<Dialog>` no app): o tamanho do maior não pesa.
@@ -18,15 +19,16 @@ pub enum Dialog {
     Delete { playlist_id: String, title: String, busy: bool, error: Option<String> },
     /// `label` = o que será adicionado; `filter` = busca rápida nas playlists.
     AddTo { label: String, video_ids: Vec<String>, filter: String, busy: bool, error: Option<String> },
-    /// Preferências de reprodução e modo offline (`used_mb` = espaço já ocupado).
+    /// Preferências de reprodução e modo offline (`storage` = espaço ocupado).
     /// `themes` = (id, nome) dos temas disponíveis (presets + pasta do usuário).
     Settings {
         draft: Settings,
-        used_mb: u64,
+        storage: StoragePanel,
         ytdlp: YtdlpPanel,
         nightbot: NightbotPanel,
         themes: Vec<(String, String)>,
         system: SystemPanel,
+        about: AboutPanel,
     },
     /// Pool comunitário do Nightbot (pedidos que tocaram até o fim).
     NightbotPool { entries: Vec<PoolEntry>, confirm_clear: bool },
@@ -43,6 +45,40 @@ pub struct SystemPanel {
     pub devices: Vec<String>,
     /// Valor `ytmusic-rs` em HKCU\...\Run aponta para este exe.
     pub autostart: bool,
+}
+
+/// Armazenamento (modo offline): músicas baixadas × cache de capas.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StoragePanel {
+    pub offline_bytes: u64,
+    pub offline_tracks: usize,
+    pub covers_bytes: u64,
+    /// Faixas baixadas fora de playlists/álbuns fixados.
+    pub unpinned: usize,
+    /// "Remover faixas não-fixadas" clicado uma vez: o botão vira a confirmação.
+    pub confirm_remove: bool,
+}
+
+/// Estado do "Verificar atualizações do app".
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum UpdateState {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    /// Versão nova ("1.3.1").
+    Available(String),
+    Failed(String),
+}
+
+/// Seção "Sistema e diagnóstico": versões exatas em uso e atualização do app.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AboutPanel {
+    /// `deno 2.x` / `node v22` (`None` = consultando ou ausente, ver `js_checked`).
+    pub js_runtime: Option<String>,
+    pub js_checked: bool,
+    pub libopus: Option<String>,
+    pub update: UpdateState,
 }
 
 /// Seção "Nightbot Song Request" das Configurações.
@@ -107,6 +143,15 @@ pub struct YtdlpPanel {
 }
 
 pub const UPDATE_YTDLP: &str = "Atualizar yt-dlp";
+pub const ACCENT_THEME: &str = "Cor do tema";
+pub const DUPLICATE_THEME: &str = "Duplicar tema atual como JSON";
+pub const CLEAR_COVERS: &str = "Limpar cache de capas";
+pub const REMOVE_UNPINNED: &str = "Remover faixas não-fixadas";
+pub const OPEN_LOGS: &str = "Abrir pasta de logs";
+pub const COPY_DIAG: &str = "Copiar resumo de diagnóstico";
+pub const CHECK_UPDATE: &str = "Verificar atualizações do app";
+pub const UPDATE_TOGGLE: &str = "Verificar novas versões automaticamente (1× por dia)";
+pub const OPEN_RELEASES: &str = "Abrir página da versão";
 
 impl Dialog {
     pub fn set_busy(&mut self, b: bool) {
@@ -169,6 +214,20 @@ pub enum DialogAction {
     CreateStartMenuShortcut,
     /// Diálogo do X: `tray` = esconder na bandeja (senão sair); `remember` = salvar.
     CloseChoice { tray: bool, remember: bool },
+    /// Cor de destaque mexida: aplicada na hora sobre o tema (Cancelar desfaz).
+    PreviewAccent,
+    /// Grava o tema atual (com o destaque) como JSON na pasta de temas.
+    DuplicateTheme,
+    ClearCoverCache,
+    /// Apaga as faixas baixadas que não pertencem a playlists/álbuns fixados.
+    RemoveUnpinnedOffline,
+    OpenLogsFolder,
+    /// Copia o resumo sanitizado (versões, preferências, avisos do log).
+    CopyDiagnostics,
+    /// Consulta a última release no GitHub agora.
+    CheckAppUpdate,
+    /// Página de releases (URL fixa).
+    OpenReleasesPage,
 }
 
 pub const SETTINGS_SAVE: &str = "Salvar";
@@ -241,14 +300,16 @@ fn hint(ui: &mut egui::Ui, text: impl Into<String>) {
     ui.label(egui::RichText::new(text.into()).font(theme::font(12.0)).color(theme::text_dim()));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn settings_form(
     ui: &mut egui::Ui,
     draft: &mut Settings,
-    used_mb: u64,
+    storage: &mut StoragePanel,
     ytdlp: &YtdlpPanel,
     nightbot: &mut NightbotPanel,
     themes: &[(String, String)],
     system: &mut SystemPanel,
+    about: &AboutPanel,
 ) -> Option<DialogAction> {
     header(ui, "Configurações");
     let mut hotkey_error = None;
@@ -259,9 +320,10 @@ fn settings_form(
     let max_h = (ui.ctx().screen_rect().height() - 190.0).clamp(200.0, 470.0);
     // `--shots`: Configurações roladas até a seção do Nightbot.
     let to_nightbot = ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::new(super::app::SHOTS_SETTINGS_SCROLL))).unwrap_or(false);
+    let to_system = ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::new(super::app::SHOTS_SETTINGS_SYSTEM))).unwrap_or(false);
     egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
         extra = theme_section(ui, draft, themes);
-        let (err, a) = settings_body(ui, draft, used_mb, system);
+        let (err, a) = settings_body(ui, draft, storage, system);
         hotkey_error = err;
         if a.is_some() {
             extra = a;
@@ -273,6 +335,12 @@ fn settings_form(
             extra = Some(a);
         }
         update = ytdlp_section(ui, ytdlp);
+        if to_system {
+            ui.scroll_to_cursor(Some(egui::Align::TOP));
+        }
+        if let Some(a) = system_section(ui, draft, ytdlp, about) {
+            extra = Some(a);
+        }
     });
     if update {
         return Some(DialogAction::UpdateYtdlp);
@@ -379,7 +447,12 @@ fn audio_section(ui: &mut egui::Ui, draft: &mut Settings, system: &SystemPanel) 
 
 /// Corpo das Configurações. Retorna o erro dos atalhos globais, se houver, e uma
 /// ação imediata (prévia de EQ/dispositivo, autostart, atalho no Menu Iniciar).
-fn settings_body(ui: &mut egui::Ui, draft: &mut Settings, used_mb: u64, system: &mut SystemPanel) -> (Option<String>, Option<DialogAction>) {
+fn settings_body(
+    ui: &mut egui::Ui,
+    draft: &mut Settings,
+    storage: &mut StoragePanel,
+    system: &mut SystemPanel,
+) -> (Option<String>, Option<DialogAction>) {
     let mut action = None;
     ui.label(egui::RichText::new("Reprodução").font(theme::font_bold(15.0)));
     ui.horizontal(|ui| {
@@ -397,6 +470,11 @@ fn settings_body(ui: &mut egui::Ui, draft: &mut Settings, used_mb: u64, system: 
         });
     });
     ui.checkbox(&mut draft.normalize, "Normalizar o volume entre faixas (loudness do YouTube)");
+    ui.horizontal(|ui| {
+        ui.label("Reconexão em quedas de rede");
+        ui.add(egui::Slider::new(&mut draft.reconnect_secs, 0..=MAX_RECONNECT_SECS).suffix(" s"));
+    });
+    hint(ui, "Troca de Wi-Fi ou micro-queda: a música espera a conexão voltar por até esse tempo e retoma do ponto exato do download. 0 = só as 4 tentativas rápidas.");
     ui.checkbox(&mut draft.report_history, "Registrar o que eu ouço no histórico da minha conta");
     ui.label(
         egui::RichText::new("Envia stats/playback e stats/watchtime, como o site; alimenta o histórico e as recomendações.")
@@ -419,9 +497,20 @@ fn settings_body(ui: &mut egui::Ui, draft: &mut Settings, used_mb: u64, system: 
             draft.offline_limit_mb = (gb * 1024.0).round() as u64;
         }
     });
-    ui.label(
-        egui::RichText::new(format!("Em uso: {:.1} GB", used_mb as f32 / 1024.0)).font(theme::font(12.0)).color(theme::text_dim()),
-    );
+    if cfg!(feature = "opus") {
+        ui.horizontal(|ui| {
+            ui.label("Formato dos novos downloads");
+            egui::ComboBox::from_id_salt("offline-format").selected_text(draft.offline_format.label()).width(280.0).show_ui(ui, |ui| {
+                for f in OfflineFormat::ALL {
+                    ui.selectable_value(&mut draft.offline_format, f, f.label());
+                }
+            });
+        });
+        hint(ui, "Opus: Alta = 251 (~160 kbps), Média = 250 (~70 kbps), Economia = 249 (~50 kbps). Os dois formatos tocam no app; os já baixados continuam como estão.");
+    }
+    if let Some(a) = storage_section(ui, draft, storage) {
+        action = Some(a);
+    }
 
     section(ui, "Janela e bandeja do sistema");
     ui.horizontal(|ui| {
@@ -519,8 +608,184 @@ fn theme_section(ui: &mut egui::Ui, draft: &mut Settings, themes: &[(String, Str
             action = Some(DialogAction::OpenThemesFolder);
         }
     });
+    if let Some(a) = accent_picker(ui, draft) {
+        action = Some(a);
+    }
+    ui.horizontal(|ui| {
+        if ui.button(DUPLICATE_THEME).on_hover_text("Cria um .json editável com todas as cores do tema atual (e o destaque escolhido) na pasta de temas").clicked() {
+            action = Some(DialogAction::DuplicateTheme);
+        }
+    });
     hint(ui, "Temas próprios: arquivos .json em %APPDATA%\\ytmusic-rs\\themes (veja o exemplo criado na pasta).");
     ui.add_space(10.0);
+    action
+}
+
+/// Paleta rápida + seletor de cor + "Cor do tema" (destaque sobre qualquer tema).
+fn accent_picker(ui: &mut egui::Ui, draft: &mut Settings) -> Option<DialogAction> {
+    let mut action = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Cor de destaque");
+        ui.add_space(4.0);
+        let current = theme::parse_hex(&draft.accent);
+        for (name, hex) in theme::ACCENT_SWATCHES {
+            let Some(c) = theme::parse_hex(hex) else { continue };
+            let (rect, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), egui::Sense::click());
+            let selected = draft.accent == hex;
+            ui.painter().circle_filled(rect.center(), 10.0, c);
+            if selected || resp.hovered() {
+                ui.painter().circle_stroke(rect.center(), 11.5, egui::Stroke::new(2.0_f32, theme::text()));
+            }
+            let label = format!("Destaque {name}");
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, selected, &label));
+            if resp.on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !selected {
+                draft.accent = hex.to_owned();
+                action = Some(DialogAction::PreviewAccent);
+            }
+        }
+        ui.add_space(6.0);
+        let mut color = current.unwrap_or_else(theme::accent);
+        let r = egui::color_picker::color_edit_button_srgba(ui, &mut color, egui::color_picker::Alpha::Opaque);
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ColorButton, true, "Escolher outra cor de destaque"));
+        if r.changed() {
+            draft.accent = theme::to_hex_rgb(color);
+            action = Some(DialogAction::PreviewAccent);
+        }
+        if ui.add_enabled(!draft.accent.is_empty(), egui::Button::new(ACCENT_THEME)).clicked() {
+            draft.accent.clear();
+            action = Some(DialogAction::PreviewAccent);
+        }
+    });
+    action
+}
+
+/// Barra de armazenamento (músicas offline × capas) e limpezas separadas.
+fn storage_section(ui: &mut egui::Ui, draft: &Settings, st: &mut StoragePanel) -> Option<DialogAction> {
+    let mut action = None;
+    let gb = |b: u64| b as f64 / 1_073_741_824.0;
+    let mb = |b: u64| b as f64 / 1_048_576.0;
+    let limit = (draft.offline_limit_mb * 1024 * 1024).max(1);
+    let scale = (limit + crate::cache::store::COVERS_MAX_BYTES) as f32;
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width().min(380.0), 10.0), egui::Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 5, theme::progress_track());
+    let music_w = rect.width() * (st.offline_bytes as f32 / scale).min(1.0);
+    let covers_w = rect.width() * (st.covers_bytes as f32 / scale).min(1.0);
+    let music = egui::Rect::from_min_size(rect.min, vec2(music_w, rect.height()));
+    let covers = egui::Rect::from_min_size(egui::pos2(rect.left() + music_w, rect.top()), vec2(covers_w.min(rect.width() - music_w), rect.height()));
+    p.rect_filled(music, 5, theme::accent());
+    p.rect_filled(covers, 0, theme::text_dim());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ProgressIndicator, true, "Armazenamento usado"));
+    let legend = |ui: &mut egui::Ui, color: egui::Color32, text: String| {
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), egui::Sense::hover());
+            ui.painter().rect_filled(r, 2, color);
+            ui.label(egui::RichText::new(text).font(theme::font(12.0)).color(theme::text_dim()));
+        });
+    };
+    legend(
+        ui,
+        theme::accent(),
+        format!(
+            "Músicas offline: {:.2} GB de {:.1} GB ({} faixas, {} não-fixadas)",
+            gb(st.offline_bytes),
+            gb(limit),
+            st.offline_tracks,
+            st.unpinned
+        ),
+    );
+    legend(ui, theme::text_dim(), format!("Cache de capas: {:.0} MB (teto de {:.0} MB, limpa sozinho)", mb(st.covers_bytes), mb(crate::cache::store::COVERS_MAX_BYTES)));
+    ui.horizontal(|ui| {
+        if ui.add_enabled(st.covers_bytes > 0, egui::Button::new(CLEAR_COVERS)).on_hover_text("As capas voltam da internet quando aparecerem de novo").clicked() {
+            action = Some(DialogAction::ClearCoverCache);
+        }
+        let (text, fill, color) = if st.confirm_remove {
+            (format!("Apagar {} faixas avulsas", st.unpinned), theme::danger(), theme::on_dark())
+        } else {
+            (REMOVE_UNPINNED.to_owned(), theme::surface(), theme::text())
+        };
+        let btn = egui::Button::new(egui::RichText::new(text).color(color)).fill(fill);
+        if ui
+            .add_enabled(st.unpinned > 0, btn)
+            .on_hover_text("Apaga as músicas baixadas uma a uma (as de playlists e álbuns fixados ficam)")
+            .clicked()
+        {
+            if st.confirm_remove {
+                st.confirm_remove = false;
+                action = Some(DialogAction::RemoveUnpinnedOffline);
+            } else {
+                st.confirm_remove = true;
+            }
+        }
+    });
+    action
+}
+
+/// Versões exatas em uso, logs, resumo de diagnóstico e atualização do app.
+fn system_section(ui: &mut egui::Ui, draft: &mut Settings, ytdlp: &YtdlpPanel, about: &AboutPanel) -> Option<DialogAction> {
+    section(ui, "Sistema e diagnóstico");
+    let mut action = None;
+    egui::Grid::new("versions").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+        let mut row = |k: &str, v: &str| {
+            ui.label(egui::RichText::new(k).font(theme::font(13.0)).color(theme::text_dim()));
+            ui.label(egui::RichText::new(v).font(theme::font(13.0)));
+            ui.end_row();
+        };
+        row("ytmusic-rs", crate::api::github::CURRENT);
+        let yt = match (&ytdlp.path, &ytdlp.version) {
+            (None, _) => "não encontrado",
+            (Some(_), None) => "consultando…",
+            (Some(_), Some(v)) => v.as_str(),
+        };
+        row("yt-dlp", yt);
+        let js = match (&about.js_runtime, about.js_checked) {
+            (Some(v), _) => v.as_str(),
+            (None, false) => "consultando…",
+            (None, true) => "nenhum (deno/node ausente)",
+        };
+        row("Runtime JS", js);
+        row("libopus", about.libopus.as_deref().unwrap_or("não incluído neste build"));
+    });
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        if ui.button(OPEN_LOGS).clicked() {
+            action = Some(DialogAction::OpenLogsFolder);
+        }
+        if ui.button(COPY_DIAG).on_hover_text("Versões, preferências técnicas e avisos do log, sem conta, cookies, tokens, IPs nem caminhos pessoais").clicked() {
+            action = Some(DialogAction::CopyDiagnostics);
+        }
+    });
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        match &about.update {
+            UpdateState::Checking => {
+                ui.add(egui::Spinner::new().size(16.0));
+                ui.label(egui::RichText::new("Consultando o GitHub…").font(theme::font(13.0)).color(theme::text_dim()));
+            }
+            _ => {
+                if ui.button(CHECK_UPDATE).clicked() {
+                    action = Some(DialogAction::CheckAppUpdate);
+                }
+            }
+        }
+        match &about.update {
+            UpdateState::UpToDate => {
+                ui.label(egui::RichText::new("Você está na versão mais recente").font(theme::font(13.0)).color(theme::offline()));
+            }
+            UpdateState::Available(v) => {
+                ui.label(egui::RichText::new(format!("Versão {v} disponível")).font(theme::font_bold(13.0)).color(theme::accent()));
+                if ui.button(OPEN_RELEASES).clicked() {
+                    action = Some(DialogAction::OpenReleasesPage);
+                }
+            }
+            UpdateState::Failed(e) => {
+                ui.add(egui::Label::new(egui::RichText::new(e).font(theme::font(12.0)).color(theme::error())).wrap());
+            }
+            UpdateState::Idle | UpdateState::Checking => {}
+        }
+    });
+    ui.checkbox(&mut draft.update_check, UPDATE_TOGGLE);
+    hint(ui, "Só consulta api.github.com/repos/pedrobarbosa9/ytmusic-rs/releases/latest (sem dados da conta) e mostra um aviso discreto; nada é baixado sozinho.");
     action
 }
 
@@ -868,8 +1133,8 @@ pub fn show(ctx: &egui::Context, dialog: &mut Dialog, playlists: &[(String, Stri
                     action = Some(DialogAction::Close);
                 }
             }
-            Dialog::Settings { draft, used_mb, ytdlp, nightbot, themes, system } => {
-                action = settings_form(ui, draft, *used_mb, ytdlp, nightbot, themes, system)
+            Dialog::Settings { draft, storage, ytdlp, nightbot, themes, system, about } => {
+                action = settings_form(ui, draft, storage, ytdlp, nightbot, themes, system, about)
             }
             Dialog::NightbotPool { entries, confirm_clear } => action = pool_dialog(ui, entries, confirm_clear),
             Dialog::Close { remember } => {

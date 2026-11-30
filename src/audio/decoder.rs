@@ -217,7 +217,10 @@ impl DecoderThread {
 
     fn open_source(&self, src: MediaSource, id: u64) -> std::io::Result<Arc<StreamFile>> {
         match src {
-            MediaSource::Url(url) => StreamFile::start(&self.ctx.rt, &self.ctx.http, url, &self.ctx.tmp_dir, id),
+            MediaSource::Url(url) => {
+                let reconnect = Duration::from_secs(self.ctx.shared.reconnect_secs.load(Acquire) as u64);
+                StreamFile::start_with(&self.ctx.rt, &self.ctx.http, url, &self.ctx.tmp_dir, id, reconnect)
+            }
             MediaSource::File(path) => StreamFile::local(path),
         }
     }
@@ -648,6 +651,66 @@ mod live_tests {
             assert!(rate >= 44_100, "{}: só AAC-LC de banda cheia (HE-AAC perderia o SBR)", q.label());
             assert!((decoded_s - ts_s).abs() < 1.0, "tempo decodificado diverge dos timestamps (SBR?)");
         }
+    }
+
+    /// v1.3: download offline real nos dois formatos (Média): AAC/M4A e
+    /// Opus/WebM, tocado do disco como o controlador faz (sondagem + 10 s
+    /// decodificados) e com o tamanho comparado.
+    /// `cargo test live_offline_formats -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_offline_formats() {
+        use crate::models::{AudioQuality, OfflineFormat, Settings, Track};
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = std::env::temp_dir().join(format!("ytm-live-offline-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(crate::cache::store::Store::in_memory(1).unwrap());
+        let http = crate::api::build_http_client().unwrap();
+        let api = Arc::new(crate::api::innertube::InnerTube::new(http, "pt", "BR"));
+        rt.block_on(api.bootstrap()).expect("bootstrap");
+        let resolver = Arc::new(crate::audio::resolver::Resolver::new(store.clone()));
+        let off = crate::offline::Offline::new(store.clone(), dir.clone(), api, resolver, rt.handle().clone(), Arc::new(|| {}));
+        let mut sizes = Vec::new();
+        for (format, id) in [(OfflineFormat::Aac, "fJ9rUzIMcZQ"), (OfflineFormat::Opus, "fJ9rUzIMcZQ")] {
+            off.remove(id);
+            off.set_settings(Settings { quality: AudioQuality::Medium, offline_format: format, ..Default::default() });
+            let t0 = std::time::Instant::now();
+            off.download(vec![Track { video_id: id.into(), title: "Bohemian Rhapsody".into(), artist: "Queen".into(), ..Default::default() }], None);
+            while off.status().queued > 0 && t0.elapsed() < Duration::from_secs(180) {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            let notices = off.take_notices();
+            let (path, lufs) = off.local_file(id).unwrap_or_else(|| panic!("{format:?}: não baixou: {notices:?}"));
+            let size = std::fs::metadata(&path).unwrap().len();
+            let sf = StreamFile::local(path.clone()).unwrap();
+            let mut at = open_track(1, sf, 0, None, 1.0, &shared()).unwrap_or_else(|e| panic!("{format:?}: não abre: {e:#}"));
+            let (mut frames, mut peak) = (0u64, 0f32);
+            while frames < 10 * at.rate as u64 {
+                match decode_chunk(&mut at, 0) {
+                    Ok(Step::Chunk(c)) => {
+                        frames += (c.data.len() / c.channels as usize) as u64;
+                        peak = c.data.iter().fold(peak, |p, s| p.max(s.abs()));
+                    }
+                    Ok(Step::Eof) => break,
+                    Err(e) => panic!("{format:?}: falha ao decodificar: {e:#}"),
+                }
+            }
+            println!(
+                "{format:?}: {} — {:.2} MB em {:.1} s, {} Hz, pico {peak:.2}, LUFS {lufs:?}",
+                path.file_name().unwrap().to_string_lossy(),
+                size as f64 / 1_048_576.0,
+                t0.elapsed().as_secs_f32(),
+                at.rate
+            );
+            assert!(peak > 0.05 && frames >= 10 * at.rate as u64 - at.rate as u64);
+            let want = if format == OfflineFormat::Opus { "webm" } else { "m4a" };
+            assert_eq!(path.extension().unwrap(), want);
+            sizes.push(size);
+        }
+        let ratio = sizes[1] as f64 / sizes[0] as f64;
+        println!("Opus/AAC = {:.0}% do tamanho", ratio * 100.0);
+        assert!(ratio < 0.75, "Opus da Média deveria ser bem menor que o AAC ({ratio:.2})");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Pipeline real completo como o app: faixas da Início -> yt-dlp (anônimo e, se houver

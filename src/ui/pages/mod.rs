@@ -2,7 +2,7 @@
 
 pub(crate) mod detail;
 mod feed;
-mod library;
+pub(crate) mod library;
 mod search;
 
 use eframe::egui::{self, vec2, Sense, Ui};

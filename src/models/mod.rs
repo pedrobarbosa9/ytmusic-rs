@@ -661,6 +661,182 @@ pub struct Settings {
     pub crossfade_secs: u8,
     /// Mini-player semitransparente quando a janela perde o foco.
     pub mini_dim: bool,
+    /// Formato dos novos downloads offline (AAC/M4A ou Opus/WebM).
+    pub offline_format: OfflineFormat,
+    /// Queda de rede no meio da faixa: espera a conexão voltar por até N s
+    /// (retomando do byte onde parou) antes de falhar. 0–[`MAX_RECONNECT_SECS`].
+    pub reconnect_secs: u8,
+    /// Cor de destaque sobre qualquer tema (`#RRGGBB`; vazio = a do tema).
+    pub accent: String,
+    /// Consulta passiva (1×/dia) da última versão no GitHub.
+    pub update_check: bool,
+}
+
+/// Formato dos downloads offline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OfflineFormat {
+    /// AAC-LC em M4A (compatibilidade máxima; o padrão desde a v1.0).
+    #[default]
+    Aac,
+    /// Opus em WebM (itag 250/251; ~50% menor na Média/Economia). Exige o recurso `opus`.
+    Opus,
+}
+
+impl OfflineFormat {
+    pub const ALL: [OfflineFormat; 2] = [OfflineFormat::Aac, OfflineFormat::Opus];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            OfflineFormat::Aac => "m4a",
+            OfflineFormat::Opus => "opus",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Self {
+        if s == "opus" {
+            OfflineFormat::Opus
+        } else {
+            OfflineFormat::Aac
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            OfflineFormat::Aac => "AAC/M4A (compatibilidade máxima)",
+            OfflineFormat::Opus => "Opus/WebM (economia de ~50% de espaço)",
+        }
+    }
+
+    /// Opus só existe com o decodificador libopus compilado.
+    pub fn effective(self) -> Self {
+        if cfg!(feature = "opus") {
+            self
+        } else {
+            OfflineFormat::Aac
+        }
+    }
+}
+
+/// Cor de destaque escolhida: `#rrggbb` válido (minúsculo) ou vazio = cor do tema.
+pub fn clean_accent(v: &str) -> String {
+    let v = v.trim();
+    match v.strip_prefix('#') {
+        Some(h) if h.len() == 6 && h.chars().all(|c| c.is_ascii_hexdigit()) => v.to_ascii_lowercase(),
+        _ => String::new(),
+    }
+}
+
+/// Limite da espera por reconexão no streaming (segundos).
+pub const MAX_RECONNECT_SECS: u8 = 120;
+/// Espera padrão por reconexão (troca de Wi-Fi, micro-quedas).
+pub const DEFAULT_RECONNECT_SECS: u8 = 20;
+
+/// Período das estatísticas locais.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum StatsPeriod {
+    Week,
+    Month,
+    #[default]
+    All,
+}
+
+impl StatsPeriod {
+    pub const ALL: [StatsPeriod; 3] = [StatsPeriod::Week, StatsPeriod::Month, StatsPeriod::All];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            StatsPeriod::Week => "Últimos 7 dias",
+            StatsPeriod::Month => "Últimos 30 dias",
+            StatsPeriod::All => "Todo o período",
+        }
+    }
+
+    /// Início do período (segundos Unix) em relação a `now`; `None` = desde sempre.
+    pub fn since(self, now: i64) -> Option<i64> {
+        match self {
+            StatsPeriod::Week => Some(now - 7 * 86_400),
+            StatsPeriod::Month => Some(now - 30 * 86_400),
+            StatsPeriod::All => None,
+        }
+    }
+}
+
+/// Faixa com contagem de reproduções locais (`last_played` em segundos Unix).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrackStat {
+    pub track: Track,
+    pub plays: u32,
+    pub last_played: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtistStat {
+    pub name: String,
+    pub plays: u32,
+}
+
+/// Aba "Estatísticas": tudo do SQLite local (`plays` + `tracks`), sem rede.
+#[derive(Debug, Clone)]
+pub struct LocalStats {
+    pub period: StatsPeriod,
+    /// Reproduções no período e tempo aproximado (soma das durações).
+    pub plays: u64,
+    pub listened_ms: u64,
+    pub top_tracks: Vec<TrackStat>,
+    pub top_artists: Vec<ArtistStat>,
+    /// Histórico local: faixas distintas, da mais recente para a mais antiga
+    /// (`album` = quando tocou e quantas vezes, para a coluna da lista).
+    pub history: Page,
+}
+
+/// "agora há pouco", "há 5 min", "há 3 h", "ontem", "há 4 dias", "há 2 semanas",
+/// "há 3 meses", "há 2 anos" (relativo: sem fuso horário nem dependências).
+pub fn relative_when(now: i64, at: i64) -> String {
+    let d = (now - at).max(0);
+    match d {
+        0..60 => "agora há pouco".into(),
+        60..3600 => format!("há {} min", d / 60),
+        3600..86_400 => format!("há {} h", d / 3600),
+        86_400..172_800 => "ontem".into(),
+        172_800..1_209_600 => format!("há {} dias", d / 86_400),
+        1_209_600..5_184_000 => format!("há {} semanas", d / 604_800),
+        5_184_000..63_072_000 => format!("há {} meses", d / 2_592_000),
+        _ => format!("há {} anos", d / 31_536_000),
+    }
+}
+
+#[cfg(test)]
+mod stats_tests {
+    use super::*;
+
+    #[test]
+    fn relative_labels_and_periods() {
+        let now = 1_000_000_000;
+        assert_eq!(relative_when(now, now + 50), "agora há pouco", "relógio adiantado não vira negativo");
+        assert_eq!(relative_when(now, now - 30), "agora há pouco");
+        assert_eq!(relative_when(now, now - 5 * 60), "há 5 min");
+        assert_eq!(relative_when(now, now - 3 * 3600), "há 3 h");
+        assert_eq!(relative_when(now, now - 30 * 3600), "ontem");
+        assert_eq!(relative_when(now, now - 4 * 86_400), "há 4 dias");
+        assert_eq!(relative_when(now, now - 15 * 86_400), "há 2 semanas");
+        assert_eq!(relative_when(now, now - 90 * 86_400), "há 3 meses");
+        assert_eq!(relative_when(now, now - 800 * 86_400), "há 2 anos");
+        assert_eq!(StatsPeriod::Week.since(now), Some(now - 7 * 86_400));
+        assert_eq!(StatsPeriod::All.since(now), None);
+        assert_eq!(plays_label(1), "1 reprodução");
+        assert_eq!(plays_label(7), "7 reproduções");
+        assert_eq!(OfflineFormat::from_key("opus"), OfflineFormat::Opus);
+        assert_eq!(OfflineFormat::from_key("x"), OfflineFormat::Aac);
+    }
+}
+
+/// "1 reprodução" / "N reproduções".
+pub fn plays_label(n: u64) -> String {
+    if n == 1 {
+        "1 reprodução".into()
+    } else {
+        format!("{n} reproduções")
+    }
 }
 
 /// O que o X da janela faz.
@@ -760,6 +936,10 @@ impl Default for Settings {
             eq_preset: crate::audio::eq::EqPreset::Flat,
             crossfade_secs: 0,
             mini_dim: false,
+            offline_format: OfflineFormat::Aac,
+            reconnect_secs: DEFAULT_RECONNECT_SECS,
+            accent: String::new(),
+            update_check: false,
         }
     }
 }
@@ -842,17 +1022,20 @@ pub enum LibraryTab {
     Albums,
     Artists,
     History,
+    /// Estatísticas e histórico local (SQLite; funciona offline e sem login).
+    Stats,
     /// Faixas e playlists salvas no disco (modo offline; não exige login).
     Downloads,
 }
 
 impl LibraryTab {
-    pub const ALL: [LibraryTab; 6] = [
+    pub const ALL: [LibraryTab; 7] = [
         LibraryTab::Playlists,
         LibraryTab::LikedSongs,
         LibraryTab::Albums,
         LibraryTab::Artists,
         LibraryTab::History,
+        LibraryTab::Stats,
         LibraryTab::Downloads,
     ];
 
@@ -863,13 +1046,14 @@ impl LibraryTab {
             LibraryTab::Albums => "Álbuns",
             LibraryTab::Artists => "Artistas",
             LibraryTab::History => "Histórico",
+            LibraryTab::Stats => "Estatísticas",
             LibraryTab::Downloads => "Downloads",
         }
     }
 
-    /// Aba servida pelo banco local, sem rede.
+    /// Aba servida pelo banco local, sem rede (e sem login).
     pub fn is_local(self) -> bool {
-        self == LibraryTab::Downloads
+        matches!(self, LibraryTab::Downloads | LibraryTab::Stats)
     }
 
     pub fn browse_id(self) -> &'static str {
@@ -879,7 +1063,7 @@ impl LibraryTab {
             LibraryTab::Albums => "FEmusic_liked_albums",
             LibraryTab::Artists => "FEmusic_library_corpus_track_artists",
             LibraryTab::History => "FEmusic_history",
-            LibraryTab::Downloads => "",
+            LibraryTab::Stats | LibraryTab::Downloads => "",
         }
     }
 

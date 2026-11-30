@@ -10,13 +10,20 @@
 //! sondagem do decodificador começar com os primeiros bytes). Até a v1.1.3
 //! eram blocos de 2 MB, cada um um pedido novo e uma escrita/notificação por
 //! pedaço da rede.
+//!
+//! Reconexão (v1.3): queda de rede (troca de Wi-Fi, micro-queda, VPN) não falha a
+//! faixa na 4ª tentativa: o download espera a conexão voltar por até
+//! `Settings::reconnect_secs` (padrão 20 s) com novas tentativas espaçadas
+//! (máx. 2 s) e retoma do byte exato onde parou (`Range: bytes=<gravado>-`). Um
+//! corpo parado por [`STALL_TIMEOUT`] conta como queda (o socket morto de um
+//! Wi-Fi que trocou não avisa; esperar o `read_timeout` de 30 s seria pior).
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::header::{CONTENT_RANGE, RANGE};
 use symphonia::core::io::MediaSource;
@@ -31,6 +38,10 @@ const WRITE_BUF: usize = 128 * 1024;
 const FLUSH_AT: usize = 64 * 1024;
 /// ...ou disto no começo do arquivo (o decodificador já pode sondar o formato).
 const FIRST_FLUSH_AT: usize = 16 * 1024;
+/// Corpo sem nenhum byte por este tempo = conexão perdida (retoma do offset).
+const STALL_TIMEOUT: Duration = Duration::from_secs(8);
+/// Espera máxima entre duas tentativas durante uma queda.
+const MAX_BACKOFF: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 struct DlState {
@@ -49,12 +60,27 @@ pub struct StreamFile {
 }
 
 impl StreamFile {
+    /// [`Self::start_with`] com a espera padrão (testes).
+    #[cfg(test)]
     pub fn start(
         rt: &tokio::runtime::Handle,
         http: &reqwest::Client,
         url: String,
         dir: &Path,
         id: u64,
+    ) -> io::Result<Arc<Self>> {
+        let reconnect = Duration::from_secs(crate::models::DEFAULT_RECONNECT_SECS as u64);
+        Self::start_with(rt, http, url, dir, id, reconnect)
+    }
+
+    /// `reconnect`: quanto esperar a rede voltar numa queda antes de falhar.
+    pub fn start_with(
+        rt: &tokio::runtime::Handle,
+        http: &reqwest::Client,
+        url: String,
+        dir: &Path,
+        id: u64,
+        reconnect: Duration,
     ) -> io::Result<Arc<Self>> {
         std::fs::create_dir_all(dir)?;
         let nonce = std::time::SystemTime::now()
@@ -64,7 +90,7 @@ impl StreamFile {
         let path = dir.join(format!("{id}-{nonce}.part"));
         let file = File::create(&path)?;
         let sf = Arc::new(StreamFile { path, st: Mutex::new(DlState::default()), cv: Condvar::new(), keep: false });
-        rt.spawn(download(http.clone(), url, file, Arc::downgrade(&sf)));
+        rt.spawn(download(http.clone(), url, file, Arc::downgrade(&sf), reconnect));
         Ok(sf)
     }
 
@@ -170,10 +196,50 @@ impl Writer {
     }
 }
 
-async fn download(http: reqwest::Client, url: String, file: File, weak: Weak<StreamFile>) {
+/// Queda de rede em andamento: decide se tenta de novo (e espera antes).
+struct Outage {
+    window: Duration,
+    since: Option<Instant>,
+    retries: u32,
+}
+
+impl Outage {
+    fn new(window: Duration) -> Self {
+        Self { window, since: None, retries: 0 }
+    }
+
+    /// Falha transitória: `true` = tentar de novo (já esperou o intervalo).
+    /// As [`MAX_RETRIES`] primeiras valem sempre; depois, só dentro da janela e
+    /// só para queda de rede (`network`: conexão recusada/derrubada, corpo
+    /// parado). Erro HTTP (5xx, 429, 206 vazio) não melhora esperando a rede.
+    async fn retry(&mut self, offset: u64, network: bool) -> bool {
+        self.retries += 1;
+        let since = *self.since.get_or_insert_with(Instant::now);
+        if self.retries > MAX_RETRIES && (!network || since.elapsed() >= self.window) {
+            return false;
+        }
+        if self.retries == MAX_RETRIES + 1 {
+            tracing::info!("streaming: rede instável; aguardando reconexão por até {} s (byte {offset})", self.window.as_secs());
+        }
+        tokio::time::sleep(Duration::from_millis(400 * self.retries as u64).min(MAX_BACKOFF)).await;
+        true
+    }
+
+    /// Chegaram bytes: a queda (se houve) acabou.
+    fn recovered(&mut self, offset: u64) {
+        if let Some(since) = self.since.take() {
+            if self.retries > MAX_RETRIES {
+                tracing::info!("streaming: conexão retomada após {:.1} s no byte {offset}", since.elapsed().as_secs_f32());
+            }
+        }
+        self.retries = 0;
+    }
+}
+
+async fn download(http: reqwest::Client, url: String, file: File, weak: Weak<StreamFile>, reconnect: Duration) {
     let mut w = Writer::new(file);
     let mut total: Option<u64> = None;
-    let mut retries = 0u32;
+    let mut outage = Outage::new(reconnect);
 
     let fail = |weak: &Weak<StreamFile>, msg: String| {
         if let Some(sf) = weak.upgrade() {
@@ -226,12 +292,10 @@ async fn download(http: reqwest::Client, url: String, file: File, weak: Weak<Str
                         && s != reqwest::StatusCode::TOO_MANY_REQUESTS
                         && s != reqwest::StatusCode::REQUEST_TIMEOUT
                 });
-                retries += 1;
-                if fatal || retries > MAX_RETRIES {
+                if fatal || weak.strong_count() == 0 || !outage.retry(offset, status.is_none()).await {
                     fail(&weak, format!("download falhou: {e}"));
                     return;
                 }
-                tokio::time::sleep(Duration::from_millis(400 * retries as u64)).await;
                 continue;
             }
         };
@@ -265,8 +329,15 @@ async fn download(http: reqwest::Client, url: String, file: File, weak: Weak<Str
         }
         let before = offset;
         loop {
-            match resp.chunk().await {
+            let chunk = match tokio::time::timeout(STALL_TIMEOUT, resp.chunk()).await {
+                Ok(c) => c.map_err(|e| e.without_url().to_string()),
+                Err(_) => Err(format!("nenhum dado em {} s", STALL_TIMEOUT.as_secs())),
+            };
+            match chunk {
                 Ok(Some(bytes)) => {
+                    if outage.since.is_some() {
+                        outage.recovered(w.received());
+                    }
                     match w.push(&bytes) {
                         Ok(true) => {
                             let Some(sf) = weak.upgrade() else { return };
@@ -286,14 +357,14 @@ async fn download(http: reqwest::Client, url: String, file: File, weak: Weak<Str
                 }
                 Ok(None) => break,
                 Err(e) => {
-                    let e = e.without_url();
-                    retries += 1;
-                    if retries > MAX_RETRIES {
+                    if weak.strong_count() == 0 {
+                        return;
+                    }
+                    if !outage.retry(w.received(), true).await {
                         fail(&weak, format!("conexão interrompida: {e}"));
                         return;
                     }
-                    tokio::time::sleep(Duration::from_millis(400 * retries as u64)).await;
-                    continue 'outer; // retoma do offset atual
+                    continue 'outer; // retoma do byte exato onde parou
                 }
             }
         }
@@ -306,15 +377,13 @@ async fn download(http: reqwest::Client, url: String, file: File, weak: Weak<Str
             if offset > 0 && total.is_none() {
                 break;
             }
-            retries += 1;
-            if retries > MAX_RETRIES {
+            if !outage.retry(offset, false).await {
                 fail(&weak, "o servidor de mídia não enviou dados".into());
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(400 * retries as u64)).await;
             continue;
         }
-        retries = 0;
+        outage.recovered(w.received());
     }
     if let Err(e) = w.flush() {
         fail(&weak, format!("erro gravando cache de áudio: {e}"));

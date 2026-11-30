@@ -206,6 +206,7 @@ impl PlayerHandle {
         ));
         engine.set_device(&settings.audio_device);
         engine.set_eq(settings.eq);
+        engine.set_reconnect(settings.reconnect_secs);
         let (tx, rx) = unbounded_channel();
         let view = Arc::new(Mutex::new(PlayerView::default()));
         let (events, _) = broadcast::channel(32);
@@ -583,6 +584,7 @@ impl Ctl {
                 let s = *s;
                 self.engine.set_device(&s.audio_device);
                 self.engine.set_eq(s.eq);
+                self.engine.set_reconnect(s.reconnect_secs);
                 if s.crossfade_secs != self.settings.crossfade_secs {
                     // A pré-carga já pedida leva o crossfade antigo: refaz.
                     self.settings = s;

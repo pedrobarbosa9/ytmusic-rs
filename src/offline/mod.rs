@@ -1,28 +1,35 @@
 //! Modo offline: baixa faixas avulsas ou fixa playlists inteiras no disco.
 //!
-//! - Arquivos em `%LOCALAPPDATA%\ytmusic-rs\offline\<videoId>.m4a` (videoId
-//!   validado; nenhum nome externo vira caminho), indexados no SQLite
-//!   (`offline_tracks`, `offline_playlists`, `offline_links`).
+//! - Arquivos em `%LOCALAPPDATA%\ytmusic-rs\offline\<videoId>.<m4a|webm>` (videoId
+//!   validado e extensão da lista fixa `OFFLINE_EXTS`; nenhum nome externo vira
+//!   caminho), indexados no SQLite (`offline_tracks` com a coluna `ext`,
+//!   `offline_playlists`, `offline_links`).
+//! - Formato dos novos downloads (v1.3): AAC/M4A (padrão) ou Opus/WebM
+//!   (`Settings::offline_format`, só com o recurso `opus`). Os dois tocam nativos.
 //! - Um download por vez (semáforo), por faixas de bytes `Range` como no streaming,
 //!   gravando em `.part` e renomeando só quando completo.
+//! - Lote (v1.3): os downloads enfileirados juntos formam um lote com progresso
+//!   ("Baixando 14 de 80…") e "Cancelar lote" (aborta as tarefas e apaga o `.part`).
 //! - Teto configurável (`Settings::offline_limit_mb`): um download que não cabe é
 //!   recusado (nada é apagado sem o usuário pedir).
 //! - O controlador sempre consulta [`Offline::local_file`] antes de qualquer rede.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
 use reqwest::header::{CONTENT_RANGE, RANGE};
 use tokio::sync::Semaphore;
+use tokio::task::AbortHandle;
 
 use crate::api::innertube::InnerTube;
 use crate::audio::resolver::Resolver;
-use crate::cache::store::Store;
-use crate::models::{Settings, Track};
+use crate::cache::store::{Store, OFFLINE_EXTS};
+use crate::models::{OfflineFormat, Settings, Track};
 use crate::util::redact;
 use crate::util::validate::is_video_id;
 
@@ -31,12 +38,53 @@ const MAX_RETRIES: u32 = 4;
 
 pub type Repaint = Arc<dyn Fn() + Send + Sync>;
 
+/// Progresso do lote de downloads atual (`total` = 0: nenhum lote).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BatchProgress {
+    /// Playlist/álbum fixado que abriu o lote (`None` = faixas avulsas).
+    pub title: Option<String>,
+    pub total: usize,
+    pub done: usize,
+    pub failed: usize,
+}
+
+impl BatchProgress {
+    /// Posição da faixa em andamento (1..=total).
+    pub fn current(&self) -> usize {
+        (self.done + self.failed + 1).min(self.total)
+    }
+
+    /// "Baixando 14 de 80…" (+ " • 2 falharam").
+    pub fn label(&self) -> String {
+        let mut s = format!("Baixando {} de {}…", self.current(), self.total);
+        match self.failed {
+            0 => {}
+            1 => s.push_str("  •  1 falhou"),
+            n => s.push_str(&format!("  •  {n} falharam")),
+        }
+        s
+    }
+
+    /// Fração concluída (0..1) para a barra.
+    pub fn fraction(&self) -> f32 {
+        if self.total == 0 {
+            0.0
+        } else {
+            (self.done + self.failed) as f32 / self.total as f32
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct OfflineStatus {
     pub queued: usize,
     pub active: Option<String>,
     pub used_bytes: u64,
     pub limit_bytes: u64,
+    /// Lote em andamento (vários downloads de uma vez).
+    pub batch: Option<BatchProgress>,
+    /// Bytes recebidos / total do arquivo em andamento (0 = desconhecido).
+    pub active_bytes: (u64, u64),
 }
 
 #[derive(Default)]
@@ -46,8 +94,11 @@ struct State {
     active: Option<String>,
     /// Avisos para a UI (concluído, falhou, limite).
     notices: Vec<String>,
-    /// Faixas baixadas no lote atual (aviso único quando a fila esvazia).
-    batch_done: usize,
+    batch: BatchProgress,
+    /// Tarefas do lote (canceladas juntas).
+    tasks: HashMap<String, AbortHandle>,
+    /// Muda a cada "Cancelar lote": tarefas de um lote antigo saem sem baixar.
+    generation: u64,
     settings: Settings,
 }
 
@@ -59,6 +110,8 @@ pub struct Offline {
     rt: tokio::runtime::Handle,
     sem: Arc<Semaphore>,
     state: Mutex<State>,
+    /// (recebidos, total) do arquivo em andamento.
+    progress: Arc<(AtomicU64, AtomicU64)>,
     repaint: Repaint,
 }
 
@@ -73,13 +126,7 @@ impl Offline {
     ) -> Arc<Self> {
         let _ = std::fs::create_dir_all(&dir);
         // Downloads interrompidos na execução anterior.
-        if let Ok(rd) = std::fs::read_dir(&dir) {
-            for e in rd.flatten() {
-                if e.path().extension().is_some_and(|x| x == "part") {
-                    let _ = std::fs::remove_file(e.path());
-                }
-            }
-        }
+        clean_parts(&dir);
         let settings = store.settings();
         Arc::new(Self {
             store,
@@ -89,6 +136,7 @@ impl Offline {
             rt,
             sem: Arc::new(Semaphore::new(1)),
             state: Mutex::new(State { settings, ..Default::default() }),
+            progress: Arc::new((AtomicU64::new(0), AtomicU64::new(0))),
             repaint,
         })
     }
@@ -101,14 +149,15 @@ impl Offline {
         self.state().settings = s;
     }
 
-    fn path_for(&self, video_id: &str) -> Option<PathBuf> {
-        is_video_id(video_id).then(|| self.dir.join(format!("{video_id}.m4a")))
+    /// `<videoId>.<ext>` na pasta offline (id validado, extensão da lista fixa).
+    fn path_for(&self, video_id: &str, ext: &str) -> Option<PathBuf> {
+        (is_video_id(video_id) && OFFLINE_EXTS.contains(&ext)).then(|| self.dir.join(format!("{video_id}.{ext}")))
     }
 
     /// Arquivo local da faixa (e o LUFS gravado), se baixada e íntegra.
     pub fn local_file(&self, video_id: &str) -> Option<(PathBuf, Option<f32>)> {
-        let (size, lufs) = self.store.offline_get(video_id)?;
-        let path = self.path_for(video_id)?;
+        let (size, lufs, ext) = self.store.offline_file(video_id)?;
+        let path = self.path_for(video_id, &ext)?;
         match std::fs::metadata(&path) {
             Ok(m) if m.len() == size => Some((path, lufs)),
             _ => {
@@ -153,6 +202,8 @@ impl Offline {
             active: st.active.clone(),
             used_bytes: self.store.offline_bytes(),
             limit_bytes: st.settings.offline_limit_mb * 1024 * 1024,
+            batch: (st.batch.total > 1 && !st.pending.is_empty()).then(|| st.batch.clone()),
+            active_bytes: (self.progress.0.load(Ordering::Relaxed), self.progress.1.load(Ordering::Relaxed)),
         }
     }
 
@@ -185,59 +236,115 @@ impl Offline {
                 }
                 continue;
             }
-            if !self.state().pending.insert(t.video_id.clone()) {
-                continue;
-            }
+            let generation = {
+                let mut st = self.state();
+                if !st.pending.insert(t.video_id.clone()) {
+                    continue;
+                }
+                st.batch.total += 1;
+                if st.batch.title.is_none() {
+                    st.batch.title = pin.as_ref().map(|(_, title)| title.clone());
+                }
+                st.generation
+            };
             let me = self.clone();
-            self.rt.spawn(async move {
+            let video_id = t.video_id.clone();
+            let task = self.rt.spawn(async move {
                 let _permit = me.sem.clone().acquire_owned().await;
-                me.state().active = Some(t.title.clone());
-                (me.repaint)();
-                let result = me.fetch(&t, manual).await;
                 {
                     let mut st = me.state();
-                    st.pending.remove(&t.video_id);
-                    st.active = None;
-                }
-                match result {
-                    Ok(()) => {
-                        let done = {
-                            let mut st = me.state();
-                            st.batch_done += 1;
-                            st.pending.is_empty().then(|| std::mem::take(&mut st.batch_done))
-                        };
-                        match done {
-                            Some(1) => me.notice(format!("Download offline concluído: \"{}\"", t.title)),
-                            Some(n) => me.notice(format!("Downloads offline concluídos ({n} faixas)")),
-                            None => (me.repaint)(),
-                        }
+                    if st.generation != generation {
+                        return; // lote cancelado enquanto esperava a vez
                     }
-                    Err(e) => me.notice(format!("Falha ao baixar \"{}\": {}", t.title, redact::error(&e))),
+                    st.active = Some(t.title.clone());
+                }
+                me.progress.0.store(0, Ordering::Relaxed);
+                me.progress.1.store(0, Ordering::Relaxed);
+                (me.repaint)();
+                let result = me.fetch(&t, manual).await;
+                let summary = {
+                    let mut st = me.state();
+                    if st.generation != generation {
+                        return;
+                    }
+                    st.pending.remove(&t.video_id);
+                    st.tasks.remove(&t.video_id);
+                    st.active = None;
+                    match &result {
+                        Ok(()) => st.batch.done += 1,
+                        Err(_) => st.batch.failed += 1,
+                    }
+                    if st.pending.is_empty() {
+                        st.tasks.clear();
+                        Some(std::mem::take(&mut st.batch))
+                    } else {
+                        None
+                    }
+                };
+                if let Err(e) = &result {
+                    me.notice(format!("Falha ao baixar \"{}\": {}", t.title, redact::error(e)));
+                }
+                match summary {
+                    Some(b) if b.done == 1 && b.failed == 0 => me.notice(format!("Download offline concluído: \"{}\"", t.title)),
+                    Some(b) if b.done > 0 => me.notice(match b.failed {
+                        0 => format!("Downloads offline concluídos ({} faixas)", b.done),
+                        f => format!("Downloads offline concluídos ({} faixas, {f} com falha)", b.done),
+                    }),
+                    _ => (me.repaint)(),
                 }
             });
+            self.state().tasks.insert(video_id, task.abort_handle());
         }
         (self.repaint)();
     }
 
+    /// "Cancelar lote": aborta o download em andamento e os da fila (o `.part`
+    /// é apagado). O que já terminou fica. Devolve quantas faixas deixaram de baixar.
+    pub fn cancel_batch(&self) -> usize {
+        let (tasks, left) = {
+            let mut st = self.state();
+            st.generation += 1;
+            let left = st.pending.len();
+            st.pending.clear();
+            st.active = None;
+            st.batch = BatchProgress::default();
+            (std::mem::take(&mut st.tasks), left)
+        };
+        for (_, t) in tasks {
+            t.abort();
+        }
+        clean_parts(&self.dir);
+        self.progress.0.store(0, Ordering::Relaxed);
+        self.progress.1.store(0, Ordering::Relaxed);
+        (self.repaint)();
+        left
+    }
+
     async fn fetch(&self, t: &Track, manual: bool) -> Result<()> {
-        let path = self.path_for(&t.video_id).context("videoId inválido")?;
-        let (quality, limit) = {
+        ensure!(is_video_id(&t.video_id), "videoId inválido");
+        let (quality, limit, format) = {
             let st = self.state();
-            (st.settings.quality, st.settings.offline_limit_mb * 1024 * 1024)
+            (st.settings.quality, st.settings.offline_limit_mb * 1024 * 1024, st.settings.offline_format.effective())
         };
         let room = limit.saturating_sub(self.store.offline_bytes());
         ensure!(room > 0, "limite do modo offline atingido (ajuste em Configurações)");
         let session = self.api.session();
-        // Arquivos offline são sempre AAC/M4A (`<videoId>.m4a`), mesmo quando o streaming
-        // da qualidade escolhida usa Opus/WebM: Alta = 141/140, Média/Economia = 140.
-        let resolved = self.resolver.resolve_offline(&t.video_id, quality, session.as_deref()).await?;
+        // AAC/M4A (Alta = 141/140, Média/Economia = 140) ou Opus/WebM (251/250/249).
+        let opus = format == OfflineFormat::Opus;
+        let resolved = self.resolver.resolve_offline_as(&t.video_id, quality, session.as_deref(), opus).await?;
+        let ext = match resolved.ext.as_str() {
+            "m4a" | "mp4" => "m4a",
+            "webm" | "weba" => "webm",
+            other => bail!("formato offline inesperado ({})", other.chars().take(8).collect::<String>()),
+        };
+        let path = self.path_for(&t.video_id, ext).context("videoId inválido")?;
         // Normalização offline: o LUFS fica no índice (sem rede na hora de tocar).
         let lufs = match tokio::time::timeout(Duration::from_secs(8), self.api.player_meta(&t.video_id)).await {
             Ok(Ok(m)) => m.loudness_lufs,
             _ => None,
         };
-        let part = path.with_extension("m4a.part");
-        let size = match download_file(self.api.http(), &resolved.url, &part, room).await {
+        let part = path.with_extension(format!("{ext}.part"));
+        let size = match download_file(self.api.http(), &resolved.url, &part, room, &self.progress).await {
             Ok(n) => n,
             Err(e) => {
                 let _ = std::fs::remove_file(&part);
@@ -248,13 +355,19 @@ impl Offline {
             }
         };
         std::fs::rename(&part, &path).context("não foi possível concluir o arquivo")?;
+        // O mesmo vídeo baixado antes no outro formato: o arquivo antigo sai.
+        for other in OFFLINE_EXTS.iter().filter(|e| **e != ext) {
+            if let Some(old) = self.path_for(&t.video_id, other) {
+                let _ = std::fs::remove_file(old);
+            }
+        }
         let mut meta = t.clone();
         meta.counterpart = None;
         if meta.duration.is_none() {
             meta.duration = resolved.duration;
         }
-        self.store.offline_put(&meta, size, lufs, manual)?;
-        tracing::info!("offline: {} ({} KB)", t.video_id, size / 1024);
+        self.store.offline_put_ext(&meta, size, lufs, manual, ext)?;
+        tracing::info!("offline: {} ({} KB, {ext})", t.video_id, size / 1024);
         // Letra junto com o áudio: o painel de letras funciona sem rede.
         crate::api::lyrics::prefetch(&self.api, &self.store, &meta).await;
         Ok(())
@@ -262,8 +375,10 @@ impl Offline {
 
     pub fn remove(&self, video_id: &str) {
         self.store.offline_remove(video_id);
-        if let Some(p) = self.path_for(video_id) {
-            let _ = std::fs::remove_file(p);
+        for ext in OFFLINE_EXTS {
+            if let Some(p) = self.path_for(video_id, ext) {
+                let _ = std::fs::remove_file(p);
+            }
         }
     }
 
@@ -275,10 +390,53 @@ impl Offline {
         }
         orphans.len()
     }
+
+    /// "Remover faixas não-fixadas": apaga as baixadas avulsas (fora de qualquer
+    /// playlist/álbum fixado). Devolve (faixas, bytes liberados).
+    pub fn remove_unpinned(&self) -> (usize, u64) {
+        let before = self.store.offline_bytes();
+        let ids = self.store.offline_unpinned();
+        for v in &ids {
+            self.remove(v);
+        }
+        (ids.len(), before.saturating_sub(self.store.offline_bytes()))
+    }
+
+    /// `--shots`/testes de UI: lote fictício em andamento (nenhuma tarefa nem rede).
+    pub fn demo_batch(&self, title: &str, total: usize, done: usize, active: &str) {
+        let mut st = self.state();
+        st.batch = BatchProgress { title: Some(title.to_owned()), total, done, failed: 0 };
+        st.pending = (done..total).map(|i| format!("demo{i:07}")).collect();
+        st.active = Some(active.to_owned());
+        self.progress.0.store(2_400_000, Ordering::Relaxed);
+        self.progress.1.store(4_100_000, Ordering::Relaxed);
+    }
+
+    /// Faixas avulsas (não fixadas) baixadas.
+    pub fn unpinned_count(&self) -> usize {
+        self.store.offline_unpinned().len()
+    }
+}
+
+/// Apaga os `.part` deixados por downloads interrompidos/cancelados.
+fn clean_parts(dir: &std::path::Path) {
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            if e.path().extension().is_some_and(|x| x == "part") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
 }
 
 /// Download por faixas `Range` para `path`; recusa se o total passar de `max_bytes`.
-async fn download_file(http: &reqwest::Client, url: &str, path: &std::path::Path, max_bytes: u64) -> Result<u64> {
+async fn download_file(
+    http: &reqwest::Client,
+    url: &str,
+    path: &std::path::Path,
+    max_bytes: u64,
+    progress: &(AtomicU64, AtomicU64),
+) -> Result<u64> {
     let mut file = std::fs::File::create(path).context("não foi possível criar o arquivo offline")?;
     let mut offset = 0u64;
     let mut total: Option<u64> = None;
@@ -322,6 +480,7 @@ async fn download_file(http: &reqwest::Client, url: &str, path: &std::path::Path
             };
             if let Some(t) = total {
                 ensure!(t <= max_bytes, "a faixa ({} MB) excede o espaço livre do modo offline", t / 1_048_576);
+                progress.1.store(t, Ordering::Relaxed);
             }
         }
         ensure!(partial || offset == 0, "o servidor ignorou o cabeçalho Range");
@@ -337,6 +496,7 @@ async fn download_file(http: &reqwest::Client, url: &str, path: &std::path::Path
         };
         file.write_all(&bytes).context("erro gravando o arquivo offline")?;
         offset += bytes.len() as u64;
+        progress.0.store(offset, Ordering::Relaxed);
         retries = 0;
         ensure!(offset <= max_bytes, "a faixa excede o espaço livre do modo offline");
         if !partial {
@@ -409,6 +569,45 @@ mod tests {
         off.store.offline_put(&t, 999, None, true).unwrap();
         assert!(off.local_file("jNQXAC9IVRw").is_none());
         assert!(!off.is_downloaded("jNQXAC9IVRw"), "índice corrigido");
+    }
+
+    #[test]
+    fn opus_files_and_remove_unpinned() {
+        let (off, dir) = offline();
+        let t = |id: &str| Track { video_id: id.into(), title: id.into(), artist: "a".into(), ..Default::default() };
+        std::fs::write(dir.0.join("dQw4w9WgXcQ.webm"), [1u8; 7]).unwrap();
+        off.store.offline_put_ext(&t("dQw4w9WgXcQ"), 7, None, true, "webm").unwrap();
+        std::fs::write(dir.0.join("jNQXAC9IVRw.m4a"), [1u8; 9]).unwrap();
+        off.store.offline_put_ext(&t("jNQXAC9IVRw"), 9, None, false, "m4a").unwrap();
+        off.store.offline_pin("PLx", "x", &["jNQXAC9IVRw".into()]).unwrap();
+        let (p, _) = off.local_file("dQw4w9WgXcQ").expect("Opus offline");
+        assert!(p.ends_with("dQw4w9WgXcQ.webm"));
+        assert_eq!(off.unpinned_count(), 1);
+        assert_eq!(off.remove_unpinned(), (1, 7));
+        assert!(!dir.0.join("dQw4w9WgXcQ.webm").exists(), "arquivo avulso apagado");
+        assert!(dir.0.join("jNQXAC9IVRw.m4a").exists(), "o da playlist fixada fica");
+        assert!(off.path_for("jNQXAC9IVRw", "exe").is_none(), "extensão fora da lista nunca vira caminho");
+    }
+
+    #[test]
+    fn batch_progress_and_cancel() {
+        let (off, dir) = offline();
+        let t = |id: &str| Track { video_id: id.into(), title: format!("Faixa {id}"), artist: "a".into(), ..Default::default() };
+        // O runtime dos testes nunca roda as tarefas: o lote fica pendente.
+        off.download(vec![t("aaaaaaaaaaa"), t("bbbbbbbbbbb"), t("ccccccccccc"), t("inválido")], Some(("PL1".into(), "Minha lista".into())));
+        let st = off.status();
+        let b = st.batch.expect("lote com 3 faixas");
+        assert_eq!((b.total, b.done, b.failed), (3, 0, 0));
+        assert_eq!(b.title.as_deref(), Some("Minha lista"));
+        assert_eq!(b.label(), "Baixando 1 de 3…");
+        std::fs::write(dir.0.join("aaaaaaaaaaa.m4a.part"), b"meio").unwrap();
+        assert_eq!(off.cancel_batch(), 3);
+        let st = off.status();
+        assert!(st.batch.is_none() && st.queued == 0 && st.active.is_none());
+        assert!(!dir.0.join("aaaaaaaaaaa.m4a.part").exists(), ".part do download cancelado apagado");
+        let b = BatchProgress { title: None, total: 80, done: 12, failed: 1 };
+        assert_eq!(b.label(), "Baixando 14 de 80…  •  1 falhou");
+        assert!((b.fraction() - 13.0 / 80.0).abs() < 1e-6);
     }
 
     #[test]

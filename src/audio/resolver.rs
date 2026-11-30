@@ -80,6 +80,17 @@ fn stream_format(q: AudioQuality) -> &'static str {
 /// tiver, senão 140; Média e Economia = o [`FALLBACK_FORMAT`].
 const OFFLINE_HIGH_FORMAT: &str = "141/140/ba[ext=m4a][acodec^=mp4a.40.2][protocol=https]";
 
+/// Downloads offline em Opus/WebM (v1.3, `OfflineFormat::Opus`): Alta = 251
+/// (~130–160 kbps, metade do 141), Média = 250 (~70 kbps, metade do 140),
+/// Economia = 249 (~50 kbps). Sem Opus na faixa, cai no AAC-LC 140 (M4A).
+pub(crate) fn offline_opus_format(q: AudioQuality) -> &'static str {
+    match q {
+        AudioQuality::High => "251/250/ba[acodec=opus][protocol=https]/140",
+        AudioQuality::Medium => "250/251/249/ba[acodec=opus][protocol=https]/140",
+        AudioQuality::Low => "249/250/wa[acodec=opus][protocol=https]/140",
+    }
+}
+
 /// Plano B quando o stream escolhido não abre (sondagem do symphonia recusou,
 /// download devolveu algo que não é áudio): AAC-LC 128 kbps em M4A, o formato
 /// que o symphonia sempre decodifica.
@@ -221,6 +232,11 @@ fn offline_high_key(video_id: &str) -> String {
     format!("{video_id}@aachigh")
 }
 
+/// Chave do arquivo offline em Opus por qualidade (`id@opushigh`…).
+fn offline_opus_key(video_id: &str, q: AudioQuality) -> String {
+    format!("{video_id}@opus{}", q.key())
+}
+
 fn cache_key(video_id: &str, q: AudioQuality) -> String {
     match q {
         // Chave antiga (só o videoId) = qualidade padrão: o cache existente continua válido.
@@ -315,6 +331,9 @@ impl Resolver {
         }
         self.cache.invalidate(&fallback_key(video_id));
         self.cache.invalidate(&offline_high_key(video_id));
+        for q in AudioQuality::ALL {
+            self.cache.invalidate(&offline_opus_key(video_id, q));
+        }
     }
 
     /// Plano B: AAC-LC (itag 140) em M4A, para quando o stream da qualidade
@@ -382,6 +401,25 @@ impl Resolver {
         } else {
             self.resolve_fallback(video_id, session).await
         }
+    }
+
+    /// Arquivo offline no formato escolhido: `opus` = Opus/WebM
+    /// ([`offline_opus_format`]; só com o recurso `opus`), senão AAC/M4A.
+    pub async fn resolve_offline_as(
+        &self,
+        video_id: &str,
+        quality: AudioQuality,
+        session: Option<&Session>,
+        opus: bool,
+    ) -> Result<ResolvedStream> {
+        if !opus || !cfg!(feature = "opus") {
+            return self.resolve_offline(video_id, quality, session).await;
+        }
+        if !is_video_id(video_id) {
+            bail!("videoId inválido");
+        }
+        let key = offline_opus_key(video_id, quality);
+        self.resolve_format(video_id, offline_opus_format(quality), &key, false, session).await
     }
 
     /// `prefer_session`: Alta com conta (Premium) vai direto pela sessão, onde os
@@ -605,6 +643,23 @@ impl Resolver {
         let exe = self.ytdlp_path()?;
         let (ok, out) = run_plain(&exe, &["--version"], Duration::from_secs(20)).await.ok()?;
         ok.then(|| out.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default().to_owned())
+    }
+
+    /// Runtime JS do yt-dlp e a versão (`deno 2.x.y` / `node v22.x`), para o
+    /// diagnóstico. `None` = sem deno/node.
+    pub async fn js_runtime_version(&self) -> Option<String> {
+        let rt = self.tools().js_runtime?;
+        let (kind, path) = rt.split_once(':')?;
+        let exe = PathBuf::from(path);
+        if !exe.is_absolute() {
+            return None;
+        }
+        let (ok, out) = run_plain(&exe, &["--version"], Duration::from_secs(20)).await.ok()?;
+        let first = out.lines().map(str::trim).find(|l| !l.is_empty())?;
+        // deno: "deno 2.5.6 (stable, release, x86_64-pc-windows-msvc)"; node: "v22.11.0".
+        let version = first.trim_start_matches("deno").split_whitespace().next().unwrap_or(first);
+        let clean: String = version.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-').take(32).collect();
+        (ok && !clean.is_empty()).then(|| format!("{kind} {clean}"))
     }
 
     /// `yt-dlp -U`: atualiza o executável standalone (o próprio yt-dlp baixa do

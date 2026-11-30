@@ -1,3 +1,4 @@
+pub mod github;
 pub mod innertube;
 pub mod lrclib;
 pub mod lyrics;

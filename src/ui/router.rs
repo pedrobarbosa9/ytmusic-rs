@@ -4,7 +4,7 @@
 
 use tokio::task::AbortHandle;
 
-use crate::models::{BrowseTarget, LibrarySort, LibraryTab, Page, SearchResults};
+use crate::models::{BrowseTarget, LibrarySort, LibraryTab, LocalStats, Page, SearchResults, StatsPeriod};
 
 const MAX_STACK: usize = 24;
 /// Quantas telas atrás da atual mantêm o conteúdo carregado.
@@ -33,6 +33,8 @@ impl Route {
 pub enum Content {
     Page(Box<Page>),
     Search(Box<SearchResults>),
+    /// Aba Estatísticas (SQLite local).
+    Stats(Box<LocalStats>),
 }
 
 pub struct PageState {
@@ -46,6 +48,8 @@ pub struct PageState {
     /// Chip de humor selecionado (Início).
     pub home_params: Option<String>,
     pub sort: LibrarySort,
+    /// Período das estatísticas locais (aba Estatísticas).
+    pub stats_period: StatsPeriod,
     /// Rolagem programática pendente (modo soak).
     pub scroll_to: Option<f32>,
 }
@@ -62,6 +66,7 @@ impl PageState {
             task: None,
             home_params: None,
             sort: LibrarySort::default(),
+            stats_period: StatsPeriod::default(),
             scroll_to: None,
         }
     }
@@ -76,6 +81,13 @@ impl PageState {
     pub fn page_mut(&mut self) -> Option<&mut Page> {
         match &mut self.content {
             Some(Content::Page(p)) => Some(p),
+            _ => None,
+        }
+    }
+
+    pub fn stats(&self) -> Option<&LocalStats> {
+        match &self.content {
+            Some(Content::Stats(s)) => Some(s),
             _ => None,
         }
     }

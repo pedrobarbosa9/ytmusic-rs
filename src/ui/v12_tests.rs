@@ -159,7 +159,8 @@ fn v12_duplicates_dialog_adds_all_or_only_missing() {
 fn settings_dialog(draft: Settings, system: SystemPanel) -> Harness<'static, DialogState> {
     dialog_harness(Dialog::Settings {
         draft,
-        used_mb: 0,
+        storage: Default::default(),
+        about: Default::default(),
         ytdlp: Default::default(),
         nightbot: Default::default(),
         themes: Vec::new(),

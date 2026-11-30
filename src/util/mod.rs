@@ -1,6 +1,7 @@
 //! Utilitários transversais: higiene de segredos, validação de entradas e
 //! métricas do processo.
 
+pub mod diag;
 pub mod fsx;
 pub mod net;
 pub mod redact;

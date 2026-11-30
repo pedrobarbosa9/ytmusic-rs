@@ -35,7 +35,7 @@ fn settings(user: Option<&str>) -> Harness<'static, DialogState> {
     let themes = super::theme::presets().iter().map(|(id, n, _)| (id.to_string(), n.to_string())).collect();
     let dialog = Dialog::Settings {
         draft: Settings::default(),
-        used_mb: 0,
+        storage: Default::default(), about: Default::default(),
         ytdlp: Default::default(),
         nightbot: NightbotPanel::new(user.map(str::to_owned), 0),
         themes,
@@ -54,24 +54,32 @@ fn settings(user: Option<&str>) -> Harness<'static, DialogState> {
     )
 }
 
-/// Rola o diálogo até o fim (a seção Nightbot fica abaixo da dobra).
-fn scroll_down(h: &mut Harness<'_, DialogState>) {
-    for _ in 0..6 {
+/// Rola o diálogo até `label` aparecer (a seção Nightbot fica abaixo da dobra e,
+/// desde a v1.3, acima de "Sistema e diagnóstico") e mais um pouco.
+fn scroll_down(h: &mut Harness<'_, DialogState>, label: &str) {
+    let wheel = |h: &mut Harness<'_, DialogState>, dy: f32| {
         h.input_mut().events.push(egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
-            delta: vec2(0.0, -400.0),
+            delta: vec2(0.0, dy),
             modifiers: egui::Modifiers::NONE,
         });
         h.run();
+    };
+    for _ in 0..40 {
+        if h.query_by_label(label).is_some() {
+            wheel(h, -120.0);
+            return;
+        }
+        wheel(h, -150.0);
     }
+    panic!("{label} não apareceu rolando o diálogo");
 }
 
 #[test]
 fn settings_nightbot_connect_requires_credentials() {
     let mut h = settings(None);
     h.run();
-    h.get_by_label("Nightbot Song Request");
-    scroll_down(&mut h);
+    scroll_down(&mut h, dialogs::NIGHTBOT_CONNECT);
     h.get_by_label(dialogs::NIGHTBOT_CONNECT).click();
     h.run();
     assert!(h.state().action.is_none(), "sem Client ID/Secret o botão fica desabilitado");
@@ -130,7 +138,7 @@ fn settings_nightbot_connect_requires_credentials() {
 fn settings_nightbot_connected_mode_and_disconnect() {
     let mut h = settings(Some("MeuCanal"));
     h.run();
-    scroll_down(&mut h);
+    scroll_down(&mut h, "Modo Nightbot: pedidos do chat tocam antes da fila");
     h.get_by_label_contains("Conectado como MeuCanal");
     assert!(h.query_by_label(dialogs::NIGHTBOT_CONNECT).is_none());
     h.get_by_label("Modo Nightbot: pedidos do chat tocam antes da fila").click();
@@ -263,7 +271,7 @@ fn settings_nightbot_pool_toggle_and_clear_confirmation() {
         nightbot.pool = 12;
     }
     h.run();
-    scroll_down(&mut h);
+    scroll_down(&mut h, dialogs::POOL_CLEAR);
     h.get_by_label_contains("12 músicas no pool");
     h.get_by_label(dialogs::POOL_TOGGLE).click();
     h.run();

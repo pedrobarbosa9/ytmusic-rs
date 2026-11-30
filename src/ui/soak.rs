@@ -31,6 +31,8 @@ pub enum Step {
     /// Segundo chip de refinamento da fila.
     QueueChip,
     Downloads,
+    /// v1.3: Biblioteca › Estatísticas (consultas no SQLite local).
+    Stats,
     OpenSettings,
     CloseDialog,
     /// Para a reprodução no fim do ciclo.
@@ -119,6 +121,7 @@ const CYCLE: &[Step] = &[
     Step::Back,
     Step::Back,
     Step::Downloads,
+    Step::Stats,
     Step::OpenSettings,
     Step::CloseDialog,
     Step::Panel(SoakTab::Queue),
@@ -159,6 +162,8 @@ pub struct Seen {
     pub lyrics_synced: bool,
     pub related_sections: usize,
     pub downloads: bool,
+    /// v1.3: faixas no histórico local da aba Estatísticas.
+    pub stats_history: usize,
     pub settings: bool,
     pub mini: bool,
     pub tray: Option<TrayStats>,
@@ -258,8 +263,8 @@ impl Soak {
         ));
         let v = s.seen;
         self.lines.push(format!(
-            "          tocou {} | fila {} | chips {} (aplicado {}) | letra {} (sincronizada {}) | relacionados {} seções | downloads {} | configurações {}",
-            v.played, v.queue_len, v.chips, v.chip_applied, v.lyrics, v.lyrics_synced, v.related_sections, v.downloads, v.settings
+            "          tocou {} | fila {} | chips {} (aplicado {}) | letra {} (sincronizada {}) | relacionados {} seções | downloads {} | estatísticas {} faixas | configurações {}",
+            v.played, v.queue_len, v.chips, v.chip_applied, v.lyrics, v.lyrics_synced, v.related_sections, v.downloads, v.stats_history, v.settings
         ));
         self.lines.push(format!(
             "          nightbot: pedidos na fila {} | skips rápidos {} | pool {} → limpo {} | trocas de tema {}",

@@ -83,6 +83,8 @@ pub(crate) struct Shared {
     /// Equalizador (lido pelo callback só quando `eq_gen` muda, com `try_lock`).
     pub eq: Mutex<super::eq::EqSettings>,
     pub eq_gen: AtomicU64,
+    /// Espera por reconexão do streaming (s) para os próximos downloads.
+    pub reconnect_secs: AtomicU32,
 }
 
 impl Shared {
@@ -101,6 +103,7 @@ impl Shared {
             device_gen: AtomicU64::new(0),
             eq: Mutex::new(Default::default()),
             eq_gen: AtomicU64::new(0),
+            reconnect_secs: AtomicU32::new(crate::models::DEFAULT_RECONNECT_SECS as u32),
         }
     }
 
@@ -208,6 +211,12 @@ impl AudioEngine {
         }
         self.shared.device_gen.fetch_add(1, AcqRel);
         self.wake_output();
+    }
+
+    /// Quanto o streaming espera a rede voltar antes de falhar (vale para as
+    /// próximas faixas abertas).
+    pub fn set_reconnect(&self, secs: u8) {
+        self.shared.reconnect_secs.store(secs.min(crate::models::MAX_RECONNECT_SECS) as u32, Release);
     }
 
     /// Equalizador aplicado na saída (próximo bloco de áudio).

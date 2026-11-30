@@ -417,7 +417,13 @@ enum Fault {
     RedirectRefused,
     /// 200 com uma página HTML (consentimento/erro) no lugar da mídia.
     HtmlPage,
+    /// Troca de Wi-Fi: a 1ª resposta cai no meio do corpo e a rede some por
+    /// [`OUTAGE`] (conexões aceitas e derrubadas sem resposta); depois volta.
+    Outage,
 }
+
+/// Duração da queda simulada em `Fault::Outage`.
+const OUTAGE: Duration = Duration::from_secs(6);
 
 fn payload() -> Arc<Vec<u8>> {
     let mut rng = Rng(99);
@@ -430,10 +436,16 @@ fn serve(fault: Fault, data: Arc<Vec<u8>>) -> (String, Arc<AtomicU32>) {
     let url = format!("http://{}/videoplayback", listener.local_addr().unwrap());
     let hits = Arc::new(AtomicU32::new(0));
     let h = hits.clone();
+    let t0 = Instant::now();
     std::thread::spawn(move || {
         for conn in listener.incoming().flatten() {
             let n = h.fetch_add(1, Ordering::SeqCst);
             let data = data.clone();
+            if fault == Fault::Outage && n > 0 && t0.elapsed() < OUTAGE {
+                // Sem rede: a conexão cai antes de qualquer resposta.
+                drop(conn);
+                continue;
+            }
             std::thread::spawn(move || handle(conn, fault, n, &data));
         }
     });
@@ -492,7 +504,7 @@ fn handle(mut c: TcpStream, fault: Fault, n: u32, data: &[u8]) {
         format!("Content-Range: bytes {start}-{end}/{}\r\n", data.len())
     };
     let _ = write!(c, "HTTP/1.1 206 Partial Content\r\n{range}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-    if fault == Fault::DropMidBody && n == 0 {
+    if matches!(fault, Fault::DropMidBody | Fault::Outage) && n == 0 {
         let _ = c.write_all(&body[..100_000.min(body.len())]);
         let _ = c.shutdown(std::net::Shutdown::Both);
         return;
@@ -510,15 +522,19 @@ fn shared() -> Arc<crate::audio::engine::Shared> {
 
 /// Baixa pelo `StreamFile` e lê tudo pelo leitor bloqueante (como o decodificador).
 fn download(fault: Fault) -> (std::io::Result<Vec<u8>>, Duration, u32) {
+    download_with(fault, Duration::from_secs(crate::models::DEFAULT_RECONNECT_SECS as u64))
+}
+
+fn download_with(fault: Fault, reconnect: Duration) -> (std::io::Result<Vec<u8>>, Duration, u32) {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
     let data = payload();
     let (url, hits) = serve(fault, data.clone());
-    let dir = std::env::temp_dir().join(format!("ytm-qa-stream-{}-{fault:?}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("ytm-qa-stream-{}-{fault:?}-{}", std::process::id(), reconnect.as_secs()));
     // Cliente sem `https_only` (o servidor de teste é HTTP local) e sem seguir
     // redirecionamentos (o efeito da allowlist do app ao recusar um destino).
     let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
     let t0 = Instant::now();
-    let sf = crate::audio::stream::StreamFile::start(rt.handle(), &http, url, &dir, 1).unwrap();
+    let sf = crate::audio::stream::StreamFile::start_with(rt.handle(), &http, url, &dir, 1, reconnect).unwrap();
     let mut reader = sf.reader(shared(), 0).unwrap();
     let mut out = Vec::new();
     let r = reader.read_to_end(&mut out).map(|_| out);
@@ -541,6 +557,21 @@ fn qa_stream_recovers_from_transient_failures() {
         println!("{fault:?}: {} em {:.1} s, {hits} pedido(s)", if r.is_ok() { "completo" } else { "ERRO" }, took.as_secs_f32());
         assert!(r.is_ok(), "{fault:?} deveria se recuperar: {:?}", r.err());
     }
+}
+
+/// v1.3: queda de rede de 6 s no meio do corpo. Com a espera por reconexão a
+/// faixa termina íntegra (retomada do byte exato); sem ela, falha nas 4 tentativas.
+#[test]
+fn qa_stream_waits_for_network_and_resumes() {
+    let (r, took, hits) = download_with(Fault::Outage, Duration::from_secs(20));
+    println!("queda de {} s com espera de 20 s: {} em {:.1} s, {hits} pedido(s)", OUTAGE.as_secs(), if r.is_ok() { "completo" } else { "ERRO" }, took.as_secs_f32());
+    assert!(r.is_ok(), "deveria esperar a rede voltar: {:?}", r.err());
+    assert!(took >= OUTAGE, "não esperou a queda");
+    assert!(hits > 5, "tentou durante a queda ({hits})");
+    let (r, took, _) = download_with(Fault::Outage, Duration::ZERO);
+    println!("sem espera: {:?} em {:.1} s", r.as_ref().err().map(|e| e.to_string()), took.as_secs_f32());
+    assert!(r.is_err(), "sem janela de reconexão a queda longa falha");
+    assert!(took < OUTAGE, "falhou rápido ({:.1} s)", took.as_secs_f32());
 }
 
 #[test]

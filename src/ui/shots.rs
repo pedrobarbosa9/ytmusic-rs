@@ -2,7 +2,7 @@
 //!
 //! O app percorre sozinho telas × tamanhos de janela × temas (Início, Explorar,
 //! Busca, A seguir com pedidos do Nightbot e selo do pool, Letras sincronizadas,
-//! Configurações e mini-player) e, a cada tela estável, grava `<pasta>\ready.txt`
+//! Configurações, Estatísticas, Downloads em lote e mini-player) e, a cada tela estável, grava `<pasta>\ready.txt`
 //! com o nome da captura. Um script externo tira a captura só da janela
 //! (`PrintWindow` com `PW_RENDERFULLCONTENT`), salva `<nome>.png` e apaga o
 //! `ready.txt`; o app então segue. No fim grava `done.txt` e fecha.
@@ -41,6 +41,17 @@ pub enum ShotStep {
     Album(&'static str),
     /// Filtro da lista com o texto e ordenação por duração.
     Filter(&'static str),
+    /// Biblioteca › Estatísticas (histórico local desta execução).
+    Stats,
+    /// Biblioteca › Downloads com um lote fictício ("Baixando 14 de 80…").
+    DownloadsBatch,
+    /// Encerra o lote fictício.
+    CancelBatch,
+    /// Configurações roladas até "Sistema e diagnóstico", com uma versão nova
+    /// fictícia (aviso na seção e na barra superior).
+    SettingsSystem,
+    /// Destaque roxo no rascunho das Configurações (prévia aplicada).
+    SeedAccent,
     CloseDialog,
     Mini(bool),
     Capture(String),
@@ -96,6 +107,18 @@ pub fn script() -> Vec<ShotStep> {
             Album(SHOTS_ALBUM),
             Filter("love"),
             Capture(format!("{tag}-filtro")),
+            Stats,
+            Capture(format!("{tag}-estatisticas")),
+            DownloadsBatch,
+            Capture(format!("{tag}-downloads-lote")),
+            CancelBatch,
+            Settings(false),
+            SeedAccent,
+            Capture(format!("{tag}-config-destaque")),
+            CloseDialog,
+            SettingsSystem,
+            Capture(format!("{tag}-config-sistema")),
+            CloseDialog,
         ]);
     }
     s.push(Size(1280.0, 720.0));
@@ -112,6 +135,8 @@ pub fn script() -> Vec<ShotStep> {
             Settings(true),
             Capture(format!("tema-{name}-config-nightbot")),
             CloseDialog,
+            Stats,
+            Capture(format!("tema-{name}-estatisticas")),
         ]);
     }
     for (t, name) in THEME_NAMES.iter().enumerate() {
@@ -224,9 +249,24 @@ mod tests {
             .into_iter()
             .filter_map(|s| if let ShotStep::Capture(n) = s { Some(n) } else { None })
             .collect();
-        assert_eq!(caps.len(), 4 * 10 + 3 * 4 + 4);
+        assert_eq!(caps.len(), 4 * 14 + 3 * 5 + 4);
         for (w, h) in RESOLUTIONS {
-            for screen in ["inicio", "explorar", "busca", "a-seguir", "letras", "config", "config-nightbot", "config-audio", "fechar", "filtro"] {
+            for screen in [
+                "inicio",
+                "explorar",
+                "busca",
+                "a-seguir",
+                "letras",
+                "config",
+                "config-nightbot",
+                "config-audio",
+                "fechar",
+                "filtro",
+                "estatisticas",
+                "downloads-lote",
+                "config-destaque",
+                "config-sistema",
+            ] {
                 let n = format!("{}x{}-{screen}", w as u32, h as u32);
                 assert!(caps.contains(&n), "{n}");
             }

@@ -1,16 +1,22 @@
 //! Biblioteca sincronizada: Playlists, Músicas curtidas, Álbuns, Artistas e
-//! Histórico, com ordenação (Adicionados recentemente, A–Z, Z–A), e a aba
-//! Downloads (modo offline, servida do SQLite local e disponível sem login).
+//! Histórico, com ordenação (Adicionados recentemente, A–Z, Z–A), e as abas
+//! locais (servidas do SQLite, disponíveis sem login e sem rede): Estatísticas
+//! (mais tocadas, artistas, histórico local pesquisável) e Downloads.
 
 use eframe::egui::{self, vec2, CursorIcon, Ui};
 
 use super::detail::virtual_track_list;
 use super::{load_more_sentinel, Ctx};
-use crate::models::{LibrarySort, LibraryTab, SectionLayout};
+use crate::models::{plays_label, LibrarySort, LibraryTab, LocalStats, SectionLayout, StatsPeriod};
 use crate::ui::actions::Action;
 use crate::ui::router::PageState;
-use crate::ui::widgets::{self, RowExtra, ROW_H};
+use crate::ui::widgets::{self, RowExtra, ROW_H, TRACK_ROW_H};
 use crate::ui::theme;
+
+pub const CANCEL_BATCH: &str = "Cancelar lote";
+pub const STATS_TOP_TRACKS: &str = "Mais tocadas";
+pub const STATS_TOP_ARTISTS: &str = "Artistas mais ouvidos";
+pub const STATS_HISTORY: &str = "Histórico local";
 
 fn tab_chips(ui: &mut Ui, st: &PageState, tab: LibraryTab, cx: &Ctx, out: &mut Vec<Action>) {
     ui.horizontal_wrapped(|ui| {
@@ -55,15 +61,46 @@ fn downloads(ui: &mut Ui, st: &PageState, cx: &mut Ctx, out: &mut Vec<Action>) {
         status.used_bytes as f64 / 1_073_741_824.0,
         status.limit_bytes as f64 / 1_073_741_824.0
     );
-    if let Some(a) = &status.active {
-        line.push_str(&format!("  •  baixando “{a}” ({} na fila)", status.queued.saturating_sub(1)));
+    if status.batch.is_none() {
+        if let Some(a) = &status.active {
+            line.push_str(&format!("  •  baixando “{a}” ({} na fila)", status.queued.saturating_sub(1)));
+        }
     }
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(line).color(theme::text_dim()));
-        if status.active.is_some() {
+        if status.active.is_some() && status.batch.is_none() {
             ui.add(egui::Spinner::new().size(14.0).color(theme::text_dim()));
         }
     });
+    if let Some(b) = &status.batch {
+        ui.add_space(10.0);
+        egui::Frame::new().fill(theme::surface()).corner_radius(8).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(16.0).color(theme::text_dim()));
+                ui.label(egui::RichText::new(b.label()).font(theme::font_bold(15.0)));
+                if let Some(t) = &b.title {
+                    ui.label(egui::RichText::new(format!("  •  {t}")).color(theme::text_dim()));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::pill(ui, CANCEL_BATCH, false).on_hover_text("Para os downloads que faltam (os já baixados ficam)").clicked() {
+                        out.push(Action::CancelOfflineBatch);
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            ui.add(egui::ProgressBar::new(b.fraction()).desired_height(6.0).fill(theme::accent()));
+            if let Some(a) = &status.active {
+                let (got, total) = status.active_bytes;
+                let bytes = if total > 0 {
+                    format!("  ({:.1} de {:.1} MB)", got as f64 / 1_048_576.0, total as f64 / 1_048_576.0)
+                } else {
+                    String::new()
+                };
+                ui.add_space(4.0);
+                ui.add(egui::Label::new(egui::RichText::new(format!("Agora: “{a}”{bytes}")).font(theme::font(13.0)).color(theme::text_dim())).truncate());
+            }
+        });
+    }
     ui.add_space(12.0);
     let Some(p) = st.page() else { return };
     if let Some(pinned) = p.sections.first().filter(|s| !s.items.is_empty()) {
@@ -106,13 +143,132 @@ fn downloads(ui: &mut Ui, st: &PageState, cx: &mut Ctx, out: &mut Vec<Action>) {
     virtual_track_list(ui, p, true, cx.playing, RowExtra::Downloaded, None, cx, out);
 }
 
+/// "~7 h de música" / "~25 min de música".
+fn listened_label(ms: u64) -> String {
+    let min = ms / 60_000;
+    if min >= 120 {
+        format!("~{} h de música", min / 60)
+    } else {
+        format!("~{min} min de música")
+    }
+}
+
+/// Aba Estatísticas: período, mais tocadas, artistas e o histórico local.
+fn stats(ui: &mut Ui, st: &PageState, cx: &mut Ctx, out: &mut Vec<Action>) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+        for p in StatsPeriod::ALL {
+            let sel = st.stats_period == p;
+            let (fill, color) = if sel { (theme::text(), theme::on_light()) } else { (theme::surface(), theme::text()) };
+            let btn = egui::Button::new(egui::RichText::new(p.label()).color(color).size(13.0)).fill(fill).corner_radius(8).min_size(vec2(0.0, 28.0));
+            if ui.add(btn).on_hover_cursor(CursorIcon::PointingHand).clicked() && !sel {
+                out.push(Action::StatsPeriod(p));
+            }
+        }
+    });
+    ui.add_space(12.0);
+    if st.loading && st.stats().is_none() {
+        widgets::spinner_centered(ui, 60.0);
+        return;
+    }
+    let Some(s) = st.stats() else { return };
+    if s.history.tracks.is_empty() {
+        widgets::empty_state(
+            ui,
+            "📊",
+            "Nada tocado ainda",
+            "As músicas mais tocadas, os artistas e o histórico local aparecem aqui conforme você ouve — mesmo sem login, offline ou com o histórico da conta pausado.",
+            Some(("Explorar músicas", Action::Navigate(crate::ui::router::Route::Home))),
+            out,
+        );
+        return;
+    }
+    summary_and_tops(ui, s, cx, out);
+    ui.add_space(18.0);
+    ui.label(egui::RichText::new(STATS_HISTORY).font(theme::font_bold(20.0)));
+    ui.label(
+        egui::RichText::new(format!(
+            "{} faixas tocadas neste computador (a mais recente primeiro). Funciona offline e não depende do histórico da conta.",
+            s.history.tracks.len()
+        ))
+        .font(theme::font(12.0))
+        .color(theme::text_dim()),
+    );
+    ui.add_space(6.0);
+    virtual_track_list(ui, &s.history, true, cx.playing, RowExtra::None, None, cx, out);
+}
+
+fn summary_and_tops(ui: &mut Ui, s: &LocalStats, cx: &mut Ctx, out: &mut Vec<Action>) {
+    ui.label(
+        egui::RichText::new(format!("{}  •  {}  •  {}", s.period.label(), plays_label(s.plays), listened_label(s.listened_ms)))
+            .font(theme::font(14.0))
+            .color(theme::text_dim()),
+    );
+    ui.add_space(10.0);
+    ui.label(egui::RichText::new(STATS_TOP_TRACKS).font(theme::font_bold(20.0)));
+    ui.add_space(4.0);
+    if s.top_tracks.is_empty() {
+        ui.label(egui::RichText::new("Nenhuma reprodução neste período.").color(theme::text_dim()));
+    }
+    // Coluna "álbum" mostra a contagem de reproduções do período.
+    let tracks: Vec<crate::models::Track> = s
+        .top_tracks
+        .iter()
+        .map(|t| crate::models::Track { album: Some(plays_label(t.plays as u64)), ..t.track.clone() })
+        .collect();
+    let width = ui.available_width();
+    for (i, t) in tracks.iter().enumerate() {
+        let (rect, _) = ui.allocate_exact_size(vec2(width, TRACK_ROW_H), egui::Sense::hover());
+        if !ui.is_rect_visible(rect) {
+            continue;
+        }
+        let playing = cx.playing == Some(t.video_id.as_str());
+        let rows = super::super::likes::RowLikes::new(cx.likes, cx.logged_in);
+        let (resp, mut acts) = widgets::track_row(ui, rect, i, t, cx.thumbs, true, playing, RowExtra::None, rows);
+        if resp.double_clicked() || (resp.clicked() && !playing) {
+            let list = s.top_tracks.iter().map(|t| t.track.clone()).collect();
+            acts.push(Action::PlayTracks { tracks: list, start: i, shuffle: false, playlist_id: None });
+        }
+        out.extend(acts);
+    }
+    ui.add_space(14.0);
+    ui.label(egui::RichText::new(STATS_TOP_ARTISTS).font(theme::font_bold(20.0)));
+    ui.add_space(6.0);
+    let cols = if width >= 640.0 { 2 } else { 1 };
+    let col_w = (width - 16.0 * (cols as f32 - 1.0)) / cols as f32;
+    egui::Grid::new("stats-artists").num_columns(cols).spacing([16.0, 4.0]).show(ui, |ui| {
+        for (i, a) in s.top_artists.iter().enumerate() {
+            let (rect, resp) = ui.allocate_exact_size(vec2(col_w, 40.0), egui::Sense::click());
+            if resp.hovered() {
+                ui.painter().rect_filled(rect, 6, theme::row_hover());
+            }
+            let cy = rect.center().y;
+            ui.painter().text(egui::pos2(rect.left() + 18.0, cy), egui::Align2::CENTER_CENTER, (i + 1).to_string(), theme::font_bold(15.0), theme::text_dim());
+            widgets::text_line(ui, egui::pos2(rect.left() + 40.0, cy - 9.0), &a.name, theme::font_bold(14.0), theme::text(), col_w - 190.0);
+            ui.painter().text(egui::pos2(rect.right() - 10.0, cy), egui::Align2::RIGHT_CENTER, plays_label(a.plays as u64), theme::font(13.0), theme::text_dim());
+            let name = a.name.clone();
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{name}, {}", plays_label(a.plays as u64))));
+            if resp.on_hover_text("Buscar este artista").on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                out.push(Action::Search { query: a.name.clone(), params: None });
+            }
+            if (i + 1) % cols == 0 {
+                ui.end_row();
+            }
+        }
+    });
+}
+
 pub fn show(ui: &mut Ui, st: &PageState, tab: LibraryTab, cx: &mut Ctx, out: &mut Vec<Action>) {
     ui.label(egui::RichText::new("Biblioteca").font(theme::font_bold(34.0)));
     ui.add_space(14.0);
     if tab.is_local() {
         tab_chips(ui, st, tab, cx, out);
         ui.add_space(16.0);
-        downloads(ui, st, cx, out);
+        if tab == LibraryTab::Stats {
+            stats(ui, st, cx, out);
+        } else {
+            downloads(ui, st, cx, out);
+        }
         return;
     }
     if !cx.logged_in {
@@ -154,8 +310,8 @@ pub fn show(ui: &mut Ui, st: &PageState, tab: LibraryTab, cx: &mut Ctx, out: &mu
             LibraryTab::LikedSongs => ("👍", "Nenhuma música curtida", "Toque em 👍 no player ou use a tecla L para curtir o que está tocando."),
             LibraryTab::Albums => ("💿", "Nenhum álbum salvo", "Abra um álbum e use “Salvar na biblioteca”."),
             LibraryTab::Artists => ("👤", "Nenhum artista", "Inscreva-se em artistas para vê-los aqui."),
-            LibraryTab::History => ("▶", "Histórico vazio", "O que você ouvir aparece aqui (com “Registrar histórico” ligado nas Configurações)."),
-            LibraryTab::Downloads => ("⬇", "Nada por aqui ainda", ""),
+            LibraryTab::History => ("▶", "Histórico vazio", "O que você ouvir aparece aqui (com “Registrar histórico” ligado nas Configurações). O histórico local fica em Estatísticas."),
+            LibraryTab::Stats | LibraryTab::Downloads => ("⬇", "Nada por aqui ainda", ""),
         };
         widgets::empty_state(ui, icon, title, hint, None, out);
     }

@@ -63,9 +63,44 @@ pub fn is_allowed_redirect(url: &reqwest::Url) -> bool {
     https_host(url.as_str()).is_some_and(|h| host_in(&h, HOSTS))
 }
 
+/// Único endpoint do GitHub que o app consulta (verificador de atualização, v1.3).
+pub const UPDATE_URL: &str = "https://api.github.com/repos/pedrobarbosa9/ytmusic-rs/releases/latest";
+
+/// Allowlist do verificador de atualização: exatamente [`UPDATE_URL`] (HTTPS,
+/// host `api.github.com`, esse caminho, sem query/fragmento/credenciais).
+pub fn is_allowed_update_url(url: &str) -> bool {
+    if https_host(url).as_deref() != Some("api.github.com") {
+        return false;
+    }
+    reqwest::Url::parse(url).is_ok_and(|u| {
+        u.path() == "/repos/pedrobarbosa9/ytmusic-rs/releases/latest" && u.query().is_none() && u.fragment().is_none()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_url_allowlist_is_exact() {
+        assert!(is_allowed_update_url(UPDATE_URL));
+        for bad in [
+            "http://api.github.com/repos/pedrobarbosa9/ytmusic-rs/releases/latest",
+            "https://api.github.com/repos/pedrobarbosa9/ytmusic-rs/releases/latest?x=1",
+            "https://api.github.com/repos/pedrobarbosa9/ytmusic-rs/releases/latest#a",
+            "https://api.github.com/repos/outro/ytmusic-rs/releases/latest",
+            "https://api.github.com/repos/pedrobarbosa9/ytmusic-rs/releases",
+            "https://api.github.com.evil.com/repos/pedrobarbosa9/ytmusic-rs/releases/latest",
+            "https://evil.com\\api.github.com/repos/pedrobarbosa9/ytmusic-rs/releases/latest",
+            "https://u:p@api.github.com/repos/pedrobarbosa9/ytmusic-rs/releases/latest",
+            "https://api.github.com:8443/repos/pedrobarbosa9/ytmusic-rs/releases/latest",
+            "https://api.github.com/repos/pedrobarbosa9/ytmusic-rs/releases/latest/../../../x",
+        ] {
+            assert!(!is_allowed_update_url(bad), "{bad}");
+        }
+        // Redirecionamentos nunca levam ao GitHub (a API não redireciona; um 3xx é erro).
+        assert!(!is_allowed_redirect(&reqwest::Url::parse("https://api.github.com/x").unwrap()));
+    }
 
     #[test]
     fn video_ids() {

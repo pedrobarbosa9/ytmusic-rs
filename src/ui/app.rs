@@ -42,6 +42,7 @@ use crate::util::redact;
 
 enum Loaded {
     Page(Box<Page>),
+    Stats(Box<crate::models::LocalStats>),
     Chunk { chunk: Box<PageChunk>, tracks: bool },
     Search(Box<SearchResults>),
 }
@@ -83,6 +84,10 @@ enum AppMsg {
     Nightbot(anyhow::Result<nightbot::token::NightbotAuth>),
     /// Resposta do `feedback` de um voto (a linha já mudou no clique; `prev` desfaz).
     Vote { item_id: String, prev: Box<crate::models::Vote>, result: anyhow::Result<()> },
+    /// `deno --version`/`node --version` para o diagnóstico.
+    JsVersion(Option<String>),
+    /// Última release do GitHub (`manual` = botão nas Configurações).
+    AppUpdate { manual: bool, result: anyhow::Result<Option<crate::api::github::Release>> },
 }
 
 /// Tamanho do mini-player (pontos lógicos).
@@ -112,6 +117,8 @@ pub const SHOTS_SETTINGS_SCROLL: &str = "shots-settings-scroll";
 pub const SHOTS_SETTINGS_AUDIO: &str = "shots-settings-audio";
 /// `--shots`: texto do filtro da lista (aberto e ordenado por duração).
 pub const SHOTS_FILTER: &str = "shots-filter";
+/// `--shots`: Configurações roladas até "Sistema e diagnóstico".
+pub const SHOTS_SETTINGS_SYSTEM: &str = "shots-settings-system";
 
 #[cfg(test)]
 #[path = "layout_tests.rs"]
@@ -120,6 +127,10 @@ mod layout_tests;
 #[cfg(test)]
 #[path = "v12_app_tests.rs"]
 mod v12_app_tests;
+
+#[cfg(test)]
+#[path = "v13_app_tests.rs"]
+mod v13_app_tests;
 
 pub struct YtmApp {
     rt: Option<tokio::runtime::Runtime>,
@@ -193,6 +204,8 @@ pub struct YtmApp {
     start_hidden: bool,
     /// Ctrl+Shift+F neste frame.
     focus_filter: bool,
+    /// Versão nova publicada no GitHub (aviso discreto na barra superior).
+    app_update: Option<crate::api::github::Release>,
 }
 
 impl YtmApp {
@@ -243,7 +256,7 @@ impl YtmApp {
             ],
         );
         // Tema salvo (presets ou JSON do usuário), aplicado antes do 1º frame.
-        theme::apply(&ctx, theme::resolve(&settings.theme, &theme::themes_dir()));
+        theme::apply(&ctx, theme::resolve_accent(&settings.theme, &settings.accent, &theme::themes_dir()));
         // Nightbot: token DPAPI salvo (nunca no --soak) e tarefa de sincronização.
         let nightbot_api = nightbot::api::NightbotApi::new(http.clone(), nightbot::api::API_BASE);
         let nb_auth = if opts.automated() { None } else { nightbot::token::load() };
@@ -355,6 +368,7 @@ impl YtmApp {
             pending_rect: None,
             start_hidden: opts.start_in_tray && !opts.automated(),
             focus_filter: false,
+            app_update: None,
         };
         // Posição/tamanho da última sessão (só se ainda cabe num monitor conectado).
         if !opts.automated() {
@@ -378,7 +392,101 @@ impl YtmApp {
         app.tools = app.resolver.tools();
         let session = if opts.automated() { None } else { auth::session::load() };
         app.apply_session(session, true);
+        if !opts.automated() {
+            app.passive_update_check();
+        }
         app
+    }
+
+    /// Checagem passiva (opcional, 1× a cada 24 h): 10 s depois de abrir, para
+    /// não disputar a rede com o início da reprodução.
+    fn passive_update_check(&mut self) {
+        if !self.settings.update_check {
+            return;
+        }
+        let now = crate::cache::url_cache::now_unix();
+        let last = self.store.setting_get("update_checked_at").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        if now.saturating_sub(last) < crate::api::github::PASSIVE_INTERVAL_SECS {
+            return;
+        }
+        let http = self.api.http().clone();
+        self.spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            AppMsg::AppUpdate { manual: false, result: crate::api::github::latest(&http).await }
+        });
+    }
+
+    fn check_app_update(&mut self) {
+        if let Some(Dialog::Settings { about, .. }) = &mut self.dialog {
+            about.update = dialogs::UpdateState::Checking;
+        }
+        let http = self.api.http().clone();
+        self.spawn(async move { AppMsg::AppUpdate { manual: true, result: crate::api::github::latest(&http).await } });
+    }
+
+    fn on_app_update(&mut self, manual: bool, result: anyhow::Result<Option<crate::api::github::Release>>) {
+        if result.is_ok() {
+            self.store.setting_put("update_checked_at", &crate::cache::url_cache::now_unix().to_string());
+        }
+        let state = match &result {
+            Ok(Some(r)) if r.is_newer() => dialogs::UpdateState::Available(r.version_label()),
+            Ok(_) => dialogs::UpdateState::UpToDate,
+            Err(e) => dialogs::UpdateState::Failed(format!("Não foi possível consultar: {}", crate::util::net::friendly_err(e))),
+        };
+        if let Err(e) = &result {
+            tracing::info!("verificação de atualização: {}", redact::error(e));
+        }
+        if let Some(Dialog::Settings { about, .. }) = &mut self.dialog {
+            about.update = state.clone();
+        }
+        if let Ok(Some(r)) = result {
+            if r.is_newer() {
+                if !manual && self.app_update.is_none() {
+                    self.toast(format!("Versão {} do ytmusic-rs disponível", r.version_label()));
+                }
+                self.app_update = Some(r);
+            }
+        }
+    }
+
+    /// Paleta da prévia das Configurações (tema + destaque do rascunho).
+    fn preview_palette(&self) {
+        if let Some(Dialog::Settings { draft, .. }) = &self.dialog {
+            theme::apply(&self.ctx, theme::resolve_accent(&draft.theme, &draft.accent, &theme::themes_dir()));
+        }
+    }
+
+    fn storage_panel(&self) -> dialogs::StoragePanel {
+        dialogs::StoragePanel {
+            offline_bytes: self.offline.status().used_bytes,
+            offline_tracks: self.offline.tracks().len(),
+            covers_bytes: self.store.covers_bytes(),
+            unpinned: self.offline.unpinned_count(),
+            confirm_remove: false,
+        }
+    }
+
+    /// Resumo sanitizado para "Copiar resumo de diagnóstico".
+    fn diagnostics(&self) -> String {
+        let (ytdlp, js) = match &self.dialog {
+            Some(Dialog::Settings { ytdlp, about, .. }) => (ytdlp.version.clone(), about.js_runtime.clone()),
+            _ => (None, None),
+        };
+        let tools = self.resolver.tools();
+        let st = self.offline.status();
+        let inputs = crate::util::diag::DiagInputs {
+            ytdlp,
+            ytdlp_location: tools.ytdlp.as_deref().map(crate::util::diag::tool_location),
+            js_runtime: js.or_else(|| tools.js_runtime.as_deref().and_then(|r| r.split(':').next()).map(str::to_owned)),
+            logged_in: self.logged_in,
+            nightbot_connected: self.nb_status().user.is_some(),
+            settings: self.settings.clone(),
+            offline_bytes: st.used_bytes,
+            offline_tracks: self.offline.tracks().len(),
+            covers_bytes: self.store.covers_bytes(),
+            warnings: crate::util::diag::log_warnings(&paths::cache_dir().join("ytmusic-rs.log"), 15),
+        };
+        crate::util::diag::summary(&inputs)
     }
 
     fn toast(&mut self, msg: impl Into<String>) {
@@ -598,6 +706,27 @@ impl YtmApp {
 
     fn load_state(&mut self, id: u64) {
         let api = self.api.clone();
+        if let Some(Route::Library(LibraryTab::Stats)) = self.nav.find_mut(id).map(|s| s.route.clone()) {
+            // Estatísticas: consultas no SQLite fora da thread da UI.
+            let store = self.store.clone();
+            let Some(st) = self.nav.find_mut(id) else { return };
+            st.suspend();
+            st.loading = true;
+            st.error = None;
+            let period = st.stats_period;
+            let handle = self.spawn(async move {
+                let now = crate::cache::url_cache::now_unix() as i64;
+                let result = tokio::task::spawn_blocking(move || store.local_stats(period, now))
+                    .await
+                    .map(|s| Loaded::Stats(Box::new(s)))
+                    .map_err(|e| anyhow::anyhow!("estatísticas: {e}"));
+                AppMsg::Page { state_id: id, append: false, result }
+            });
+            if let Some(st) = self.nav.find_mut(id) {
+                st.task = Some(handle);
+            }
+            return;
+        }
         if let Some(Route::Library(tab)) = self.nav.find_mut(id).map(|s| s.route.clone()) {
             if tab.is_local() {
                 let page = self.downloads_page();
@@ -658,7 +787,7 @@ impl YtmApp {
                     AppMsg::Page { state_id: id, append: true, result }
                 })
             }
-            None => return,
+            Some(Content::Stats(_)) | None => return,
         };
         st.loading_more = true;
         let handle = self.spawn(fut);
@@ -678,6 +807,7 @@ impl YtmApp {
         st.loading_more = false;
         match result {
             Ok(Loaded::Page(p)) => st.content = Some(Content::Page(p)),
+            Ok(Loaded::Stats(s)) => st.content = Some(Content::Stats(s)),
             Ok(Loaded::Search(s)) if !append => st.content = Some(Content::Search(s)),
             Ok(Loaded::Search(more)) => {
                 if let Some(Content::Search(s)) = &mut st.content {
@@ -813,6 +943,13 @@ impl YtmApp {
                     Err(e) => self.toast(format!("Não foi possível fixar: {}", crate::util::net::friendly_err(&e))),
                 },
                 AppMsg::Nightbot(result) => self.on_nightbot_connected(result),
+                AppMsg::JsVersion(v) => {
+                    if let Some(Dialog::Settings { about, .. }) = &mut self.dialog {
+                        about.js_runtime = v;
+                        about.js_checked = true;
+                    }
+                }
+                AppMsg::AppUpdate { manual, result } => self.on_app_update(manual, result),
                 AppMsg::Vote { item_id, prev, result } => {
                     if let Err(e) = result {
                         // Desfaz a linha (placar e seta) e avisa.
@@ -924,7 +1061,7 @@ impl YtmApp {
     }
 
     fn refresh_downloads_view(&mut self) {
-        if matches!(self.nav.current().route, Route::Library(t) if t.is_local()) {
+        if matches!(self.nav.current().route, Route::Library(LibraryTab::Downloads)) {
             let id = self.nav.current().id;
             self.load_state(id);
         }
@@ -1343,13 +1480,29 @@ impl YtmApp {
                     self.player.send(PlayerCmd::PlayTracks { tracks, start: 0, shuffle: false, playlist_id: None });
                 }
             }
+            Action::StatsPeriod(p) => {
+                let st = self.nav.current_mut();
+                st.stats_period = p;
+                let id = st.id;
+                self.load_state(id);
+            }
+            Action::CancelOfflineBatch => {
+                let n = self.offline.cancel_batch();
+                self.toast(match n {
+                    0 => "Lote cancelado".to_owned(),
+                    1 => "Lote cancelado (1 faixa não foi baixada)".to_owned(),
+                    n => format!("Lote cancelado ({n} faixas não foram baixadas)"),
+                });
+                self.refresh_downloads_view();
+            }
+            Action::OpenAppUpdate => self.ctx.open_url(egui::OpenUrl::new_tab(crate::api::github::RELEASES_PAGE)),
             Action::UnpinOffline(playlist_id) => {
                 let n = self.offline.unpin(&playlist_id);
                 self.toast(format!("Removida dos downloads ({n} arquivo(s) apagado(s))"));
                 self.refresh_downloads_view();
             }
             Action::OpenSettings => {
-                let used_mb = self.offline.status().used_bytes / (1024 * 1024);
+                let storage = self.storage_panel();
                 let path = self.resolver.ytdlp_path();
                 let ytdlp = dialogs::YtdlpPanel { path: path.as_ref().map(|p| p.display().to_string()), ..Default::default() };
                 let nb = self.nb_status();
@@ -1362,10 +1515,22 @@ impl YtmApp {
                     #[cfg(not(windows))]
                     autostart: false,
                 };
-                self.dialog = Some(Dialog::Settings { draft: self.settings.clone(), used_mb, ytdlp, nightbot, themes, system });
+                let about = dialogs::AboutPanel {
+                    libopus: crate::util::diag::libopus_version(),
+                    update: match &self.app_update {
+                        Some(r) => dialogs::UpdateState::Available(r.version_label()),
+                        None => dialogs::UpdateState::Idle,
+                    },
+                    ..Default::default()
+                };
+                self.dialog = Some(Dialog::Settings { draft: self.settings.clone(), storage, ytdlp, nightbot, themes, system, about });
                 if path.is_some() {
                     let resolver = self.resolver.clone();
                     self.spawn(async move { AppMsg::YtdlpVersion(resolver.ytdlp_version().await) });
+                }
+                if !cfg!(test) {
+                    let resolver = self.resolver.clone();
+                    self.spawn(async move { AppMsg::JsVersion(resolver.js_runtime_version().await) });
                 }
             }
             Action::OpenCreatePlaylist { video_ids } => {
@@ -1478,8 +1643,8 @@ impl YtmApp {
             DialogAction::Close => {
                 // Cancelar as Configurações desfaz as prévias (tema, equalizador, saída).
                 if let Some(Dialog::Settings { draft, .. }) = &self.dialog {
-                    if draft.theme != self.settings.theme {
-                        theme::apply(&self.ctx, theme::resolve(&self.settings.theme, &theme::themes_dir()));
+                    if draft.theme != self.settings.theme || draft.accent != self.settings.accent {
+                        theme::apply(&self.ctx, theme::resolve_accent(&self.settings.theme, &self.settings.accent, &theme::themes_dir()));
                     }
                     if draft.eq != self.settings.eq {
                         self.player.engine().set_eq(self.settings.eq);
@@ -1537,8 +1702,61 @@ impl YtmApp {
                     self.mutate(async move { api.add_to_playlist(&playlist_id, &video_ids).await.map(|_| Mutation::Added) });
                 }
             }
-            DialogAction::PreviewTheme(id) => theme::apply(&self.ctx, theme::resolve(&id, &theme::themes_dir())),
+            DialogAction::PreviewTheme(id) => {
+                let accent = match &self.dialog {
+                    Some(Dialog::Settings { draft, .. }) => draft.accent.clone(),
+                    _ => self.settings.accent.clone(),
+                };
+                theme::apply(&self.ctx, theme::resolve_accent(&id, &accent, &theme::themes_dir()));
+            }
+            DialogAction::PreviewAccent => self.preview_palette(),
             DialogAction::OpenThemesFolder => open_folder(&theme::themes_dir()),
+            DialogAction::DuplicateTheme => {
+                let (id, accent) = match &self.dialog {
+                    Some(Dialog::Settings { draft, .. }) => (draft.theme.clone(), draft.accent.clone()),
+                    _ => (self.settings.theme.clone(), self.settings.accent.clone()),
+                };
+                let dir = theme::themes_dir();
+                match theme::duplicate_theme(&id, &accent, &dir) {
+                    Ok((path, new_id)) => {
+                        if let Some(Dialog::Settings { draft, themes, .. }) = &mut self.dialog {
+                            *themes = theme::available(&dir).into_iter().map(|e| (e.id, e.name)).collect();
+                            // A cópia já tem o destaque embutido: selecionada, sem destaque por cima.
+                            draft.theme = new_id;
+                            draft.accent.clear();
+                        }
+                        self.preview_palette();
+                        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        self.toast(format!("Tema duplicado em themes\\{name} (edite o arquivo e escolha-o de novo para recarregar)"));
+                        reveal_file(&path);
+                    }
+                    Err(e) => self.toast(format!("Não foi possível duplicar o tema: {}", redact::error(&e))),
+                }
+            }
+            DialogAction::ClearCoverCache => {
+                let freed = self.store.covers_clear();
+                if let Some(Dialog::Settings { storage, .. }) = &mut self.dialog {
+                    storage.covers_bytes = self.store.covers_bytes();
+                }
+                self.toast(format!("Cache de capas limpo ({:.0} MB liberados)", freed as f64 / 1_048_576.0));
+            }
+            DialogAction::RemoveUnpinnedOffline => {
+                let (n, freed) = self.offline.remove_unpinned();
+                let panel = self.storage_panel();
+                if let Some(Dialog::Settings { storage, .. }) = &mut self.dialog {
+                    *storage = panel;
+                }
+                self.toast(format!("{n} faixa(s) avulsa(s) apagada(s) ({:.0} MB liberados)", freed as f64 / 1_048_576.0));
+                self.refresh_downloads_view();
+            }
+            DialogAction::OpenLogsFolder => open_folder(&paths::cache_dir()),
+            DialogAction::CopyDiagnostics => {
+                let text = self.diagnostics();
+                self.ctx.copy_text(text);
+                self.toast("Resumo de diagnóstico copiado (sem conta, tokens, cookies, IPs nem caminhos pessoais)");
+            }
+            DialogAction::CheckAppUpdate => self.check_app_update(),
+            DialogAction::OpenReleasesPage => self.ctx.open_url(egui::OpenUrl::new_tab(crate::api::github::RELEASES_PAGE)),
             DialogAction::OpenNightbotApps => self.ctx.open_url(egui::OpenUrl::new_tab(nightbot::APPS_URL)),
             DialogAction::NightbotPoolRemove(video_id) => {
                 if let Some(Dialog::NightbotPool { entries, .. }) = &mut self.dialog {
@@ -1613,9 +1831,10 @@ impl YtmApp {
                     self.player.send(PlayerCmd::Settings(Box::new(s.clone())));
                     self.os.send(OsCmd::Settings(Box::new(s.clone())));
                     self.nightbot.send(NbCmd::Settings(Box::new(s.clone())));
-                    if s.theme != self.settings.theme {
-                        theme::apply(&self.ctx, theme::resolve(&s.theme, &theme::themes_dir()));
+                    if s.theme != self.settings.theme || s.accent != self.settings.accent {
+                        theme::apply(&self.ctx, theme::resolve_accent(&s.theme, &s.accent, &theme::themes_dir()));
                     }
+                    let enable_updates = s.update_check && !self.settings.update_check;
                     self.now_playing.store(s.now_playing_file, Ordering::Relaxed);
                     if s.now_playing_file && !self.settings.now_playing_file {
                         let line = self.player.view().current().map(Track::now_playing_line).unwrap_or_default();
@@ -1627,6 +1846,9 @@ impl YtmApp {
                     self.settings = s;
                     if hotkeys_changed {
                         self.apply_hotkeys();
+                    }
+                    if enable_updates {
+                        self.passive_update_check();
                     }
                     self.toast("Configurações salvas");
                 }
@@ -1774,6 +1996,14 @@ impl YtmApp {
                         mini.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Mini-player"));
                         if mini.clicked() {
                             out.push(Action::ToggleMini);
+                        }
+                        // Versão nova no GitHub: aviso discreto (abre a página de releases).
+                        if let Some(r) = &self.app_update {
+                            let label = format!("⬆ v{}", r.version_label());
+                            let pill = widgets::pill(ui, &label, false).on_hover_text("Nova versão do ytmusic-rs disponível: abrir a página da versão");
+                            if pill.clicked() {
+                                out.push(Action::OpenAppUpdate);
+                            }
                         }
                         ui.add_space(4.0);
                         if self.logged_in {
@@ -2217,11 +2447,38 @@ impl YtmApp {
                 ctx.data_mut(|d| d.insert_temp(egui::Id::new(SHOTS_FILTER), q.to_owned()));
                 None
             }
+            ShotStep::Stats => Some(Action::Navigate(Route::Library(LibraryTab::Stats))),
+            ShotStep::DownloadsBatch => {
+                self.offline.demo_batch("Álbum de demonstração", 80, 13, "Bohemian Rhapsody");
+                Some(Action::Navigate(Route::Library(LibraryTab::Downloads)))
+            }
+            ShotStep::CancelBatch => {
+                self.offline.cancel_batch();
+                None
+            }
+            ShotStep::SettingsSystem => {
+                ctx.data_mut(|d| d.insert_temp(egui::Id::new(SHOTS_SETTINGS_SYSTEM), true));
+                self.app_update = crate::api::github::parse_release(br#"{"tag_name":"v9.9.9"}"#).ok().flatten();
+                Some(Action::OpenSettings)
+            }
+            ShotStep::SeedAccent => {
+                if let Some(Dialog::Settings { draft, .. }) = &mut self.dialog {
+                    draft.accent = "#8b5cf6".into();
+                }
+                self.preview_palette();
+                None
+            }
             ShotStep::CloseDialog => {
                 ctx.data_mut(|d| {
                     d.remove::<bool>(egui::Id::new(SHOTS_SETTINGS_SCROLL));
                     d.remove::<bool>(egui::Id::new(SHOTS_SETTINGS_AUDIO));
+                    d.remove::<bool>(egui::Id::new(SHOTS_SETTINGS_SYSTEM));
                 });
+                // Prévia do destaque (só no tema padrão do roteiro) volta ao preset.
+                if matches!(&self.dialog, Some(Dialog::Settings { draft, .. }) if !draft.accent.is_empty()) {
+                    theme::apply(ctx, theme::presets()[0].2);
+                }
+                self.app_update = None;
                 self.dialog = None;
                 None
             }
@@ -2260,7 +2517,8 @@ impl YtmApp {
             if let Some(r) = self.panel.related.ready() {
                 seen.related_sections = seen.related_sections.max(r.sections.len());
             }
-            seen.downloads |= matches!(st.route, Route::Library(t) if t.is_local()) && st.content.is_some();
+            seen.downloads |= matches!(st.route, Route::Library(LibraryTab::Downloads)) && st.content.is_some();
+            seen.stats_history = seen.stats_history.max(st.stats().map_or(0, |s| s.history.tracks.len()));
             seen.settings |= matches!(self.dialog, Some(Dialog::Settings { .. }));
             seen.mini |= self.mini.is_some();
             seen.nb_requests = seen.nb_requests.max(v.queue.items.iter().filter(|t| t.request.is_some()).count());
@@ -2323,6 +2581,7 @@ impl YtmApp {
             }
             Step::QueueChip => (self.player.view().chips.len() > 1).then_some(Action::QueueChip(1)),
             Step::Downloads => Some(Action::Navigate(Route::Library(LibraryTab::Downloads))),
+            Step::Stats => Some(Action::Navigate(Route::Library(LibraryTab::Stats))),
             Step::OpenSettings => Some(Action::OpenSettings),
             Step::CloseDialog => {
                 self.dialog = None;
@@ -2434,6 +2693,26 @@ impl YtmApp {
                 None
             }
         }
+    }
+}
+
+/// Mostra um arquivo selecionado no Explorer (`/select,"<caminho>"`, sem shell).
+fn reveal_file(path: &std::path::Path) {
+    let p = path.display().to_string();
+    if !path.is_absolute() || p.contains('"') || p.chars().any(char::is_control) {
+        return;
+    }
+    let windir = std::env::var_os("WINDIR").map(std::path::PathBuf::from).unwrap_or_else(|| "C:\\Windows".into());
+    let mut cmd = std::process::Command::new(windir.join("explorer.exe"));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.raw_arg(format!("/select,\"{p}\""));
+    }
+    #[cfg(not(windows))]
+    cmd.arg(&p);
+    if let Err(e) = cmd.spawn() {
+        tracing::warn!("mostrar arquivo: {e}");
     }
 }
 

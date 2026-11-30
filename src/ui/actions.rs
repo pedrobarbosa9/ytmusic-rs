@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use crate::audio::controller::SleepTimer;
-use crate::models::{BrowseTarget, LibrarySort, LibraryTab, LikeStatus, MediaItem, PlayTarget, Track};
+use crate::models::{BrowseTarget, LibrarySort, LibraryTab, LikeStatus, MediaItem, PlayTarget, StatsPeriod, Track};
 use crate::ui::router::Route;
 
 /// O que fazer com todas as faixas de um álbum/playlist (menu do card).
@@ -95,6 +95,12 @@ pub enum Action {
     SaveQueueAsPlaylist,
     /// Voto numa faixa de playlist colaborativa (`item_id` da linha; `up` = apoiar).
     Vote { item_id: String, up: bool },
+    /// Período da aba Estatísticas.
+    StatsPeriod(StatsPeriod),
+    /// "Cancelar lote" na aba Downloads.
+    CancelOfflineBatch,
+    /// Aviso discreto de versão nova (barra superior): abre a página de releases.
+    OpenAppUpdate,
 }
 
 impl Action {
