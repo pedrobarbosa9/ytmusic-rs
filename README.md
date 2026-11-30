@@ -6,7 +6,7 @@ Cliente desktop nativo e leve para o YouTube Music no Windows, escrito em Rust. 
 
 ## Instalação (Windows 10/11 x64)
 
-1. Baixe `ytmusic-rs-v1.1.2-windows-x64.zip` na página de [Releases](https://github.com/pedrobarbosa9/ytmusic-rs/releases) (e, se quiser, confira o `.sha256`).
+1. Baixe `ytmusic-rs-v1.1.3-windows-x64.zip` na página de [Releases](https://github.com/pedrobarbosa9/ytmusic-rs/releases) (e, se quiser, confira o `.sha256`).
 2. Extraia numa pasta qualquer (ex.: `C:\Programas\ytmusic-rs`).
 3. Abra o `ytmusic-rs.exe`. Pronto: nada para instalar.
 
@@ -43,13 +43,15 @@ Os programas são procurados nesta ordem: a pasta do `ytmusic-rs.exe`, o `PATH` 
 
 - Início com chips de humor e rolagem infinita, Explorar, páginas de artista, álbum e playlist, busca com autocomplete, histórico, melhor resultado e filtros.
 - Biblioteca da conta (playlists, curtidas, álbuns, artistas, histórico) e edição de playlists.
+- **Gostei nas listas**: músicas curtidas mostram o polegar cheio em playlists, álbuns, resultados de busca e "Principais músicas" do artista, como no site. Clique no polegar para curtir ou remover direto da lista; a mudança vale na hora em todas as telas abertas e na barra do player.
 - **Playlists colaborativas**: selo "Playlist colaborativa" com o número de colaboradores, **Adicionado por** em cada faixa (como no site), criação de playlist colaborativa no diálogo "Nova playlist" e o botão **Gerenciar colaboração**, que abre a playlist no YouTube Music para convidar pessoas pelo link.
 - Capas dos mixes personalizados ("Minha Supermix", mixes por tema e de descobertas).
 - Títulos em japonês, coreano e chinês (ex.: "宇多田ヒカル - First Love") usam as fontes do próprio Windows (Yu Gothic/Meiryo, Malgun Gothic, Microsoft YaHei), carregadas sem aumentar o uso de memória.
 - Player igual ao site: uma música avulsa vira rádio infinito, automix ao fim de álbuns, chips da fila ("Descobrir", "Em alta"...), arrastar para reordenar, aleatório, repetir (fila ou faixa), Gostei/Não gostei e alternância Música ↔ Vídeo mantendo a posição.
 - Painel com **A seguir**, **Letras** (oficial do YouTube Music ou LRCLIB, sincronizada com clique para pular) e **Relacionados**. As letras ficam guardadas no banco local: abrem na hora da segunda vez e funcionam sem internet (as faixas baixadas levam a letra junto). Títulos de videoclipe como "Artista - Música (Official Video) [HD] ft. Fulano" são limpos numa segunda busca no LRCLIB.
 - **Modo offline**: baixe faixas ou fixe álbuns e playlists inteiros. O player mostra **⬇ Offline** quando toca do disco e **Streaming** quando toca pela internet.
-- Reprodução gapless (a próxima faixa é preparada ~20 s antes do fim), normalização de volume e qualidade Alta (AAC 256 kbps, Premium) / Média (AAC 128 kbps) / **Economia (Opus ~70 kbps, metade dos dados, 48 kHz em banda cheia)**. Se o formato escolhido não abrir, a faixa toca na hora pelo AAC 128 kbps, sem erro na tela.
+- Reprodução gapless (a próxima faixa é preparada ~20 s antes do fim), normalização de volume e o melhor formato que o YouTube entrega em cada qualidade: **Alta** (Opus ou AAC 256 kbps com Premium; sem Premium, Opus ~130–160 kbps), **Média** (Opus ~130–160 kbps, ou AAC 128 kbps) e **Economia** (Opus ~50–70 kbps, metade dos dados, 48 kHz em banda cheia). O decodificador abre Opus (WebM/Ogg), AAC-LC (M4A), Vorbis, MP3 e FLAC. Se o formato escolhido não abrir, a faixa toca na hora pelo AAC 128 kbps, sem erro na tela.
+- **Rede instável, VPN e proxy**: respostas 502/503/504 e conexões derrubadas são refeitas sozinhas (2 novas tentativas curtas, no YouTube Music e no download do áudio; o yt-dlp repete forçando IPv4). Quando não passa, a tela explica em português (erro de gateway, conexão lenta, proxy, certificado recusado) e sugere trocar o servidor da VPN.
 - **Nightbot Song Request**: o app vira o player dos pedidos do chat (sem o player do Nightbot aberto no navegador). Veja abaixo.
 - **Temas**: YouTube Music Dark (padrão), OLED Preto Puro, Meia-Noite, Alto Contraste e temas próprios em JSON, com troca instantânea.
 - **Integração com o Windows**: controles de mídia do sistema (overlay e teclas físicas), ícone na bandeja, fechar ou minimizar para a bandeja (a interface hiberna e a música continua) e mini-player sempre no topo.
@@ -107,8 +109,9 @@ Para overlays (OBS → Texto de arquivo), ligue **Gravar a faixa atual em now_pl
 - O token do Nightbot (e o Client Secret) ficam só em `nightbot.dat`, com DPAPI e a mesma permissão restrita. "Desconectar" revoga o token no Nightbot e apaga o arquivo. A autorização acontece no navegador do sistema; o app só abre a porta de retorno em `127.0.0.1` durante a conexão, aceita apenas a resposta com o `state` aleatório gerado para ela (e com `Host` de loopback) e fecha a porta em seguida. A API do Nightbot não documenta PKCE e exige o Client Secret.
 - O pool comunitário guarda no banco local só título, artista, duração e o nome de exibição de quem pediu; nada disso sai do computador.
 - O yt-dlp roda sem cookies. Só quando uma faixa exige conta é que os cookies vão pelo **stdin** do processo, nunca em arquivo ou na linha de comando.
-- Conexões apenas por HTTPS (rustls) e só para domínios do YouTube/Google, do LRCLIB (letras) e, se você conectar, da API do Nightbot. As miniaturas vêm apenas dos CDNs de imagem do Google (e, para a arte dos mixes personalizados, de `music.youtube.com/image/`).
+- Conexões apenas por HTTPS (rustls, com as autoridades certificadoras da Mozilla embutidas, não as do Windows) e só para domínios do YouTube/Google, do LRCLIB (letras) e, se você conectar, da API do Nightbot. Certificado inválido nunca é aceito: uma VPN, proxy ou antivírus que intercepte o HTTPS faz a conexão falhar com o aviso "Conexão segura recusada". O proxy das variáveis `HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` é respeitado (túnel com o HTTPS ponta a ponta). As miniaturas vêm apenas dos CDNs de imagem do Google (e, para a arte dos mixes personalizados, de `music.youtube.com/image/`).
 - O histórico de reprodução vai para a sua conta só se "Registrar histórico" estiver ligado nas Configurações.
+- Mensagens de erro e o log nunca mostram URLs assinadas, IPs (servidor de VPN/proxy, IP público), credenciais de proxy, cookies ou tokens.
 - Dados locais: `%LOCALAPPDATA%\ytmusic-rs` (banco, cache de capas, downloads offline, log).
 
 ## Solução de problemas
@@ -119,6 +122,9 @@ Para overlays (OBS → Texto de arquivo), ligue **Gravar a faixa atual em now_pl
 | Uma faixa específica não toca ("exige conta") | Faça login (o `deno.exe` do pacote já cobre o modo logado). |
 | Parou de tocar tudo de repente | O YouTube muda com frequência: **Configurações › Atualizar yt-dlp**. (Instalado pelo winget? `winget upgrade yt-dlp.yt-dlp`.) |
 | "Sem conexão com a internet" | As músicas baixadas continuam tocando em **Biblioteca › Downloads**. |
+| "O YouTube não respondeu (erro de gateway)" / "A conexão demorou demais" | Um intermediário (VPN, proxy, rede da empresa) não obteve resposta do YouTube mesmo depois das novas tentativas. Troque o servidor da VPN, desligue-a por um momento ou tente de novo. |
+| "Conexão segura recusada" | O certificado apresentado não é confiável: algo está interceptando o HTTPS (VPN com inspeção, proxy corporativo, antivírus). Desligue a inspeção de HTTPS para o app ou use outra rede. |
+| "Falha no proxy" | O proxy de `HTTPS_PROXY`/`ALL_PROXY` recusou ou não respondeu: confira o endereço ou remova a variável e abra o app de novo. |
 | Janela de login não abre | Instale o WebView2 Runtime da Microsoft. |
 | "Não há suporte para seu navegador" ao conectar o Nightbot | Era a janela embutida da v1.1.1; a partir da v1.1.2 a autorização abre no navegador padrão. |
 | "A porta 48912 já está em uso" | Outro programa usa a porta: feche-o ou troque a porta do Redirect URI nas Configurações **e** no app do Nightbot. |
@@ -154,7 +160,8 @@ A arquitetura, os contratos internos e as decisões técnicas estão em [`CLAUDE
 
 ## Limitações
 
-- Alta/Média tocam AAC-LC/M4A; a Economia usa Opus/WebM. O HE-AAC (itag 139) não é usado, porque o decodificador não tem SBR. Os downloads offline são sempre AAC/M4A.
+- O HE-AAC (itag 139) não é usado, porque o decodificador não tem SBR. Os downloads offline são sempre AAC/M4A (Alta: 256 kbps se a conta tiver, senão 128 kbps).
+- O "Gostei" das linhas vem com a página: uma curtida feita em outro aparelho aparece ao recarregar a tela. A busca informa só "curtida" ou "não curtida" (o "Não gostei" aparece nas outras listas).
 - A alternância Música ↔ Vídeo depende de o YouTube Music oferecer a versão vinculada para a conta/região.
 - O Discord Rich Presence exige um Application ID criado pelo próprio usuário no portal de desenvolvedores do Discord.
 - Os itens do menu da bandeja são fixos (o rótulo "Reproduzir/Pausar" não muda com o estado).

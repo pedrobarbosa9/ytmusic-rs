@@ -34,6 +34,7 @@ pub fn show(ui: &mut Ui, st: &PageState, p: &Page, cx: &mut Ctx, out: &mut Vec<A
     if p.sections.is_empty() && p.continuation.is_none() {
         widgets::empty_state(ui, "📻", "Nada por aqui ainda", "Tente outra categoria ou volte mais tarde.", Some((widgets::RETRY, Action::Retry)), out);
     }
-    widgets::sections(ui, st.id, &p.sections, cx.thumbs, cx.playing, out);
+    let rows = cx.rows();
+    widgets::sections(ui, st.id, &p.sections, cx.thumbs, cx.playing, rows, out);
     load_more_sentinel(ui, p.continuation.is_some(), st.loading_more, out);
 }

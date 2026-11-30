@@ -76,7 +76,8 @@ pub fn show(
         let items = &res.items;
         widgets::virtual_rows(ui, items.len(), ROW_H, |ui, i, rect| {
             ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-                widgets::list_row(ui, &items[i], cx.thumbs, cx.playing, width, out);
+                let rows = super::super::likes::RowLikes::new(cx.likes, cx.logged_in);
+                widgets::list_row(ui, &items[i], cx.thumbs, cx.playing, width, rows, out);
             });
         });
     }
@@ -121,7 +122,8 @@ fn top_card(ui: &mut Ui, top: &crate::models::TopResult, cx: &mut Ctx, out: &mut
         ui.scope_builder(egui::UiBuilder::new().max_rect(list), |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for it in top.extra.iter().take(3) {
-                widgets::list_row(ui, it, cx.thumbs, cx.playing, list.width(), out);
+                let rows = super::super::likes::RowLikes::new(cx.likes, cx.logged_in);
+                widgets::list_row(ui, it, cx.thumbs, cx.playing, list.width(), rows, out);
             }
         });
     }

@@ -169,11 +169,13 @@ pub fn show(ui: &mut Ui, st: &PageState, tab: LibraryTab, cx: &mut Ctx, out: &mu
             let width = ui.available_width();
             widgets::virtual_rows(ui, sec.items.len(), ROW_H, |ui, i, rect| {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-                    widgets::list_row(ui, &sec.items[i], cx.thumbs, cx.playing, width, out);
+                    let rows = super::super::likes::RowLikes::new(cx.likes, cx.logged_in);
+                    widgets::list_row(ui, &sec.items[i], cx.thumbs, cx.playing, width, rows, out);
                 });
             });
         } else {
-            widgets::sections(ui, (st.id, si), std::slice::from_ref(sec), cx.thumbs, cx.playing, out);
+            let rows = super::super::likes::RowLikes::new(cx.likes, cx.logged_in);
+            widgets::sections(ui, (st.id, si), std::slice::from_ref(sec), cx.thumbs, cx.playing, rows, out);
         }
         ui.add_space(16.0);
     }

@@ -33,34 +33,78 @@ pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Início da mensagem de erro quando não há yt-dlp (o controlador não pula a fila).
 pub const YTDLP_MISSING: &str = "yt-dlp não encontrado";
 
-/// AAC-LC em M4A para Alta/Média (no HE-AAC, itag 139, o symphonia decodifica só o
-/// núcleo LC a 22,05 kHz, sem SBR) e Opus em WebM na Economia (libopus) — testado em
-/// `decoder::live_tests::live_pipeline_all_qualities`. 141 = 256 kbps (Premium), 140 = 128 kbps.
-/// Toda alternativa genérica exige `protocol=https` (download progressivo): os formatos
-/// HLS 233/234 (`m3u8`) devolvem uma playlist de texto, que nenhum demuxer abre.
-fn format_for(q: AudioQuality) -> &'static str {
-    match q {
-        AudioQuality::High => "141/ba[ext=m4a][acodec^=mp4a.40.2][protocol=https]/140",
-        AudioQuality::Medium => "140/ba[ext=m4a][acodec^=mp4a.40.2][abr<=160][protocol=https]/ba[ext=m4a][acodec^=mp4a.40.2][protocol=https]",
-        // Opus em WebM (250 ≈ 70 kbps, 249 ≈ 50 kbps, banda cheia a 48 kHz): metade do
-        // tráfego do 140. Sem o recurso `opus`, o menor AAC-LC (no YouTube é o 140).
-        // Opus genérico só abaixo de 100 kbps: em algumas faixas logadas o único Opus é o
-        // 774 (~256 kbps), maior que o próprio 140.
-        AudioQuality::Low if cfg!(feature = "opus") => {
-            "250/249/wa[ext=webm][acodec=opus][abr<100][protocol=https]/140/wa[ext=m4a][acodec^=mp4a.40.2][protocol=https]"
+/// Prioridade natural por perfil: o melhor stream que o decodificador abre, sem
+/// preferir um codec por costume. O YouTube entrega Opus/WebM (774 ≈ 256 kbps Premium,
+/// 251 ≈ 130–160 kbps, 250 ≈ 70 kbps, 249 ≈ 50 kbps) e AAC-LC/M4A (141 = 256 kbps
+/// Premium, 140 = 128 kbps); as alternativas genéricas aceitam qualquer codec
+/// decodificável (`DECODABLE`: Opus, Vorbis, MP3, FLAC, AAC-LC). Únicas restrições:
+/// - perfil: Média até ~170 kbps e Economia abaixo de 100 kbps (em algumas faixas
+///   logadas o único Opus é o 774, maior que o próprio 140);
+/// - `protocol=https` em toda alternativa genérica (download progressivo): os formatos
+///   HLS 233/234 (`m3u8`) devolvem uma playlist de texto, que nenhum demuxer abre;
+/// - nunca HE-AAC (itag 139, `mp4a.40.5`): o symphonia decodifica só o núcleo LC a
+///   22,05 kHz, sem SBR.
+///
+/// Sem o recurso `opus`, os mesmos perfis sem Opus. Se o stream escolhido não abrir
+/// (download ou sondagem), o controlador tenta uma vez o [`FALLBACK_FORMAT`].
+pub(crate) fn format_for(q: AudioQuality, opus: bool) -> &'static str {
+    match (q, opus) {
+        (AudioQuality::High, true) => {
+            "774/141/251/140/ba[acodec~='^(opus|vorbis|mp3|flac|mp4a\\.40\\.2)$'][protocol=https]"
         }
-        AudioQuality::Low => "140/wa[ext=m4a][acodec^=mp4a.40.2][protocol=https]",
+        (AudioQuality::High, false) => "141/140/ba[acodec~='^(vorbis|mp3|flac|mp4a\\.40\\.2)$'][protocol=https]",
+        (AudioQuality::Medium, true) => {
+            "251/140/ba[acodec~='^(opus|vorbis|mp3|flac|mp4a\\.40\\.2)$'][abr<=170][protocol=https]/ba[acodec~='^(opus|vorbis|mp3|flac|mp4a\\.40\\.2)$'][protocol=https]"
+        }
+        (AudioQuality::Medium, false) => {
+            "140/ba[acodec~='^(vorbis|mp3|flac|mp4a\\.40\\.2)$'][abr<=170][protocol=https]/ba[acodec~='^(vorbis|mp3|flac|mp4a\\.40\\.2)$'][protocol=https]"
+        }
+        (AudioQuality::Low, true) => {
+            "250/249/wa[acodec~='^(opus|vorbis|mp3|flac|mp4a\\.40\\.2)$'][abr<100][protocol=https]/140/wa[acodec~='^(opus|vorbis|mp3|flac|mp4a\\.40\\.2)$'][protocol=https]"
+        }
+        (AudioQuality::Low, false) => "140/wa[acodec~='^(vorbis|mp3|flac|mp4a\\.40\\.2)$'][protocol=https]",
     }
 }
+
+/// Codecs que o decodificador abre (filtro `acodec` do yt-dlp, regex).
+#[cfg(test)]
+pub(crate) const DECODABLE: &str = "^(opus|vorbis|mp3|flac|mp4a\\.40\\.2)$";
+
+/// Formato do streaming na qualidade escolhida, com os codecs deste build.
+fn stream_format(q: AudioQuality) -> &'static str {
+    format_for(q, cfg!(feature = "opus"))
+}
+
+/// Downloads offline são sempre AAC-LC/M4A (`<videoId>.m4a`): Alta = 141 se a conta
+/// tiver, senão 140; Média e Economia = o [`FALLBACK_FORMAT`].
+const OFFLINE_HIGH_FORMAT: &str = "141/140/ba[ext=m4a][acodec^=mp4a.40.2][protocol=https]";
 
 /// Plano B quando o stream escolhido não abre (sondagem do symphonia recusou,
 /// download devolveu algo que não é áudio): AAC-LC 128 kbps em M4A, o formato
 /// que o symphonia sempre decodifica.
 const FALLBACK_FORMAT: &str = "140/ba[ext=m4a][acodec^=mp4a.40.2][protocol=https]";
 
-/// Contêineres que o decodificador abre (M4A/MP4 pelo `isomp4`, WebM pelo `mkv`).
+/// Contêineres que o decodificador abre (M4A/MP4 pelo `isomp4`, WebM pelo `mkv`,
+/// Ogg (Opus/Vorbis), MP3 e FLAC nativos do symphonia).
 fn is_supported_ext(ext: &str) -> bool {
-    matches!(ext, "m4a" | "mp4" | "webm" | "weba" | "ogg" | "opus")
+    matches!(ext, "m4a" | "mp4" | "webm" | "weba" | "ogg" | "oga" | "opus" | "mp3" | "flac")
+}
+
+/// Espera antes da 2ª e da 3ª execução do yt-dlp quando a falha é de rede
+/// (gateway 502/503/504, tempo esgotado, conexão derrubada).
+const YTDLP_RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(700), Duration::from_millis(1500)];
+
+/// Prazo de uma execução inteira do yt-dlp (não repete: já esperou demais).
+const YTDLP_DEADLINE: &str = "yt-dlp não terminou em 60 s";
+
+/// Repetir a execução do yt-dlp depois deste erro? `attempt` = tentativas já feitas.
+/// As novas tentativas usam `--force-ipv4` (VPN que só leva IPv4 deixa o IPv6 sem rota,
+/// e o Python tenta os endereços em série, esperando o `--socket-timeout` em cada um).
+fn ytdlp_retry_delay(msg: &str, attempt: usize) -> Option<Duration> {
+    if msg.contains(YTDLP_DEADLINE) || !crate::util::net::is_transient(msg) {
+        return None;
+    }
+    YTDLP_RETRY_DELAYS.get(attempt).copied()
 }
 
 /// URL de manifesto (HLS/DASH) no lugar do arquivo de mídia.
@@ -163,6 +207,11 @@ fn fallback_key(video_id: &str) -> String {
     format!("{video_id}@aac")
 }
 
+/// Chave do arquivo offline na Alta (AAC 141/140).
+fn offline_high_key(video_id: &str) -> String {
+    format!("{video_id}@aachigh")
+}
+
 fn cache_key(video_id: &str, q: AudioQuality) -> String {
     match q {
         // Chave antiga (só o videoId) = qualidade padrão: o cache existente continua válido.
@@ -217,6 +266,7 @@ impl Resolver {
             self.cache.invalidate(&cache_key(video_id, q));
         }
         self.cache.invalidate(&fallback_key(video_id));
+        self.cache.invalidate(&offline_high_key(video_id));
     }
 
     /// Plano B: AAC-LC (itag 140) em M4A, para quando o stream da qualidade
@@ -266,14 +316,39 @@ impl Resolver {
         if let Some(url) = self.primary_override.lock().unwrap().clone() {
             return Ok(ResolvedStream { url, ext: "webm".into(), duration: None });
         }
-        let key = cache_key(video_id, quality);
+        self.resolve_format(video_id, stream_format(quality), &cache_key(video_id, quality), quality == AudioQuality::High, session)
+            .await
+    }
+
+    /// Arquivo para o modo offline: sempre AAC-LC/M4A (ver [`OFFLINE_HIGH_FORMAT`]).
+    pub async fn resolve_offline(&self, video_id: &str, quality: AudioQuality, session: Option<&Session>) -> Result<ResolvedStream> {
+        if !is_video_id(video_id) {
+            bail!("videoId inválido");
+        }
+        if quality == AudioQuality::High {
+            self.resolve_format(video_id, OFFLINE_HIGH_FORMAT, &offline_high_key(video_id), true, session).await
+        } else {
+            self.resolve_fallback(video_id, session).await
+        }
+    }
+
+    /// `prefer_session`: Alta com conta (Premium) vai direto pela sessão, onde os
+    /// formatos de 256 kbps (774/141) aparecem.
+    async fn resolve_format(
+        &self,
+        video_id: &str,
+        format: &str,
+        key: &str,
+        prefer_session: bool,
+        session: Option<&Session>,
+    ) -> Result<ResolvedStream> {
+        let key = key.to_owned();
         if let Some(c) = self.cache.get(&key) {
             return Ok(ResolvedStream { url: c.url, ext: c.ext, duration: c.duration_ms.map(Duration::from_millis) });
         }
-        // Alta com conta (Premium): direto pela sessão, onde o 141 (256 kbps) aparece.
-        if quality == AudioQuality::High && self.tools().js_runtime.is_some() {
+        if prefer_session && self.tools().js_runtime.is_some() {
             if let Some(s) = session {
-                match self.run(video_id, format_for(quality), Some(s)).await {
+                match self.run(video_id, format, Some(s)).await {
                     Ok(r) => {
                         self.cache.put(&key, &r.url, &r.ext, r.duration);
                         return Ok(r);
@@ -282,12 +357,12 @@ impl Resolver {
                 }
             }
         }
-        let r = match self.run(video_id, format_for(quality), None).await {
+        let r = match self.run(video_id, format, None).await {
             Ok(r) => r,
             Err(RunError::Auth(msg)) => match session {
                 Some(s) => {
                     tracing::info!("{video_id} exige conta; nova tentativa com a sessão (cookies via stdin)");
-                    self.run(video_id, format_for(quality), Some(s)).await.map_err(RunError::into_anyhow)?
+                    self.run(video_id, format, Some(s)).await.map_err(RunError::into_anyhow)?
                 }
                 None => bail!("yt-dlp: {msg} — faça login para tocar esta faixa"),
             },
@@ -305,10 +380,35 @@ impl Resolver {
         quality: AudioQuality,
         session: Option<&Session>,
     ) -> Result<ResolvedStream> {
-        self.run(video_id, format_for(quality), session).await.map_err(RunError::into_anyhow)
+        self.run(video_id, stream_format(quality), session).await.map_err(RunError::into_anyhow)
     }
 
+    /// [`Self::run_once`] com até 2 novas execuções para falhas de rede (gateway,
+    /// tempo esgotado, conexão derrubada), já com `--force-ipv4`.
     async fn run(&self, video_id: &str, format: &str, session: Option<&Session>) -> Result<ResolvedStream, RunError> {
+        let mut attempt = 0;
+        loop {
+            let r = self.run_once(video_id, format, session, attempt > 0).await;
+            let delay = match &r {
+                Err(RunError::Other(e)) => ytdlp_retry_delay(&format!("{e:#}"), attempt),
+                _ => None,
+            };
+            let Some(delay) = delay else { return r };
+            if let Err(RunError::Other(e)) = &r {
+                tracing::info!("yt-dlp: falha de rede ({}); nova tentativa com IPv4", crate::util::redact::error(e));
+            }
+            tokio::time::sleep(delay).await;
+            attempt += 1;
+        }
+    }
+
+    async fn run_once(
+        &self,
+        video_id: &str,
+        format: &str,
+        session: Option<&Session>,
+        force_ipv4: bool,
+    ) -> Result<ResolvedStream, RunError> {
         let mut tools = self.tools();
         if tools.ytdlp.as_ref().is_none_or(|p| !p.is_file()) {
             // Instalado/copiado depois de abrir o app, ou apagado: procura de novo.
@@ -331,7 +431,12 @@ impl Resolver {
         let authed = stdin_buf.is_some();
 
         let mut cmd = tokio::process::Command::new(exe);
-        cmd.args(["--ignore-config", "--no-playlist", "--no-warnings", "--no-progress"]);
+        // `--socket-timeout`: uma rota morta (VPN caiu, IPv6 sem rota) falha em 15 s,
+        // não nos 20 s padrão por endereço tentado.
+        cmd.args(["--ignore-config", "--no-playlist", "--no-warnings", "--no-progress", "--socket-timeout", "15"]);
+        if force_ipv4 {
+            cmd.arg("--force-ipv4");
+        }
         if authed {
             cmd.args(["--config-locations", "-"]);
             if let Some(rt) = &tools.js_runtime {
@@ -376,7 +481,7 @@ impl Resolver {
         }
         let out = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output())
             .await
-            .context("yt-dlp: tempo esgotado")
+            .context(YTDLP_DEADLINE)
             .map_err(RunError::Other)?
             .context("falha ao executar yt-dlp")
             .map_err(RunError::Other)?;
@@ -563,26 +668,91 @@ mod tests {
     fn cache_keys_per_quality() {
         assert_eq!(cache_key("dQw4w9WgXcQ", AudioQuality::Medium), "dQw4w9WgXcQ");
         assert_eq!(cache_key("dQw4w9WgXcQ", AudioQuality::High), "dQw4w9WgXcQ@high");
-        assert_ne!(format_for(AudioQuality::Low), format_for(AudioQuality::High));
+        assert_ne!(stream_format(AudioQuality::Low), stream_format(AudioQuality::High));
         assert_eq!(fallback_key("dQw4w9WgXcQ"), "dQw4w9WgXcQ@aac");
+    }
+
+    /// Divide o seletor do yt-dlp nas alternativas (`/` fora dos filtros `[...]`).
+    fn alternatives(f: &str) -> Vec<String> {
+        let (mut out, mut cur, mut depth) = (Vec::new(), String::new(), 0);
+        for c in f.chars() {
+            match c {
+                '[' => depth += 1,
+                ']' => depth -= 1,
+                '/' if depth == 0 => {
+                    out.push(std::mem::take(&mut cur));
+                    continue;
+                }
+                _ => {}
+            }
+            cur.push(c);
+        }
+        out.push(cur);
+        out
     }
 
     #[test]
     fn formats_only_progressive_and_supported() {
-        for q in AudioQuality::ALL {
-            let f = format_for(q);
-            // Toda alternativa genérica é progressiva (nunca o HLS 233/234) e nunca o HE-AAC 139.
-            for alt in f.split('/') {
-                assert!(alt.chars().all(|c| c.is_ascii_digit()) || alt.contains("[protocol=https]"), "{q:?}: {alt}");
-                assert_ne!(alt, "139");
+        for opus in [true, false] {
+            for q in AudioQuality::ALL {
+                let f = format_for(q, opus);
+                // Toda alternativa genérica é progressiva (nunca o HLS 233/234), aceita só
+                // codecs decodificáveis e nunca é o HE-AAC 139.
+                for alt in alternatives(f) {
+                    let itag_only = alt.chars().all(|c| c.is_ascii_digit());
+                    assert!(itag_only || alt.contains("[protocol=https]"), "{q:?}: {alt}");
+                    assert!(itag_only || alt.contains("[acodec~='^("), "{q:?}: {alt}");
+                    assert_ne!(alt, "139");
+                    if !opus {
+                        assert!(!alt.contains("opus") && !["774", "251", "250", "249"].contains(&alt.as_str()), "{q:?} sem libopus: {alt}");
+                    }
+                }
+                assert!(f.contains("140"), "{q:?}: AAC-LC 140 como último recurso");
             }
-            assert!(f.contains("140"), "{q:?}: AAC-LC 140 como último recurso");
         }
         assert!(FALLBACK_FORMAT.starts_with("140/"));
-        assert!(is_supported_ext("m4a") && is_supported_ext("webm"));
+        assert!(OFFLINE_HIGH_FORMAT.starts_with("141/140/") && OFFLINE_HIGH_FORMAT.contains("ext=m4a"));
+        for ext in ["m4a", "mp4", "webm", "weba", "ogg", "oga", "opus", "mp3", "flac"] {
+            assert!(is_supported_ext(ext), "{ext}");
+        }
         assert!(!is_supported_ext("mhtml") && !is_supported_ext("m3u8") && !is_supported_ext(""));
         assert!(is_manifest_url("https://manifest.googlevideo.com/api/manifest/hls_playlist/expire/1/x/index.m3u8"));
         assert!(!is_manifest_url("https://rr1---sn-x.googlevideo.com/videoplayback?itag=140"));
+    }
+
+    #[test]
+    fn natural_codec_priority_per_profile() {
+        let first = |q, opus| alternatives(format_for(q, opus))[0].clone();
+        // Com libopus: o melhor de cada perfil, sem preferir AAC por costume.
+        assert_eq!(first(AudioQuality::High, true), "774", "Opus 256 kbps (Premium) primeiro");
+        assert_eq!(alternatives(format_for(AudioQuality::High, true))[..4], ["774", "141", "251", "140"]);
+        assert_eq!(first(AudioQuality::Medium, true), "251", "Opus ~130-160 kbps antes do AAC 128");
+        assert_eq!(alternatives(format_for(AudioQuality::Low, true))[..2], ["250", "249"]);
+        // Sem libopus: os mesmos perfis em AAC-LC.
+        assert_eq!(first(AudioQuality::High, false), "141");
+        assert_eq!(first(AudioQuality::Medium, false), "140");
+        assert_eq!(first(AudioQuality::Low, false), "140");
+        // Teto só onde o perfil pede (Economia < 100 kbps, Média ≤ 170 kbps); Alta sem teto.
+        assert!(format_for(AudioQuality::Low, true).contains("[abr<100]"));
+        assert!(format_for(AudioQuality::Medium, true).contains("[abr<=170]"));
+        assert!(!format_for(AudioQuality::High, true).contains("abr"));
+        // O filtro de codecs lista todos os que o decodificador abre.
+        assert!(format_for(AudioQuality::High, true).contains(DECODABLE));
+        assert!(DECODABLE.contains("vorbis") && DECODABLE.contains("mp3") && DECODABLE.contains("flac"));
+        assert!(!DECODABLE.contains("40\\.5"), "HE-AAC fora");
+    }
+
+    #[test]
+    fn ytdlp_retries_only_network_failures() {
+        let gw = "yt-dlp: ERROR: [youtube] abc: Unable to download API page: HTTP Error 502: Bad Gateway";
+        assert_eq!(ytdlp_retry_delay(gw, 0), Some(YTDLP_RETRY_DELAYS[0]));
+        assert_eq!(ytdlp_retry_delay(gw, 1), Some(YTDLP_RETRY_DELAYS[1]));
+        assert_eq!(ytdlp_retry_delay(gw, 2), None, "2 novas tentativas no máximo");
+        assert!(ytdlp_retry_delay("yt-dlp: ERROR: <urlopen error [WinError 10060] timed out>", 0).is_some());
+        assert!(ytdlp_retry_delay("yt-dlp: ERROR: [youtube] abc: Video unavailable", 0).is_none());
+        assert!(ytdlp_retry_delay("yt-dlp: ERROR: HTTP Error 403: Forbidden", 0).is_none());
+        assert!(ytdlp_retry_delay("yt-dlp: [SSL: CERTIFICATE_VERIFY_FAILED]", 0).is_none(), "certificado nunca repete");
+        assert!(ytdlp_retry_delay(&format!("{YTDLP_DEADLINE}: deadline has elapsed"), 0).is_none());
     }
 
     /// yt-dlp real com cookies falsos pelo stdin: nada pode ir para o disco.
@@ -606,7 +776,7 @@ mod tests {
         let count = || std::fs::read_dir(&cwd).unwrap().count();
         let before = count();
         // Cookies inválidos podem fazer o YouTube recusar; o que importa é não sobrar arquivo.
-        let r = resolver.run("jNQXAC9IVRw", format_for(AudioQuality::Medium), Some(&session)).await;
+        let r = resolver.run("jNQXAC9IVRw", stream_format(AudioQuality::Medium), Some(&session)).await;
         println!("com cookies falsos: {}", if r.is_ok() { "URL resolvida" } else { "recusado (aceitável)" });
         assert_eq!(before, count(), "nenhum arquivo novo na pasta atual");
         assert!(!cwd.join("-").exists(), "sem cookie jar chamado '-'");
@@ -622,7 +792,7 @@ mod tests {
         let cwd = std::env::current_dir().unwrap();
         let count = || std::fs::read_dir(&cwd).unwrap().count();
         let before = count();
-        let r = resolver.run("pMt0tVdInfc", format_for(AudioQuality::Medium), Some(&session)).await;
+        let r = resolver.run("pMt0tVdInfc", stream_format(AudioQuality::Medium), Some(&session)).await;
         assert_eq!(before, count(), "nenhum arquivo novo");
         assert!(!cwd.join("-").exists());
         let r = r.map_err(RunError::into_anyhow).expect("resolve autenticado");
@@ -670,7 +840,7 @@ mod tests {
         // sem runtime JS (cliente que não dá 403) e o começo do arquivo precisa baixar.
         let mut forbidden = 0;
         for id in ["jNQXAC9IVRw", "kJQP7kiw5Fk", "pMt0tVdInfc", "fJ9rUzIMcZQ", "dQw4w9WgXcQ"] {
-            let anon = r.run(id, format_for(AudioQuality::Medium), None).await.map_err(RunError::into_anyhow).expect("anônimo");
+            let anon = r.run(id, stream_format(AudioQuality::Medium), None).await.map_err(RunError::into_anyhow).expect("anônimo");
             let st = http.get(&anon.url).header("Range", "bytes=0-65535").send().await.map(|r| r.status().as_u16()).unwrap_or(0);
             println!("anônimo Média {id} -> itag {} cliente {} HTTP {st}", itag(&anon.url), client(&anon.url));
             assert_ne!(client(&anon.url), "TVHTML", "deno ao lado do yt-dlp não pode valer sem cookies");
@@ -680,24 +850,31 @@ mod tests {
         }
         assert!(forbidden <= 1, "{forbidden}/5 URLs anônimas recusadas");
         if let Some(session) = crate::auth::session::load() {
-            let high = r.run("pMt0tVdInfc", format_for(AudioQuality::High), Some(&session)).await.map_err(RunError::into_anyhow).expect("logado com deno");
+            let high = r.run("pMt0tVdInfc", stream_format(AudioQuality::High), Some(&session)).await.map_err(RunError::into_anyhow).expect("logado com deno");
             println!("logado Alta (deno) -> itag {}", itag(&high.url));
         } else {
             println!("sem sessão salva: modo logado não testado");
         }
     }
 
-    /// Formatos por qualidade (todos AAC-LC em M4A).
+    /// Formatos por qualidade (prioridade natural: Opus/WebM quando o YouTube entrega)
+    /// e os do modo offline (sempre AAC-LC/M4A).
     /// `cargo test live_quality -- --ignored --nocapture`
     #[tokio::test]
     #[ignore]
     async fn live_quality_formats() {
         let resolver = Resolver::new(Arc::new(Store::in_memory(1).unwrap()));
+        let itag = |u: &str| u.split(['?', '&']).find_map(|kv| kv.strip_prefix("itag=")).unwrap_or("?").to_owned();
         for q in AudioQuality::ALL {
             let r = resolver.resolve("jNQXAC9IVRw", q, None).await.expect("resolve");
-            let itag = r.url.split(['?', '&']).find_map(|kv| kv.strip_prefix("itag=")).unwrap_or("?").to_owned();
-            println!("{:<8} -> itag {itag} ({})", q.label(), r.ext);
-            assert_eq!(r.ext, "m4a");
+            println!("{:<8} -> itag {} ({})", q.label(), itag(&r.url), r.ext);
+            assert!(is_supported_ext(&r.ext), "{}", r.ext);
+            if cfg!(feature = "opus") {
+                assert_eq!(r.ext, "webm", "{}: Opus disponível no anônimo", q.label());
+            }
+            let off = resolver.resolve_offline("jNQXAC9IVRw", q, None).await.expect("offline");
+            println!("{:<8} offline -> itag {} ({})", q.label(), itag(&off.url), off.ext);
+            assert_eq!(off.ext, "m4a", "offline é sempre M4A");
         }
     }
 }

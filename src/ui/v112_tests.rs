@@ -116,7 +116,7 @@ fn collaborative_rows_show_who_added() {
             egui::CentralPanel::default().show(ctx, |ui| {
                 for (i, t) in s.tracks.iter().enumerate() {
                     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), TRACK_ROW_H), egui::Sense::hover());
-                    widgets::track_row(ui, rect, i, t, &mut s.thumbs, false, false, RowExtra::None);
+                    widgets::track_row(ui, rect, i, t, &mut s.thumbs, false, false, RowExtra::None, crate::ui::likes::RowLikes::NONE);
                 }
             });
         },

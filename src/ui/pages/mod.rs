@@ -22,6 +22,14 @@ pub struct Ctx<'a> {
     /// videoId tocando agora (destaque nas listas).
     pub playing: Option<&'a str>,
     pub logged_in: bool,
+    /// Avaliações feitas nesta sessão ("Gostei" nas linhas).
+    pub likes: &'a super::likes::Likes,
+}
+
+impl<'a> Ctx<'a> {
+    pub fn rows(&self) -> super::likes::RowLikes<'a> {
+        super::likes::RowLikes::new(self.likes, self.logged_in)
+    }
 }
 
 pub fn show(ui: &mut Ui, st: &mut PageState, cx: &mut Ctx, out: &mut Vec<Action>) {

@@ -71,6 +71,9 @@ pub struct MediaItem {
     pub artist_refs: Vec<ArtistRef>,
     /// Álbum da música (`MPREb_…`), quando o subtítulo traz o link.
     pub album_id: Option<String>,
+    /// Avaliação na conta informada pela linha (`likeButtonRenderer` ou o item
+    /// "Adicionar às músicas que gostei" do menu); `None` = desconhecida/visitante.
+    pub like: Option<LikeStatus>,
 }
 
 /// Artista citado num item/faixa; `id` = `browseId` do canal (`UC…`), se houver.
@@ -256,6 +259,9 @@ pub struct Track {
     pub request: Option<SongRequest>,
     /// Playlist colaborativa: quem adicionou a faixa (nome exibido pelo YouTube Music).
     pub added_by: Option<String>,
+    /// Avaliação na conta vinda da linha da lista (nunca gravada: fica velha).
+    #[serde(skip)]
+    pub like: Option<LikeStatus>,
 }
 
 /// Origem de uma faixa vinda do Nightbot.
@@ -354,6 +360,7 @@ impl Track {
             is_video: item.kind == ItemKind::Video,
             artists: item.artist_refs.clone(),
             album_id: item.album_id.clone(),
+            like: item.like,
             ..Default::default()
         })
     }
@@ -448,7 +455,7 @@ pub struct WatchQueue {
     pub playlist_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LikeStatus {
     Like,
     Dislike,

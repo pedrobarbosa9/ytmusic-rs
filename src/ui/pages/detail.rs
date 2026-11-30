@@ -72,7 +72,8 @@ pub fn artist(ui: &mut Ui, st: &PageState, p: &Page, cx: &mut Ctx, out: &mut Vec
         paragraph(ui, d, 3, width.min(900.0));
     }
     ui.add_space(24.0);
-    widgets::sections(ui, st.id, &p.sections, cx.thumbs, cx.playing, out);
+    let rows = cx.rows();
+    widgets::sections(ui, st.id, &p.sections, cx.thumbs, cx.playing, rows, out);
 }
 
 /// Mesh com degradê vertical.
@@ -106,7 +107,8 @@ pub fn collection(ui: &mut Ui, st: &PageState, p: &Page, cx: &mut Ctx, out: &mut
     load_more_sentinel(ui, p.tracks_continuation.is_some(), st.loading_more, out);
     if !p.sections.is_empty() {
         ui.add_space(32.0);
-        widgets::sections(ui, st.id, &p.sections, cx.thumbs, cx.playing, out);
+        let rows = cx.rows();
+    widgets::sections(ui, st.id, &p.sections, cx.thumbs, cx.playing, rows, out);
     }
 }
 
@@ -127,7 +129,8 @@ pub fn virtual_track_list(
     widgets::virtual_rows(ui, tracks.len(), TRACK_ROW_H, |ui, i, rect| {
         let t = &tracks[i];
         let is_playing = playing == Some(t.video_id.as_str());
-        let (resp, mut acts) = widgets::track_row(ui, rect, i, t, cx.thumbs, show_thumbs, is_playing, extra);
+        let rows = super::super::likes::RowLikes::new(cx.likes, cx.logged_in);
+        let (resp, mut acts) = widgets::track_row(ui, rect, i, t, cx.thumbs, show_thumbs, is_playing, extra, rows);
         if resp.double_clicked() || (resp.clicked() && !is_playing) {
             acts.push(Action::PlayTracks {
                 tracks: tracks.clone(),

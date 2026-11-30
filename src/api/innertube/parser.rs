@@ -484,6 +484,7 @@ fn parse_two_row(r: &Value) -> Option<MediaItem> {
         color: None,
         artist_refs: artist_refs_from_runs(sub_runs),
         album_id: album_from_runs(sub_runs).and_then(|a| a.1),
+        like: None,
     })
 }
 
@@ -552,6 +553,32 @@ fn parse_responsive(r: &Value) -> Option<MediaItem> {
         color: None,
         artist_refs,
         album_id,
+        like: row_like_status(r),
+    })
+}
+
+/// Avaliação da música numa linha de lista. Dois formatos (conferidos com a conta
+/// real em 29/11/2026):
+/// - álbum, playlist, "Principais músicas" do artista: `menu.menuRenderer.topLevelButtons[].
+///   likeButtonRenderer.likeStatus` (`LIKE`/`DISLIKE`/`INDIFFERENT`);
+/// - busca: item `toggleMenuServiceItemRenderer` do menu cujo `defaultServiceEndpoint.
+///   likeEndpoint.status` é a ação do clique (`INDIFFERENT` = já curtida, `LIKE` = não
+///   curtida; "não gostei" não aparece nesse formato).
+pub fn row_like_status(r: &Value) -> Option<LikeStatus> {
+    let menu = nav(r, &["menu", "menuRenderer"])?;
+    let button = nav_arr(menu, &["topLevelButtons"])
+        .iter()
+        .find_map(|b| nav_str(b, &["likeButtonRenderer", "likeStatus"]))
+        .and_then(LikeStatus::from_api);
+    button.or_else(|| {
+        nav_arr(menu, &["items"]).iter().find_map(|it| {
+            let action = nav_str(it, &["toggleMenuServiceItemRenderer", "defaultServiceEndpoint", "likeEndpoint", "status"])?;
+            match LikeStatus::from_api(action)? {
+                LikeStatus::Indifferent => Some(LikeStatus::Like),
+                LikeStatus::Like => Some(LikeStatus::Indifferent),
+                LikeStatus::Dislike => None,
+            }
+        })
     })
 }
 
@@ -573,6 +600,7 @@ fn parse_multi_row(r: &Value) -> Option<MediaItem> {
         color: None,
         artist_refs: Vec::new(),
         album_id: None,
+        like: None,
     })
 }
 
@@ -592,6 +620,7 @@ fn parse_nav_button(r: &Value) -> Option<MediaItem> {
         color: nav(r, &["solid", "leftStripeColor"]).and_then(Value::as_u64).map(|c| c as u32),
         artist_refs: Vec::new(),
         album_id: None,
+        like: None,
     })
 }
 
@@ -678,6 +707,7 @@ fn parse_track(r: &Value, fallback_artist: Option<&str>, fallback_thumb: Option<
         album_id,
         request: None,
         added_by: added_by(r),
+        like: row_like_status(r),
     })
 }
 
@@ -791,6 +821,7 @@ fn parse_top_result(card: &Value) -> Option<TopResult> {
         color: None,
         artist_refs: artist_refs_from_runs(sub_runs),
         album_id: album_from_runs(sub_runs).and_then(|a| a.1),
+        like: row_like_status(card),
     };
     let extra = nav_arr(card, &["contents"]).iter().filter_map(parse_item).collect();
     Some(TopResult { item, extra })
@@ -945,6 +976,7 @@ fn parse_panel_video(r: &Value) -> Option<Track> {
         counterpart: None,
         request: None,
         added_by: None,
+        like: None,
     })
 }
 
@@ -1476,5 +1508,63 @@ mod tests {
         assert!(mutation_ok(&serde_json::json!({"status": "STATUS_SUCCEEDED"})));
         assert!(!mutation_ok(&serde_json::json!({"status": "STATUS_FAILED"})));
         assert!(!mutation_ok(&serde_json::json!({"error": {"code": 401}})));
+    }
+
+    /// Linha com o formato real (conta, 29/11/2026): título, artista e o menu com
+    /// `likeButtonRenderer` (álbum/playlist/artista) ou o item de menu da busca.
+    fn liked_row(menu: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "flexColumns": [
+                {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [
+                    {"text": "Afterlife", "navigationEndpoint": {"watchEndpoint": {"videoId": "XnQJbp5JpUs",
+                        "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {"musicVideoType": "MUSIC_VIDEO_TYPE_ATV"}}}}}
+                ]}}},
+                {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [
+                    {"text": "Evanescence", "navigationEndpoint": {"browseEndpoint": {"browseId": "UCiMhD4jzUqG-IgPzUmmytRQ",
+                        "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}}
+                ]}}}
+            ],
+            "playlistItemData": {"videoId": "XnQJbp5JpUs"},
+            "menu": {"menuRenderer": menu}
+        })
+    }
+
+    fn search_like_item(action: &str, icon: &str) -> serde_json::Value {
+        serde_json::json!({"items": [
+            {"menuServiceItemRenderer": {"text": {"runs": [{"text": "Tocar a seguir"}]}}},
+            {"toggleMenuServiceItemRenderer": {"defaultText": {"runs": [{"text": "Salvar na biblioteca"}]},
+                "defaultIcon": {"iconType": "BOOKMARK_BORDER"}, "isToggled": false,
+                "defaultServiceEndpoint": {"feedbackEndpoint": {"feedbackToken": "x"}}}},
+            {"toggleMenuServiceItemRenderer": {"defaultText": {"runs": [{"text": "Adicionar às músicas que gostei"}]},
+                "defaultIcon": {"iconType": icon},
+                "defaultServiceEndpoint": {"likeEndpoint": {"status": action, "target": {"videoId": "XnQJbp5JpUs"}}}}}
+        ]})
+    }
+
+    #[test]
+    fn like_status_in_list_rows() {
+        // Álbum, playlist e "Principais músicas": botão no topo do menu.
+        for (api, want) in [("LIKE", LikeStatus::Like), ("DISLIKE", LikeStatus::Dislike), ("INDIFFERENT", LikeStatus::Indifferent)] {
+            let row = liked_row(serde_json::json!({"topLevelButtons": [{"likeButtonRenderer": {"likeStatus": api, "likesAllowed": true}}]}));
+            let (tracks, _) = parse_track_rows(&[serde_json::json!({"musicResponsiveListItemRenderer": row.clone()})], None, None);
+            assert_eq!(tracks[0].like, Some(want), "faixa de álbum/playlist ({api})");
+            let item = parse_item(&serde_json::json!({"musicResponsiveListItemRenderer": row})).expect("item");
+            assert_eq!(item.like, Some(want), "linha de artista ({api})");
+            assert_eq!(Track::from_item(&item).unwrap().like, Some(want), "tocar a partir da lista mantém");
+        }
+        // Busca: o item de menu diz a ação do clique (INDIFFERENT = já curtida).
+        let liked = parse_item(&serde_json::json!({"musicResponsiveListItemRenderer": liked_row(search_like_item("INDIFFERENT", "UNFAVORITE"))})).unwrap();
+        assert_eq!(liked.like, Some(LikeStatus::Like));
+        let neutral = parse_item(&serde_json::json!({"musicResponsiveListItemRenderer": liked_row(search_like_item("LIKE", "FAVORITE"))})).unwrap();
+        assert_eq!(neutral.like, Some(LikeStatus::Indifferent));
+        // Sem menu (fixtures anônimas, visitante): desconhecida.
+        let bare = parse_item(&serde_json::json!({"musicResponsiveListItemRenderer": liked_row(serde_json::json!({}))})).unwrap();
+        assert_eq!(bare.like, None);
+        let mut no_menu = liked_row(serde_json::json!({}));
+        no_menu.as_object_mut().unwrap().remove("menu");
+        assert_eq!(row_like_status(&no_menu), None);
+        // Valores estranhos não viram avaliação.
+        let odd = liked_row(serde_json::json!({"topLevelButtons": [{"likeButtonRenderer": {"likeStatus": 7}}]}));
+        assert_eq!(row_like_status(&odd), None);
     }
 }

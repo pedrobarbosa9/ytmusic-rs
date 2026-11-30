@@ -228,10 +228,9 @@ impl Offline {
         let room = limit.saturating_sub(self.store.offline_bytes());
         ensure!(room > 0, "limite do modo offline atingido (ajuste em Configurações)");
         let session = self.api.session();
-        // Arquivos offline são sempre AAC/M4A (`<videoId>.m4a`): a Economia (Opus/WebM
-        // no streaming) baixa o AAC da Média (no YouTube, o menor AAC-LC já é o 140).
-        let quality = if quality == crate::models::AudioQuality::Low { crate::models::AudioQuality::Medium } else { quality };
-        let resolved = self.resolver.resolve(&t.video_id, quality, session.as_deref()).await?;
+        // Arquivos offline são sempre AAC/M4A (`<videoId>.m4a`), mesmo quando o streaming
+        // da qualidade escolhida usa Opus/WebM: Alta = 141/140, Média/Economia = 140.
+        let resolved = self.resolver.resolve_offline(&t.video_id, quality, session.as_deref()).await?;
         // Normalização offline: o LUFS fica no índice (sem rede na hora de tocar).
         let lufs = match tokio::time::timeout(Duration::from_secs(8), self.api.player_meta(&t.video_id)).await {
             Ok(Ok(m)) => m.loudness_lufs,

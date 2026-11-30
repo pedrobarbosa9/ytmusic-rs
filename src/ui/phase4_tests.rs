@@ -108,7 +108,7 @@ fn row_harness() -> Harness<'static, RowState> {
             }
             egui::CentralPanel::default().show(ctx, |ui| {
                 let rect = egui::Rect::from_min_size(ui.cursor().min, vec2(860.0, widgets::TRACK_ROW_H));
-                let (_, acts) = widgets::track_row(ui, rect, 0, &s.track, &mut s.thumbs, true, false, RowExtra::None);
+                let (_, acts) = widgets::track_row(ui, rect, 0, &s.track, &mut s.thumbs, true, false, RowExtra::None, crate::ui::likes::RowLikes::NONE);
                 s.actions.extend(acts);
             });
         },

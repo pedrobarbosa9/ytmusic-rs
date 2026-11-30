@@ -401,6 +401,8 @@ fn qa_sqlite_two_connections_no_busy_errors() {
 enum Fault {
     /// 2 primeiras respostas 500/429, depois normal.
     FlakyThenOk,
+    /// Gateway de VPN/proxy: 502 e 504 antes de responder.
+    GatewayThenOk,
     /// Primeira resposta cai no meio do corpo; depois normal.
     DropMidBody,
     /// Sempre 403 (URL do googlevideo expirada).
@@ -460,6 +462,8 @@ fn handle(mut c: TcpStream, fault: Fault, n: u32, data: &[u8]) {
     match fault {
         Fault::FlakyThenOk if n == 0 => return status(&mut c, "500 Internal Server Error"),
         Fault::FlakyThenOk if n == 1 => return status(&mut c, "429 Too Many Requests"),
+        Fault::GatewayThenOk if n == 0 => return status(&mut c, "502 Bad Gateway"),
+        Fault::GatewayThenOk if n == 1 => return status(&mut c, "504 Gateway Timeout"),
         Fault::Forbidden => return status(&mut c, "403 Forbidden"),
         Fault::AlwaysError => return status(&mut c, "500 Internal Server Error"),
         Fault::RedirectRefused => {
@@ -539,7 +543,7 @@ fn download(fault: Fault) -> (std::io::Result<Vec<u8>>, Duration, u32) {
 
 #[test]
 fn qa_stream_recovers_from_transient_failures() {
-    for fault in [Fault::FlakyThenOk, Fault::DropMidBody, Fault::NoContentRange] {
+    for fault in [Fault::FlakyThenOk, Fault::GatewayThenOk, Fault::DropMidBody, Fault::NoContentRange] {
         let (r, took, hits) = download(fault);
         println!("{fault:?}: {} em {:.1} s, {hits} pedido(s)", if r.is_ok() { "completo" } else { "ERRO" }, took.as_secs_f32());
         assert!(r.is_ok(), "{fault:?} deveria se recuperar: {:?}", r.err());

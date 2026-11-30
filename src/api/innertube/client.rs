@@ -212,7 +212,11 @@ impl InnerTube {
         };
 
         // `without_url`: tokens de continuação na query não vão para mensagens de erro.
-        let resp = req.send().await.map_err(|e| e.without_url()).with_context(|| format!("falha de rede em /{endpoint}"))?;
+        // 502/503/504 e conexão derrubada: 2 novas tentativas curtas (só idempotentes).
+        let resp = crate::api::retry::send(req, idempotent(endpoint))
+            .await
+            .map_err(|e| e.without_url())
+            .with_context(|| format!("falha de rede em /{endpoint}"))?;
         let status = resp.status();
         let text = resp.text().await.map_err(|e| e.without_url())?;
         if status == reqwest::StatusCode::UNAUTHORIZED && client == ClientKind::WebRemix {
@@ -291,6 +295,11 @@ impl InnerTube {
             body["params"] = json!(p);
         }
         parser::parse_search(&self.post("search", body, &[]).await?)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn search_raw(&self, query: &str) -> Result<Value> {
+        self.post("search", json!({ "query": query }), &[]).await
     }
 
     pub async fn search_continuation(&self, c: &Continuation) -> Result<SearchResults> {
@@ -589,6 +598,12 @@ impl InnerTube {
 }
 
 /// O YouTube Music quebra com `<`/`>` no título (mesma regra do ytmusicapi).
+/// Pode repetir depois de um 502/503/504? Criar playlist e editar (adicionar faixa)
+/// não: o gateway pode ter repassado o pedido, e repetir duplicaria.
+pub(crate) fn idempotent(endpoint: &str) -> bool {
+    !matches!(endpoint, "playlist/create" | "browse/edit_playlist")
+}
+
 fn validate_title(t: &str) -> Result<String> {
     let t = t.trim();
     ensure!(!t.is_empty(), "o título não pode ficar vazio");

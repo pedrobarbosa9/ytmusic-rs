@@ -53,10 +53,12 @@ enum Mutation {
     Removed { set_video_id: String },
     Library { playlist_id: String, saved: bool },
     Subscribed(bool),
-    Like { video_id: String, status: LikeStatus },
 }
 
 enum AppMsg {
+    /// Resposta do `like/*` (a avaliação já está em `likes` desde o clique; `prev`
+    /// = valor da sessão antes dele, para desfazer se a API recusar).
+    Like { video_id: String, status: LikeStatus, prev: Option<LikeStatus>, result: anyhow::Result<()> },
     Page { state_id: u64, append: bool, result: anyhow::Result<Loaded> },
     Account(anyhow::Result<AccountInfo>),
     Login(anyhow::Result<Session>),
@@ -164,6 +166,8 @@ pub struct YtmApp {
     nightbot: NightbotHandle,
     nightbot_api: nightbot::api::NightbotApi,
     nightbot_task: Option<AbortHandle>,
+    /// "Gostei" feito nesta sessão (vence o valor das linhas carregadas).
+    likes: super::likes::Likes,
     /// Liga/desliga a extensão `now_playing.txt` sem reiniciar.
     now_playing: Arc<AtomicBool>,
 }
@@ -309,6 +313,7 @@ impl YtmApp {
             nightbot,
             nightbot_api,
             nightbot_task: None,
+            likes: Default::default(),
             now_playing,
         };
         if opts.automated() {
@@ -421,11 +426,7 @@ impl YtmApp {
     fn on_notice(&mut self, ctx: &egui::Context, n: UiNotice) {
         match n {
             UiNotice::Liked(video_id) => {
-                if self.panel.video_id.as_deref() == Some(video_id.as_str()) {
-                    if let Load::Ready(info) = &mut self.panel.info {
-                        info.like_status = Some(LikeStatus::Like);
-                    }
-                }
+                self.likes.set(&video_id, LikeStatus::Like);
                 self.toast("Adicionada às músicas curtidas");
             }
             UiNotice::Toast(msg) => self.toast(msg),
@@ -441,6 +442,7 @@ impl YtmApp {
 
     fn apply_session(&mut self, session: Option<Session>, bootstrap: bool) {
         self.logged_in = session.is_some();
+        self.likes.clear();
         self.expired_dismissed = false;
         self.account = None;
         self.playlists.clear();
@@ -519,6 +521,7 @@ impl YtmApp {
                 color: None,
                 artist_refs: Vec::new(),
                 album_id: None,
+                like: None,
             })
             .collect();
         page.sections =
@@ -709,6 +712,7 @@ impl YtmApp {
                     }
                 }
                 AppMsg::Mutation(result) => self.on_mutation(result),
+                AppMsg::Like { video_id, status, prev, result } => self.on_like(&video_id, status, prev, result),
                 AppMsg::WatchInfo { video_id, result } => self.on_watch_info(video_id, result),
                 AppMsg::Lyrics { video_id, result } => {
                     if self.panel.video_id.as_deref() == Some(video_id.as_str()) {
@@ -733,13 +737,13 @@ impl YtmApp {
                         self.refresh_downloads_view();
                     }
                     Ok(_) => self.toast("Nada para baixar nesta playlist"),
-                    Err(e) => self.toast(format!("Não foi possível fixar: {}", redact::error(&e))),
+                    Err(e) => self.toast(format!("Não foi possível fixar: {}", crate::util::net::friendly_err(&e))),
                 },
                 AppMsg::Nightbot(result) => self.on_nightbot_connected(result),
                 AppMsg::CollectionTracks { title, op, result } => match result {
                     Ok(tracks) if !tracks.is_empty() => self.apply_collection(title, op, tracks),
                     Ok(_) => self.toast(format!("\"{title}\" não tem faixas")),
-                    Err(e) => self.toast(format!("Não foi possível carregar \"{title}\": {}", redact::error(&e))),
+                    Err(e) => self.toast(format!("Não foi possível carregar \"{title}\": {}", crate::util::net::friendly_err(&e))),
                 },
             }
         }
@@ -968,18 +972,6 @@ impl YtmApp {
                 }
                 self.toast(if sub { "Inscrição feita" } else { "Inscrição cancelada" });
             }
-            Mutation::Like { video_id, status } => {
-                if self.panel.video_id.as_deref() == Some(video_id.as_str()) {
-                    if let Load::Ready(info) = &mut self.panel.info {
-                        info.like_status = Some(status);
-                    }
-                }
-                self.toast(match status {
-                    LikeStatus::Like => "Adicionada às músicas curtidas",
-                    LikeStatus::Dislike => "Você não gostou desta música",
-                    LikeStatus::Indifferent => "Avaliação removida",
-                });
-            }
         }
     }
 
@@ -1010,6 +1002,46 @@ impl YtmApp {
             self.toast("Faça login para alterar sua biblioteca");
         }
         self.logged_in
+    }
+
+    /// Avaliação aplicada na hora em todas as telas; a API confirma ou desfaz.
+    fn set_like(&mut self, video_id: String, status: LikeStatus) {
+        if !crate::util::validate::is_video_id(&video_id) {
+            return;
+        }
+        let prev = self.likes.session(&video_id);
+        self.likes.set(&video_id, status);
+        let api = self.api.clone();
+        self.spawn(async move {
+            let result = api.set_like(&video_id, status).await;
+            AppMsg::Like { video_id, status, prev, result }
+        });
+    }
+
+    fn on_like(&mut self, video_id: &str, status: LikeStatus, prev: Option<LikeStatus>, result: anyhow::Result<()>) {
+        match result {
+            Ok(()) => self.toast(match status {
+                LikeStatus::Like => "Adicionada às músicas curtidas",
+                LikeStatus::Dislike => "Você não gostou desta música",
+                LikeStatus::Indifferent => "Avaliação removida",
+            }),
+            Err(e) => {
+                // Só desfaz se nada mais novo foi clicado para a mesma música.
+                if self.likes.session(video_id) == Some(status) {
+                    self.likes.restore(video_id, prev);
+                }
+                self.toast(format!("Não foi possível avaliar: {}", crate::util::net::friendly_err(&e)));
+            }
+        }
+    }
+
+    /// Avaliação da faixa atual: a da sessão, senão a do `next`.
+    fn current_like(&self) -> Option<LikeStatus> {
+        let row = self.panel.info.ready().and_then(|i| i.like_status);
+        match self.panel.video_id.as_deref() {
+            Some(id) => self.likes.effective(id, row),
+            None => row,
+        }
     }
 
     fn mutate<F>(&mut self, fut: F)
@@ -1118,7 +1150,7 @@ impl YtmApp {
             }
             Action::SetLike { video_id, status } => {
                 if self.require_login() {
-                    self.mutate(async move { api.set_like(&video_id, status).await.map(|_| Mutation::Like { video_id, status }) });
+                    self.set_like(video_id, status);
                 }
             }
             Action::Download(tracks) => {
@@ -1630,7 +1662,7 @@ impl YtmApp {
             self.search.focus();
         }
         if k.like {
-            let liked = self.panel.info.ready().and_then(|i| i.like_status) == Some(LikeStatus::Like);
+            let liked = self.current_like() == Some(LikeStatus::Like);
             let status = if liked { LikeStatus::Indifferent } else { LikeStatus::Like };
             self.on_player_action(PlayerAction::SetLike(status));
         }
@@ -1719,7 +1751,7 @@ impl YtmApp {
                         if widgets::icon_button(ui, "⏭", 18.0, has).on_hover_text("Próxima").clicked() {
                             player_action = Some(PlayerAction::Next);
                         }
-                        let liked = self.panel.info.ready().and_then(|i| i.like_status) == Some(LikeStatus::Like);
+                        let liked = self.current_like() == Some(LikeStatus::Like);
                         let r = widgets::icon_button(ui, if liked { "💖" } else { "👍" }, 16.0, has)
                             .on_hover_text(if liked { "Remover Gostei" } else { "Gostei" });
                         if r.clicked() {
@@ -1827,6 +1859,22 @@ impl YtmApp {
                 let item = item?;
                 self.shots_park = Some((secs, Instant::now()));
                 Some(Action::PlayItem(Box::new(item)))
+            }
+            ShotStep::SeedLikes => {
+                let ids: Vec<String> = match self.nav.current().search() {
+                    Some(s) => s
+                        .items
+                        .iter()
+                        .filter(|i| matches!(i.kind, ItemKind::Song | ItemKind::Video))
+                        .filter_map(|i| i.video_id.clone())
+                        .take(2)
+                        .collect(),
+                    None => Vec::new(),
+                };
+                for id in ids {
+                    self.likes.set(&id, LikeStatus::Like);
+                }
+                None
             }
             ShotStep::Requests => {
                 let upcoming: Vec<Track> = {
@@ -2272,7 +2320,7 @@ impl eframe::App for YtmApp {
                 self.tools = self.resolver.tools();
                 // Sem yt-dlp o banner fixo já explica o que fazer.
                 if !msg.contains(crate::audio::resolver::YTDLP_MISSING) {
-                    self.toast(format!("Reprodução: {msg}"));
+                    self.toast(format!("Reprodução: {}", crate::util::net::friendly(&msg)));
                 }
             }
         }
@@ -2327,7 +2375,7 @@ impl eframe::App for YtmApp {
                     loading,
                     shuffle,
                     repeat,
-                    like: self.panel.info.ready().and_then(|i| i.like_status),
+                    like: self.current_like(),
                     panel_open: self.panel.open,
                     sleep,
                     resume_at,
@@ -2363,7 +2411,7 @@ impl eframe::App for YtmApp {
             .show(ctx, |ui| {
                 let playing = current.as_ref().map(|t| t.video_id.as_str());
                 let mut cx =
-                    pages::Ctx { thumbs: &mut self.thumbs, offline: &self.offline, playing, logged_in: self.logged_in };
+                    pages::Ctx { thumbs: &mut self.thumbs, offline: &self.offline, playing, logged_in: self.logged_in, likes: &self.likes };
                 pages::show(ui, self.nav.current_mut(), &mut cx, &mut actions);
             });
 

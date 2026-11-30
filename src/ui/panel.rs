@@ -240,7 +240,7 @@ fn related_tab(
     egui::ScrollArea::vertical().id_salt(("related", st.video_id.as_deref().unwrap_or(""))).auto_shrink([false, false]).show(
         ui,
         |ui| {
-            widgets::sections(ui, "related", &rel.sections, thumbs, playing, out);
+            widgets::sections(ui, "related", &rel.sections, thumbs, playing, super::likes::RowLikes::NONE, out);
             if let Some((title, text)) = &rel.about {
                 ui.label(egui::RichText::new(title).font(theme::font_bold(20.0)));
                 ui.add_space(6.0);

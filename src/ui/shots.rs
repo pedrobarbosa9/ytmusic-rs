@@ -25,6 +25,8 @@ pub enum ShotStep {
     PlayFirstAndPark(u64),
     /// Pedidos fictícios do chat + um do pool logo depois da atual.
     Requests,
+    /// "Gostei" fictício nas 2 primeiras músicas da tela (sem conta não há curtidas).
+    SeedLikes,
     /// Painel lateral: `None` fecha; senão abre na aba.
     Panel(Option<super::soak::SoakTab>),
     /// Abre as Configurações (`true` = rolada até a seção do Nightbot).
@@ -59,6 +61,7 @@ pub fn script() -> Vec<ShotStep> {
             Explore,
             Capture(format!("{tag}-explorar")),
             Search("queen"),
+            SeedLikes,
             Capture(format!("{tag}-busca")),
             Panel(Some(SoakTab::Queue)),
             Capture(format!("{tag}-a-seguir")),

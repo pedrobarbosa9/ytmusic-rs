@@ -182,6 +182,15 @@ fn classify_query(query: &str, expected_state: &str) -> Callback {
     Callback::Done(code.ok_or_else(|| "o Nightbot não enviou o código de autorização".into()))
 }
 
+/// `Host` aceito pelo loopback: `127.0.0.1`, `localhost` ou `[::1]`, na porta do
+/// Redirect URI. Nada de IPv4 mapeado em IPv6, ponto final, credenciais ou sufixos.
+fn host_is_loopback(host: &str, port: u16) -> bool {
+    if host.bytes().any(|b| b.is_ascii_control() || b == b' ' || b == b'@') {
+        return false;
+    }
+    host.rsplit_once(':').is_some_and(|(name, p)| p == port.to_string() && matches!(name, "127.0.0.1" | "localhost" | "[::1]"))
+}
+
 /// Analisa a requisição HTTP crua do navegador.
 fn classify_request(raw: &[u8], lb: &Loopback, expected_state: &str) -> Callback {
     let Ok(text) = std::str::from_utf8(raw) else { return Callback::Ignore("requisição inválida") };
@@ -193,13 +202,14 @@ fn classify_request(raw: &[u8], lb: &Loopback, expected_state: &str) -> Callback
     if !version.starts_with("HTTP/1.") || !target.starts_with('/') {
         return Callback::Ignore("requisição inválida");
     }
-    // `Host` precisa ser o próprio loopback na porta certa (defesa contra DNS rebinding).
-    let host = lines.find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("host")).map(|(_, v)| v.trim()));
-    let port = lb.port.to_string();
-    let host_ok = host.is_some_and(|h| {
-        h.rsplit_once(':').is_some_and(|(name, p)| p == port && matches!(name, "127.0.0.1" | "localhost" | "[::1]"))
-    });
-    if !host_ok {
+    // `Host` precisa ser o próprio loopback na porta certa (defesa contra DNS rebinding:
+    // uma página em evil.com que passa a resolver para 127.0.0.1 manda `Host: evil.com`).
+    // Exatamente um `Host`, sem caracteres de controle nem espaço no valor.
+    let mut hosts = lines
+        .take_while(|l| !l.is_empty())
+        .filter_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("host")).map(|(_, v)| v.trim_matches([' ', '\t'])));
+    let (Some(host), None) = (hosts.next(), hosts.next()) else { return Callback::Ignore("Host inválido") };
+    if !host_is_loopback(host, lb.port) {
         return Callback::Ignore("Host inválido");
     }
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
@@ -430,6 +440,32 @@ mod tests {
         // DNS rebinding: outro nome apontando para 127.0.0.1.
         assert_eq!(classify_request(req("/callback?code=C1&state=s1", "evil.com:48912").as_bytes(), &lb, "s1"), Callback::Ignore("Host inválido"));
         assert_eq!(classify_request(req("/callback?code=C1&state=s1", "127.0.0.1:1").as_bytes(), &lb, "s1"), Callback::Ignore("Host inválido"));
+        // Variações de Host que não podem passar.
+        for bad in [
+            "127.0.0.1.evil.com:48912",
+            "127.0.0.1:48912.evil.com",
+            "evil.com@127.0.0.1:48912",
+            "localhost.:48912",
+            "LOCALHOST:48912x",
+            "[::ffff:127.0.0.1]:48912",
+            "127.0.0.1",
+            "127.0.0.1:048912",
+            "0.0.0.0:48912",
+            "",
+        ] {
+            assert_eq!(classify_request(req("/callback?code=C1&state=s1", bad).as_bytes(), &lb, "s1"), Callback::Ignore("Host inválido"), "{bad:?}");
+        }
+        assert_eq!(classify_request(req("/callback?code=C1&state=s1", "[::1]:48912").as_bytes(), &lb, "s1"), Callback::Done(Ok("C1".into())));
+        // Sem Host, Host duplicado (o segundo apontando para fora), Host no corpo, controle.
+        let none = "GET /callback?code=C1&state=s1 HTTP/1.1\r\nUser-Agent: x\r\n\r\n";
+        assert_eq!(classify_request(none.as_bytes(), &lb, "s1"), Callback::Ignore("Host inválido"));
+        let dup = "GET /callback?code=C1&state=s1 HTTP/1.1\r\nHost: 127.0.0.1:48912\r\nhost: evil.com:48912\r\n\r\n";
+        assert_eq!(classify_request(dup.as_bytes(), &lb, "s1"), Callback::Ignore("Host inválido"));
+        let body = "GET /callback?code=C1&state=s1 HTTP/1.1\r\nX: y\r\n\r\nHost: 127.0.0.1:48912\r\n";
+        assert_eq!(classify_request(body.as_bytes(), &lb, "s1"), Callback::Ignore("Host inválido"));
+        let ctl = "GET /callback?code=C1&state=s1 HTTP/1.1\r\nHost: 127.0.0.1:48912\x0b\r\n\r\n";
+        assert_eq!(classify_request(ctl.as_bytes(), &lb, "s1"), Callback::Ignore("Host inválido"));
+        assert!(host_is_loopback("localhost:48912", 48912) && !host_is_loopback("localhost:48913", 48912));
         let post = "POST /callback?code=C1&state=s1 HTTP/1.1\r\nHost: 127.0.0.1:48912\r\n\r\n";
         assert_eq!(classify_request(post.as_bytes(), &lb, "s1"), Callback::Ignore("método não suportado"));
         assert_eq!(classify_request(b"\xff\xfe\r\n\r\n", &lb, "s1"), Callback::Ignore("requisição inválida"));

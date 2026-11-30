@@ -1,8 +1,10 @@
 //! Remoção de segredos de qualquer texto que vá para log, toast ou erro.
 //!
 //! Regras: valores de cookies de sessão, o header `SAPISIDHASH`, tokens
-//! `Bearer` e a query string de URLs (as URLs do googlevideo carregam IP e
-//! assinatura) nunca saem do processo. Use [`error`] para formatar erros.
+//! `Bearer`, a query string de URLs (as URLs do googlevideo carregam IP e
+//! assinatura), credenciais em URLs (`http://usuário:senha@proxy`) e endereços IP
+//! (servidor de VPN/proxy, IP público; loopback fica) nunca saem do processo.
+//! Use [`error`] para formatar erros.
 
 const COOKIE_NAMES: &[&str] = &[
     "__Secure-1PAPISID",
@@ -103,6 +105,17 @@ fn redact_urls(input: &str) -> String {
         if candidate.starts_with("http://") || candidate.starts_with("https://") {
             let end = candidate.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | '>')).unwrap_or(candidate.len());
             let url = &candidate[..end];
+            // Credenciais na autoridade (`http://usuário:senha@proxy:3128`).
+            let scheme_end = url.find("://").map_or(0, |i| i + 3);
+            let auth_end = url[scheme_end..].find(['/', '?', '#']).map_or(url.len(), |i| scheme_end + i);
+            let masked;
+            let url = match url[scheme_end..auth_end].rfind('@') {
+                Some(at) => {
+                    masked = format!("{}{MASK}{}", &url[..scheme_end], &url[scheme_end + at..]);
+                    masked.as_str()
+                }
+                None => url,
+            };
             match url.find('?') {
                 Some(q) => {
                     out.push_str(&url[..q]);
@@ -121,9 +134,75 @@ fn redact_urls(input: &str) -> String {
     out
 }
 
+const IP_MASK: &str = "[ip]";
+
+fn is_ipv4(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('.').collect();
+    parts.len() == 4
+        && parts.iter().all(|p| !p.is_empty() && p.len() <= 3 && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|n| n <= 255))
+}
+
+fn is_ipv6(s: &str) -> bool {
+    let colons = s.matches(':').count();
+    let groups: Vec<&str> = s.split(':').collect();
+    let filled = groups.iter().filter(|g| !g.is_empty()).count();
+    (2..=7).contains(&colons)
+        && (s.contains("::") || colons == 7)
+        && filled >= 1
+        && groups.iter().all(|g| g.len() <= 4 && g.bytes().all(|b| b.is_ascii_hexdigit()))
+        && s.matches("::").count() <= 1
+}
+
+fn is_loopback(ip: &str) -> bool {
+    ip.starts_with("127.") || ip == "::1"
+}
+
+/// Endereços IPv4/IPv6 viram `[ip]` (menos loopback). Só sequências isoladas: nada
+/// colado em letra/dígito (`std::io`, horários `12:34:56` e versões `2026.11.23` ficam).
+fn redact_ips(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    let mut last = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let starts = b.is_ascii_hexdigit() || b == b':';
+        let boundary = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'.' | b':' | b'_'));
+        if !(starts && boundary) {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j < bytes.len() && (bytes[j].is_ascii_hexdigit() || matches!(bytes[j], b'.' | b':')) {
+            j += 1;
+        }
+        // Ponto/dois-pontos final é pontuação da frase.
+        let mut end = j;
+        while end > i && matches!(bytes[end - 1], b'.' | b':') && !input[i..end].ends_with("::") {
+            end -= 1;
+        }
+        // IPv4 com porta (`10.8.0.1:3128`): só o endereço.
+        if let Some(c) = input[i..end].find(':') {
+            if is_ipv4(&input[i..i + c]) {
+                end = i + c;
+            }
+        }
+        let next_ok = end >= bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        let cand = &input[i..end];
+        if next_ok && (is_ipv4(cand) || is_ipv6(cand)) && !is_loopback(cand) {
+            out.push_str(&input[last..i]);
+            out.push_str(IP_MASK);
+            last = end;
+        }
+        i = j.max(i + 1);
+    }
+    out.push_str(&input[last..]);
+    out
+}
+
 /// Remove segredos de um texto arbitrário.
 pub fn redact(input: &str) -> String {
-    redact_urls(&redact_auth(&redact_cookies(input)))
+    redact_ips(&redact_urls(&redact_auth(&redact_cookies(input))))
 }
 
 /// Formata um erro (com a cadeia de causas) já sem segredos.
@@ -165,6 +244,19 @@ mod tests {
         let r = redact("redirect sem host: callback?code=C0D3&state=abc; form grant_type=x&code=C0D4");
         assert!(!r.contains("C0D3") && !r.contains("C0D4") && r.contains("state=abc"), "{r}");
         assert_eq!(redact("status code=500"), "status code=500");
+    }
+
+    #[test]
+    fn masks_ips_and_proxy_credentials() {
+        let r = redact("ProxyError: Unable to connect to proxy http://joao:s3nha@10.8.0.1:3128 (WinError 10061)");
+        assert!(!r.contains("s3nha") && !r.contains("joao") && !r.contains("10.8.0.1"), "{r}");
+        assert!(r.contains("WinError 10061"), "{r}");
+        let r = redact("tcp connect error: 203.0.113.7:443, then [2001:db8::1]:443 and fe80::1%12.");
+        assert!(!r.contains("203.0.113.7") && !r.contains("2001:db8::1") && !r.contains("fe80::1"), "{r}");
+        // Loopback, versões, horários e caminhos de tipos ficam.
+        let keep = "listener 127.0.0.1:48912 e [::1]; yt-dlp 2026.11.23; 12:34:56; std::io::Error; v1.1.3; HTTP 502";
+        assert_eq!(redact(keep), keep);
+        assert_eq!(redact("https://user@host.com/x"), "https://[oculto]@host.com/x");
     }
 
     #[test]

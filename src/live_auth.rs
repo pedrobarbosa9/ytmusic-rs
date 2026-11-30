@@ -337,4 +337,47 @@ async fn live_auth_dump_raw() {
         std::fs::write(dir.join(format!("{id}.json")), serde_json::to_vec_pretty(&v).unwrap()).unwrap();
         println!("{id}: gravado");
     }
+    if let Ok(q) = std::env::var("YTM_DUMP_SEARCH") {
+        let v = api.search_raw(&q).await.expect("search");
+        std::fs::write(dir.join("search.json"), serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+        println!("busca: gravada");
+    }
+}
+
+/// v1.1.3: avaliação nas linhas de lista, só leitura. "Músicas que você curtiu" =
+/// tudo LIKE; álbum, "Principais músicas" do artista e busca trazem a avaliação de
+/// cada linha (o 1º item curtido das curtidas aparece como LIKE na busca).
+/// `cargo test live_auth_list_likes -- --ignored --nocapture`
+#[tokio::test]
+#[ignore]
+async fn live_auth_list_likes() {
+    let (api, _) = api().await;
+    let liked = api.browse(&BrowseTarget::new("VLLM")).await.expect("curtidas");
+    let known = liked.tracks.iter().filter(|t| t.like.is_some()).count();
+    let likes = liked.tracks.iter().filter(|t| t.like == Some(LikeStatus::Like)).count();
+    println!("curtidas: {} faixas, {known} com avaliação, {likes} LIKE", liked.tracks.len());
+    assert!(!liked.tracks.is_empty() && likes == liked.tracks.len(), "toda faixa das curtidas é LIKE");
+
+    let album = api.browse(&BrowseTarget::new("MPREb_0Zt5RTN8i8L")).await.expect("álbum");
+    let rated = album.tracks.iter().filter(|t| t.like.is_some()).count();
+    println!("álbum: {} faixas, {rated} com avaliação", album.tracks.len());
+    assert_eq!(rated, album.tracks.len(), "álbum: toda linha traz likeStatus");
+
+    let artist = api.browse(&BrowseTarget::new("UCiMhD4jzUqG-IgPzUmmytRQ")).await.expect("artista");
+    let songs: Vec<_> = artist.sections.iter().flat_map(|s| s.items.iter()).filter(|i| i.video_id.is_some()).collect();
+    let rated = songs.iter().filter(|i| i.like.is_some()).count();
+    println!("artista: {} músicas/vídeos nas seções, {rated} com avaliação", songs.len());
+    assert!(rated > 0, "Principais músicas com likeStatus");
+
+    // Busca pelo título da 1ª curtida: o resultado com o mesmo videoId volta como LIKE.
+    let first = &liked.tracks[0];
+    let r = api.search(&format!("{} {}", first.title, first.artist), None).await.expect("busca");
+    let all: Vec<_> = r.top.iter().flat_map(|t| std::iter::once(&t.item).chain(t.extra.iter())).chain(r.items.iter()).collect();
+    let rated = all.iter().filter(|i| i.like.is_some()).count();
+    let same = all.iter().find(|i| i.video_id.as_deref() == Some(first.video_id.as_str()));
+    println!("busca: {} itens, {rated} com avaliação; curtida encontrada: {}", all.len(), same.is_some());
+    assert!(rated > 0, "busca com avaliação nas linhas");
+    if let Some(i) = same {
+        assert_eq!(i.like, Some(LikeStatus::Like), "a curtida aparece como LIKE na busca");
+    }
 }

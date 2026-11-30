@@ -4,6 +4,7 @@
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Rect, Response, Sense, Ui};
 
 use super::actions::Action;
+use super::likes::{self, RowLikes};
 use super::theme;
 use super::thumbs::{Shape, ThumbCache};
 use super::actions::CollectionOp;
@@ -338,7 +339,16 @@ pub fn category_button(ui: &mut Ui, item: &MediaItem, out: &mut Vec<Action>) {
 }
 
 /// Linha compacta (seções em grade de linhas).
-pub fn list_row(ui: &mut Ui, item: &MediaItem, thumbs: &mut ThumbCache, playing: Option<&str>, width: f32, out: &mut Vec<Action>) {
+#[allow(clippy::too_many_arguments)]
+pub fn list_row(
+    ui: &mut Ui,
+    item: &MediaItem,
+    thumbs: &mut ThumbCache,
+    playing: Option<&str>,
+    width: f32,
+    rows: RowLikes<'_>,
+    out: &mut Vec<Action>,
+) {
     let (rect, resp) = ui.allocate_exact_size(vec2(width, ROW_H), Sense::click());
     if !ui.is_rect_visible(rect) {
         return;
@@ -357,12 +367,23 @@ pub fn list_row(ui: &mut Ui, item: &MediaItem, thumbs: &mut ThumbCache, playing:
         ui.painter().text(img.center(), Align2::CENTER_CENTER, "🔊", theme::font(18.0), theme::on_dark());
     }
     let x = img.right() + 14.0;
-    let w = rect.right() - x - 40.0;
+    // Músicas/vídeos ganham o polegar de "Gostei" entre o texto e o "⋮".
+    let song_id = item.video_id.as_deref().filter(|_| matches!(item.kind, ItemKind::Song | ItemKind::Video));
+    let like_w = if song_id.is_some() { likes::BUTTON_W + 4.0 } else { 0.0 };
+    let w = rect.right() - x - 40.0 - like_w;
     let color = if is_playing { theme::accent() } else { theme::text() };
     text_line(ui, pos2(x, rect.top() + 11.0), &item.title, theme::font_bold(15.0), color, w);
     text_line(ui, pos2(x, rect.top() + 32.0), &subtitle(item), theme::font(13.0), theme::text_dim(), w);
     let resp = hover_cursor(resp);
     let hovered = resp.hovered();
+    if let Some(id) = song_id {
+        let status = rows.status(id, item.like);
+        let center = pos2(rect.right() - 40.0 - likes::BUTTON_W / 2.0, rect.center().y);
+        let bid = ui.id().with(("row-like", &item.title, id));
+        if let Some(status) = likes::row_button(ui, center, bid, status, hovered, rows.logged_in) {
+            out.push(Action::SetLike { video_id: id.to_owned(), status });
+        }
+    }
     if resp.clicked() {
         out.push(item_action(item));
     }
@@ -391,6 +412,7 @@ pub fn track_row(
     show_thumb: bool,
     playing: bool,
     extra: RowExtra<'_>,
+    rows: RowLikes<'_>,
 ) -> (Response, Vec<Action>) {
     let mut out = Vec::new();
     let resp = ui.interact(rect, ui.id().with(("track", idx)), Sense::click());
@@ -409,7 +431,8 @@ pub fn track_row(
     }
     let menu_w = 40.0;
     let dur_w = 56.0;
-    let avail = rect.right() - x - menu_w - dur_w;
+    let like_w = likes::BUTTON_W + 4.0;
+    let avail = rect.right() - x - menu_w - dur_w - like_w;
     let title_w = avail * 0.42;
     let artist_w = avail * 0.30;
     let album_w = avail - title_w - artist_w;
@@ -427,9 +450,16 @@ pub fn track_row(
     let dur = t.duration.map(fmt_duration).unwrap_or_default();
     ui.painter().text(pos2(rect.right() - menu_w - 8.0, cy), Align2::RIGHT_CENTER, dur, theme::font(13.0), theme::text_dim());
 
+    // Polegar de "Gostei" antes da duração (cheio se curtida, vazado ao passar o mouse).
+    let hovered = resp.hovered();
+    let like_center = pos2(rect.right() - menu_w - dur_w - like_w / 2.0, cy);
+    let status = rows.status(&t.video_id, t.like);
+    if let Some(status) = likes::row_button(ui, like_center, ui.id().with(("track-like", idx)), status, hovered, rows.logged_in) {
+        out.push(Action::SetLike { video_id: t.video_id.clone(), status });
+    }
+
     // Botão "⋮" com o mesmo menu do clique direito.
     let menu_rect = Rect::from_center_size(pos2(rect.right() - menu_w / 2.0, cy), vec2(32.0, 32.0));
-    let hovered = resp.hovered();
     kebab(ui, menu_rect, ui.id().with(("track-menu", idx)), hovered, |ui| song_menu_items(ui, t, extra, &mut out));
     resp.context_menu(|ui| song_menu_items(ui, t, extra, &mut out));
     (hover_cursor(resp), out)
@@ -502,6 +532,7 @@ pub fn sections(
     secs: &[Section],
     thumbs: &mut ThumbCache,
     playing: Option<&str>,
+    rows: RowLikes<'_>,
     out: &mut Vec<Action>,
 ) {
     let width = ui.available_width();
@@ -516,7 +547,7 @@ pub fn sections(
         section_header(ui, sec, out);
         match sec.layout {
             SectionLayout::Carousel => carousel(ui, (salt, si), sec, thumbs, playing, out),
-            SectionLayout::List => list_grid(ui, (salt, si), sec, thumbs, playing, out),
+            SectionLayout::List => list_grid(ui, (salt, si), sec, thumbs, playing, rows, out),
             SectionLayout::Grid => grid(ui, sec, thumbs, playing, out),
         }
         ui.add_space(SECTION_GAP);
@@ -572,6 +603,7 @@ fn list_grid(
     sec: &Section,
     thumbs: &mut ThumbCache,
     playing: Option<&str>,
+    rows: RowLikes<'_>,
     out: &mut Vec<Action>,
 ) {
     egui::ScrollArea::horizontal()
@@ -585,7 +617,7 @@ fn list_grid(
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         for item in column {
-                            list_row(ui, item, thumbs, playing, ROW_W, out);
+                            list_row(ui, item, thumbs, playing, ROW_W, rows, out);
                         }
                     });
                 }
@@ -641,34 +673,29 @@ pub fn spinner_centered(ui: &mut Ui, top: f32) {
     });
 }
 
-/// A mensagem de erro parece falta de internet (DNS, conexão recusada, tempo esgotado)?
-pub fn is_network_error(err: &str) -> bool {
-    const MARKERS: &[&str] = &[
-        "dns", "error sending request", "connect", "conexão", "timed out", "tempo esgotado", "os error 10051",
-        "os error 11001", "network", "unreachable",
-    ];
-    let lower = err.to_lowercase();
-    MARKERS.iter().any(|m| lower.contains(m))
-}
 
 pub const RETRY: &str = "Tentar novamente";
 pub const SEE_DOWNLOADS: &str = "Ver downloads";
-pub const OFFLINE_TITLE: &str = "Sem conexão com a internet";
 
-/// Falha ao carregar uma tela: sem rede, aponta os downloads (tocam sem internet).
+/// Falha ao carregar uma tela. Falha de rede reconhecida (sem internet, gateway
+/// 502/504, tempo esgotado, proxy, certificado) ganha título e explicação em
+/// português — com a dica de VPN/proxy — no lugar da mensagem técnica; sem rede ou
+/// com a rede instável, aponta os downloads (tocam sem internet).
 pub fn error_box(ui: &mut Ui, title: &str, err: &str, out: &mut Vec<Action>) {
-    let offline = is_network_error(err);
+    use crate::util::net::{self, NetIssue};
+    let issue = net::classify(err);
+    let offline = matches!(issue, Some(NetIssue::Offline | NetIssue::Gateway | NetIssue::Timeout));
+    let (title, detail) = match issue {
+        Some(i) => net::describe(i),
+        None => (title, err.to_owned()),
+    };
     ui.vertical_centered(|ui| {
         ui.add_space(90.0);
-        ui.label(egui::RichText::new(if offline { "📶" } else { "⚠" }).font(theme::font(34.0)).color(theme::text_dim()));
+        let icon = if issue == Some(NetIssue::Offline) { "📶" } else { "⚠" };
+        ui.label(egui::RichText::new(icon).font(theme::font(34.0)).color(theme::text_dim()));
         ui.add_space(8.0);
-        ui.label(egui::RichText::new(if offline { OFFLINE_TITLE } else { title }).font(theme::font_bold(18.0)));
+        ui.label(egui::RichText::new(title).font(theme::font_bold(18.0)));
         ui.add_space(6.0);
-        let detail = if offline {
-            "Verifique a conexão e tente de novo. As músicas baixadas continuam tocando sem internet.".to_owned()
-        } else {
-            err.to_owned()
-        };
         ui.add(egui::Label::new(egui::RichText::new(detail).color(theme::text_dim())).wrap());
         ui.add_space(14.0);
         ui.horizontal(|ui| {

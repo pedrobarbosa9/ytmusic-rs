@@ -3,6 +3,7 @@
 mod actions;
 mod app;
 mod dialogs;
+mod likes;
 mod login;
 mod pages;
 mod panel;
@@ -12,6 +13,8 @@ mod phase4_tests;
 mod v11_tests;
 #[cfg(test)]
 mod v112_tests;
+#[cfg(test)]
+mod v113_tests;
 mod player_bar;
 mod queue;
 mod router;
