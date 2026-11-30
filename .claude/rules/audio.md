@@ -1,0 +1,34 @@
+---
+paths:
+  - "src/audio/**/*.rs"
+---
+
+# Regras do áudio (`src/audio/`)
+
+Detalhes: `docs/ai/technical-map.md` §2 (`audio/`), §3 (`PlayerCmd`, `PlayerEvent`, `AudioEngine`, `Resolver`), §6 (pré-resolução, crossfade, saída/EQ) e §7 (codecs, causas-raiz). Leia só a seção com `offset`/`limit`.
+
+## Eventos do controlador
+- `PlayerEvent::Finished` significa **exclusivamente** término natural da faixa: troca gapless, transição de crossfade, `AudioEvent::Finished` no fim da fila e timer "fim da faixa".
+- **Nunca** emitir `Finished` em Próxima, Anterior, Stop, erro, troca manual de faixa (`PlayIndex`, `PlayItem`, chips, Música↔Vídeo) ou fila substituída.
+- `Finished` é emitido em `announce_finished` **antes** do `TrackChanged`/`Stopped` seguinte. O pool do Nightbot e os testes `live_controller`/`live_qa` (10× Próxima sem nenhum `Finished`) dependem dessa ordem.
+- Extensões que fazem `match` em `PlayerEvent` precisam do braço `Finished`.
+
+## Transições e pré-carga
+- Pré-carga da próxima faixa a ~20 s do fim (`PRELOAD_LEAD`); `warm_next` após 5 s; pré-resolução especulativa (`Prewarm`, até 2 ids, espera de 600 ms, a nova cancela a anterior) e `Resolver::dedup` (um yt-dlp por chave em voo).
+- Álbuns e playlists em ordem tocam **gapless**. Crossfade só quando `crossfade_for` pede: `crossfade_secs` > 0 **e** (aleatório ligado ou `playlist_id` `RD…`), nunca com repetir faixa. No decodificador, crossfade sem pedido na pré-carga não existe.
+- Falha ao abrir a próxima no início do crossfade: a atual segue até o fim e o controlador resolve a próxima de novo; nunca interromper a faixa atual.
+- Seek/Load/Stop/PlayPreloaded descartam o `Fade`.
+
+## Formatos e plano B
+- Perfis de `format_for` (§7): Alta `774/141/251/140`, Média `251/140`, Economia `250/249/…`; só formatos progressivos e `DECODABLE`; nunca HE-AAC (itag 139); offline sempre AAC/M4A.
+- Fallback AAC-LC (`FALLBACK_FORMAT` 140, `aac_fallback`) **no máximo 1× por faixa**, só quando o stream escolhido falha na resolução, no download ou antes de 1 s de áudio decodificado.
+- Download quebrado nunca vira "formato não suportado": 3xx recusado, `Content-Type` HTML/texto ou tamanho 0 = erro do download; `open_track` devolve o erro do download.
+- yt-dlp sem cookies sempre com `--no-js-runtimes` (deno ao lado do exe troca o cliente para TVHTML → 403). Bugs de "funciona aqui" = reproduzir com os binários do pacote (`YTMUSIC_TEST_YTDLP`/`YTMUSIC_TEST_DENO`).
+
+## Memória
+- `stream.rs`: `Range` de 10 MB, um único `Vec` de 128 KB reutilizado (`Writer`), gravação a cada 64 KB (16 KB no começo). Não volte a alocar/notificar por pedaço da rede.
+- `sysinfo::compact_heap()` (`HeapCompact`) só em momentos ociosos: troca de faixa (thread `ytm-os`) e ida para a bandeja; nunca no caminho de áudio em tempo real.
+- Callback de saída (`output.rs`): sem alocação nem bloqueio; EQ lido com `try_lock` quando `eq_gen` muda; ganhos limitados a ±12 dB, coeficientes `is_finite`, saída não finita zera o estado.
+
+## Validação
+- `cargo test` + `cargo clippy --all-targets -- -D warnings`. Mexeu em transição/pré-carga: `cargo test live_controller -- --ignored --nocapture --test-threads=1` e `live_engine_crossfade`. Mexeu em formatos/download: `live_pipeline` e `live_resolve_decode_seek`.

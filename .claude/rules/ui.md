@@ -1,0 +1,36 @@
+---
+paths:
+  - "src/ui/**/*.rs"
+---
+
+# Regras da UI (`src/ui/`)
+
+Detalhes: `docs/ai/technical-map.md` §2 (`ui/`), §3 (`Action`, `DialogAction`, `AppMsg`, temas, listas), §6 (bandeja, Gostei, geometria) e §7 (tipografia, cores, testes de UI). Leia só a seção com `offset`/`limit`.
+
+## Atlas de fontes e texturas
+- Teto estrito de **9 tamanhos de fonte** (`theme::SIZES` = 12, 13, 14, 15, 18, 20, 24, 34, 44). Cada tamanho novo rasteriza glifos de novo no atlas do egui (RAM + cópia no driver; já levou o WS de 105 para 163 MB). Nunca `FontId::new` arbitrário: use `theme::font*`.
+- Texturas de capa: LRU de no máximo **80** (`thumbs::MAX_TEXTURES`, não despeja o visível), 6 downloads simultâneos; `cancel_pending` ao trocar de tela; `clear` ao ir para a bandeja.
+
+## Renderização reativa
+- Repaint só quando preciso: tocando 500 ms, letra sincronizada visível 150 ms, arrastando seek 16 ms, download ativo 1 s, minimizado/oculto nada.
+- Bandeja = **0% de GPU**: janela oculta é minimizada + cloaked + tool window (nunca `SW_HIDE`, que deixa o eframe em `Poll` a 100% de um núcleo); oculta, todo repaint passa por `os::window::request_repaint` (no-op) e o `update` retorna logo no início.
+- Nada de trabalho pesado por frame: HTTP/yt-dlp/SQLite lentos vão por `spawn` → `AppMsg`.
+
+## Fontes e glifos
+- CJK vem das fontes do Windows (`theme::install_cjk`: Yu Gothic/Meiryo/MS Gothic, Malgun/Gulim, YaHei/SimSun), por último no fallback de regular e negrito, mapeadas com `MapViewOfFile` (`FontData::from_static`), nunca `fs::read`/`from_owned`.
+- A fonte padrão não tem `⋮` nem `🗗`: o ⋮ é desenhado e o mini-player usa `🗕`. `layout_no_tofu_in_ui_strings` varre os literais.
+
+## Cores e textos
+- Cores só pelos acessores `theme::<cor>()`; nenhum `Color32` solto nas telas nem constante de cor fora do `palette!` em `theme.rs`. Cor nova = linha no `palette!` + presets + README.
+- Texto/ícone sobre o destaque: `theme::on_accent()`, nunca `on_dark()` fixo.
+- Todo texto visível em pt-BR. Widgets desenhados à mão expõem rótulo via `widget_info`; barras fixas novas passam por `a11y_group` e entram em `layout_tests::audit`.
+
+## Padrões de código
+- Interação nova = variante em `Action` (`actions.rs`) + braço em `YtmApp::handle_action`; diálogo novo = `Dialog`/`DialogAction` + `handle_dialog`.
+- Popups com submenu: `PopupCloseBehavior::CloseOnClickOutside` + `widgets::close_menus`.
+- Ações otimistas (Gostei, voto) aplicam na hora e desfazem com o valor anterior se a API recusar.
+- Modais altos: rolagem com `altura da tela − 190` (200–470 px) para caber em 900×560.
+
+## Testes
+- `egui_kittest` (`cargo test layout_`, `v11_`, `v112_`, `v113_`, `v12_`); spinners repintam sempre: `run_steps`, não `run`. Seções abaixo da dobra precisam de `MouseWheel` antes do clique.
+- Sem mouse real: nunca cliques por PostMessage nem captura de tela inteira; auditoria visual só por `--shots` (PrintWindow).

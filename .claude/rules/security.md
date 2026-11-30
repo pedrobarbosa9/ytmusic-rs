@@ -1,0 +1,45 @@
+---
+paths:
+  - "src/auth/**/*.rs"
+  - "src/api/**/*.rs"
+  - "src/nightbot/**/*.rs"
+  - "src/os/**/*.rs"
+  - "src/util/redact.rs"
+  - "src/util/validate.rs"
+  - "src/util/net.rs"
+  - "src/util/fsx.rs"
+  - "src/audio/resolver.rs"
+  - "src/audio/stream.rs"
+  - "src/ext/obs.rs"
+---
+
+# Regras de segurança
+
+Detalhes e histórico: `docs/ai/technical-map.md` §8 (segurança) e §7 (VPN/proxy, Firefox, yt-dlp). Leia só a seção com `offset`/`limit`. Checklist completo: skill `security-audit`.
+
+## TLS e URLs
+- Nunca relaxar a validação de certificados: `reqwest` com `rustls-tls` + `webpki-roots` (raízes Mozilla), `https_only(true)`; proibido `danger_accept_invalid_certs`/`_hostnames`, recurso `native-tls`/`system-proxy` sem análise, e `--no-check-certificates` no yt-dlp.
+- Allowlists só com parser real de URL (`util::validate::https_host`, WHATWG): `is_allowed_redirect`, `is_allowed_image_url`, `is_allowed_stream_url`. Nunca `contains`/`starts_with`/corte de string em host.
+- Redirects só para os hosts da allowlist (HTTPS), máx. 5; a API do Nightbot não redireciona. Um 3xx recusado é erro, nunca resposta vazia válida.
+- Novas tentativas só em operações idempotentes (`retry::send(req, idempotent)`; `playlist/create`, `browse/edit_playlist` e `feedback` nunca repetem); nunca repetir por erro de certificado.
+
+## Logs e mensagens
+- Nunca registrar cookies, `SAPISID`/`SAPISIDHASH`, `Bearer`, access/refresh token, `client_secret`, código OAuth, query de URL, IP ou credencial de proxy — em log, toast, erro, `Debug` ou panic.
+- Erros vão por `util::redact::error(&e)`; reqwest com `.without_url()`; UI usa `util::net::friendly`/`friendly_err`. Headers `Cookie`/`Authorization` com `set_sensitive`.
+- Structs com segredo têm `Debug` manual sem os valores.
+
+## Segredos em disco e memória
+- Sessão e token do Nightbot só via DPAPI (`secure_store::protect_with`, entropias separadas `ytmusic-rs/session/v1` e `ytmusic-rs/nightbot/v1`); gravação `.tmp` com ACL → `rename`.
+- ACL protegida `D:P(A;;FA;;;<SID>)(A;;FA;;;SY)` em `session.dat`, `nightbot.dat`, pasta de configuração, perfil do WebView2 e `cache\import`; arquivos antigos endurecidos na abertura (`harden_stored_files`).
+- `zeroize`/`Zeroizing` em tokens, cookies, corpo da resposta de token e código OAuth; structs com segredo zeram no `Drop` (não use `..Default::default()`). Campos secretos do egui: histórico de desfazer zerado a cada frame.
+- Cópias do Firefox: `create_new` + ACL, sobrescritas com zeros e apagadas (`-wal/-shm/-journal` também) com sucesso ou erro.
+
+## Processos e sistema
+- Subprocessos só `Command::new(<caminho absoluto>)` com argumentos em array; nunca `cmd /C`/shell. yt-dlp: `--ignore-config`, `--`; cookies só por stdin (`--config-locations -`), nunca `--cookies` nem `-v` com cookies.
+- Navegador só por `ShellExecuteW("open", <URL oficial validada>)`.
+- Registro só em `HKCU\...\Run` com `"<exe absoluto>" --tray` validado; atalho `.lnk` só na pasta Programas do usuário, recusando destino que é link simbólico.
+- Escritas em pastas acessíveis a outros programas (OBS, temas) nunca seguem link simbólico (`util::fsx`, `symlink_metadata`).
+- Mutações exigem login e validam ids (`is_video_id`, `is_safe_token`) e títulos (`<`/`>` proibidos, ≤ 150).
+
+## Validação
+- `cargo test` (inclui `qa_` com JSON hostil, `util::redact`, `util::validate`, `auth::secure_store`, `nightbot::oauth`) e `cargo clippy --all-targets -- -D warnings`. TLS ao vivo: `cargo test live_tls -- --ignored --nocapture`.
