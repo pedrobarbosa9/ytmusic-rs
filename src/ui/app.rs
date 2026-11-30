@@ -208,6 +208,8 @@ pub struct YtmApp {
     start_hidden: bool,
     /// Ctrl+Shift+F neste frame.
     focus_filter: bool,
+    /// Debounce da pré-resolução no hover (cursor parado sobre uma música).
+    hover: super::widgets::HoverPrewarm,
     /// Versão nova publicada no GitHub (aviso discreto na barra superior).
     app_update: Option<crate::api::github::Release>,
 }
@@ -372,6 +374,7 @@ impl YtmApp {
             pending_rect: None,
             start_hidden: opts.start_in_tray && !opts.automated(),
             focus_filter: false,
+            hover: Default::default(),
             app_update: None,
         };
         // Posição/tamanho da última sessão (só se ainda cabe num monitor conectado).
@@ -1022,6 +1025,24 @@ impl YtmApp {
         });
     }
 
+    /// Interruptor "Reprodução automática" da aba A seguir (salvo na hora).
+    fn set_autoplay(&mut self, on: bool) {
+        if self.settings.autoplay == on {
+            return;
+        }
+        self.settings.autoplay = on;
+        self.store.save_settings(&self.settings);
+        self.player.send(PlayerCmd::Settings(Box::new(self.settings.clone())));
+        if let Some(Dialog::Settings { draft, .. }) = &mut self.dialog {
+            draft.autoplay = on;
+        }
+        self.toast(if on {
+            "Reprodução automática ligada: a fila continua com recomendações"
+        } else {
+            "Reprodução automática desligada: a reprodução para no fim da fila"
+        });
+    }
+
     /// Liga/desliga o Modo Nightbot (aba A seguir ou Configurações).
     fn set_nightbot_mode(&mut self, on: bool) {
         if on && self.nightbot.status().user.is_none() {
@@ -1391,6 +1412,7 @@ impl YtmApp {
             }
             Action::Vote { item_id, up } => self.vote(item_id, up),
             Action::NightbotPool(on) => self.set_nightbot_pool(on),
+            Action::Autoplay(on) => self.set_autoplay(on),
             Action::OpenNightbotPool => {
                 self.dialog = Some(Dialog::NightbotPool { entries: self.store.pool_list(), confirm_clear: false });
             }
@@ -1534,7 +1556,18 @@ impl YtmApp {
                     },
                     ..Default::default()
                 };
-                self.dialog = Some(Dialog::Settings { draft: self.settings.clone(), storage, ytdlp, nightbot, themes, system, about });
+                // `--shots`: abre direto na categoria a fotografar.
+                let flag = |k: &str| self.ctx.data(|d| d.get_temp::<bool>(egui::Id::unique(k))).unwrap_or(false);
+                let tab = if flag(SHOTS_SETTINGS_SCROLL) {
+                    dialogs::SettingsTab::Integrations
+                } else if flag(SHOTS_SETTINGS_AUDIO) {
+                    dialogs::SettingsTab::Audio
+                } else if flag(SHOTS_SETTINGS_SYSTEM) {
+                    dialogs::SettingsTab::System
+                } else {
+                    dialogs::SettingsTab::General
+                };
+                self.dialog = Some(Dialog::Settings { draft: self.settings.clone(), storage, ytdlp, nightbot, themes, system, about, tab });
                 if path.is_some() {
                     let resolver = self.resolver.clone();
                     self.spawn(async move { AppMsg::YtdlpVersion(resolver.ytdlp_version().await) });
@@ -2474,6 +2507,12 @@ impl YtmApp {
                 self.app_update = crate::api::github::parse_release(br#"{"tag_name":"v9.9.9"}"#).ok().flatten();
                 Some(Action::OpenSettings)
             }
+            ShotStep::SettingsTab(t) => {
+                if let Some(Dialog::Settings { tab, .. }) = &mut self.dialog {
+                    *tab = t;
+                }
+                None
+            }
             ShotStep::SeedAccent => {
                 if let Some(Dialog::Settings { draft, .. }) = &mut self.dialog {
                     draft.accent = "#8b5cf6".into();
@@ -3081,6 +3120,7 @@ impl eframe::App for YtmApp {
                     let view = self.player.view().clone();
                     let playing = current.as_ref().map(|t| t.video_id.as_str());
                     self.panel.nightbot = Some(self.nb_status());
+                    self.panel.queue.autoplay = self.settings.autoplay;
                     panel::show(ui, &mut self.panel, &view, status.position, &mut self.thumbs, playing, &mut actions);
                 });
         }
@@ -3099,6 +3139,16 @@ impl eframe::App for YtmApp {
                 };
                 pages::show(ui, self.nav.current_mut(), &mut cx, &mut actions);
             });
+
+        // Pré-resolução no hover: cursor parado ~300 ms sobre uma música.
+        let hovered = super::widgets::take_hover(ctx).filter(|_| self.dialog.is_none());
+        let (warm, wait) = self.hover.tick(hovered, ctx.input(|i| i.time));
+        if let Some(id) = warm {
+            self.player.send(PlayerCmd::HoverPrewarm(id));
+        }
+        if let Some(w) = wait {
+            ctx.request_repaint_after(Duration::from_secs_f64(w));
+        }
 
         let login_action = login::show(ctx, &mut self.login, self.tools.ytdlp.is_some());
         let pool = self.nb_status().pool;

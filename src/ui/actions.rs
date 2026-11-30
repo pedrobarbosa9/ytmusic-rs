@@ -85,6 +85,8 @@ pub enum Action {
     NightbotMode(bool),
     /// "Repetir pedidos concluídos aleatoriamente quando a fila acabar" (aba A seguir).
     NightbotPool(bool),
+    /// Interruptor "Reprodução automática" (aba A seguir).
+    Autoplay(bool),
     /// Lista do pool comunitário (remover músicas / limpar).
     OpenNightbotPool,
     /// Pedido do chat levado ao topo da fila do Nightbot (id do pedido).

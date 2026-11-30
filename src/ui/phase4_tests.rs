@@ -252,7 +252,7 @@ fn add_to_playlist_filters_and_adds_all_ids() {
 fn settings_block_invalid_hotkeys() {
     let mut draft = Settings { global_hotkeys: true, ..Default::default() };
     draft.hotkeys.next = "ctrl+banana".into();
-    let mut h = dialog_harness(Dialog::Settings { draft, storage: Default::default(), about: Default::default(), ytdlp: Default::default(), nightbot: Default::default(), themes: Vec::new(), system: Default::default() });
+    let mut h = dialog_harness(Dialog::Settings { draft, storage: Default::default(), about: Default::default(), ytdlp: Default::default(), nightbot: Default::default(), themes: Vec::new(), system: Default::default(), tab: Default::default() });
     h.run();
     h.get_by_label(dialogs::SETTINGS_SAVE).click_accesskit();
     h.run();
@@ -269,7 +269,9 @@ fn settings_block_invalid_hotkeys() {
 #[test]
 fn settings_update_ytdlp_button() {
     let panel = dialogs::YtdlpPanel { path: Some("C:/app/yt-dlp.exe".into()), version: Some("2026.11.23".into()), ..Default::default() };
-    let mut h = dialog_harness(Dialog::Settings { draft: Settings::default(), storage: Default::default(), about: Default::default(), ytdlp: panel, nightbot: Default::default(), themes: Vec::new(), system: Default::default() });
+    let mut h = dialog_harness(Dialog::Settings { draft: Settings::default(), storage: Default::default(), about: Default::default(), ytdlp: panel, nightbot: Default::default(), themes: Vec::new(), system: Default::default(), tab: Default::default() });
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::Tab, dialogs::SettingsTab::System.label()).click_accesskit();
     h.run();
     h.get_by_label("Versão 2026.11.23");
     h.get_by_label(dialogs::UPDATE_YTDLP).click_accesskit();

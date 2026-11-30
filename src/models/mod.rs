@@ -670,6 +670,9 @@ pub struct Settings {
     pub accent: String,
     /// Consulta passiva (1×/dia) da última versão no GitHub.
     pub update_check: bool,
+    /// Reprodução automática: música avulsa vira rádio e o fim da fila busca
+    /// recomendações (como no site). Desligada, a reprodução para no fim da fila.
+    pub autoplay: bool,
 }
 
 /// Formato dos downloads offline.
@@ -940,6 +943,7 @@ impl Default for Settings {
             reconnect_secs: DEFAULT_RECONNECT_SECS,
             accent: String::new(),
             update_check: false,
+            autoplay: true,
         }
     }
 }

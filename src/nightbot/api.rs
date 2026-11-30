@@ -169,7 +169,7 @@ impl Drop for TokenSet {
     }
 }
 
-/// Credenciais do app cadastrado pelo usuário em nightbot.tv/account/applications.
+/// Credenciais do app cadastrado pelo usuário em nightbot.tv/settings/connections.
 pub struct ClientCreds<'a> {
     pub client_id: &'a str,
     pub client_secret: &'a str,

@@ -30,8 +30,9 @@ Detalhes: `docs/ai/technical-map.md` §2 (`ui/`), §3 (`Action`, `DialogAction`,
 - Interação nova = variante em `Action` (`actions.rs`) + braço em `YtmApp::handle_action`; diálogo novo = `Dialog`/`DialogAction` + `handle_dialog`.
 - egui 0.37: painéis por `egui::Panel::{top,bottom,left,right}(…).show(ui, …)` dentro de `App::ui`; popups por `egui::Popup` (`CloseOnClickOutside` + `widgets::close_menus` nos itens com submenu).
 - Ações otimistas (Gostei, voto) aplicam na hora e desfazem com o valor anterior se a API recusar.
-- Modais altos: rolagem com `altura da tela − 190` (200–470 px) para caber em 900×560.
+- Modais altos: rolagem com `altura da tela − 190` (200–470 px) para caber em 900×560. Configurações: geometria fixa por `dialogs::settings_geometry` e rodapé desenhado em **todo** frame (pular o rodapé no frame de uma prévia fazia o modal tremer).
+- Sliders sempre por `widgets::slider` (o egui estende o preenchimento pelo `corner_radius` de 18 dos botões); valor ao lado em caixa de largura fixa. `TextEdit` em formulários com id fixo (`Id::unique`).
 
 ## Testes
-- `egui_kittest` 0.37 (`cargo test layout_`, `v11_`, `v112_`, `v113_`, `v12_`, `v13_`, `v131_`); spinners repintam sempre: `run_steps`, não `run`. `click()` é clique de ponteiro (precisa estar visível): use `click_accesskit()`; eventos por `h.event(…)`.
+- `egui_kittest` 0.37 (`cargo test layout_`, `v11_`, `v112_`, `v113_`, `v12_`, `v13_`, `v131_`, `v132_`); spinners repintam sempre: `run_steps`, não `run`. `click()` é clique de ponteiro (precisa estar visível): use `click_accesskit()`; eventos por `h.event(…)`.
 - Sem mouse real: nunca cliques por PostMessage nem captura de tela inteira; auditoria visual só por `--shots` (PrintWindow).

@@ -50,6 +50,8 @@ pub enum ShotStep {
     /// Configurações roladas até "Sistema e diagnóstico", com uma versão nova
     /// fictícia (aviso na seção e na barra superior).
     SettingsSystem,
+    /// Troca a categoria das Configurações abertas.
+    SettingsTab(super::dialogs::SettingsTab),
     /// Destaque roxo no rascunho das Configurações (prévia aplicada).
     SeedAccent,
     CloseDialog,
@@ -93,6 +95,9 @@ pub fn script() -> Vec<ShotStep> {
             Panel(None),
             Settings(false),
             Capture(format!("{tag}-config")),
+            SettingsTab(super::dialogs::SettingsTab::Playback),
+            Capture(format!("{tag}-config-reproducao")),
+            SettingsTab(super::dialogs::SettingsTab::Appearance),
             SeedAccent,
             Capture(format!("{tag}-config-destaque")),
             CloseDialog,
@@ -247,7 +252,7 @@ mod tests {
             .into_iter()
             .filter_map(|s| if let ShotStep::Capture(n) = s { Some(n) } else { None })
             .collect();
-        assert_eq!(caps.len(), 4 * 14 + 3 * 5 + 4);
+        assert_eq!(caps.len(), 4 * 15 + 3 * 5 + 4);
         for (w, h) in RESOLUTIONS {
             for screen in [
                 "inicio",
@@ -264,6 +269,7 @@ mod tests {
                 "downloads-lote",
                 "config-destaque",
                 "config-sistema",
+                "config-reproducao",
             ] {
                 let n = format!("{}x{}-{screen}", w as u32, h as u32);
                 assert!(caps.contains(&n), "{n}");

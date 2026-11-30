@@ -127,6 +127,8 @@ fn draft_accent(h: &Harness<'static, YtmApp>) -> String {
 fn v13_settings_accent_and_duplicate_theme() {
     let mut h = harness();
     open_settings(&mut h, false);
+    h.get_by_role_and_label(egui::accesskit::Role::Tab, dialogs::SettingsTab::Appearance.label()).click_accesskit();
+    h.run_steps(2);
     h.get_by_label("Destaque Verde").click_accesskit();
     h.run_steps(2);
     assert_eq!(draft_accent(&h), "#22c55e");
@@ -159,11 +161,9 @@ fn v13_settings_accent_and_duplicate_theme() {
 fn v13_settings_system_versions_diagnostics_and_update() {
     let mut h = harness();
     open_settings(&mut h, true);
-    h.get_by_label("Sistema e diagnóstico");
+    h.get_by_label("Versões em uso");
     h.get_by_label(crate::api::github::CURRENT);
     h.get_by_label(dialogs::OPEN_LOGS);
-    h.get_by_label(dialogs::CHECK_UPDATE);
-    h.get_by_label(dialogs::UPDATE_TOGGLE);
     #[cfg(feature = "opus")]
     h.get_by_label_contains("libopus 1.");
     h.get_by_label(dialogs::COPY_DIAG).click_accesskit();
@@ -180,6 +180,11 @@ fn v13_settings_system_versions_diagnostics_and_update() {
     }
     h.state_mut().app_update = crate::api::github::parse_release(br#"{"tag_name":"v9.9.9"}"#).unwrap();
     h.run_steps(2);
+    // Atualizações do app ficam em Geral & Janela.
+    h.get_by_role_and_label(egui::accesskit::Role::Tab, dialogs::SettingsTab::General.label()).click_accesskit();
+    h.run_steps(2);
+    h.get_by_label(dialogs::CHECK_UPDATE);
+    h.get_by_label(dialogs::UPDATE_TOGGLE);
     h.get_by_label("Versão 9.9.9 disponível");
     h.get_by_label(dialogs::OPEN_RELEASES);
     h.get_by_label("Cancelar").click_accesskit();

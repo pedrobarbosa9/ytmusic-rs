@@ -379,7 +379,7 @@ pub fn show(
             ui.add_space(6.0);
             ui.spacing_mut().slider_width = if narrow { 64.0 } else { 100.0 };
             let before = st.volume;
-            let slider = ui.name_inputs("Volume", |ui| ui.add(egui::Slider::new(&mut st.volume, 0.0..=1.0).show_value(false)));
+            let slider = ui.name_inputs("Volume", |ui| super::widgets::slider(ui, egui::Slider::new(&mut st.volume, 0.0..=1.0).show_value(false)));
             if slider.changed() && st.volume != before {
                 st.muted = false;
                 action = Some(PlayerAction::Volume(st.effective_volume()));

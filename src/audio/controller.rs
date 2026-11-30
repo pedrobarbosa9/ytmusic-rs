@@ -101,6 +101,9 @@ pub enum PlayerCmd {
     /// Pré-resolução especulativa (só a URL, sem baixar) das primeiras faixas de
     /// um álbum/playlist aberto: o clique em "Reproduzir" não espera o yt-dlp.
     Prewarm(Vec<String>),
+    /// Cursor parado ~300 ms sobre uma música (intenção de clique): resolve já,
+    /// sem a espera do `Prewarm`. Uma especulação por vez (a nova cancela a anterior).
+    HoverPrewarm(String),
 }
 
 /// Eventos públicos do player (ponto de extensão).
@@ -585,6 +588,7 @@ impl Ctl {
                 self.engine.set_device(&s.audio_device);
                 self.engine.set_eq(s.eq);
                 self.engine.set_reconnect(s.reconnect_secs);
+                let autoplay_on = s.autoplay && !self.settings.autoplay;
                 if s.crossfade_secs != self.settings.crossfade_secs {
                     // A pré-carga já pedida leva o crossfade antigo: refaz.
                     self.settings = s;
@@ -593,8 +597,12 @@ impl Ctl {
                 } else {
                     self.settings = s;
                 }
+                if autoplay_on {
+                    self.maybe_extend();
+                }
             }
-            PlayerCmd::Prewarm(ids) => self.prewarm(ids),
+            PlayerCmd::Prewarm(ids) => self.prewarm(ids, PREWARM_DELAY),
+            PlayerCmd::HoverPrewarm(id) => self.prewarm(vec![id], Duration::ZERO),
             PlayerCmd::TogglePause => self.toggle_pause(),
             PlayerCmd::Play => match self.engine.status().state {
                 PlaybackState::Stopped => self.resume_stopped(),
@@ -626,7 +634,7 @@ impl Ctl {
     /// Resolve em segundo plano as URLs de `ids` (as que não estão em cache nem no
     /// disco), uma por vez, depois de [`PREWARM_DELAY`]. Um pedido novo cancela o
     /// anterior; o clique numa faixa em resolução espera o mesmo yt-dlp (`Resolver::dedup`).
-    fn prewarm(&mut self, ids: Vec<String>) {
+    fn prewarm(&mut self, ids: Vec<String>, delay: Duration) {
         if let Some(t) = self.prewarm_task.take() {
             t.abort();
         }
@@ -646,7 +654,7 @@ impl Ctl {
         let tx = self.tx.clone();
         let want_meta = self.settings.normalize || (self.settings.report_history && self.api.logged_in());
         let task = tokio::spawn(async move {
-            tokio::time::sleep(PREWARM_DELAY).await;
+            tokio::time::sleep(delay).await;
             for id in ids {
                 let t0 = Instant::now();
                 // URL (yt-dlp) e `player` em paralelo: o clique depois não espera nenhum dos dois.
@@ -678,7 +686,7 @@ impl Ctl {
         };
         if let Some(id) = next {
             self.warmed = Some(id.clone());
-            self.prewarm(vec![id]);
+            self.prewarm(vec![id], PREWARM_DELAY);
         }
     }
 
@@ -757,6 +765,10 @@ impl Ctl {
             let vid = track.video_id.clone();
             self.view().queue.set(vec![track], Some(0));
             self.play_index(0);
+            // Reprodução automática desligada: toca só esta música.
+            if !self.settings.autoplay {
+                return;
+            }
             // Toca já e, em paralelo, monta o rádio/automix da faixa (como no site).
             self.load_queue(epoch, Some(vid.clone()), Some(vid), target.playlist_id, target.params);
         } else if target.playlist_id.is_some() {
@@ -940,6 +952,11 @@ impl Ctl {
             if let Some(token) = self.continuation.take() {
                 let api = self.api.clone();
                 (MoreKind::Continuation, Box::pin(async move { api.watch_continuation(&token).await }))
+            } else if !self.settings.autoplay {
+                // Sem reprodução automática: o fim da fila (álbum, playlist, manual)
+                // para em vez de buscar recomendações. A continuação de um rádio
+                // iniciado de propósito segue acima.
+                return;
             } else if let Some(a) = self.automix.take() {
                 let api = self.api.clone();
                 (
@@ -1721,6 +1738,49 @@ mod live_qa {
         let q = r.rt.block_on(r.api.watch_queue(Some("dQw4w9WgXcQ"), None, None)).expect("rádio");
         assert!(q.tracks.len() >= n, "rádio com {} faixas", q.tracks.len());
         q.tracks.into_iter().take(n).collect()
+    }
+
+    /// Reprodução automática desligada: música avulsa toca sozinha (sem rádio) e
+    /// uma lista curta com origem não busca o automix no fim; religar volta a estender.
+    #[test]
+    #[ignore]
+    fn live_qa_autoplay_off_plays_single_and_stops_extending() {
+        let r = rig();
+        let off = Settings { report_history: false, autoplay: false, ..Default::default() };
+        r.p.send(PlayerCmd::Settings(Box::new(off.clone())));
+        let item = MediaItem {
+            title: "Never Gonna Give You Up".into(),
+            subtitle: "Música • Rick Astley".into(),
+            artists: "Rick Astley".into(),
+            thumbnail: None,
+            kind: crate::models::ItemKind::Song,
+            video_id: Some("dQw4w9WgXcQ".into()),
+            browse: None,
+            play: None,
+            explicit: false,
+            color: None,
+            artist_refs: Vec::new(),
+            album_id: None,
+            like: None,
+        };
+        r.p.send(PlayerCmd::PlayItem(Box::new(item.clone())));
+        wait("tocando a música avulsa", 60, &|| r.p.engine().status().state == PlaybackState::Playing);
+        std::thread::sleep(Duration::from_secs(4));
+        {
+            let v = r.p.view();
+            assert_eq!(v.queue.items.len(), 1, "sem rádio com a reprodução automática desligada");
+            assert!(!v.loading_more);
+        }
+        // Lista de 2 com origem: perto do fim, normalmente buscaria o automix.
+        let tracks = radio(&r, 2);
+        r.p.send(PlayerCmd::PlayTracks { tracks, start: 0, shuffle: false, playlist_id: Some("RDAMVMdQw4w9WgXcQ".into()) });
+        std::thread::sleep(Duration::from_secs(5));
+        assert_eq!(r.p.view().queue.items.len(), 2, "sem automix no fim da fila");
+        // Religada: a mesma música avulsa volta a virar rádio.
+        r.p.send(PlayerCmd::Settings(Box::new(Settings { autoplay: true, ..off })));
+        r.p.send(PlayerCmd::PlayItem(Box::new(item)));
+        wait("rádio ao religar", 30, &|| r.p.view().queue.items.len() > 5);
+        r.p.send(PlayerCmd::Stop);
     }
 
     /// 10 cliques em "Próxima" sem pausa: termina na 11ª faixa, só ela toca e

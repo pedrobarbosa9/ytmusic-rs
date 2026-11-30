@@ -17,6 +17,8 @@ mod v112_tests;
 mod v113_tests;
 #[cfg(test)]
 mod v12_tests;
+#[cfg(test)]
+mod v132_tests;
 mod player_bar;
 mod queue;
 mod router;

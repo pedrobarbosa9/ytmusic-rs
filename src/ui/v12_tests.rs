@@ -167,6 +167,7 @@ fn settings_dialog(draft: Settings, system: SystemPanel) -> Harness<'static, Dia
         nightbot: Default::default(),
         themes: Vec::new(),
         system,
+        tab: Default::default(),
     })
 }
 
@@ -174,15 +175,17 @@ fn settings_dialog(draft: Settings, system: SystemPanel) -> Harness<'static, Dia
 fn v12_settings_eq_preset_previews_and_marks_custom() {
     let mut h = settings_dialog(Settings::default(), SystemPanel::default());
     h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::Tab, dialogs::SettingsTab::Audio.label()).click_accesskit();
+    h.run();
     h.get_by_label(dialogs::EQ_ENABLE).click_accesskit();
     h.run();
     assert!(matches!(h.state().action, Some(DialogAction::PreviewEq(EqSettings { enabled: true, .. }))));
     // Preset pelo ComboBox (o 2º combo da seção de áudio, logo depois do dispositivo).
     h.state_mut().action = None;
-    // Combos sem rótulo acessível, na ordem da tela: tema, qualidade, saída, preset, …
+    // Combos da aba Áudio, na ordem da tela: saída, preset.
     let combos: Vec<_> = h.query_all_by_role(egui::accesskit::Role::ComboBox).collect();
-    assert!(combos.len() >= 5, "{} combos", combos.len());
-    let flat = combos.get(3);
+    assert!(combos.len() >= 2, "{} combos", combos.len());
+    let flat = combos.get(1);
     flat.expect("combo do preset").click_accesskit();
     h.run();
     h.get_by_label(EqPreset::BassBoost.label()).click_accesskit();
@@ -204,12 +207,16 @@ fn v12_settings_device_autostart_and_shortcut() {
     let system = SystemPanel { devices: vec!["Fone USB (Realtek)".into(), "Voicemeeter Input".into()], autostart: false };
     let mut h = settings_dialog(Settings::default(), system);
     h.run();
-    let device = h.query_all_by_role(egui::accesskit::Role::ComboBox).nth(2).expect("combo do dispositivo");
+    h.get_by_role_and_label(egui::accesskit::Role::Tab, dialogs::SettingsTab::Audio.label()).click_accesskit();
+    h.run();
+    let device = h.query_all_by_role(egui::accesskit::Role::ComboBox).next().expect("combo do dispositivo");
     device.click_accesskit();
     h.run();
     h.get_by_label("Voicemeeter Input").click_accesskit();
     h.run();
     assert!(matches!(&h.state().action, Some(DialogAction::PreviewDevice(d)) if d == "Voicemeeter Input"));
+    h.get_by_role_and_label(egui::accesskit::Role::Tab, dialogs::SettingsTab::General.label()).click_accesskit();
+    h.run();
     h.get_by_label(dialogs::AUTOSTART).click_accesskit();
     h.run();
     assert!(matches!(h.state().action, Some(DialogAction::SetAutostart(true))));

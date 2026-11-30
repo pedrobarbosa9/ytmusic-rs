@@ -154,6 +154,8 @@ fn v131_settings_show_tool_origin() {
         about.js_origin = Some("Sistema (PATH)".into());
     }
     h.run_steps(2);
+    h.get_by_role_and_label(egui::accesskit::Role::Tab, dialogs::SettingsTab::System.label()).click_accesskit();
+    h.run_steps(2);
     h.get_by_label("Origem do yt-dlp");
     assert!(h.query_all_by_label(r"Empacotado (bin\yt-dlp.exe)").count() >= 1);
     h.get_by_label("Origem do runtime JS");

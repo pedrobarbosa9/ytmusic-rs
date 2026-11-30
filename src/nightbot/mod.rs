@@ -9,7 +9,7 @@
 //! - [`sync`]: tarefa tokio genérica do modo de pedidos (polling, prioridade na
 //!   fila, pool comunitário, limite de duração, conclusão).
 //!
-//! O usuário cria um app em nightbot.tv/account/applications (Redirect URI
+//! O usuário cria um app em nightbot.tv/settings/connections (Redirect URI
 //! [`crate::models::NIGHTBOT_REDIRECT`]) e cola Client ID/Secret em Configurações.
 
 pub mod api;
@@ -21,7 +21,7 @@ pub mod token;
 pub use sync::{NbCmd, NbStatus, NightbotHandle};
 
 /// Página para criar o app OAuth (aberta pelo botão das Configurações).
-pub const APPS_URL: &str = "https://nightbot.tv/account/applications";
+pub const APPS_URL: &str = "https://nightbot.tv/settings/connections";
 
 #[cfg(test)]
 mod mock_tests;

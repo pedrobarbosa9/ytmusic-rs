@@ -39,7 +39,7 @@ fn settings(user: Option<&str>) -> Harness<'static, DialogState> {
         ytdlp: Default::default(),
         nightbot: NightbotPanel::new(user.map(str::to_owned), 0),
         themes,
-        system: Default::default(),
+        system: Default::default(), tab: Default::default(),
     };
     Harness::builder().with_size(vec2(900.0, 900.0)).build_ui_state(
         |ui, s: &mut DialogState| {
@@ -68,6 +68,18 @@ fn scroll_down(h: &mut Harness<'_, DialogState>, label: &str) {
         });
         h.run();
     };
+    // Desde a v1.3.2 as Configurações têm categorias: procura em cada aba.
+    for tab in dialogs::SettingsTab::ALL {
+        h.get_by_role_and_label(egui::accesskit::Role::Tab, tab.label()).click_accesskit();
+        h.run();
+        for _ in 0..12 {
+            if h.query_by_label(label).is_some() {
+                wheel(h, -120.0);
+                return;
+            }
+            wheel(h, -150.0);
+        }
+    }
     for _ in 0..40 {
         if h.query_by_label(label).is_some() {
             wheel(h, -120.0);
@@ -105,7 +117,7 @@ fn settings_nightbot_connect_requires_credentials() {
     h.get_by_label(dialogs::NIGHTBOT_COPY_REDIRECT).click_accesskit();
     h.run();
     assert!(matches!(&h.state().action, Some(DialogAction::CopyNightbotRedirect(u)) if u == crate::models::NIGHTBOT_REDIRECT));
-    h.get_by_label_contains("nightbot.tv/account/applications");
+    h.get_by_label_contains("nightbot.tv/settings/connections");
     // Redirect HTTPS (não chega a este PC): erro na hora e botão desabilitado; "Usar o padrão" corrige.
     h.state_mut().action = None;
     if let Dialog::Settings { draft, .. } = &mut h.state_mut().dialog {
@@ -160,7 +172,9 @@ fn settings_nightbot_connected_mode_and_disconnect() {
 fn settings_theme_picker_previews() {
     let mut h = settings(None);
     h.run();
-    // 1º ComboBox do diálogo = tema (seção Aparência, no topo).
+    h.get_by_role_and_label(egui::accesskit::Role::Tab, dialogs::SettingsTab::Appearance.label()).click_accesskit();
+    h.run();
+    // 1º ComboBox da aba Aparência = tema.
     h.get_all_by_role(egui::accesskit::Role::ComboBox).next().expect("seletor de tema").click_accesskit();
     h.run();
     h.get_by_label("Meia-Noite").click_accesskit();

@@ -586,6 +586,7 @@ impl Store {
                 .map_or(d.reconnect_secs, |v: u8| v.min(MAX_RECONNECT_SECS)),
             accent: get("accent").map_or(d.accent, |v| crate::models::clean_accent(&v)),
             update_check: flag("update_check", d.update_check),
+            autoplay: flag("autoplay", d.autoplay),
         }
     }
 
@@ -632,6 +633,7 @@ impl Store {
             ("reconnect_secs", reconnect.as_str()),
             ("accent", accent.as_str()),
             ("update_check", b(s.update_check)),
+            ("autoplay", b(s.autoplay)),
         ];
         for (k, _, v) in s.hotkeys.entries() {
             pairs.push((k, v.as_str()));
@@ -939,6 +941,7 @@ mod tests {
             reconnect_secs: 45,
             accent: "#22c55e".into(),
             update_check: true,
+            autoplay: false,
         };
         store.save_settings(&s);
         assert_eq!(store.settings(), s);

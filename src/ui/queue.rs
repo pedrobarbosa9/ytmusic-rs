@@ -23,7 +23,11 @@ pub struct QueueUi {
     drop_at: Option<usize>,
     /// Tecla G: rola até a faixa atual no próximo frame.
     pub scroll_to_current: bool,
+    /// Espelho de `Settings::autoplay` (o app atualiza a cada frame).
+    pub autoplay: bool,
 }
+
+pub const AUTOPLAY: &str = "Reprodução automática";
 
 pub const SAVE_QUEUE: &str = "💾  Salvar fila como playlist";
 pub const PROMOTE: &str = "⬆  Mover para o topo (Promover)";
@@ -118,6 +122,20 @@ pub fn show(ui: &mut Ui, view: &PlayerView, st: &mut QueueUi, thumbs: &mut Thumb
         chips(ui, view, out);
         ui.add_space(8.0);
     }
+    // Como no site: interruptor à vista no topo da fila.
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(AUTOPLAY).font(theme::font(13.0)));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let mut on = st.autoplay;
+            let r = super::widgets::toggle_switch(ui, &mut on, AUTOPLAY)
+                .on_hover_text("Ligada: música avulsa vira rádio e o fim da fila continua com recomendações. Desligada: para no fim da fila.");
+            if r.changed() {
+                st.autoplay = on;
+                out.push(Action::Autoplay(on));
+            }
+        });
+    });
+    ui.add_space(6.0);
     if q.is_empty() {
         ui.label(egui::RichText::new(if view.loading { "Carregando fila…" } else { "A fila está vazia" }).color(theme::text_dim()));
         return;

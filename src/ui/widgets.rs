@@ -311,6 +311,11 @@ pub fn card(ui: &mut Ui, item: &MediaItem, thumbs: &mut ThumbCache, playing: Opt
     });
     let resp = hover_cursor(resp).on_hover_text(&item.title);
     let hovered = resp.hovered();
+    if hovered && item.is_playable() {
+        if let Some(v) = item.video_id.as_deref().filter(|_| matches!(item.kind, ItemKind::Song | ItemKind::Video)) {
+            note_hover(ui, v);
+        }
+    }
     if resp.clicked() {
         out.push(if on_play && item.is_playable() { Action::PlayItem(Box::new(item.clone())) } else { item_action(item) });
     }
@@ -379,6 +384,9 @@ pub fn list_row(
     text_line(ui, pos2(x, rect.top() + 32.0), &subtitle(item), theme::font(13.0), theme::text_dim(), w);
     let resp = hover_cursor(resp);
     let hovered = resp.hovered();
+    if let Some(id) = song_id.filter(|_| hovered) {
+        note_hover(ui, id);
+    }
     if let Some(id) = song_id {
         let status = rows.status(id, item.like);
         let center = pos2(rect.right() - 40.0 - likes::BUTTON_W / 2.0, rect.center().y);
@@ -503,6 +511,9 @@ pub fn track_row(
 
     // Polegar de "Gostei" antes da duração (cheio se curtida, vazado ao passar o mouse).
     let hovered = resp.hovered();
+    if hovered && !playing {
+        note_hover(ui, &t.video_id);
+    }
     let like_center = pos2(rect.right() - menu_w - dur_w - like_w / 2.0, cy);
     let status = rows.status(&t.video_id, t.like);
     if let Some(status) = likes::row_button(ui, like_center, ui.scope_id().with(("track-like", idx)), status, hovered, rows.logged_in) {
@@ -805,4 +816,83 @@ pub fn empty_state(ui: &mut Ui, icon: &str, title: &str, hint: &str, button: Opt
         }
         ui.add_space(24.0);
     });
+}
+
+/// Slider com o preenchimento parando no centro da bolinha. O egui estende o
+/// preenchimento pelo `corner_radius` dos widgets inativos (18 px aqui, para os
+/// botões-pílula): a barra vermelha passava da bolinha. Dentro do escopo o raio
+/// vira o da trilha (≤ raio da bolinha), então a ponta arredondada fica sob ela.
+pub fn slider(ui: &mut Ui, s: egui::Slider<'_>) -> Response {
+    ui.scope(|ui| {
+        let r = (ui.spacing().slider_rail_height / 2.0).round().clamp(0.0, 255.0) as u8;
+        ui.visuals_mut().widgets.inactive.corner_radius = egui::CornerRadius::same(r);
+        ui.add(s)
+    })
+    .inner
+}
+
+/// Interruptor (pílula com bolinha) com nome acessível de caixa de seleção.
+pub fn toggle_switch(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(34.0, 18.0), Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let t = ui.ctx().animate_bool_responsive(resp.id, *on);
+    let track = if *on { theme::accent() } else { theme::progress_track() };
+    ui.painter().rect_filled(rect, 9, track);
+    let x = egui::lerp(rect.left() + 9.0..=rect.right() - 9.0, t);
+    let knob = if *on { theme::on_accent() } else { theme::text() };
+    ui.painter().circle_filled(pos2(x, rect.center().y), 7.0, knob);
+    let value = *on;
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, true, value, label));
+    hover_cursor(resp)
+}
+
+/// Espera do cursor parado sobre uma música antes da pré-resolução especulativa.
+pub const HOVER_DEBOUNCE: f64 = 0.3;
+
+fn hover_key() -> egui::Id {
+    egui::Id::unique("ytm-hover-song")
+}
+
+/// Linha/card de música sob o cursor neste frame (lido pelo app no fim do frame).
+pub fn note_hover(ui: &Ui, video_id: &str) {
+    ui.ctx().data_mut(|d| d.insert_temp(hover_key(), video_id.to_owned()));
+}
+
+pub fn take_hover(ctx: &egui::Context) -> Option<String> {
+    ctx.data_mut(|d| d.remove_temp::<String>(hover_key()))
+}
+
+/// Debounce da pré-resolução no hover: dispara uma vez por música, só depois de
+/// [`HOVER_DEBOUNCE`] segundos com o cursor parado nela.
+#[derive(Debug, Default)]
+pub struct HoverPrewarm {
+    id: Option<String>,
+    since: f64,
+    sent: bool,
+}
+
+impl HoverPrewarm {
+    /// Devolve (música a pré-resolver agora, segundos até checar de novo).
+    pub fn tick(&mut self, hovered: Option<String>, now: f64) -> (Option<String>, Option<f64>) {
+        let Some(id) = hovered else {
+            *self = Self::default();
+            return (None, None);
+        };
+        if self.id.as_deref() != Some(id.as_str()) {
+            *self = Self { id: Some(id), since: now, sent: false };
+        }
+        if self.sent {
+            return (None, None);
+        }
+        let waited = now - self.since;
+        if waited >= HOVER_DEBOUNCE {
+            self.sent = true;
+            (self.id.clone(), None)
+        } else {
+            (None, Some(HOVER_DEBOUNCE - waited + 0.01))
+        }
+    }
 }
