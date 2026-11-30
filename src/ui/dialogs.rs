@@ -77,6 +77,8 @@ pub struct AboutPanel {
     /// `deno 2.x` / `node v22` (`None` = consultando ou ausente, ver `js_checked`).
     pub js_runtime: Option<String>,
     pub js_checked: bool,
+    /// "Empacotado (bin\\deno.exe)" / "Sistema (PATH)".
+    pub js_origin: Option<String>,
     pub libopus: Option<String>,
     pub update: UpdateState,
 }
@@ -135,6 +137,8 @@ pub fn pool_count_label(n: usize) -> String {
 pub struct YtdlpPanel {
     /// Caminho do yt-dlp em uso (`None` = não encontrado).
     pub path: Option<String>,
+    /// "Empacotado (bin\\yt-dlp.exe)" / "Sistema (PATH)".
+    pub origin: Option<String>,
     /// `None` = ainda consultando.
     pub version: Option<String>,
     pub updating: bool,
@@ -739,12 +743,18 @@ fn system_section(ui: &mut egui::Ui, draft: &mut Settings, ytdlp: &YtdlpPanel, a
             (Some(_), Some(v)) => v.as_str(),
         };
         row("yt-dlp", yt);
+        if let Some(o) = &ytdlp.origin {
+            row("Origem do yt-dlp", o);
+        }
         let js = match (&about.js_runtime, about.js_checked) {
             (Some(v), _) => v.as_str(),
             (None, false) => "consultando…",
             (None, true) => "nenhum (deno/node ausente)",
         };
         row("Runtime JS", js);
+        if let Some(o) = &about.js_origin {
+            row("Origem do runtime JS", o);
+        }
         row("libopus", about.libopus.as_deref().unwrap_or("não incluído neste build"));
     });
     ui.add_space(4.0);
@@ -916,10 +926,11 @@ fn ytdlp_section(ui: &mut egui::Ui, st: &YtdlpPanel) -> bool {
     section(ui, "Extração de áudio (yt-dlp)");
     let mut clicked = false;
     match &st.path {
-        None => hint(ui, "yt-dlp não encontrado: coloque o yt-dlp.exe na pasta do ytmusic-rs.exe."),
+        None => hint(ui, "yt-dlp não encontrado: coloque o yt-dlp.exe na pasta bin ao lado do ytmusic-rs.exe."),
         Some(path) => {
             let version = st.version.as_deref().unwrap_or("consultando…");
-            ui.label(egui::RichText::new(format!("Versão {version}")).font(theme::font(13.0)));
+            let origin = st.origin.as_deref().map(|o| format!(" — {o}")).unwrap_or_default();
+            ui.label(egui::RichText::new(format!("Versão {version}{origin}")).font(theme::font(13.0)));
             hint(ui, path);
             ui.add_space(4.0);
             ui.horizontal(|ui| {

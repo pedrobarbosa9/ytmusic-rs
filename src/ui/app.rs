@@ -132,6 +132,10 @@ mod v12_app_tests;
 #[path = "v13_app_tests.rs"]
 mod v13_app_tests;
 
+#[cfg(test)]
+#[path = "v131_app_tests.rs"]
+mod v131_app_tests;
+
 pub struct YtmApp {
     rt: Option<tokio::runtime::Runtime>,
     handle: tokio::runtime::Handle,
@@ -476,7 +480,8 @@ impl YtmApp {
         let st = self.offline.status();
         let inputs = crate::util::diag::DiagInputs {
             ytdlp,
-            ytdlp_location: tools.ytdlp.as_deref().map(crate::util::diag::tool_location),
+            ytdlp_location: tools.ytdlp.is_some().then(|| tools.ytdlp_origin.label()),
+            js_location: tools.js_runtime.is_some().then(|| tools.js_origin.label()),
             js_runtime: js.or_else(|| tools.js_runtime.as_deref().and_then(|r| r.split(':').next()).map(str::to_owned)),
             logged_in: self.logged_in,
             nightbot_connected: self.nb_status().user.is_some(),
@@ -1503,8 +1508,13 @@ impl YtmApp {
             }
             Action::OpenSettings => {
                 let storage = self.storage_panel();
-                let path = self.resolver.ytdlp_path();
-                let ytdlp = dialogs::YtdlpPanel { path: path.as_ref().map(|p| p.display().to_string()), ..Default::default() };
+                let tools = self.resolver.tools();
+                let path = tools.ytdlp.clone();
+                let ytdlp = dialogs::YtdlpPanel {
+                    path: path.as_ref().map(|p| p.display().to_string()),
+                    origin: path.as_deref().map(|p| tools.ytdlp_origin.describe(p)),
+                    ..Default::default()
+                };
                 let nb = self.nb_status();
                 let nightbot = dialogs::NightbotPanel::new(nb.user, nb.pool);
                 let themes = theme::available(&theme::themes_dir()).into_iter().map(|e| (e.id, e.name)).collect();
@@ -1516,6 +1526,7 @@ impl YtmApp {
                     autostart: false,
                 };
                 let about = dialogs::AboutPanel {
+                    js_origin: tools.js_origin_text(),
                     libopus: crate::util::diag::libopus_version(),
                     update: match &self.app_update {
                         Some(r) => dialogs::UpdateState::Available(r.version_label()),
@@ -2769,8 +2780,8 @@ async fn all_tracks(api: &InnerTube, browse: &BrowseTarget) -> anyhow::Result<Ve
     Ok(tracks)
 }
 
-pub const YTDLP_BANNER: &str = "yt-dlp não encontrado — sem ele as músicas não tocam. Coloque o yt-dlp.exe na mesma pasta do ytmusic-rs.exe (uso portátil) ou instale com: winget install yt-dlp.yt-dlp";
-pub const JS_RUNTIME_BANNER: &str = "Para faixas que exigem conta e para a qualidade Alta (256 kbps), o yt-dlp precisa do Node.js ou do Deno. Instale um deles ou coloque o deno.exe na pasta do app.";
+pub const YTDLP_BANNER: &str = "yt-dlp não encontrado — sem ele as músicas não tocam. Coloque o yt-dlp.exe na pasta bin ao lado do ytmusic-rs.exe (uso portátil) ou instale com: winget install yt-dlp.yt-dlp";
+pub const JS_RUNTIME_BANNER: &str = "Para faixas que exigem conta e para a qualidade Alta (256 kbps), o yt-dlp precisa do Node.js ou do Deno. Instale um deles ou coloque o deno.exe na pasta bin do app.";
 pub const RESCAN: &str = "Verificar de novo";
 pub const DOWNLOAD_YTDLP: &str = "Baixar yt-dlp";
 pub const DOWNLOAD_NODE: &str = "Baixar Node.js";

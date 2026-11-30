@@ -25,7 +25,22 @@ use std::path::PathBuf;
 #[global_allocator]
 static ALLOC: util::sysinfo::CountingAlloc = util::sysinfo::CountingAlloc;
 
+/// Contra DLL search order hijacking: daqui em diante o carregador do Windows só
+/// procura DLLs no System32 (nem a pasta do exe, nem o diretório atual — ex.: um
+/// `version.dll` plantado em Downloads ao lado do zip extraído). O exe usa CRT
+/// estático e não traz DLL própria; o GPU e o WebView2 carregam por caminho completo.
+#[cfg(windows)]
+fn harden_dll_search() {
+    use windows_sys::Win32::System::LibraryLoader::{SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32};
+    // SAFETY: chamada sem ponteiros; falha só em Windows sem o KB2533623 (pré-8).
+    unsafe {
+        SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+}
+
 fn main() -> anyhow::Result<()> {
+    #[cfg(windows)]
+    harden_dll_search();
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         // Processo filho: janela de login efêmera (WebView2). Termina assim que

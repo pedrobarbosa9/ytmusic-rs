@@ -113,18 +113,6 @@ pub fn sanitize(text: &str) -> String {
     s.chars().filter(|c| !c.is_control() || *c == '\n').collect()
 }
 
-/// Onde o executável está, sem o caminho: "pasta do app", "winget" ou "PATH".
-pub fn tool_location(path: &Path) -> &'static str {
-    let app_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
-    if app_dir.as_deref().is_some_and(|d| path.parent() == Some(d)) {
-        "pasta do app"
-    } else if path.to_string_lossy().to_lowercase().contains("winget") {
-        "winget"
-    } else {
-        "PATH"
-    }
-}
-
 /// Últimas linhas de aviso/erro do log (já sanitizadas), no máximo `max`.
 pub fn log_warnings(log: &Path, max: usize) -> Vec<String> {
     use std::io::{Read, Seek, SeekFrom};
@@ -148,7 +136,9 @@ pub fn log_warnings(log: &Path, max: usize) -> Vec<String> {
 #[derive(Debug, Clone, Default)]
 pub struct DiagInputs {
     pub ytdlp: Option<String>,
+    /// Origem sem caminho (`ToolOrigin::label`: "Empacotado", "Sistema (PATH)"…).
     pub ytdlp_location: Option<&'static str>,
+    pub js_location: Option<&'static str>,
     pub js_runtime: Option<String>,
     pub logged_in: bool,
     pub nightbot_connected: bool,
@@ -186,7 +176,11 @@ pub fn summary(i: &DiagInputs) -> String {
         i.ytdlp.as_deref().unwrap_or("não encontrado"),
         i.ytdlp_location.unwrap_or("-")
     ));
-    line(format!("runtime JS: {}", i.js_runtime.as_deref().unwrap_or("nenhum (deno/node ausente)")));
+    line(format!(
+        "runtime JS: {} ({})",
+        i.js_runtime.as_deref().unwrap_or("nenhum (deno/node ausente)"),
+        i.js_location.unwrap_or("-")
+    ));
     line(format!("libopus: {}", libopus_version().unwrap_or_else(|| "não incluído neste build".into())));
     line(format!("conta Google conectada: {}; Nightbot conectado: {}, modo {}", yes(i.logged_in), yes(i.nightbot_connected), if s.nightbot_mode { "ligado" } else { "desligado" }));
     line(format!(

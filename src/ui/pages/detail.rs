@@ -151,6 +151,8 @@ pub struct TrackFilter {
 
 pub const FILTER_BUTTON: &str = "🔍  Filtrar";
 pub const FILTER_HINT: &str = "Filtrar por título, artista, álbum ou quem adicionou";
+/// Dica do campo aberto (Enter toca o primeiro resultado).
+pub const FILTER_HINT_ENTER: &str = "Filtrar (Enter toca o 1º resultado)";
 
 /// Minúsculas e sem acento (busca "acao" acha "Ação").
 pub fn fold(s: &str) -> String {
@@ -213,8 +215,10 @@ fn fingerprint(tracks: &[crate::models::Track]) -> (usize, u64) {
     (tracks.len(), h.finish())
 }
 
-/// Barra "Filtrar" + "Ordenar por" acima da lista. Devolve os índices a exibir.
-fn filter_bar(ui: &mut Ui, tracks: &[crate::models::Track], focus: bool) -> std::sync::Arc<Vec<usize>> {
+/// Barra "Filtrar" + "Ordenar por" acima da lista. Devolve os índices a exibir e
+/// se o usuário apertou Enter no filtro (tocar o primeiro resultado).
+fn filter_bar(ui: &mut Ui, tracks: &[crate::models::Track], focus: bool) -> (std::sync::Arc<Vec<usize>>, bool) {
+    let mut enter = false;
     let id = ui.scope_id().with("track-filter");
     let mut f: TrackFilter = ui.data_mut(|d| d.get_temp(id)).unwrap_or_default();
     if focus {
@@ -235,14 +239,19 @@ fn filter_bar(ui: &mut Ui, tracks: &[crate::models::Track], focus: bool) -> std:
                 ui.add(
                     egui::TextEdit::singleline(&mut f.query)
                         .id(id.with("edit"))
-                        .hint_text(FILTER_HINT)
+                        .hint_text(FILTER_HINT_ENTER)
                         .margin(egui::vec2(8.0, 7.0))
                         .desired_width(300.0)
                         .char_limit(80),
                 )
             });
+            let edit = edit.on_hover_text(FILTER_HINT);
             if focus {
                 edit.request_focus();
+            }
+            // Linha única: o Enter tira o foco do campo no mesmo quadro.
+            if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !f.query.trim().is_empty() {
+                enter = true;
             }
             if edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 f.open = false;
@@ -285,7 +294,7 @@ fn filter_bar(ui: &mut Ui, tracks: &[crate::models::Track], focus: bool) -> std:
     }
     ui.data_mut(|d| d.insert_temp(id, f));
     ui.add_space(6.0);
-    order
+    (order, enter)
 }
 
 /// Lista de faixas virtualizada (O(linhas visíveis), mesmo com milhares de faixas),
@@ -303,9 +312,14 @@ pub fn virtual_track_list(
     out: &mut Vec<Action>,
 ) {
     let tracks = &p.tracks;
-    let order = if tracks.len() > 1 { filter_bar(ui, tracks, cx.focus_filter) } else { std::sync::Arc::new((0..tracks.len()).collect()) };
+    let (order, enter) =
+        if tracks.len() > 1 { filter_bar(ui, tracks, cx.focus_filter) } else { (std::sync::Arc::new((0..tracks.len()).collect()), false) };
     cx.focus_filter = false;
     let identity = order.len() == tracks.len() && order.iter().enumerate().all(|(k, &i)| k == i);
+    // Enter no filtro: toca o primeiro resultado com o restante filtrado em seguida.
+    if enter && !order.is_empty() {
+        out.push(Action::PlayTracks { tracks: order.iter().map(|&j| tracks[j].clone()).collect(), start: 0, shuffle: false, playlist_id: None });
+    }
     widgets::virtual_rows(ui, order.len(), TRACK_ROW_H, |ui, k, rect| {
         let i = order[k];
         let t = &tracks[i];
@@ -337,6 +351,91 @@ pub fn collab_badge(h: &PageHeader, p: &Page) -> String {
         0 | 1 => "👥  Playlist colaborativa".to_owned(),
         n => format!("👥  Playlist colaborativa  •  {n} colaboradores"),
     }
+}
+
+const HEADER_GAP: f32 = 10.0;
+const HEADER_MORE_W: f32 = 36.0;
+
+/// Botão do cabeçalho de álbum/playlist (desenhado como pílula ou item do ⋮).
+pub struct HeaderButton {
+    pub label: String,
+    pub primary: bool,
+    pub hover: Option<&'static str>,
+    pub action: Action,
+}
+
+/// Botões do cabeçalho na ordem de prioridade (os primeiros ficam visíveis).
+pub fn header_buttons(p: &Page, h: &PageHeader, browse: Option<BrowseTarget>, cx: &Ctx) -> Vec<HeaderButton> {
+    let mut v = Vec::new();
+    let mut add = |label: &str, primary: bool, hover: Option<&'static str>, action: Action| {
+        v.push(HeaderButton { label: label.to_owned(), primary, hover, action });
+    };
+    if !p.tracks.is_empty() {
+        let source = h.library_playlist_id.clone();
+        add("▶  Reproduzir", true, None, Action::PlayTracks { tracks: p.tracks.clone(), start: 0, shuffle: false, playlist_id: source.clone() });
+        add("🔀  Aleatório", false, None, Action::PlayTracks { tracks: p.tracks.clone(), start: 0, shuffle: true, playlist_id: source });
+    } else if let Some(t) = &h.play {
+        add("▶  Reproduzir", true, None, Action::PlayTarget(t.clone()));
+    }
+    if let Some(t) = &h.radio {
+        add("📻  Iniciar rádio", false, None, Action::PlayTarget(t.clone()));
+    }
+    // Modo offline: fixa a playlist/álbum inteiro no disco.
+    if let (Some(pid), Some(browse)) = (&h.library_playlist_id, browse) {
+        if cx.offline.is_pinned(pid) {
+            add("📌  Offline", false, Some("Remover dos downloads"), Action::UnpinOffline(pid.clone()));
+        } else if !p.tracks.is_empty() || p.tracks_continuation.is_some() {
+            add("⬇  Baixar", false, Some("Fixar para ouvir offline"), Action::PinOffline { playlist_id: pid.clone(), title: h.title.clone(), browse });
+        }
+    }
+    if let Some(pid) = &h.library_playlist_id {
+        if h.owned && h.collaborative {
+            add(COLLAB_MANAGE, false, Some("Convidar e gerenciar colaboradores no site"), Action::ManageCollaboration(pid.clone()));
+        }
+        if h.owned {
+            add(
+                "✏  Editar",
+                false,
+                None,
+                Action::OpenEditPlaylist { playlist_id: pid.clone(), title: h.title.clone(), description: h.description.clone().unwrap_or_default() },
+            );
+            add("🗑  Excluir", false, None, Action::OpenDeletePlaylist { playlist_id: pid.clone(), title: h.title.clone() });
+        } else if cx.logged_in && pid != "LM" {
+            let saved = h.in_library.unwrap_or(false);
+            let (label, hover) = if saved { ("✔  Na biblioteca", "Remover da biblioteca") } else { ("➕  Salvar na biblioteca", "Salvar na biblioteca") };
+            add(label, false, Some(hover), Action::SetInLibrary { playlist_id: pid.clone(), saved: !saved });
+        }
+    }
+    v
+}
+
+/// Largura de uma pílula (`widgets::pill`): texto em 15 pt + preenchimento do botão.
+fn pill_width(ui: &Ui, label: &str) -> f32 {
+    let text = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), egui::FontId::proportional(15.0), theme::text()).size().x);
+    text + 2.0 * ui.spacing().button_padding.x
+}
+
+/// Quantos botões cabem em `width` (todos, ou os primeiros + o ⋮; ao menos um).
+fn fitting_buttons(ui: &Ui, btns: &[HeaderButton], width: f32) -> usize {
+    let widths: Vec<f32> = btns.iter().map(|b| pill_width(ui, &b.label)).collect();
+    fit_count(&widths, width)
+}
+
+pub fn fit_count(widths: &[f32], width: f32) -> usize {
+    let total: f32 = widths.iter().sum::<f32>() + HEADER_GAP * widths.len().saturating_sub(1) as f32;
+    if total <= width {
+        return widths.len();
+    }
+    let mut used = HEADER_MORE_W;
+    let mut k = 0;
+    for w in widths {
+        if used + w + HEADER_GAP > width {
+            break;
+        }
+        used += w + HEADER_GAP;
+        k += 1;
+    }
+    k.max(1).min(widths.len())
 }
 
 fn collection_header(ui: &mut Ui, p: &Page, h: &PageHeader, browse: Option<BrowseTarget>, cx: &mut Ctx, out: &mut Vec<Action>) {
@@ -382,74 +481,37 @@ fn collection_header(ui: &mut Ui, p: &Page, h: &PageHeader, browse: Option<Brows
         }
     }
 
-    // Botões de ação, alinhados à base da capa.
+    // Botões de ação, alinhados à base da capa. Em janela estreita os que não cabem
+    // vão para um ⋮ no fim da linha (antes ficavam cortados em 900 px).
     let buttons = Rect::from_min_size(pos2(x, img.bottom() - 40.0), vec2(w, 40.0));
-    // Filho solto: uma linha de botões mais larga que a janela é cortada aqui em vez de
-    // alargar a página inteira (as durações das faixas ficavam fora da tela em 900 px).
+    let btns = header_buttons(p, h, browse, cx);
+    let fit = fitting_buttons(ui, &btns, w);
     let mut bui = ui.new_child(egui::UiBuilder::new().max_rect(buttons));
     bui.set_clip_rect(buttons.expand(6.0).intersect(ui.clip_rect()));
-    {
-        let ui = &mut bui;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            if !p.tracks.is_empty() {
-                let source = h.library_playlist_id.clone();
-                if widgets::pill(ui, "▶  Reproduzir", true).clicked() {
-                    out.push(Action::PlayTracks { tracks: p.tracks.clone(), start: 0, shuffle: false, playlist_id: source.clone() });
-                }
-                if widgets::pill(ui, "🔀  Aleatório", false).clicked() {
-                    out.push(Action::PlayTracks { tracks: p.tracks.clone(), start: 0, shuffle: true, playlist_id: source });
-                }
-            } else if let Some(t) = &h.play {
-                if widgets::pill(ui, "▶  Reproduzir", true).clicked() {
-                    out.push(Action::PlayTarget(t.clone()));
-                }
+    bui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = HEADER_GAP;
+        for b in &btns[..fit] {
+            let mut resp = widgets::pill(ui, &b.label, b.primary);
+            if let Some(t) = b.hover {
+                resp = resp.on_hover_text(t);
             }
-            if let Some(t) = &h.radio {
-                if widgets::pill(ui, "📻  Iniciar rádio", false).clicked() {
-                    out.push(Action::PlayTarget(t.clone()));
-                }
+            if resp.clicked() {
+                out.push(b.action.clone());
             }
-            // Modo offline: fixa a playlist/álbum inteiro no disco.
-            if let (Some(pid), Some(browse)) = (&h.library_playlist_id, &browse) {
-                if cx.offline.is_pinned(pid) {
-                    if widgets::pill(ui, "📌  Offline", false).on_hover_text("Remover dos downloads").clicked() {
-                        out.push(Action::UnpinOffline(pid.clone()));
-                    }
-                } else if (!p.tracks.is_empty() || p.tracks_continuation.is_some())
-                    && widgets::pill(ui, "⬇  Baixar", false).on_hover_text("Fixar para ouvir offline").clicked()
-                {
-                    out.push(Action::PinOffline { playlist_id: pid.clone(), title: h.title.clone(), browse: browse.clone() });
-                }
-            }
-            if let Some(pid) = &h.library_playlist_id {
-                if h.owned && h.collaborative && widgets::pill(ui, COLLAB_MANAGE, false).on_hover_text("Convidar e gerenciar colaboradores no site").clicked() {
-                    out.push(Action::ManageCollaboration(pid.clone()));
-                }
-                if h.owned {
-                    if widgets::pill(ui, "✏  Editar", false).clicked() {
-                        out.push(Action::OpenEditPlaylist {
-                            playlist_id: pid.clone(),
-                            title: h.title.clone(),
-                            description: h.description.clone().unwrap_or_default(),
-                        });
-                    }
-                    if widgets::pill(ui, "🗑  Excluir", false).clicked() {
-                        out.push(Action::OpenDeletePlaylist { playlist_id: pid.clone(), title: h.title.clone() });
-                    }
-                } else if cx.logged_in && pid != "LM" {
-                    let saved = h.in_library.unwrap_or(false);
-                    let label = if saved { "✔  Na biblioteca" } else { "➕  Salvar na biblioteca" };
-                    if widgets::pill(ui, label, false)
-                        .on_hover_text(if saved { "Remover da biblioteca" } else { "Salvar na biblioteca" })
-                        .clicked()
-                    {
-                        out.push(Action::SetInLibrary { playlist_id: pid.clone(), saved: !saved });
+        }
+        if fit < btns.len() {
+            let (r, _) = ui.allocate_exact_size(vec2(HEADER_MORE_W, 36.0), Sense::hover());
+            ui.painter().circle_stroke(r.center(), 17.5, (1.0_f32, theme::outline()));
+            widgets::kebab(ui, r, ui.scope_id().with("header-more"), true, |ui| {
+                for b in &btns[fit..] {
+                    if ui.button(egui::RichText::new(&b.label).font(theme::font(14.0))).clicked() {
+                        out.push(b.action.clone());
+                        widgets::close_menus(ui);
                     }
                 }
-            }
-        });
-    }
+            });
+        }
+    });
     if p.tracks.is_empty() && p.tracks_continuation.is_none() {
         ui.add_space(12.0);
         ui.painter().text(

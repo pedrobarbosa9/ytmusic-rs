@@ -186,28 +186,38 @@ async fn load(http: &reqwest::Client, store: &Arc<Store>, url: &str, px: u32, sh
         let key = key.clone();
         tokio::task::spawn_blocking(move || store.cover_get(&key)).await?
     };
-    let bytes = match cached {
-        Some(b) => b,
-        None => {
-            let b = http
-                .get(&sized)
-                .send()
-                .await
-                .map_err(|e| e.without_url())?
-                .error_for_status()
-                .map_err(|e| e.without_url())?
-                .bytes()
-                .await
-                .map_err(|e| e.without_url())?
-                .to_vec();
-            anyhow::ensure!(b.len() <= 4 * 1024 * 1024, "imagem grande demais");
-            let store = store.clone();
-            let data = b.clone();
-            tokio::task::spawn_blocking(move || store.cover_put(&key, &data)).await??;
-            b
+    if let Some(b) = cached {
+        let decoded = tokio::task::spawn_blocking(move || decode(&b, px, shape)).await?;
+        match decoded {
+            Ok(img) => return Ok(img),
+            Err(e) => {
+                // Capa truncada/corrompida no SQLite (queda de energia, disco cheio):
+                // sem isto ela falharia para sempre até "Limpar cache de capas".
+                tracing::debug!("capa do cache inválida, baixando de novo: {e}");
+                let store = store.clone();
+                let key = key.clone();
+                tokio::task::spawn_blocking(move || store.cover_remove(&key)).await?;
+            }
         }
-    };
-    tokio::task::spawn_blocking(move || decode(&bytes, px, shape)).await?
+    }
+    let bytes = http
+        .get(&sized)
+        .send()
+        .await
+        .map_err(|e| e.without_url())?
+        .error_for_status()
+        .map_err(|e| e.without_url())?
+        .bytes()
+        .await
+        .map_err(|e| e.without_url())?
+        .to_vec();
+    anyhow::ensure!(bytes.len() <= 4 * 1024 * 1024, "imagem grande demais");
+    // Só vai para o cache o que decodifica (resposta cortada da CDN não fica salva).
+    let (img, bytes) = tokio::task::spawn_blocking(move || (decode(&bytes, px, shape), bytes)).await?;
+    let img = img?;
+    let store = store.clone();
+    tokio::task::spawn_blocking(move || store.cover_put(&key, &bytes)).await??;
+    Ok(img)
 }
 
 fn decode(bytes: &[u8], px: u32, shape: Shape) -> anyhow::Result<ColorImage> {
@@ -245,6 +255,40 @@ mod tests {
         assert_eq!(sq.size, [100, 100]);
         let banner = decode(&png, 200, Shape::Banner).unwrap();
         assert_eq!(banner.size, [200, 100]);
+    }
+
+    /// Caos: capa truncada em todos os tamanhos e com bytes trocados nunca entra em
+    /// pânico (só erro), e uma capa corrompida no cache é apagada e baixada de novo.
+    #[test]
+    fn corrupt_covers_fail_cleanly_and_leave_cache() {
+        let mut png = Vec::new();
+        image::DynamicImage::new_rgba8(64, 64).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let mut jpg = Vec::new();
+        image::DynamicImage::new_rgb8(64, 64).write_to(&mut std::io::Cursor::new(&mut jpg), image::ImageFormat::Jpeg).unwrap();
+        for img in [&png, &jpg] {
+            for cut in (0..img.len()).step_by(7) {
+                let r = std::panic::catch_unwind(|| decode(&img[..cut], 32, Shape::Square));
+                assert!(r.is_ok(), "pânico com {cut} bytes");
+            }
+            let mut x = img.clone();
+            for i in (8..x.len()).step_by(13) {
+                x[i] ^= 0x5A;
+            }
+            assert!(std::panic::catch_unwind(|| decode(&x, 32, Shape::Banner)).is_ok());
+        }
+        // Capa cortada no SQLite: removida (o tamanho do cache volta) e baixada de novo;
+        // aqui o download falha (porta fechada), mas a entrada ruim não fica.
+        let store = Arc::new(Store::in_memory(1 << 20).unwrap());
+        let url = "https://127.0.0.1:1/vi/x/hq.jpg"; // porta fechada: download falha sem rede
+        let key = cover_key(&sized_thumb(url, 64), 64);
+        store.cover_put(&key, &png[..20]).unwrap();
+        assert!(store.covers_bytes() > 0);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let http = reqwest::Client::builder().timeout(std::time::Duration::from_millis(300)).build().unwrap();
+        let r = rt.block_on(load(&http, &store, url, 64, Shape::Square));
+        assert!(r.is_err());
+        assert!(store.cover_get(&key).is_none(), "capa corrompida apagada do cache");
+        assert_eq!(store.covers_bytes(), 0);
     }
 
     #[test]

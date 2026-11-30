@@ -186,17 +186,73 @@ pub struct Resolver {
 /// Programas externos encontrados (procurados de novo por [`Resolver::rescan`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Tools {
+    /// Caminho canônico completo (nunca relativo nem symlink da pasta do app).
     pub ytdlp: Option<PathBuf>,
     /// `--js-runtimes` para as execuções logadas (os clientes do YouTube que
     /// aceitam cookies exigem decifrar assinaturas em JS desde o yt-dlp 2025.11).
     pub js_runtime: Option<String>,
+    pub ytdlp_origin: ToolOrigin,
+    pub js_origin: ToolOrigin,
+}
+
+/// De onde veio um programa externo (mostrado em Configurações › Sistema).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ToolOrigin {
+    /// Caminho fixo (testes) ou desconhecido.
+    #[default]
+    Custom,
+    /// `<pasta do app>\bin\` (layout do pacote desde a v1.3.1).
+    Bundled,
+    /// Ao lado do `ytmusic-rs.exe` (pacotes até a v1.3.0, atualização manual).
+    AppDir,
+    /// `YTMUSIC_YTDLP`.
+    Env,
+    /// PATH, winget ou instalador do Node.
+    System,
+}
+
+impl ToolOrigin {
+    /// Rótulo curto, sem caminho (vai para o resumo de diagnóstico).
+    pub fn label(self) -> &'static str {
+        match self {
+            ToolOrigin::Bundled => "Empacotado",
+            ToolOrigin::AppDir => "Pasta do app",
+            ToolOrigin::Env => "YTMUSIC_YTDLP",
+            ToolOrigin::System => "Sistema (PATH)",
+            ToolOrigin::Custom => "Personalizado",
+        }
+    }
+
+    /// "Empacotado (bin\yt-dlp.exe)", "Pasta do app (deno.exe)", "Sistema (PATH)".
+    pub fn describe(self, path: &Path) -> String {
+        let file = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+        match self {
+            ToolOrigin::Bundled => format!("Empacotado (bin\\{file})"),
+            ToolOrigin::AppDir => format!("Pasta do app ({file})"),
+            other => other.label().to_owned(),
+        }
+    }
 }
 
 impl Tools {
+    /// Origem do runtime JS como texto (`deno:<caminho>` → "Empacotado (bin\deno.exe)").
+    pub fn js_origin_text(&self) -> Option<String> {
+        let rt = self.js_runtime.as_deref()?;
+        let path = rt.split_once(':').map(|(_, p)| p).unwrap_or(rt);
+        Some(self.js_origin.describe(Path::new(path)))
+    }
+
     fn discover() -> Self {
-        let t = Tools { ytdlp: find_ytdlp(), js_runtime: find_js_runtime() };
+        Self::discover_in(exe_dir().as_deref())
+    }
+
+    /// Procura com `app_dir` no lugar da pasta do exe (testes do layout do pacote).
+    pub(crate) fn discover_in(app_dir: Option<&Path>) -> Self {
+        let (ytdlp, ytdlp_origin) = find_ytdlp(app_dir).map_or((None, ToolOrigin::Custom), |(p, o)| (Some(p), o));
+        let (js_runtime, js_origin) = find_js_runtime(app_dir).map_or((None, ToolOrigin::Custom), |(r, o)| (Some(r), o));
+        let t = Tools { ytdlp, js_runtime, ytdlp_origin, js_origin };
         match &t.ytdlp {
-            Some(p) => tracing::info!("yt-dlp: {}", p.display()),
+            Some(p) => tracing::info!("yt-dlp: {} ({})", p.display(), t.ytdlp_origin.label()),
             None => tracing::warn!("yt-dlp não encontrado"),
         }
         match &t.js_runtime {
@@ -247,8 +303,12 @@ fn cache_key(video_id: &str, q: AudioQuality) -> String {
 
 impl Resolver {
     pub fn new(store: Arc<Store>) -> Self {
+        let tools = Tools::discover();
+        if let Some(p) = &tools.ytdlp {
+            clean_update_leftovers(p);
+        }
         Self {
-            tools: RwLock::new(Tools::discover()),
+            tools: RwLock::new(tools),
             fixed: false,
             cache: UrlCache::new(store),
             inflight: Mutex::default(),
@@ -534,7 +594,7 @@ impl Resolver {
             }
         } else {
             // Sem cookies, nada de runtime JS: o yt-dlp acha sozinho o `deno.exe` ao lado
-            // dele (o pacote da Release traz os dois na mesma pasta), passa a usar o
+            // dele (o pacote da Release traz os dois em `bin\`), passa a usar o
             // cliente TVHTML e o googlevideo responde 403 em quase toda URL anônima
             // (14/15 em 29/11/2026). Era o "formato de áudio não suportado" da v1.1.1.
             cmd.arg("--no-js-runtimes");
@@ -668,6 +728,9 @@ impl Resolver {
     pub async fn update_ytdlp(&self) -> Result<String> {
         let exe = self.ytdlp_path().ok_or_else(|| anyhow!("{YTDLP_MISSING}"))?;
         let (ok, out) = run_plain(&exe, &["--ignore-config", "-U"], Duration::from_secs(180)).await?;
+        // O yt-dlp do Windows troca `yt-dlp.exe` por `.new` e deixa um `.old` para um
+        // `del` atrasado que nem sempre roda: limpa as sobras ao lado do exe em uso.
+        clean_update_leftovers(&exe);
         let summary = update_summary(&out);
         if ok && !out.contains("ERROR") {
             Ok(summary)
@@ -684,57 +747,142 @@ fn parse_ytdlp_duration(s: &str) -> Option<Duration> {
     (d.is_finite() && d > 0.0 && d < 1.0e7).then(|| Duration::from_secs_f64(d))
 }
 
-/// Pasta do `ytmusic-rs.exe` (modo portátil: yt-dlp.exe/deno.exe/node.exe ao lado).
+/// Pasta do `ytmusic-rs.exe` (modo portátil: `bin\yt-dlp.exe`/`bin\deno.exe`).
 fn exe_dir() -> Option<PathBuf> {
     std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf))
 }
 
-/// Pastas de busca: a do app primeiro, depois o PATH.
-fn search_dirs() -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = exe_dir().into_iter().collect();
-    if let Some(path) = std::env::var_os("PATH") {
-        dirs.extend(std::env::split_paths(&path).filter(|d| d.is_absolute()));
+fn exe_name(name: &str) -> String {
+    if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_owned()
     }
-    dirs
 }
 
-/// deno (padrão do yt-dlp) ou node: pasta do app, PATH e local do instalador do Node.
-/// Sempre com caminho absoluto (`deno:<caminho>`/`node:<caminho>`): o yt-dlp não
-/// precisa procurar nada no PATH.
-fn find_js_runtime() -> Option<String> {
-    let exe = |name: &str| if cfg!(windows) { format!("{name}.exe") } else { name.to_owned() };
-    let dirs = search_dirs();
-    if let Some(p) = dirs.iter().map(|d| d.join(exe("deno"))).find(|p| p.is_file()) {
-        return Some(format!("deno:{}", p.display()));
+/// Atributo `FILE_ATTRIBUTE_REPARSE_POINT` (symlink, junção, ponto de montagem).
+fn is_reparse(md: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        md.file_type().is_symlink() || md.file_attributes() & 0x400 != 0
     }
-    let mut node: Vec<PathBuf> = dirs.iter().map(|d| d.join(exe("node"))).collect();
+    #[cfg(not(windows))]
+    {
+        md.file_type().is_symlink()
+    }
+}
+
+/// `\\?\C:\x` → `C:\x` (o yt-dlp recebe o caminho do deno como texto; UNC fica como está).
+fn strip_verbatim(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => p,
+    }
+}
+
+/// Programa da pasta do app (`bin\` ou raiz): só arquivo regular, sem symlink/junção
+/// no arquivo nem na pasta, devolvido pelo caminho canônico completo. Uma junção
+/// `bin\` → outra pasta ou um `yt-dlp.exe` symlink plantado são recusados.
+pub(crate) fn trusted_app_file(p: &Path) -> Option<PathBuf> {
+    let md = std::fs::symlink_metadata(p).ok()?;
+    if !md.file_type().is_file() || is_reparse(&md) {
+        return None;
+    }
+    let parent = p.parent()?;
+    if is_reparse(&std::fs::symlink_metadata(parent).ok()?) {
+        return None;
+    }
+    let canon = strip_verbatim(std::fs::canonicalize(p).ok()?);
+    // Canonicalizar não pode ter levado para outro arquivo (8.3, maiúsculas à parte).
+    let same = canon.file_name().map(|f| f.to_ascii_lowercase()) == p.file_name().map(|f| f.to_ascii_lowercase());
+    (same && canon.is_absolute()).then_some(canon)
+}
+
+/// Programa do sistema (PATH, winget): o usuário instalou, então symlinks valem
+/// (o winget usa `Links\`), mas o alvo final precisa ser um arquivo regular.
+fn system_file(p: &Path) -> Option<PathBuf> {
+    if !p.is_absolute() {
+        return None;
+    }
+    let canon = strip_verbatim(std::fs::canonicalize(p).ok()?);
+    std::fs::metadata(&canon).ok()?.is_file().then_some(canon)
+}
+
+/// Candidatos da pasta do app: `bin\` primeiro (pacote v1.3.1+), depois a raiz.
+fn app_candidates(dir: Option<&Path>, file: &str) -> Vec<(PathBuf, ToolOrigin)> {
+    let Some(dir) = dir else { return Vec::new() };
+    vec![(dir.join("bin").join(file), ToolOrigin::Bundled), (dir.join(file), ToolOrigin::AppDir)]
+}
+
+fn path_dirs() -> Vec<PathBuf> {
+    std::env::var_os("PATH").map(|p| std::env::split_paths(&p).filter(|d| d.is_absolute()).collect()).unwrap_or_default()
+}
+
+/// Primeiro candidato válido: os da pasta do app pela regra estrita, os do sistema
+/// pela regra do [`system_file`].
+fn pick(app: Vec<(PathBuf, ToolOrigin)>, system: Vec<PathBuf>) -> Option<(PathBuf, ToolOrigin)> {
+    app.into_iter()
+        .find_map(|(p, o)| trusted_app_file(&p).map(|c| (c, o)))
+        .or_else(|| system.into_iter().find_map(|p| system_file(&p).map(|c| (c, ToolOrigin::System))))
+}
+
+/// deno (padrão do yt-dlp) ou node: `bin\`, pasta do app, PATH e local do instalador
+/// do Node. Sempre com caminho canônico (`deno:<caminho>`/`node:<caminho>`): o
+/// yt-dlp não procura nada no PATH nem depende do diretório de trabalho.
+fn find_js_runtime(app_dir: Option<&Path>) -> Option<(String, ToolOrigin)> {
+    let deno = exe_name("deno");
+    let dirs = path_dirs();
+    if let Some((p, o)) = pick(app_candidates(app_dir, &deno), dirs.iter().map(|d| d.join(&deno)).collect()) {
+        return Some((format!("deno:{}", p.display()), o));
+    }
+    let node = exe_name("node");
+    let mut system: Vec<PathBuf> = dirs.iter().map(|d| d.join(&node)).collect();
     if let Some(pf) = std::env::var_os("ProgramFiles") {
-        node.push(PathBuf::from(pf).join("nodejs").join(exe("node")));
+        system.push(PathBuf::from(pf).join("nodejs").join(&node));
     }
-    node.into_iter().find(|p| p.is_file()).map(|p| format!("node:{}", p.display()))
+    pick(app_candidates(app_dir, &node), system).map(|(p, o)| (format!("node:{}", p.display()), o))
 }
 
-fn find_ytdlp() -> Option<PathBuf> {
-    let exe_name = if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" };
-    let mut candidates: Vec<PathBuf> = Vec::new();
+fn find_ytdlp(app_dir: Option<&Path>) -> Option<(PathBuf, ToolOrigin)> {
+    let name = exe_name("yt-dlp");
     if let Some(p) = std::env::var_os("YTMUSIC_YTDLP") {
-        candidates.push(PathBuf::from(p));
+        if let Some(c) = system_file(Path::new(&p)) {
+            return Some((c, ToolOrigin::Env));
+        }
     }
-    // Pasta do app (uso portátil: os dois .exe juntos) e depois o PATH.
-    candidates.extend(search_dirs().into_iter().map(|d| d.join(exe_name)));
+    let mut system: Vec<PathBuf> = path_dirs().into_iter().map(|d| d.join(&name)).collect();
     // O winget atualiza o PATH só para novos processos: procura direto nas pastas dele.
     if let Some(local) = dirs::data_local_dir() {
         let winget = local.join("Microsoft").join("WinGet");
-        candidates.push(winget.join("Links").join(exe_name));
+        system.push(winget.join("Links").join(&name));
         if let Ok(rd) = std::fs::read_dir(winget.join("Packages")) {
             for e in rd.flatten() {
                 if e.file_name().to_string_lossy().starts_with("yt-dlp.yt-dlp") {
-                    candidates.push(e.path().join(exe_name));
+                    system.push(e.path().join(&name));
                 }
             }
         }
     }
-    candidates.into_iter().find(|p| p.is_file())
+    pick(app_candidates(app_dir, &name), system)
+}
+
+/// Apaga `yt-dlp.exe.old`/`yt-dlp.exe.new` deixados por um `yt-dlp -U` (só arquivos
+/// regulares, só ao lado do exe em uso). Um `.old` ainda preso fica para a próxima.
+fn clean_update_leftovers(exe: &Path) {
+    let Some(name) = exe.file_name() else { return };
+    for ext in ["old", "new"] {
+        let mut n = name.to_os_string();
+        n.push(format!(".{ext}"));
+        let p = exe.with_file_name(n);
+        if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file()) {
+            match std::fs::remove_file(&p) {
+                Ok(()) => tracing::info!("sobra da atualização do yt-dlp removida (.{ext})"),
+                Err(e) => tracing::debug!("sobra .{ext} do yt-dlp ainda em uso: {e}"),
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -969,7 +1117,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("yt-dlp.exe");
         std::fs::copy(&src, &exe).unwrap();
-        let r = Resolver::with_tools(Arc::new(Store::in_memory(1).unwrap()), Tools { ytdlp: Some(exe), js_runtime: None });
+        let r = Resolver::with_tools(Arc::new(Store::in_memory(1).unwrap()), Tools { ytdlp: Some(exe), js_runtime: None, ..Default::default() });
         let before = r.ytdlp_version().await.expect("versão");
         let t0 = std::time::Instant::now();
         let msg = r.update_ytdlp().await.expect("atualização");
@@ -987,7 +1135,7 @@ mod tests {
     async fn live_bundle_tools() {
         let ytdlp = PathBuf::from(std::env::var("YTMUSIC_TEST_YTDLP").expect("YTMUSIC_TEST_YTDLP"));
         let deno = std::env::var("YTMUSIC_TEST_DENO").expect("YTMUSIC_TEST_DENO");
-        let tools = Tools { ytdlp: Some(ytdlp), js_runtime: Some(format!("deno:{deno}")) };
+        let tools = Tools { ytdlp: Some(ytdlp), js_runtime: Some(format!("deno:{deno}")), ..Default::default() };
         let r = Resolver::with_tools(Arc::new(Store::in_memory(1).unwrap()), tools);
         let itag = |u: &str| u.split(['?', '&']).find_map(|kv| kv.strip_prefix("itag=")).unwrap_or("?").to_owned();
         let client = |u: &str| u.split(['?', '&']).find_map(|kv| kv.strip_prefix("c=")).unwrap_or("?").to_owned();
@@ -1032,5 +1180,118 @@ mod tests {
             println!("{:<8} offline -> itag {} ({})", q.label(), itag(&off.url), off.ext);
             assert_eq!(off.ext, "m4a", "offline é sempre M4A");
         }
+    }
+
+    /// `bin\` primeiro, raiz como compatibilidade; symlink e junção recusados;
+    /// sobras `.old`/`.new` da atualização limpas.
+    #[test]
+    fn bundled_tools_are_canonical_regular_files() {
+        let dir = std::env::temp_dir().join(format!("ytm-bin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("yt-dlp.exe");
+        std::fs::write(&exe, b"MZ").unwrap();
+        let c = trusted_app_file(&exe).expect("arquivo regular aceito");
+        assert!(c.is_absolute() && !c.to_string_lossy().starts_with(r"\\?\"), "{}", c.display());
+        assert!(trusted_app_file(&dir.join("bin")).is_none(), "pasta não é programa");
+        assert!(trusted_app_file(&bin.join("nada.exe")).is_none());
+        // Symlink de arquivo (exige modo desenvolvedor; se não der, o teste segue).
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_file(&exe, bin.join("link.exe")).is_ok() {
+            assert!(trusted_app_file(&bin.join("link.exe")).is_none(), "symlink recusado");
+        }
+        // Junção `evil\` → `bin\` (não exige privilégio).
+        #[cfg(windows)]
+        {
+            let j = dir.join("evil");
+            let ok = std::process::Command::new(r"C:\Windows\System32\cmd.exe")
+                .args(["/D", "/Q", "/C", "mklink", "/J"])
+                .arg(&j)
+                .arg(&bin)
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if ok {
+                assert!(j.join("yt-dlp.exe").is_file());
+                assert!(trusted_app_file(&j.join("yt-dlp.exe")).is_none(), "junção recusada");
+                std::fs::remove_dir(&j).unwrap();
+            }
+        }
+        for ext in ["old", "new"] {
+            std::fs::write(bin.join(format!("yt-dlp.exe.{ext}")), b"x").unwrap();
+        }
+        clean_update_leftovers(&exe);
+        assert!(!bin.join("yt-dlp.exe.old").exists() && !bin.join("yt-dlp.exe.new").exists());
+        assert!(exe.exists(), "o exe em uso fica");
+        assert_eq!(ToolOrigin::Bundled.describe(&c), r"Empacotado (bin\yt-dlp.exe)");
+        assert_eq!(ToolOrigin::System.describe(&c), "Sistema (PATH)");
+        let t = Tools { js_runtime: Some(r"deno:C:\app\bin\deno.exe".into()), js_origin: ToolOrigin::Bundled, ..Default::default() };
+        assert_eq!(t.js_origin_text().as_deref(), Some(r"Empacotado (bin\deno.exe)"));
+        assert_eq!(strip_verbatim(PathBuf::from(r"\\?\C:\a\b.exe")), PathBuf::from(r"C:\a\b.exe"));
+        assert_eq!(strip_verbatim(PathBuf::from(r"\\?\UNC\srv\a")), PathBuf::from(r"\\?\UNC\srv\a"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Layout do pacote: `bin\` vence a raiz; sem `bin\`, a raiz (atualização manual
+    /// por cima da v1.3.0) continua valendo; `bin\` como junção é ignorada.
+    #[test]
+    fn discovery_prefers_bin_then_app_dir() {
+        let dir = std::env::temp_dir().join(format!("ytm-layout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        for f in ["bin/yt-dlp.exe", "bin/deno.exe", "yt-dlp.exe", "deno.exe"] {
+            std::fs::write(dir.join(f), b"MZ").unwrap();
+        }
+        let t = Tools::discover_in(Some(&dir));
+        assert_eq!(t.ytdlp_origin, ToolOrigin::Bundled);
+        assert!(t.ytdlp.as_ref().unwrap().ends_with("bin/yt-dlp.exe"), "{:?}", t.ytdlp);
+        assert_eq!(t.js_origin, ToolOrigin::Bundled);
+        let rt = t.js_runtime.clone().unwrap();
+        assert!(rt.starts_with("deno:") && rt.ends_with(r"\bin\deno.exe") && Path::new(&rt[5..]).is_absolute(), "{rt}");
+        std::fs::remove_dir_all(dir.join("bin")).unwrap();
+        let t = Tools::discover_in(Some(&dir));
+        assert_eq!((t.ytdlp_origin, t.js_origin), (ToolOrigin::AppDir, ToolOrigin::AppDir));
+        // `bin\` como junção para uma pasta com programas: recusada, cai na raiz.
+        #[cfg(windows)]
+        {
+            let other = dir.join("outra");
+            std::fs::create_dir_all(&other).unwrap();
+            std::fs::write(other.join("yt-dlp.exe"), b"MZ").unwrap();
+            let ok = std::process::Command::new(r"C:\Windows\System32\cmd.exe")
+                .args(["/D", "/Q", "/C", "mklink", "/J"])
+                .arg(dir.join("bin"))
+                .arg(&other)
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if ok {
+                assert_eq!(Tools::discover_in(Some(&dir)).ytdlp_origin, ToolOrigin::AppDir, "junção bin\\ ignorada");
+                std::fs::remove_dir(dir.join("bin")).unwrap();
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// E2E da extração limpa do zip: `YTMUSIC_TEST_APP_DIR=<pasta extraída>`. Confere a
+    /// raiz (só o exe + docs), acha os dois em `bin\`, resolve anônimo pelo yt-dlp
+    /// empacotado e confere a versão do deno pelo caminho canônico.
+    /// `cargo test live_bundle_layout -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn live_bundle_layout() {
+        let app = PathBuf::from(std::env::var("YTMUSIC_TEST_APP_DIR").expect("YTMUSIC_TEST_APP_DIR=<pasta extraída>"));
+        let mut root: Vec<String> = std::fs::read_dir(&app).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        root.sort();
+        assert_eq!(root, ["LICENSE", "README.md", "THIRD_PARTY_NOTICES.txt", "bin", "ytmusic-rs.exe"]);
+        let exes: Vec<_> = root.iter().filter(|n| n.ends_with(".exe")).collect();
+        assert_eq!(exes, ["ytmusic-rs.exe"], "só um .exe na raiz");
+        let tools = Tools::discover_in(Some(&app));
+        assert_eq!((tools.ytdlp_origin, tools.js_origin), (ToolOrigin::Bundled, ToolOrigin::Bundled), "{tools:?}");
+        println!("yt-dlp: {} | runtime: {}", tools.ytdlp.as_ref().unwrap().display(), tools.js_runtime.as_deref().unwrap());
+        let r = Resolver::with_tools(Arc::new(Store::in_memory(1).unwrap()), tools);
+        println!("yt-dlp {:?}, {:?}", r.ytdlp_version().await, r.js_runtime_version().await);
+        assert!(r.js_runtime_version().await.is_some_and(|v| v.starts_with("deno ")));
+        let s = r.run("jNQXAC9IVRw", stream_format(AudioQuality::Medium), None).await.map_err(RunError::into_anyhow).expect("anônimo pelo bin\\");
+        assert!(s.url.starts_with("https://"));
+        println!("anônimo pelo pacote: {}", s.ext);
     }
 }

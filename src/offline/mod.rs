@@ -610,6 +610,50 @@ mod tests {
         assert!((b.fraction() - 13.0 / 80.0).abs() < 1e-6);
     }
 
+    /// Caos: "Cancelar lote" repetido enquanto outra thread grava reproduções e
+    /// arquivos offline das mesmas faixas no SQLite (a faixa do lote tocando). O
+    /// estado do lote zera sempre e o que foi gravado continua no índice.
+    #[test]
+    fn cancel_batch_while_same_tracks_play_and_save() {
+        let (off, dir) = offline();
+        let t = |id: &str| Track { video_id: id.into(), title: format!("Faixa {id}"), artist: "a".into(), ..Default::default() };
+        let ids = ["aaaaaaaaaa1", "aaaaaaaaaa2", "aaaaaaaaaa3", "aaaaaaaaaa4"];
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let store = off.store.clone();
+            let stop = stop.clone();
+            let dir = dir.0.clone();
+            std::thread::spawn(move || {
+                let mut n = 0u32;
+                while !stop.load(Ordering::Relaxed) {
+                    let id = ids[n as usize % ids.len()];
+                    let tr = t(id);
+                    store.record_play(&tr);
+                    if n.is_multiple_of(3) {
+                        std::fs::write(dir.join(format!("{id}.m4a")), [1u8; 16]).unwrap();
+                        store.offline_put(&tr, 16, None, true).unwrap();
+                    }
+                    n += 1;
+                }
+                n
+            })
+        };
+        for round in 0..200 {
+            off.download(ids.iter().map(|i| t(i)).collect(), Some((format!("PL{round}"), "Lote".into())));
+            std::fs::write(dir.0.join(format!("{}.m4a.part", ids[round % 4])), b"meio").unwrap();
+            off.cancel_batch();
+            let st = off.status();
+            assert!(st.batch.is_none() && st.queued == 0 && st.active.is_none(), "rodada {round}: {st:?}");
+        }
+        stop.store(true, Ordering::Relaxed);
+        let writes = writer.join().expect("gravador sem pânico");
+        assert!(writes > 0);
+        assert!(std::fs::read_dir(&dir.0).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".part")), "nenhum .part sobrou");
+        for id in ids {
+            assert!(off.is_downloaded(id) || !dir.0.join(format!("{id}.m4a")).exists(), "{id}: índice e disco coerentes");
+        }
+    }
+
     #[test]
     fn stale_part_files_are_cleaned() {
         let dir = tempdir::Dir::new();

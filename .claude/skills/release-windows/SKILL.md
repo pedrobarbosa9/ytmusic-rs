@@ -48,7 +48,7 @@ $zip = Get-ChildItem dist\ytmusic-rs-v*-windows-x64.zip | Sort-Object LastWriteT
 $expected = (Get-Content "$($zip.FullName).sha256").Split(' ')[0]
 (Get-FileHash $zip.FullName -Algorithm SHA256).Hash.ToLower() -eq $expected   # precisa ser True
 ```
-- O zip deve conter exatamente: `ytmusic-rs.exe`, `yt-dlp.exe`, `deno.exe`, `README.md`, `LICENSE`, `THIRD_PARTY_NOTICES.txt`.
+- O zip deve conter exatamente (desde a v1.3.1): na raiz `ytmusic-rs.exe`, `README.md`, `LICENSE`, `THIRD_PARTY_NOTICES.txt`; em `bin/` o `yt-dlp.exe` e o `deno.exe`. O próprio script extrai o zip, confere esse layout (entradas com `/`, sem reparse points, hashes iguais aos baixados) e roda os dois de `bin\`.
 
 ## 4. Fumaça com o exe empacotado
 Extraia o zip numa pasta temporária curta e rode isolado (nunca na pasta real do usuário):
@@ -58,7 +58,7 @@ Expand-Archive $zip.FullName "$t\app"
 $env:YTMUSIC_DATA_DIR = "$t\data"; & "$t\app\ytmusic-rs.exe" --soak 3
 Get-Content "$t\data\cache\soak-report.txt"
 ```
-Opcional (layout do pacote): `$env:YTMUSIC_TEST_YTDLP="$t\app\yt-dlp.exe"; $env:YTMUSIC_TEST_DENO="$t\app\deno.exe"; cargo test live_bundle_tools -- --ignored --nocapture`. Apague `$t` ao final.
+E2E da extração limpa: `$env:YTMUSIC_TEST_APP_DIR="$t\app"; cargo test live_bundle_layout -- --ignored --nocapture` (raiz só com o exe + docs, descoberta `Empacotado` dos dois, deno pelo caminho canônico, anônimo resolvido). Opcional (modo logado): `$env:YTMUSIC_TEST_YTDLP="$t\app\bin\yt-dlp.exe"; $env:YTMUSIC_TEST_DENO="$t\app\bin\deno.exe"; cargo test live_bundle_tools -- --ignored --nocapture`. Apague `$t` ao final.
 
 ## 5. Commit, tag anotada e release
 Commit com a identidade noreply do repositório (`git config user.email`) e a linha `Co-Authored-By` da sessão; mensagem em pt-BR (`vX.Y.Z: resumo`).

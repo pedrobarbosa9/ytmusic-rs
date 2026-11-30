@@ -1,7 +1,8 @@
 # Builds the self-contained Windows package:
 #   dist\ytmusic-rs-v<version>-windows-x64.zip  (+ .sha256)
-# Contents: ytmusic-rs.exe (static CRT), yt-dlp.exe, deno.exe, README.md, LICENSE,
-# THIRD_PARTY_NOTICES.txt. yt-dlp and deno come from their official GitHub
+# Contents (v1.3.1+): ytmusic-rs.exe (static CRT), README.md, LICENSE,
+# THIRD_PARTY_NOTICES.txt at the root and the helpers in bin\ (bin\yt-dlp.exe,
+# bin\deno.exe), so the only .exe the user sees at the root is the app. yt-dlp and deno come from their official GitHub
 # releases and are verified against the published SHA-256 sums (download aborts
 # on any mismatch). Re-running reuses verified files cached in dist\vendor.
 #
@@ -108,7 +109,7 @@ the programs below. Each one keeps its own license, reproduced here.
 modificacoes; as licencas de cada um estao abaixo.)
 
 $sep
-1. yt-dlp $($yt.tag_name) - yt-dlp.exe
+1. yt-dlp $($yt.tag_name) - bin\yt-dlp.exe
    https://github.com/yt-dlp/yt-dlp
    SHA-256: $ytHash
    License: The Unlicense (public domain). The executable bundles Python and
@@ -119,7 +120,7 @@ $ytLicense
 $ytThird
 
 $sep
-2. Deno $($dn.tag_name) - deno.exe
+2. Deno $($dn.tag_name) - bin\deno.exe
    https://github.com/denoland/deno
    SHA-256 of deno-x86_64-pc-windows-msvc.zip: $dnHash
    License: MIT. Deno embeds V8 and other open source components; their
@@ -148,14 +149,46 @@ $opusNotice
 # 5) Stage + zip + checksum
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 New-Item -ItemType Directory -Force $stage | Out-Null
-Copy-Item $exe, $ytExe, $dnExe, (Join-Path $root 'README.md'), (Join-Path $root 'LICENSE') $stage
+$stageBin = Join-Path $stage 'bin'
+New-Item -ItemType Directory -Force $stageBin | Out-Null
+Copy-Item $exe, (Join-Path $root 'README.md'), (Join-Path $root 'LICENSE') $stage
+Copy-Item $ytExe, $dnExe $stageBin
 Set-Content -Path (Join-Path $stage 'THIRD_PARTY_NOTICES.txt') -Value $notices -Encoding UTF8
 $zip = Join-Path $dist "$name.zip"
 if (Test-Path $zip) { Remove-Item -Force $zip }
-Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -CompressionLevel Optimal
+# Entries written by hand with '/' separators: Compress-Archive on PowerShell 5.1
+# stores 'bin\deno.exe' with a backslash, which non-Windows unzip tools mangle.
+Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+$zs = [IO.Compression.ZipFile]::Open($zip, 'Create')
+try {
+    Get-ChildItem $stage -Recurse -File | ForEach-Object {
+        $entry = $_.FullName.Substring($stage.Length + 1).Replace('\', '/')
+        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zs, $_.FullName, $entry, 'Optimal')
+    }
+} finally { $zs.Dispose() }
 $zipHash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
 "$zipHash  $name.zip" | Set-Content -Path "$zip.sha256" -Encoding ascii -NoNewline
 ""
 "package: $zip ($([math]::Round((Get-Item $zip).Length / 1MB, 1)) MB)"
 "sha256:  $zipHash"
-Get-ChildItem $stage | ForEach-Object { "  {0,-26} {1,12:N0} bytes" -f $_.Name, $_.Length }
+Get-ChildItem $stage -Recurse -File | ForEach-Object { "  {0,-26} {1,12:N0} bytes" -f $_.FullName.Substring($stage.Length + 1), $_.Length }
+
+# 6) Clean-extraction check: the zip must hold exactly this layout, and the
+#    extracted helpers must run from bin\ (no reparse points, hashes intact).
+$check = Join-Path $env:TEMP "ytm-pkg-check-$PID"
+if (Test-Path $check) { Remove-Item -Recurse -Force $check }
+Expand-Archive $zip $check
+$expected = @('LICENSE', 'README.md', 'THIRD_PARTY_NOTICES.txt', 'bin/deno.exe', 'bin/yt-dlp.exe', 'ytmusic-rs.exe')
+$got = Get-ChildItem $check -Recurse -File | ForEach-Object { $_.FullName.Substring($check.Length + 1).Replace('\', '/') } | Sort-Object
+if (($got -join '|') -ne (($expected | Sort-Object) -join '|')) { throw "unexpected zip layout: $($got -join ', ')" }
+$rootExe = @(Get-ChildItem $check -File -Filter *.exe)
+if ($rootExe.Count -ne 1) { throw "root must hold only ytmusic-rs.exe" }
+if (Get-ChildItem $check -Recurse | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }) { throw "reparse point in package" }
+foreach ($pair in @(@('bin\yt-dlp.exe', $ytExe), @('bin\deno.exe', $dnExe))) {
+    if ((Get-FileHash (Join-Path $check $pair[0])).Hash -ne (Get-FileHash $pair[1]).Hash) { throw "$($pair[0]) differs from the verified download" }
+}
+$ytVer = & (Join-Path $check 'bin\yt-dlp.exe') --ignore-config --version
+$dnVer = (& (Join-Path $check 'bin\deno.exe') --version | Select-Object -First 1)
+if (-not $ytVer -or -not $dnVer) { throw "bundled helpers did not run" }
+"layout ok: root = ytmusic-rs.exe + docs; bin\yt-dlp.exe $ytVer; bin\deno.exe $dnVer"
+Remove-Item -Recurse -Force $check

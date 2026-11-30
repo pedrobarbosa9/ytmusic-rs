@@ -33,5 +33,5 @@ Detalhes: `docs/ai/technical-map.md` §2 (`ui/`), §3 (`Action`, `DialogAction`,
 - Modais altos: rolagem com `altura da tela − 190` (200–470 px) para caber em 900×560.
 
 ## Testes
-- `egui_kittest` 0.37 (`cargo test layout_`, `v11_`, `v112_`, `v113_`, `v12_`, `v13_`); spinners repintam sempre: `run_steps`, não `run`. `click()` é clique de ponteiro (precisa estar visível): use `click_accesskit()`; eventos por `h.event(…)`.
+- `egui_kittest` 0.37 (`cargo test layout_`, `v11_`, `v112_`, `v113_`, `v12_`, `v13_`, `v131_`); spinners repintam sempre: `run_steps`, não `run`. `click()` é clique de ponteiro (precisa estar visível): use `click_accesskit()`; eventos por `h.event(…)`.
 - Sem mouse real: nunca cliques por PostMessage nem captura de tela inteira; auditoria visual só por `--shots` (PrintWindow).

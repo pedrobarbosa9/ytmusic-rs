@@ -420,7 +420,13 @@ enum Fault {
     /// Troca de Wi-Fi: a 1ª resposta cai no meio do corpo e a rede some por
     /// [`OUTAGE`] (conexões aceitas e derrubadas sem resposta); depois volta.
     Outage,
+    /// Wi-Fi instável: **toda** resposta cai depois de [`FLAP_BYTES`] (micro-quedas
+    /// repetidas; cada retomada avança só um pouco).
+    Flappy,
 }
+
+/// Bytes entregues por conexão em `Fault::Flappy`.
+const FLAP_BYTES: usize = 384 * 1024;
 
 /// Duração da queda simulada em `Fault::Outage`.
 const OUTAGE: Duration = Duration::from_secs(6);
@@ -504,6 +510,11 @@ fn handle(mut c: TcpStream, fault: Fault, n: u32, data: &[u8]) {
         format!("Content-Range: bytes {start}-{end}/{}\r\n", data.len())
     };
     let _ = write!(c, "HTTP/1.1 206 Partial Content\r\n{range}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+    if fault == Fault::Flappy {
+        let _ = c.write_all(&body[..FLAP_BYTES.min(body.len())]);
+        let _ = c.shutdown(std::net::Shutdown::Both);
+        return;
+    }
     if matches!(fault, Fault::DropMidBody | Fault::Outage) && n == 0 {
         let _ = c.write_all(&body[..100_000.min(body.len())]);
         let _ = c.shutdown(std::net::Shutdown::Both);
@@ -574,6 +585,47 @@ fn qa_stream_waits_for_network_and_resumes() {
     assert!(took < OUTAGE, "falhou rápido ({:.1} s)", took.as_secs_f32());
 }
 
+/// v1.3.1 (caos): micro-quedas em toda conexão + seeks aleatórios simultâneos
+/// (para frente, para trás, além do baixado). Cada trecho lido confere byte a byte e
+/// o arquivo termina íntegro.
+#[test]
+fn qa_chaos_micro_drops_with_concurrent_seeks() {
+    use std::io::{Seek, SeekFrom};
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let data = payload();
+    let (url, hits) = serve(Fault::Flappy, data.clone());
+    let dir = std::env::temp_dir().join(format!("ytm-qa-flappy-{}", std::process::id()));
+    let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    let t0 = Instant::now();
+    let sf = crate::audio::stream::StreamFile::start_with(rt.handle(), &http, url, &dir, 1, Duration::from_secs(20)).unwrap();
+    let mut reader = sf.reader(shared(), 0).unwrap();
+    let mut rng = Rng(7);
+    let mut buf = vec![0u8; 48 * 1024];
+    for i in 0..40 {
+        let pos = rng.below(data.len() - buf.len()) as u64;
+        // Metade dos seeks relativos (como o symphonia faz ao procurar o próximo quadro).
+        if i % 2 == 0 {
+            reader.seek(SeekFrom::Start(pos)).unwrap();
+        } else {
+            let cur = reader.stream_position().unwrap() as i64;
+            reader.seek(SeekFrom::Current(pos as i64 - cur)).unwrap();
+        }
+        reader.read_exact(&mut buf).unwrap_or_else(|e| panic!("seek {i} em {pos}: {e}"));
+        assert!(buf[..] == data[pos as usize..pos as usize + buf.len()], "seek {i}: trecho em {pos} corrompido");
+    }
+    reader.seek(SeekFrom::Start(0)).unwrap();
+    let mut all = Vec::new();
+    reader.read_to_end(&mut all).unwrap();
+    let took = t0.elapsed();
+    assert!(all == *data, "arquivo final íntegro");
+    let n = hits.load(Ordering::SeqCst);
+    println!("micro-quedas: {n} conexões (cada uma cai após {} KB), 40 seeks, íntegro em {:.1} s", FLAP_BYTES / 1024, took.as_secs_f32());
+    assert!(n as usize >= data.len() / FLAP_BYTES, "o servidor de fato derrubou as conexões ({n})");
+    drop(reader);
+    drop(sf);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn qa_stream_fails_cleanly_without_hanging() {
     for (fault, max) in [
@@ -619,7 +671,7 @@ fn qa_resolver_without_or_with_broken_ytdlp() {
     // faz o papel de um yt-dlp quebrado/desatualizado.
     let where_exe = std::path::PathBuf::from(std::env::var("SystemRoot").unwrap_or("C:\\Windows".into())).join("System32\\where.exe");
     if where_exe.is_file() {
-        let broken = Resolver::with_tools(store, Tools { ytdlp: Some(where_exe), js_runtime: None });
+        let broken = Resolver::with_tools(store, Tools { ytdlp: Some(where_exe), js_runtime: None, ..Default::default() });
         let t0 = Instant::now();
         let e = rt.block_on(broken.resolve("dQw4w9WgXcQ", AudioQuality::Medium, None)).unwrap_err().to_string();
         println!("yt-dlp quebrado -> {e} ({:.1} s)", t0.elapsed().as_secs_f32());
@@ -748,5 +800,108 @@ fn qa_clean_machine_store() {
     let store = crate::cache::store::Store::open(&dir.join("library.db")).unwrap();
     assert!(store.load_player().is_none());
     drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// v1.3.1: caos nos recursos novos (estatísticas, temas, verificador de versão)
+// ---------------------------------------------------------------------------
+
+/// Trocar de período sem parar enquanto 4 threads gravam reproduções no mesmo
+/// `library.db` (arquivo real, WAL): nenhum erro/pânico, contagens nunca diminuem e
+/// o total final bate.
+#[test]
+fn qa_chaos_stats_periods_while_recording() {
+    use crate::models::StatsPeriod;
+    let dir = std::env::temp_dir().join(format!("ytm-qa-stats-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Arc::new(crate::cache::store::Store::open(&dir.join("library.db")).unwrap());
+    const WRITERS: usize = 4;
+    const PLAYS: usize = 150;
+    let writers: Vec<_> = (0..WRITERS)
+        .map(|w| {
+            let store = store.clone();
+            std::thread::spawn(move || {
+                for i in 0..PLAYS {
+                    let t = Track {
+                        video_id: format!("chaos{w}{:05}", i % 37),
+                        title: format!("Faixa {w}-{}", i % 37),
+                        artist: format!("Artista {}", i % 5),
+                        duration: Some(Duration::from_secs(120)),
+                        ..Default::default()
+                    };
+                    store.record_play(&t);
+                }
+            })
+        })
+        .collect();
+    let now = || crate::cache::url_cache::now_unix() as i64;
+    let mut last_all = 0;
+    let mut queries = 0;
+    while writers.iter().any(|w| !w.is_finished()) {
+        for p in StatsPeriod::ALL {
+            let s = store.local_stats(p, now());
+            if p == StatsPeriod::All {
+                assert!(s.plays >= last_all, "contagem voltou: {} < {last_all}", s.plays);
+                last_all = s.plays;
+            }
+            queries += 1;
+        }
+    }
+    for w in writers {
+        w.join().expect("gravador sem pânico");
+    }
+    let s = store.local_stats(StatsPeriod::All, now());
+    println!("{queries} consultas de período durante {} gravações; total {}", WRITERS * PLAYS, s.plays);
+    assert_eq!(s.plays as usize, WRITERS * PLAYS);
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Tema JSON e resposta do GitHub truncados em todo byte e com bytes trocados:
+/// só erro (ou um tema válido com avisos), nunca pânico; a pasta de temas com
+/// arquivos corrompidos continua listando os presets.
+#[test]
+fn qa_chaos_truncated_theme_and_update_json() {
+    use crate::ui::theme;
+    let good = theme::theme_json("Caos", "dark", &theme::Palette::DEFAULT);
+    assert!(theme::parse_theme(&good, "x").is_ok());
+    let mut rng = Rng(31);
+    for cut in 0..good.len() {
+        if !good.is_char_boundary(cut) {
+            continue;
+        }
+        let r = catch_unwind(|| theme::parse_theme(&good[..cut], "x"));
+        assert!(r.is_ok(), "tema: pânico com {cut} bytes");
+    }
+    for _ in 0..300 {
+        let mut b = good.clone().into_bytes();
+        for _ in 0..1 + rng.below(4) {
+            let i = rng.below(b.len());
+            b[i] = rng.next() as u8;
+        }
+        let text = String::from_utf8_lossy(&b).into_owned();
+        assert!(catch_unwind(|| theme::parse_theme(&text, "x")).is_ok(), "tema: pânico com bytes trocados");
+    }
+    let release = br#"{"tag_name":"v1.3.1","draft":false,"prerelease":false,"name":"v1.3.1","body":"notas"}"#;
+    assert!(crate::api::github::parse_release(release).unwrap().is_some());
+    for cut in 0..release.len() {
+        let r = catch_unwind(|| crate::api::github::parse_release(&release[..cut]));
+        assert!(r.is_ok(), "GitHub: pânico com {cut} bytes");
+        assert!(r.unwrap().is_err(), "JSON cortado em {cut} não pode virar versão");
+    }
+    for bad in [&b"\xff\xfe\x00"[..], b"null", b"[]", br#"{"tag_name":"v99999999.0.0"}"#, br#"{"tag_name":"v1.2.3/../x"}"#, br#"{"tag_name":12}"#] {
+        assert!(crate::api::github::parse_release(bad).map(|r| r.is_none()).unwrap_or(true), "{}", String::from_utf8_lossy(bad));
+    }
+    // Pasta de temas com lixo: os presets continuam disponíveis.
+    let dir = std::env::temp_dir().join(format!("ytm-qa-themes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("cortado.json"), &good[..good.len() / 2]).unwrap();
+    std::fs::write(dir.join("binario.json"), [0xffu8, 0, 1, 2, 0x7b]).unwrap();
+    std::fs::write(dir.join("vazio.json"), b"").unwrap();
+    let list = catch_unwind(|| theme::available(&dir)).expect("listar temas sem pânico");
+    assert!(list.len() >= 4, "presets continuam ({} temas)", list.len());
     let _ = std::fs::remove_dir_all(&dir);
 }

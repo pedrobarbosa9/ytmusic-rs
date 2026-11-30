@@ -176,6 +176,17 @@ impl Store {
         self.evict_covers_if_needed()
     }
 
+    /// Apaga uma capa (bytes corrompidos/truncados no cache: volta da CDN).
+    pub fn cover_remove(&self, key: &str) {
+        let conn = self.conn();
+        let size: Option<i64> = conn.query_row("SELECT size FROM covers WHERE key=?1", [key], |r| r.get(0)).optional().ok().flatten();
+        if let Some(s) = size {
+            if conn.execute("DELETE FROM covers WHERE key=?1", [key]).is_ok() {
+                self.covers_bytes.fetch_sub(s as u64, Ordering::Relaxed);
+            }
+        }
+    }
+
     /// "Limpar cache de capas": apaga todas (voltam da CDN quando aparecerem).
     pub fn covers_clear(&self) -> u64 {
         let freed = self.covers_bytes();

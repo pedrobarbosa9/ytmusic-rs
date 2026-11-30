@@ -726,7 +726,7 @@ mod live_tests {
         let resolver = match (std::env::var("YTMUSIC_TEST_YTDLP"), std::env::var("YTMUSIC_TEST_DENO")) {
             (Ok(y), Ok(d)) => {
                 println!("ferramentas do pacote: {y}");
-                let tools = crate::audio::resolver::Tools { ytdlp: Some(y.into()), js_runtime: Some(format!("deno:{d}")) };
+                let tools = crate::audio::resolver::Tools { ytdlp: Some(y.into()), js_runtime: Some(format!("deno:{d}")), ..Default::default() };
                 crate::audio::resolver::Resolver::with_tools(store, tools)
             }
             _ => crate::audio::resolver::Resolver::new(store),

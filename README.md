@@ -6,18 +6,19 @@ Cliente desktop nativo e leve para o YouTube Music no Windows, escrito em Rust. 
 
 ## Instalação (Windows 10/11 x64)
 
-1. Baixe `ytmusic-rs-v1.3.0-windows-x64.zip` na página de [Releases](https://github.com/pedrobarbosa9/ytmusic-rs/releases) (e, se quiser, confira o `.sha256`).
+1. Baixe `ytmusic-rs-v1.3.1-windows-x64.zip` na página de [Releases](https://github.com/pedrobarbosa9/ytmusic-rs/releases) (e, se quiser, confira o `.sha256`).
 2. Extraia numa pasta qualquer (ex.: `C:\Programas\ytmusic-rs`).
 3. Abra o `ytmusic-rs.exe`. Pronto: nada para instalar.
 4. (Opcional) **Configurações › Janela e bandeja do sistema**: **Criar atalho no Menu Iniciar** e **Iniciar com o Windows (minimizado na bandeja)**.
 
-O pacote é **autossuficiente**: traz o `yt-dlp.exe` (extração do áudio) e o `deno.exe` (runtime JS que o yt-dlp usa para faixas que exigem conta e para a qualidade Alta de 256 kbps), ambos binários oficiais com o SHA-256 conferido. O `ytmusic-rs.exe` usa o CRT estático, então também não precisa do Visual C++ Redistributable. O único componente do sistema usado é o WebView2 da janela de login do Google, que já vem no Windows 10/11 atualizado (o Nightbot usa o navegador padrão).
+O pacote é **autossuficiente**: traz, na subpasta `bin\`, o `yt-dlp.exe` (extração do áudio) e o `deno.exe` (runtime JS que o yt-dlp usa para faixas que exigem conta e para a qualidade Alta de 256 kbps), ambos binários oficiais com o SHA-256 conferido. O `ytmusic-rs.exe` usa o CRT estático, então também não precisa do Visual C++ Redistributable. O único componente do sistema usado é o WebView2 da janela de login do Google, que já vem no Windows 10/11 atualizado (o Nightbot usa o navegador padrão).
 
 ```
 ytmusic-rs\
-├── ytmusic-rs.exe
-├── yt-dlp.exe
-├── deno.exe
+├── ytmusic-rs.exe            (o único .exe para abrir)
+├── bin\
+│   ├── yt-dlp.exe
+│   └── deno.exe
 ├── README.md
 ├── LICENSE
 └── THIRD_PARTY_NOTICES.txt   (licenças do yt-dlp, do Deno e das bibliotecas Rust)
@@ -33,7 +34,7 @@ ytmusic-rs\
 $env:YTMUSIC_DATA_DIR = "D:\ytmusic-dados"; .\ytmusic-rs.exe
 ```
 
-Os programas são procurados nesta ordem: a pasta do `ytmusic-rs.exe`, o `PATH` e as pastas do winget. Então também dá para apagar o `yt-dlp.exe`/`deno.exe` do pacote e usar versões instaladas no sistema (`winget install yt-dlp.yt-dlp`, `winget install DenoLand.Deno` ou Node.js). Se faltar algo, um aviso no topo da janela explica o que fazer, com o botão **Verificar de novo**.
+Os programas são procurados nesta ordem: `bin\` ao lado do `ytmusic-rs.exe`, a própria pasta do `ytmusic-rs.exe` (pacotes até a v1.3.0, que tinham tudo na raiz), o `PATH` e as pastas do winget. **Configurações › Sistema e diagnóstico** mostra a origem de cada um (ex.: `Empacotado (bin\yt-dlp.exe)` ou `Sistema (PATH)`). Também dá para apagar a pasta `bin\` do pacote e usar versões instaladas no sistema (`winget install yt-dlp.yt-dlp`, `winget install DenoLand.Deno` ou Node.js). Se faltar algo, um aviso no topo da janela explica o que fazer, com o botão **Verificar de novo**.
 
 ## Login
 
@@ -142,6 +143,7 @@ Para overlays (OBS → Texto de arquivo), ligue **Gravar a faixa atual em now_pl
 - Mensagens de erro e o log nunca mostram URLs assinadas, IPs (servidor de VPN/proxy, IP público), credenciais de proxy, cookies ou tokens.
 - "Iniciar com o Windows" grava só o valor `ytmusic-rs` em `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (sem administrador), com o caminho do programa entre aspas; desligar apaga o valor. O atalho do Menu Iniciar é criado pela API do Windows (sem PowerShell) na pasta "Programas" do seu usuário.
 - Dados locais: `%LOCALAPPDATA%\ytmusic-rs` (banco, cache de capas, downloads offline, log).
+- **DLLs**: logo ao abrir, o app restringe a busca de DLLs ao `System32` (`SetDefaultDllDirectories`), então uma DLL maliciosa deixada na pasta de Downloads ou ao lado do `ytmusic-rs.exe` não é carregada. Os auxiliares de `bin\` só são usados se forem arquivos comuns (atalhos simbólicos e junções são recusados) e sempre pelo caminho completo.
 
 ## Solução de problemas
 

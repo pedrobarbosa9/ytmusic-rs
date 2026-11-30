@@ -17,6 +17,7 @@ pub const CANCEL_BATCH: &str = "Cancelar lote";
 pub const STATS_TOP_TRACKS: &str = "Mais tocadas";
 pub const STATS_TOP_ARTISTS: &str = "Artistas mais ouvidos";
 pub const STATS_HISTORY: &str = "Histórico local";
+pub const LOADING_HINT: &str = "Atualizando…";
 
 fn tab_chips(ui: &mut Ui, st: &PageState, tab: LibraryTab, cx: &Ctx, out: &mut Vec<Action>) {
     ui.horizontal_wrapped(|ui| {
@@ -46,6 +47,10 @@ fn tab_chips(ui: &mut Ui, st: &PageState, tab: LibraryTab, cx: &Ctx, out: &mut V
                     }
                 });
             });
+        }
+        // Troca de ordem/aba consultando a API com a lista antiga ainda na tela.
+        if st.loading && st.content.is_some() && tab != LibraryTab::Stats {
+            ui.add(egui::Spinner::new().size(16.0).color(theme::text_dim())).on_hover_text(LOADING_HINT);
         }
         if tab == LibraryTab::Playlists {
             ui.add_space(8.0);
@@ -166,6 +171,10 @@ fn stats(ui: &mut Ui, st: &PageState, cx: &mut Ctx, out: &mut Vec<Action>) {
             if ui.add(btn).on_hover_cursor(CursorIcon::PointingHand).clicked() && !sel {
                 out.push(Action::StatsPeriod(p));
             }
+        }
+        // Período novo sendo consultado no SQLite (os números antigos continuam na tela).
+        if st.loading && st.stats().is_some() {
+            ui.add(egui::Spinner::new().size(16.0).color(theme::text_dim())).on_hover_text(LOADING_HINT);
         }
     });
     ui.add_space(12.0);
