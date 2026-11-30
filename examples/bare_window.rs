@@ -3,8 +3,8 @@
 //! `cargo run --release --example bare_window`
 struct Bare;
 impl eframe::App for Bare {
-    fn update(&mut self, ctx: &eframe::egui::Context, _: &mut eframe::Frame) {
-        eframe::egui::CentralPanel::default().show(ctx, |ui| ui.label("vazio"));
+    fn ui(&mut self, ui: &mut eframe::egui::Ui, _: &mut eframe::Frame) {
+        eframe::egui::CentralPanel::default().show(ui, |ui| ui.label("vazio"));
     }
 }
 fn main() -> eframe::Result {

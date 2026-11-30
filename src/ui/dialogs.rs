@@ -291,6 +291,17 @@ pub fn filter_playlists<'a>(playlists: &'a [(String, String)], filter: &str) -> 
     playlists.iter().filter(|(_, name)| f.is_empty() || name.to_lowercase().contains(&f)).collect()
 }
 
+/// Linha "rótulo + controles": os controles sem nome acessível (combos, sliders,
+/// campos) passam a ser rotulados pelo texto da linha (leitores de tela; o
+/// kittest 0.37 recusa entradas sem nome).
+fn labeled_row<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.horizontal(|ui| {
+        let id = ui.label(label).id;
+        ui.label_inputs_by(id, add)
+    })
+    .inner
+}
+
 fn section(ui: &mut egui::Ui, title: &str) {
     ui.add_space(10.0);
     ui.label(egui::RichText::new(title).font(theme::font_bold(15.0)));
@@ -317,10 +328,10 @@ fn settings_form(
     let mut extra = None;
     // Cabeçalho + rodapé + margens do modal ≈ 190 px: em janelas baixas (900×560)
     // a rolagem encolhe para o diálogo inteiro caber na tela.
-    let max_h = (ui.ctx().screen_rect().height() - 190.0).clamp(200.0, 470.0);
+    let max_h = (ui.ctx().content_rect().height() - 190.0).clamp(200.0, 470.0);
     // `--shots`: Configurações roladas até a seção do Nightbot.
-    let to_nightbot = ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::new(super::app::SHOTS_SETTINGS_SCROLL))).unwrap_or(false);
-    let to_system = ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::new(super::app::SHOTS_SETTINGS_SYSTEM))).unwrap_or(false);
+    let to_nightbot = ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique(super::app::SHOTS_SETTINGS_SCROLL))).unwrap_or(false);
+    let to_system = ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique(super::app::SHOTS_SETTINGS_SYSTEM))).unwrap_or(false);
     egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
         extra = theme_section(ui, draft, themes);
         let (err, a) = settings_body(ui, draft, storage, system);
@@ -364,8 +375,7 @@ fn settings_form(
 /// Saída, equalizador e crossfade. Devolve a prévia a aplicar (EQ/dispositivo).
 fn audio_section(ui: &mut egui::Ui, draft: &mut Settings, system: &SystemPanel) -> Option<DialogAction> {
     let mut action = None;
-    ui.horizontal(|ui| {
-        ui.label("Saída de áudio");
+    labeled_row(ui, "Saída de áudio", |ui| {
         let shown = if draft.audio_device.is_empty() { DEFAULT_DEVICE } else { draft.audio_device.as_str() };
         egui::ComboBox::from_id_salt("audio-device").selected_text(shown).width(260.0).truncate().show_ui(ui, |ui| {
             if ui.selectable_label(draft.audio_device.is_empty(), DEFAULT_DEVICE).clicked() && !draft.audio_device.is_empty() {
@@ -388,7 +398,7 @@ fn audio_section(ui: &mut egui::Ui, draft: &mut Settings, system: &SystemPanel) 
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         ui.checkbox(&mut draft.eq.enabled, EQ_ENABLE);
-        ui.add_enabled_ui(draft.eq.enabled, |ui| {
+        ui.add_enabled_ui(draft.eq.enabled, |ui| ui.name_inputs("Preset do equalizador", |ui| {
             egui::ComboBox::from_id_salt("eq-preset").selected_text(draft.eq_preset.label()).show_ui(ui, |ui| {
                 for p in EqPreset::ALL {
                     if ui.selectable_label(draft.eq_preset == p, p.label()).clicked() {
@@ -400,12 +410,11 @@ fn audio_section(ui: &mut egui::Ui, draft: &mut Settings, system: &SystemPanel) 
                     }
                 }
             });
-        });
+        }));
     });
     ui.add_enabled_ui(draft.eq.enabled, |ui| {
         let max = MAX_TENTHS as f32 / 10.0;
-        ui.horizontal(|ui| {
-            ui.label("Pré-amp");
+        labeled_row(ui, "Pré-amp", |ui| {
             let mut db = draft.eq.preamp as f32 / 10.0;
             if ui.add(egui::Slider::new(&mut db, -max..=max).step_by(0.5).suffix(" dB")).changed() {
                 draft.eq.preamp = (db * 10.0).round() as i16;
@@ -437,8 +446,7 @@ fn audio_section(ui: &mut egui::Ui, draft: &mut Settings, system: &SystemPanel) 
     }
 
     ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        ui.label("Crossfade");
+    labeled_row(ui, "Crossfade", |ui| {
         ui.add(egui::Slider::new(&mut draft.crossfade_secs, 0..=MAX_CROSSFADE_SECS).suffix(" s"));
     });
     hint(ui, "Só no aleatório e no rádio/mix: álbuns e playlists em ordem continuam sem lacuna (gapless). 0 = desligado.");
@@ -455,8 +463,7 @@ fn settings_body(
 ) -> (Option<String>, Option<DialogAction>) {
     let mut action = None;
     ui.label(egui::RichText::new("Reprodução").font(theme::font_bold(15.0)));
-    ui.horizontal(|ui| {
-        ui.label("Qualidade do áudio");
+    labeled_row(ui, "Qualidade do áudio", |ui| {
         egui::ComboBox::from_id_salt("quality").selected_text(draft.quality.label()).show_ui(ui, |ui| {
             for q in AudioQuality::ALL {
                 let hint = match q {
@@ -470,8 +477,7 @@ fn settings_body(
         });
     });
     ui.checkbox(&mut draft.normalize, "Normalizar o volume entre faixas (loudness do YouTube)");
-    ui.horizontal(|ui| {
-        ui.label("Reconexão em quedas de rede");
+    labeled_row(ui, "Reconexão em quedas de rede", |ui| {
         ui.add(egui::Slider::new(&mut draft.reconnect_secs, 0..=MAX_RECONNECT_SECS).suffix(" s"));
     });
     hint(ui, "Troca de Wi-Fi ou micro-queda: a música espera a conexão voltar por até esse tempo e retoma do ponto exato do download. 0 = só as 4 tentativas rápidas.");
@@ -482,7 +488,7 @@ fn settings_body(
             .color(theme::text_dim()),
     );
     section(ui, "Áudio");
-    if ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::new(super::app::SHOTS_SETTINGS_AUDIO))).unwrap_or(false) {
+    if ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique(super::app::SHOTS_SETTINGS_AUDIO))).unwrap_or(false) {
         ui.scroll_to_cursor(Some(egui::Align::TOP));
     }
     if let Some(a) = audio_section(ui, draft, system) {
@@ -490,16 +496,14 @@ fn settings_body(
     }
     ui.add_space(10.0);
     ui.label(egui::RichText::new("Modo offline").font(theme::font_bold(15.0)));
-    ui.horizontal(|ui| {
-        ui.label("Espaço máximo");
+    labeled_row(ui, "Espaço máximo", |ui| {
         let mut gb = draft.offline_limit_mb as f32 / 1024.0;
         if ui.add(egui::Slider::new(&mut gb, 0.5..=64.0).logarithmic(true).suffix(" GB").max_decimals(1)).changed() {
             draft.offline_limit_mb = (gb * 1024.0).round() as u64;
         }
     });
     if cfg!(feature = "opus") {
-        ui.horizontal(|ui| {
-            ui.label("Formato dos novos downloads");
+        labeled_row(ui, "Formato dos novos downloads", |ui| {
             egui::ComboBox::from_id_salt("offline-format").selected_text(draft.offline_format.label()).width(280.0).show_ui(ui, |ui| {
                 for f in OfflineFormat::ALL {
                     ui.selectable_value(&mut draft.offline_format, f, f.label());
@@ -513,8 +517,7 @@ fn settings_body(
     }
 
     section(ui, "Janela e bandeja do sistema");
-    ui.horizontal(|ui| {
-        ui.label("Ao fechar (X)");
+    labeled_row(ui, "Ao fechar (X)", |ui| {
         egui::ComboBox::from_id_salt("close-action").selected_text(draft.close_action.label()).show_ui(ui, |ui| {
             for c in CloseAction::ALL {
                 ui.selectable_value(&mut draft.close_action, c, c.label());
@@ -539,8 +542,8 @@ fn settings_body(
     ui.add_enabled_ui(draft.global_hotkeys, |ui| {
         egui::Grid::new("hotkeys").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
             for (label, value) in draft.hotkeys.entries_mut() {
-                ui.label(label);
-                ui.add(egui::TextEdit::singleline(value).desired_width(200.0).char_limit(48));
+                let l = ui.label(label).id;
+                ui.add(egui::TextEdit::singleline(value).desired_width(200.0).char_limit(48)).labelled_by(l);
                 ui.end_row();
             }
         });
@@ -554,8 +557,7 @@ fn settings_body(
     section(ui, "Discord");
     ui.checkbox(&mut draft.discord_rpc, "Mostrar o que estou ouvindo no Discord (Rich Presence)");
     ui.add_enabled_ui(draft.discord_rpc, |ui| {
-        ui.horizontal(|ui| {
-            ui.label("Application ID (opcional)");
+        labeled_row(ui, "Application ID (opcional)", |ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut draft.discord_app_id)
                     .hint_text("padrão do ytmusic-rs")
@@ -593,8 +595,7 @@ fn settings_body(
 fn theme_section(ui: &mut egui::Ui, draft: &mut Settings, themes: &[(String, String)]) -> Option<DialogAction> {
     ui.label(egui::RichText::new("Aparência").font(theme::font_bold(15.0)));
     let mut action = None;
-    ui.horizontal(|ui| {
-        ui.label("Tema");
+    labeled_row(ui, "Tema", |ui| {
         let current = themes.iter().find(|(id, _)| *id == draft.theme).map_or(draft.theme.as_str(), |(_, n)| n.as_str());
         egui::ComboBox::from_id_salt("theme").selected_text(current).width(240.0).show_ui(ui, |ui| {
             for (id, name) in themes {
@@ -637,7 +638,7 @@ fn accent_picker(ui: &mut egui::Ui, draft: &mut Settings) -> Option<DialogAction
                 ui.painter().circle_stroke(rect.center(), 11.5, egui::Stroke::new(2.0_f32, theme::text()));
             }
             let label = format!("Destaque {name}");
-            resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, selected, &label));
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, &label));
             if resp.on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !selected {
                 draft.accent = hex.to_owned();
                 action = Some(DialogAction::PreviewAccent);
@@ -646,7 +647,7 @@ fn accent_picker(ui: &mut egui::Ui, draft: &mut Settings) -> Option<DialogAction
         ui.add_space(6.0);
         let mut color = current.unwrap_or_else(theme::accent);
         let r = egui::color_picker::color_edit_button_srgba(ui, &mut color, egui::color_picker::Alpha::Opaque);
-        r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ColorButton, true, "Escolher outra cor de destaque"));
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ColorWell, true, "Escolher outra cor de destaque"));
         if r.changed() {
             draft.accent = theme::to_hex_rgb(color);
             action = Some(DialogAction::PreviewAccent);
@@ -675,7 +676,7 @@ fn storage_section(ui: &mut egui::Ui, draft: &Settings, st: &mut StoragePanel) -
     let covers = egui::Rect::from_min_size(egui::pos2(rect.left() + music_w, rect.top()), vec2(covers_w.min(rect.width() - music_w), rect.height()));
     p.rect_filled(music, 5, theme::accent());
     p.rect_filled(covers, 0, theme::text_dim());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ProgressIndicator, true, "Armazenamento usado"));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ProgressIndicator, true, "Armazenamento usado"));
     let legend = |ui: &mut egui::Ui, color: egui::Color32, text: String| {
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), egui::Sense::hover());
@@ -810,20 +811,20 @@ fn nightbot_section(ui: &mut egui::Ui, draft: &mut Settings, nb: &mut NightbotPa
                  3) \"Conectar Nightbot\" abre a autorização no seu navegador padrão, onde você já está logado na Twitch/YouTube.",
             );
             egui::Grid::new("nightbot-app").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-                ui.label("Client ID");
-                ui.add(egui::TextEdit::singleline(&mut draft.nightbot_client_id).desired_width(240.0).char_limit(128));
+                let l = ui.label("Client ID").id;
+                ui.add(egui::TextEdit::singleline(&mut draft.nightbot_client_id).desired_width(240.0).char_limit(128)).labelled_by(l);
                 ui.end_row();
-                ui.label("Client Secret");
-                let id = egui::Id::new("nightbot-client-secret");
-                ui.add(egui::TextEdit::singleline(&mut nb.secret).id(id).password(true).desired_width(240.0).char_limit(256));
+                let l = ui.label("Client Secret").id;
+                let id = egui::Id::unique("nightbot-client-secret");
+                ui.add(egui::TextEdit::singleline(&mut nb.secret).id(id).password(true).desired_width(240.0).char_limit(256)).labelled_by(l);
                 // O histórico de desfazer do egui guarda o texto sem máscara: zera a cada frame.
                 if let Some(mut st) = egui::text_edit::TextEditState::load(ui.ctx(), id) {
                     st.clear_undoer();
                     st.store(ui.ctx(), id);
                 }
                 ui.end_row();
-                ui.label("Redirect URI");
-                ui.add(egui::TextEdit::singleline(&mut draft.nightbot_redirect).desired_width(240.0).char_limit(300));
+                let l = ui.label("Redirect URI").id;
+                ui.add(egui::TextEdit::singleline(&mut draft.nightbot_redirect).desired_width(240.0).char_limit(300)).labelled_by(l);
                 ui.end_row();
             });
             let redirect_error = crate::nightbot::oauth::validate_redirect(&draft.nightbot_redirect).err();
@@ -866,12 +867,10 @@ fn nightbot_section(ui: &mut egui::Ui, draft: &mut Settings, nb: &mut NightbotPa
     }
     ui.add_enabled_ui(nb.user.is_some(), |ui| {
         ui.checkbox(&mut draft.nightbot_mode, "Modo Nightbot: pedidos do chat tocam antes da fila");
-        ui.horizontal(|ui| {
-            ui.label("Consultar a fila a cada");
+        labeled_row(ui, "Consultar a fila a cada", |ui| {
             ui.add(egui::Slider::new(&mut draft.nightbot_poll_secs, 5..=30).suffix(" s"));
         });
-        ui.horizontal(|ui| {
-            ui.label("Sem pedidos");
+        labeled_row(ui, "Sem pedidos", |ui| {
             let label = |f: NightbotFallback| match f {
                 NightbotFallback::Radio => "continuar a fila/rádio do YouTube Music",
                 NightbotFallback::Playlist => "tocar a playlist reserva do Nightbot",
@@ -882,8 +881,7 @@ fn nightbot_section(ui: &mut egui::Ui, draft: &mut Settings, nb: &mut NightbotPa
                 }
             });
         });
-        ui.horizontal(|ui| {
-            ui.label("Pular pedidos com mais de");
+        labeled_row(ui, "Pular pedidos com mais de", |ui| {
             ui.add(egui::DragValue::new(&mut draft.nightbot_max_minutes).range(0..=MAX_REQUEST_MINUTES).suffix(" min"));
         });
         hint(ui, "0 = sem limite. Vale para os pedidos do chat (pulados também no Nightbot) e para o pool.");
@@ -987,7 +985,7 @@ fn pool_dialog(ui: &mut egui::Ui, entries: &[PoolEntry], confirm_clear: &mut boo
         for e in &entries[range] {
             ui.allocate_ui_with_layout(vec2(ui.available_width(), row_h), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let remove = ui.add(egui::Button::new(egui::RichText::new("✖").font(theme::font(13.0))).frame(false)).on_hover_text("Tirar do pool");
-                remove.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Tirar {} do pool", e.title)));
+                remove.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Tirar {} do pool", e.title)));
                 if remove.clicked() {
                     action = Some(DialogAction::NightbotPoolRemove(e.video_id.clone()));
                 }
@@ -1030,17 +1028,16 @@ fn pool_dialog(ui: &mut egui::Ui, entries: &[PoolEntry], confirm_clear: &mut boo
 /// (`loading` = ainda sincronizando com a conta).
 pub fn show(ctx: &egui::Context, dialog: &mut Dialog, playlists: &[(String, String)], loading: bool) -> Option<DialogAction> {
     let mut action = None;
-    let modal = egui::Modal::new(egui::Id::new("playlist-dialog")).show(ctx, |ui| {
+    let modal = egui::Modal::new(egui::Id::unique("playlist-dialog")).show(ctx, |ui| {
         ui.set_width(420.0);
         match dialog {
             Dialog::Create { title, description, privacy, video_ids, collaborative, busy, error } => {
                 header(ui, "Nova playlist");
-                ui.label("Título");
-                ui.add(egui::TextEdit::singleline(title).desired_width(f32::INFINITY).char_limit(150));
-                ui.label("Descrição");
-                ui.add(egui::TextEdit::multiline(description).desired_rows(3).desired_width(f32::INFINITY));
-                ui.horizontal(|ui| {
-                    ui.label("Privacidade");
+                let l = ui.label("Título").id;
+                ui.add(egui::TextEdit::singleline(title).desired_width(f32::INFINITY).char_limit(150)).labelled_by(l);
+                let l = ui.label("Descrição").id;
+                ui.add(egui::TextEdit::multiline(description).desired_rows(3).desired_width(f32::INFINITY)).labelled_by(l);
+                labeled_row(ui, "Privacidade", |ui| {
                     egui::ComboBox::from_id_salt("privacy").selected_text(privacy.label()).show_ui(ui, |ui| {
                         for p in [Privacy::Private, Privacy::Unlisted, Privacy::Public] {
                             ui.selectable_value(privacy, p, p.label());
@@ -1069,10 +1066,10 @@ pub fn show(ctx: &egui::Context, dialog: &mut Dialog, playlists: &[(String, Stri
             }
             Dialog::Edit { playlist_id, title, description, busy, error } => {
                 header(ui, "Editar playlist");
-                ui.label("Título");
-                ui.add(egui::TextEdit::singleline(title).desired_width(f32::INFINITY).char_limit(150));
-                ui.label("Descrição");
-                ui.add(egui::TextEdit::multiline(description).desired_rows(3).desired_width(f32::INFINITY));
+                let l = ui.label("Título").id;
+                ui.add(egui::TextEdit::singleline(title).desired_width(f32::INFINITY).char_limit(150)).labelled_by(l);
+                let l = ui.label("Descrição").id;
+                ui.add(egui::TextEdit::multiline(description).desired_rows(3).desired_width(f32::INFINITY)).labelled_by(l);
                 let (ok, cancel) = footer(ui, *busy, error, "Salvar", false);
                 if ok {
                     action = Some(DialogAction::Edit {

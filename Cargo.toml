@@ -27,7 +27,11 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "sy
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip", "brotli", "deflate", "http2", "charset"] }
 
 # UI nativa: glow (OpenGL) consome bem menos memória que wgpu
-eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow"] }
+# egui 0.37 tirou do `default_fonts` as fontes de ícones/emoji monocromáticas
+# (emoji-icon-font + NotoEmoji) que a UI usa (☰ ➕ 📻 ⏮ 💾…); o recurso as devolve.
+# Mesmo crate que o eframe já traz: só liga o recurso.
+egui = { version = "0.37", default-features = false, features = ["monochrome_emoji_fonts"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 rfd = "0.15"
 
@@ -67,9 +71,8 @@ winresource = "0.1"
 
 [dev-dependencies]
 # Testes de UI headless (cliques simulados por rótulo, sem janela nem mouse)
-egui_kittest = { version = "0.31", features = ["eframe"] }
-# O kittest liga `egui/accesskit`; o egui-winit precisa do mesmo recurso (só nos testes).
-eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "accesskit"] }
+# Desde o 0.37 o recurso `eframe` do kittest já liga `eframe/accesskit`.
+egui_kittest = { version = "0.37", features = ["eframe"] }
 
 # Sem `-C target-cpu=native` (nem aqui nem em .cargo/config.toml): o binário
 # roda em qualquer x86-64 com Windows 10/11.

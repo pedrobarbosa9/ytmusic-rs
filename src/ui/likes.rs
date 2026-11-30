@@ -127,7 +127,7 @@ pub fn row_button(
     }
     let sense = if logged_in { Sense::click() } else { Sense::hover() };
     let resp = ui.interact(rect, id, sense);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, logged_in, label(liked)));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, logged_in, label(liked)));
     if logged_in && resp.hovered() {
         ui.painter().circle_filled(center, BUTTON_W / 2.0, theme::icon_hover());
     }

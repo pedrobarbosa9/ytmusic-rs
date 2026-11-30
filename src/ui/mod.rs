@@ -60,7 +60,6 @@ pub fn run(opts: StartOptions) -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
         viewport,
         renderer: eframe::Renderer::Glow,
-        vsync: true,
         multisampling: 0,
         depth_buffer: 0,
         stencil_buffer: 0,

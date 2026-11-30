@@ -37,12 +37,14 @@ fn tab_chips(ui: &mut Ui, st: &PageState, tab: LibraryTab, cx: &Ctx, out: &mut V
         }
         if tab.sortable() {
             ui.add_space(16.0);
-            egui::ComboBox::from_id_salt("library-sort").selected_text(st.sort.label()).width(210.0).show_ui(ui, |ui| {
-                for s in LibrarySort::ALL {
-                    if ui.selectable_label(s == st.sort, s.label()).clicked() && s != st.sort {
-                        out.push(Action::LibrarySort(s));
+            ui.name_inputs("Ordenar a biblioteca", |ui| {
+                egui::ComboBox::from_id_salt("library-sort").selected_text(st.sort.label()).width(210.0).show_ui(ui, |ui| {
+                    for s in LibrarySort::ALL {
+                        if ui.selectable_label(s == st.sort, s.label()).clicked() && s != st.sort {
+                            out.push(Action::LibrarySort(s));
+                        }
                     }
-                }
+                });
             });
         }
         if tab == LibraryTab::Playlists {
@@ -247,7 +249,7 @@ fn summary_and_tops(ui: &mut Ui, s: &LocalStats, cx: &mut Ctx, out: &mut Vec<Act
             widgets::text_line(ui, egui::pos2(rect.left() + 40.0, cy - 9.0), &a.name, theme::font_bold(14.0), theme::text(), col_w - 190.0);
             ui.painter().text(egui::pos2(rect.right() - 10.0, cy), egui::Align2::RIGHT_CENTER, plays_label(a.plays as u64), theme::font(13.0), theme::text_dim());
             let name = a.name.clone();
-            resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{name}, {}", plays_label(a.plays as u64))));
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{name}, {}", plays_label(a.plays as u64))));
             if resp.on_hover_text("Buscar este artista").on_hover_cursor(CursorIcon::PointingHand).clicked() {
                 out.push(Action::Search { query: a.name.clone(), params: None });
             }

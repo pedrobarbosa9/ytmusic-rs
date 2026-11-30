@@ -37,7 +37,7 @@ pub fn show(ctx: &egui::Context, st: &mut LoginUi, ytdlp_available: bool) -> Opt
         return None;
     }
     let mut action = None;
-    let modal = egui::Modal::new(egui::Id::new("login-modal")).show(ctx, |ui| {
+    let modal = egui::Modal::new(egui::Id::unique("login-modal")).show(ctx, |ui| {
         ui.set_width(440.0);
         ui.spacing_mut().item_spacing.y = 10.0;
         ui.label(egui::RichText::new("Entrar no YouTube Music").font(theme::font_bold(20.0)));
@@ -76,10 +76,12 @@ pub fn show(ctx: &egui::Context, st: &mut LoginUi, ytdlp_available: bool) -> Opt
         ui.separator();
         ui.label(egui::RichText::new("Alternativas").font(theme::font_bold(14.0)));
         ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("browser-pick").selected_text(&st.browser).width(120.0).show_ui(ui, |ui| {
-                for b in BROWSERS {
-                    ui.selectable_value(&mut st.browser, (*b).to_owned(), *b);
-                }
+            ui.name_inputs("Navegador para importar a sessão", |ui| {
+                egui::ComboBox::from_id_salt("browser-pick").selected_text(&st.browser).width(120.0).show_ui(ui, |ui| {
+                    for b in BROWSERS {
+                        ui.selectable_value(&mut st.browser, (*b).to_owned(), *b);
+                    }
+                });
             });
             let needs_ytdlp = st.browser != "firefox";
             let enabled = !needs_ytdlp || ytdlp_available;
@@ -129,8 +131,9 @@ mod tests {
 
     fn harness() -> Harness<'static, State> {
         let state = State { ui: LoginUi { open: true, ..Default::default() }, last: None, themed: false };
-        Harness::new_state(
-            |ctx, s: &mut State| {
+        Harness::new_ui_state(
+            |ui, s: &mut State| {
+                let ctx = &ui.ctx().clone();
                 // 1º frame: instala as fontes/estilo do app (valem a partir do próximo).
                 if !s.themed {
                     crate::ui::theme::install(ctx);
@@ -149,7 +152,7 @@ mod tests {
     fn google_button_click_registers() {
         let mut h = harness();
         h.run();
-        h.get_by_label(GOOGLE_BUTTON).click();
+        h.get_by_label(GOOGLE_BUTTON).click_accesskit();
         h.run();
         assert_eq!(h.state().last, Some(LoginAction::Webview));
     }
@@ -160,7 +163,7 @@ mod tests {
         h.state_mut().ui.busy = Some("Conclua o login na janela do Google…".into());
         // O spinner repinta sempre: avança frames manualmente em vez de `run()`.
         h.run_steps(3);
-        h.get_by_label("Cancelar").click();
+        h.get_by_label("Cancelar").click_accesskit();
         h.run_steps(3);
         assert_eq!(h.state().last, Some(LoginAction::Cancel));
     }
@@ -169,10 +172,10 @@ mod tests {
     fn import_buttons_register() {
         let mut h = harness();
         h.run();
-        h.get_by_label("Importar do navegador").click();
+        h.get_by_label("Importar do navegador").click_accesskit();
         h.run();
         assert_eq!(h.state().last, Some(LoginAction::FromBrowser("firefox".into())));
-        h.get_by_label("Importar arquivo cookies.txt…").click();
+        h.get_by_label("Importar arquivo cookies.txt…").click_accesskit();
         h.run();
         assert_eq!(h.state().last, Some(LoginAction::CookiesFile));
     }

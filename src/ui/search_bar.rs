@@ -154,7 +154,7 @@ impl SearchBar {
         let mut submit_text = None;
         let selected = self.selected;
         let rows = self.rows();
-        let area = egui::Area::new(egui::Id::new("search-suggestions"))
+        let area = egui::Area::new(egui::Id::unique("search-suggestions"))
             .order(egui::Order::Foreground)
             .fixed_pos(anchor.left_bottom() + vec2(0.0, 4.0))
             .show(ui.ctx(), |ui| {
@@ -179,7 +179,7 @@ impl SearchBar {
                                     text_line(ui, pos2(rect.left() + 44.0, rect.center().y - 9.0), q, theme::font(15.0), theme::text(), rect.width() - 90.0);
                                     if let Row::History(q) = row {
                                         let x = Rect::from_center_size(pos2(rect.right() - 22.0, rect.center().y), vec2(28.0, 28.0));
-                                        let xr = ui.interact(x, ui.id().with(("rm-hist", i)), Sense::click());
+                                        let xr = ui.interact(x, ui.scope_id().with(("rm-hist", i)), Sense::click());
                                         ui.painter().text(x.center(), Align2::CENTER_CENTER, "✖", theme::font(12.0), if xr.hovered() { theme::text() } else { theme::text_dim() });
                                         if xr.clicked() {
                                             events.push(SearchEvent::RemoveHistory((*q).to_owned()));

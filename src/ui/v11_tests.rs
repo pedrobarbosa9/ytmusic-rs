@@ -17,7 +17,7 @@ use crate::models::{RequestSource, Settings, SongRequest, Track};
 use crate::nightbot::NbStatus;
 
 fn themed(ctx: &egui::Context) -> bool {
-    let id = egui::Id::new("v11-themed");
+    let id = egui::Id::unique("v11-themed");
     if ctx.data(|d| d.get_temp::<bool>(id).unwrap_or(false)) {
         return true;
     }
@@ -41,8 +41,9 @@ fn settings(user: Option<&str>) -> Harness<'static, DialogState> {
         themes,
         system: Default::default(),
     };
-    Harness::builder().with_size(vec2(900.0, 900.0)).build_state(
-        |ctx, s: &mut DialogState| {
+    Harness::builder().with_size(vec2(900.0, 900.0)).build_ui_state(
+        |ui, s: &mut DialogState| {
+            let ctx = &ui.ctx().clone();
             if !themed(ctx) {
                 return;
             }
@@ -58,9 +59,11 @@ fn settings(user: Option<&str>) -> Harness<'static, DialogState> {
 /// desde a v1.3, acima de "Sistema e diagnóstico") e mais um pouco.
 fn scroll_down(h: &mut Harness<'_, DialogState>, label: &str) {
     let wheel = |h: &mut Harness<'_, DialogState>, dy: f32| {
-        h.input_mut().events.push(egui::Event::MouseWheel {
+        h.event(egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
             delta: vec2(0.0, dy),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
             modifiers: egui::Modifiers::NONE,
         });
         h.run();
@@ -80,7 +83,7 @@ fn settings_nightbot_connect_requires_credentials() {
     let mut h = settings(None);
     h.run();
     scroll_down(&mut h, dialogs::NIGHTBOT_CONNECT);
-    h.get_by_label(dialogs::NIGHTBOT_CONNECT).click();
+    h.get_by_label(dialogs::NIGHTBOT_CONNECT).click_accesskit();
     h.run();
     assert!(h.state().action.is_none(), "sem Client ID/Secret o botão fica desabilitado");
     if let Dialog::Settings { draft, nightbot, .. } = &mut h.state_mut().dialog {
@@ -88,7 +91,7 @@ fn settings_nightbot_connect_requires_credentials() {
         nightbot.secret = "segredo".into();
     }
     h.run();
-    h.get_by_label(dialogs::NIGHTBOT_CONNECT).click();
+    h.get_by_label(dialogs::NIGHTBOT_CONNECT).click_accesskit();
     h.run();
     match &h.state().action {
         Some(DialogAction::NightbotConnect { client_id, client_secret, redirect }) => {
@@ -99,7 +102,7 @@ fn settings_nightbot_connect_requires_credentials() {
     }
     // Copiar o Redirect URI (para colar no app do Nightbot).
     h.state_mut().action = None;
-    h.get_by_label(dialogs::NIGHTBOT_COPY_REDIRECT).click();
+    h.get_by_label(dialogs::NIGHTBOT_COPY_REDIRECT).click_accesskit();
     h.run();
     assert!(matches!(&h.state().action, Some(DialogAction::CopyNightbotRedirect(u)) if u == crate::models::NIGHTBOT_REDIRECT));
     h.get_by_label_contains("nightbot.tv/account/applications");
@@ -110,10 +113,10 @@ fn settings_nightbot_connect_requires_credentials() {
     }
     h.run_steps(2);
     h.get_by_label_contains("http://127.0.0.1:<porta>/callback");
-    h.get_by_label(dialogs::NIGHTBOT_CONNECT).click();
+    h.get_by_label(dialogs::NIGHTBOT_CONNECT).click_accesskit();
     h.run();
     assert!(h.state().action.is_none(), "Redirect URI inválido desabilita o botão");
-    h.get_by_label("Usar o padrão").click();
+    h.get_by_label("Usar o padrão").click_accesskit();
     h.run_steps(2);
     assert!(matches!(&h.state().dialog, Dialog::Settings { draft, .. } if draft.nightbot_redirect == crate::models::NIGHTBOT_REDIRECT));
     // Autorizando: spinner + Cancelar no lugar do botão; erro aparece na seção.
@@ -123,7 +126,7 @@ fn settings_nightbot_connect_requires_credentials() {
     h.run_steps(2);
     assert!(h.query_by_label(dialogs::NIGHTBOT_CONNECT).is_none());
     h.get_by_label_contains("Autorize no navegador");
-    h.get_by_label(dialogs::NIGHTBOT_CANCEL).click();
+    h.get_by_label(dialogs::NIGHTBOT_CANCEL).click_accesskit();
     h.run_steps(2);
     assert!(matches!(h.state().action, Some(DialogAction::NightbotCancel)));
     if let Dialog::Settings { nightbot, .. } = &mut h.state_mut().dialog {
@@ -141,14 +144,14 @@ fn settings_nightbot_connected_mode_and_disconnect() {
     scroll_down(&mut h, "Modo Nightbot: pedidos do chat tocam antes da fila");
     h.get_by_label_contains("Conectado como MeuCanal");
     assert!(h.query_by_label(dialogs::NIGHTBOT_CONNECT).is_none());
-    h.get_by_label("Modo Nightbot: pedidos do chat tocam antes da fila").click();
-    h.get_by_label("Gravar a faixa atual em now_playing.txt (overlays do OBS)").click();
+    h.get_by_label("Modo Nightbot: pedidos do chat tocam antes da fila").click_accesskit();
+    h.get_by_label("Gravar a faixa atual em now_playing.txt (overlays do OBS)").click_accesskit();
     h.run();
-    h.get_by_label(dialogs::SETTINGS_SAVE).click();
+    h.get_by_label(dialogs::SETTINGS_SAVE).click_accesskit();
     h.run();
     assert!(matches!(&h.state().action, Some(DialogAction::SaveSettings(s)) if s.nightbot_mode && s.now_playing_file));
     h.state_mut().action = None;
-    h.get_by_label(dialogs::NIGHTBOT_DISCONNECT).click();
+    h.get_by_label(dialogs::NIGHTBOT_DISCONNECT).click_accesskit();
     h.run();
     assert!(matches!(h.state().action, Some(DialogAction::NightbotDisconnect)));
 }
@@ -158,17 +161,17 @@ fn settings_theme_picker_previews() {
     let mut h = settings(None);
     h.run();
     // 1º ComboBox do diálogo = tema (seção Aparência, no topo).
-    h.get_all_by_role(egui::accesskit::Role::ComboBox).next().expect("seletor de tema").click();
+    h.get_all_by_role(egui::accesskit::Role::ComboBox).next().expect("seletor de tema").click_accesskit();
     h.run();
-    h.get_by_label("Meia-Noite").click();
+    h.get_by_label("Meia-Noite").click_accesskit();
     h.run();
     assert!(matches!(&h.state().action, Some(DialogAction::PreviewTheme(id)) if id == "midnight"));
     h.state_mut().action = None;
-    h.get_by_label(dialogs::THEMES_FOLDER).click();
+    h.get_by_label(dialogs::THEMES_FOLDER).click_accesskit();
     h.run();
     assert!(matches!(h.state().action, Some(DialogAction::OpenThemesFolder)));
     h.state_mut().action = None;
-    h.get_by_label(dialogs::SETTINGS_SAVE).click();
+    h.get_by_label(dialogs::SETTINGS_SAVE).click_accesskit();
     h.run();
     assert!(matches!(&h.state().action, Some(DialogAction::SaveSettings(s)) if s.theme == "midnight"));
 }
@@ -218,12 +221,13 @@ fn queue_nightbot_header_toggles_and_shows_requester() {
     let store = std::sync::Arc::new(crate::cache::store::Store::in_memory(1).unwrap());
     let thumbs = ThumbCache::new(reqwest::Client::new(), rt.handle().clone(), store);
     let state = QueueState { view, nb, st: QueueUi::default(), thumbs: Some(thumbs), out: Vec::new() };
-    let mut h = Harness::builder().with_size(vec2(380.0, 700.0)).build_state(
-        |ctx, s: &mut QueueState| {
+    let mut h = Harness::builder().with_size(vec2(380.0, 700.0)).build_ui_state(
+        |ui, s: &mut QueueState| {
+            let ctx = &ui.ctx().clone();
             if !themed(ctx) {
                 return;
             }
-            egui::CentralPanel::default().show(ctx, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 let thumbs = s.thumbs.as_mut().unwrap();
                 queue::show(ui, &s.view, &mut s.st, thumbs, Some(&s.nb), &mut s.out);
             });
@@ -233,15 +237,15 @@ fn queue_nightbot_header_toggles_and_shows_requester() {
     h.run_steps(2);
     h.get_by_label("2 pedidos");
     assert!(painted_texts(&h).iter().any(|t| t.contains("Pedido por @fulano")), "rótulo de quem pediu na linha");
-    h.get_by_label(NIGHTBOT_MODE).click();
+    h.get_by_label(NIGHTBOT_MODE).click_accesskit();
     h.run_steps(1);
     assert!(h.state().out.iter().any(|a| matches!(a, Action::NightbotMode(false))));
     // Pool comunitário: interruptor visível, contagem e "Gerenciar".
     h.get_by_label("3 músicas no pool");
-    h.get_by_label(dialogs::POOL_TOGGLE).click();
+    h.get_by_label(dialogs::POOL_TOGGLE).click_accesskit();
     h.run_steps(1);
     assert!(h.state().out.iter().any(|a| matches!(a, Action::NightbotPool(true))));
-    h.get_by_label(queue::POOL_MANAGE).click();
+    h.get_by_label(queue::POOL_MANAGE).click_accesskit();
     h.run_steps(1);
     assert!(h.state().out.iter().any(|a| matches!(a, Action::OpenNightbotPool)));
     // Fila do chat vazia sorteando do pool: o cabeçalho avisa.
@@ -273,16 +277,16 @@ fn settings_nightbot_pool_toggle_and_clear_confirmation() {
     h.run();
     scroll_down(&mut h, dialogs::POOL_CLEAR);
     h.get_by_label_contains("12 músicas no pool");
-    h.get_by_label(dialogs::POOL_TOGGLE).click();
+    h.get_by_label(dialogs::POOL_TOGGLE).click_accesskit();
     h.run();
-    h.get_by_label(dialogs::POOL_CLEAR).click();
+    h.get_by_label(dialogs::POOL_CLEAR).click_accesskit();
     h.run();
     assert!(h.state().action.is_none(), "1º clique só pede confirmação");
-    h.get_by_label("Apagar 12 do pool").click();
+    h.get_by_label("Apagar 12 do pool").click_accesskit();
     h.run();
     assert!(matches!(h.state().action, Some(DialogAction::NightbotPoolClear)));
     h.state_mut().action = None;
-    h.get_by_label(dialogs::SETTINGS_SAVE).click();
+    h.get_by_label(dialogs::SETTINGS_SAVE).click_accesskit();
     h.run();
     assert!(matches!(&h.state().action, Some(DialogAction::SaveSettings(s)) if s.nightbot_pool));
 }
@@ -302,8 +306,9 @@ fn nightbot_pool_dialog_lists_removes_and_clears() {
         entries: vec![entry("dQw4w9WgXcQ", "Primeira", Some("fulano")), entry("fJ9rUzIMcZQ", "Segunda", None)],
         confirm_clear: false,
     };
-    let mut h = Harness::builder().with_size(vec2(900.0, 700.0)).build_state(
-        |ctx, s: &mut DialogState| {
+    let mut h = Harness::builder().with_size(vec2(900.0, 700.0)).build_ui_state(
+        |ui, s: &mut DialogState| {
+            let ctx = &ui.ctx().clone();
             if !themed(ctx) {
                 return;
             }
@@ -319,14 +324,14 @@ fn nightbot_pool_dialog_lists_removes_and_clears() {
     h.get_by_label("2 músicas no pool");
     h.get_by_label("@fulano  •  Artista");
     assert_eq!(h.get_all_by_label("3:35").count(), 2);
-    h.get_by_label("Tirar Segunda do pool").click();
+    h.get_by_label("Tirar Segunda do pool").click_accesskit();
     h.run();
     assert!(matches!(&h.state().action, Some(DialogAction::NightbotPoolRemove(id)) if id == "fJ9rUzIMcZQ"));
     h.state_mut().action = None;
-    h.get_by_label(dialogs::POOL_CLEAR).click();
+    h.get_by_label(dialogs::POOL_CLEAR).click_accesskit();
     h.run();
     assert!(h.state().action.is_none());
-    h.get_by_label("Apagar 2 do pool").click();
+    h.get_by_label("Apagar 2 do pool").click_accesskit();
     h.run();
     assert!(matches!(h.state().action, Some(DialogAction::NightbotPoolClear)));
 }

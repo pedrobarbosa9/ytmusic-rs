@@ -29,7 +29,7 @@ fn thumbs() -> ThumbCache {
 /// Fontes/cores do app (uma vez por contexto; `theme::font_bold` exige a família "bold").
 /// `false` no frame em que instala (as fontes só valem no frame seguinte).
 fn themed(ctx: &egui::Context) -> bool {
-    let id = egui::Id::new("phase4-themed");
+    let id = egui::Id::unique("phase4-themed");
     if ctx.data(|d| d.get_temp::<bool>(id).unwrap_or(false)) {
         return true;
     }
@@ -58,20 +58,21 @@ fn track() -> Track {
 
 #[test]
 fn keyboard_shortcuts() {
-    let mut h = Harness::new_state(
-        |ctx, seen: &mut Vec<Shortcuts>| {
+    let mut h = Harness::new_ui_state(
+        |ui, seen: &mut Vec<Shortcuts>| {
+            let ctx = &ui.ctx().clone();
             let s = ctx.input(Shortcuts::read);
             if s != Shortcuts::default() {
                 seen.push(s);
             }
-            egui::CentralPanel::default().show(ctx, |_| {});
+            egui::CentralPanel::default().show(ui, |_| {});
         },
         Vec::new(),
     );
     h.run();
     let mut press = |m: Modifiers, k: Key| {
         h.state_mut().clear();
-        h.press_key_modifiers(m, k);
+        h.key_press_modifiers(m, k);
         h.run();
         h.state().first().map(|s| format!("{s:?}")).unwrap_or_default()
     };
@@ -101,12 +102,13 @@ struct RowState {
 
 fn row_harness() -> Harness<'static, RowState> {
     let state = RowState { thumbs: thumbs(), track: track(), actions: Vec::new() };
-    Harness::builder().with_size(vec2(900.0, 500.0)).build_state(
-        |ctx, s: &mut RowState| {
+    Harness::builder().with_size(vec2(900.0, 500.0)).build_ui_state(
+        |ui, s: &mut RowState| {
+            let ctx = &ui.ctx().clone();
             if !themed(ctx) {
                 return;
             }
-            egui::CentralPanel::default().show(ctx, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 let rect = egui::Rect::from_min_size(ui.cursor().min, vec2(860.0, widgets::TRACK_ROW_H));
                 let (_, acts) = widgets::track_row(ui, rect, 0, &s.track, &mut s.thumbs, true, false, RowExtra::None, crate::ui::likes::RowLikes::NONE);
                 s.actions.extend(acts);
@@ -120,7 +122,7 @@ fn row_harness() -> Harness<'static, RowState> {
 fn track_kebab_menu_has_unified_items() {
     let mut h = row_harness();
     h.run();
-    h.get_by_label(labels::MORE).click();
+    h.get_by_label(labels::MORE).click_accesskit();
     h.run();
     for l in [
         labels::RADIO,
@@ -134,7 +136,7 @@ fn track_kebab_menu_has_unified_items() {
     ] {
         assert!(h.query_by_label(l).is_some(), "falta \"{l}\" no menu ⋮");
     }
-    h.get_by_label(labels::COPY_LINK).click();
+    h.get_by_label(labels::COPY_LINK).click_accesskit();
     h.run();
     assert!(
         h.state().actions.iter().any(|a| matches!(a, Action::CopyLink(u) if u == "https://music.youtube.com/watch?v=dQw4w9WgXcQ")),
@@ -147,11 +149,11 @@ fn track_kebab_menu_has_unified_items() {
 fn multiple_artists_open_a_submenu() {
     let mut h = row_harness();
     h.run();
-    h.get_by_label(labels::MORE).click();
+    h.get_by_label(labels::MORE).click_accesskit();
     h.run();
-    h.get_by_label(labels::GO_ARTIST).click();
+    h.get_by_label(labels::GO_ARTIST).click_accesskit();
     h.run();
-    h.get_by_label("Artista A").click();
+    h.get_by_label("Artista A").click_accesskit();
     h.run();
     assert!(
         h.state().actions.iter().any(|a| matches!(a, Action::Browse(t) if t.browse_id == "UCaaaaaaaaaaaaaaaaaaaaaa")),
@@ -165,9 +167,9 @@ fn multiple_artists_open_a_submenu() {
     h.state_mut().track = single;
     h.state_mut().actions.clear();
     h.run();
-    h.get_by_label(labels::MORE).click();
+    h.get_by_label(labels::MORE).click_accesskit();
     h.run();
-    h.get_by_label(labels::GO_ARTIST).click();
+    h.get_by_label(labels::GO_ARTIST).click_accesskit();
     h.run();
     assert!(h.state().actions.iter().any(|a| matches!(a, Action::Browse(t) if t.browse_id == "UCs")));
 }
@@ -176,9 +178,9 @@ fn multiple_artists_open_a_submenu() {
 fn go_to_album_uses_browse_id() {
     let mut h = row_harness();
     h.run();
-    h.get_by_label(labels::MORE).click();
+    h.get_by_label(labels::MORE).click_accesskit();
     h.run();
-    h.get_by_label(labels::GO_ALBUM).click();
+    h.get_by_label(labels::GO_ALBUM).click_accesskit();
     h.run();
     assert!(h.state().actions.iter().any(|a| matches!(a, Action::Browse(t) if *t == BrowseTarget::new("MPREb_teste"))));
 }
@@ -198,8 +200,9 @@ fn dialog_harness(dialog: Dialog) -> Harness<'static, DialogState> {
         ("PLroad".to_owned(), "Rock na estrada".to_owned()),
     ];
     let state = DialogState { dialog, playlists, action: None };
-    Harness::builder().with_size(vec2(900.0, 800.0)).build_state(
-        |ctx, s: &mut DialogState| {
+    Harness::builder().with_size(vec2(900.0, 800.0)).build_ui_state(
+        |ui, s: &mut DialogState| {
+            let ctx = &ui.ctx().clone();
             if !themed(ctx) {
                 return;
             }
@@ -229,7 +232,7 @@ fn add_to_playlist_filters_and_adds_all_ids() {
     h.run();
     assert!(h.query_by_label("Jazz para estudar").is_none(), "filtro esconde o que não casa");
     assert!(h.query_by_label("Rock na estrada").is_some());
-    h.get_by_label("Rock na estrada").click();
+    h.get_by_label("Rock na estrada").click_accesskit();
     h.run();
     match &h.state().action {
         Some(DialogAction::AddTo { playlist_id, video_ids }) => {
@@ -239,7 +242,7 @@ fn add_to_playlist_filters_and_adds_all_ids() {
         _ => panic!("esperava AddTo"),
     }
     h.state_mut().action = None;
-    h.get_by_label(dialogs::NEW_PLAYLIST).click();
+    h.get_by_label(dialogs::NEW_PLAYLIST).click_accesskit();
     h.run();
     assert!(matches!(&h.state().action, Some(DialogAction::NewPlaylistWith(v)) if *v == ids));
     assert_eq!(dialogs::filter_playlists(&h.state().playlists, "  JAZZ ").len(), 1, "sem diferenciar maiúsculas");
@@ -251,14 +254,14 @@ fn settings_block_invalid_hotkeys() {
     draft.hotkeys.next = "ctrl+banana".into();
     let mut h = dialog_harness(Dialog::Settings { draft, storage: Default::default(), about: Default::default(), ytdlp: Default::default(), nightbot: Default::default(), themes: Vec::new(), system: Default::default() });
     h.run();
-    h.get_by_label(dialogs::SETTINGS_SAVE).click();
+    h.get_by_label(dialogs::SETTINGS_SAVE).click_accesskit();
     h.run();
     assert!(h.state().action.is_none(), "atalho inválido não salva");
     if let Dialog::Settings { draft, .. } = &mut h.state_mut().dialog {
         draft.hotkeys.next = "ctrl+alt+KeyN".into();
     }
     h.run();
-    h.get_by_label(dialogs::SETTINGS_SAVE).click();
+    h.get_by_label(dialogs::SETTINGS_SAVE).click_accesskit();
     h.run();
     assert!(matches!(&h.state().action, Some(DialogAction::SaveSettings(s)) if s.hotkeys.next == "ctrl+alt+KeyN"));
 }
@@ -269,7 +272,7 @@ fn settings_update_ytdlp_button() {
     let mut h = dialog_harness(Dialog::Settings { draft: Settings::default(), storage: Default::default(), about: Default::default(), ytdlp: panel, nightbot: Default::default(), themes: Vec::new(), system: Default::default() });
     h.run();
     h.get_by_label("Versão 2026.11.23");
-    h.get_by_label(dialogs::UPDATE_YTDLP).click();
+    h.get_by_label(dialogs::UPDATE_YTDLP).click_accesskit();
     h.run();
     assert!(matches!(h.state().action, Some(DialogAction::UpdateYtdlp)));
     // Atualizando: spinner no lugar do botão; depois, o resultado aparece na tela.
@@ -300,12 +303,13 @@ struct BarHarness {
 
 fn bar_harness() -> Harness<'static, BarHarness> {
     let state = BarHarness { thumbs: thumbs(), ui: PlayerUi::default(), track: track(), sleep: None, action: None };
-    Harness::builder().with_size(vec2(1300.0, 500.0)).build_state(
-        |ctx, s: &mut BarHarness| {
+    Harness::builder().with_size(vec2(1300.0, 500.0)).build_ui_state(
+        |ui, s: &mut BarHarness| {
+            let ctx = &ui.ctx().clone();
             if !themed(ctx) {
                 return;
             }
-            egui::TopBottomPanel::bottom("bar").exact_height(player_bar::BAR_HEIGHT).show(ctx, |ui| {
+            egui::Panel::bottom("bar").exact_size(player_bar::BAR_HEIGHT).show(ui, |ui| {
                 let bar = BarState {
                     track: Some(&s.track),
                     loading: false,
@@ -332,11 +336,11 @@ fn player_menu_sleep_timer_and_add_to_playlist() {
     let mut h = bar_harness();
     h.run();
     assert!(h.query_by_label_contains("0:42").is_some(), "posição restaurada aparece parada");
-    h.get_by_label(labels::MORE).click();
+    h.get_by_label(labels::MORE).click_accesskit();
     h.run();
-    h.get_by_label(player_bar::SLEEP_MENU).click();
+    h.get_by_label(player_bar::SLEEP_MENU).click_accesskit();
     h.run();
-    h.get_by_label("15 minutos").click();
+    h.get_by_label("15 minutos").click_accesskit();
     h.run();
     match h.state().action {
         Some(PlayerAction::Sleep(Some(SleepTimer::At(at)))) => {
@@ -346,9 +350,9 @@ fn player_menu_sleep_timer_and_add_to_playlist() {
         _ => panic!("esperava o timer de 15 min"),
     }
     h.state_mut().action = None;
-    h.get_by_label(labels::MORE).click();
+    h.get_by_label(labels::MORE).click_accesskit();
     h.run();
-    h.get_by_label(labels::ADD_TO_PLAYLIST).click();
+    h.get_by_label(labels::ADD_TO_PLAYLIST).click_accesskit();
     h.run();
     assert!(
         matches!(&h.state().action, Some(PlayerAction::Song(Action::OpenAddToPlaylist { video_ids, .. })) if video_ids == &["dQw4w9WgXcQ".to_owned()])
@@ -357,9 +361,9 @@ fn player_menu_sleep_timer_and_add_to_playlist() {
     h.state_mut().sleep = Some(SleepTimer::EndOfTrack);
     h.run();
     assert!(h.query_by_label("💤 fim da faixa").is_some(), "timer ativo aparece na barra");
-    h.get_by_label(labels::MORE).click();
+    h.get_by_label(labels::MORE).click_accesskit();
     h.run();
-    h.get_by_label(player_bar::MINI_PLAYER).click();
+    h.get_by_label(player_bar::MINI_PLAYER).click_accesskit();
     h.run();
     assert!(matches!(h.state().action, Some(PlayerAction::ToggleMini)));
 }
@@ -370,9 +374,9 @@ fn player_menu_sleep_timer_and_add_to_playlist() {
 fn new_icons_have_glyphs() {
     let ctx = egui::Context::default();
     super::theme::install(&ctx);
-    let _ = ctx.run(egui::RawInput::default(), |_| {});
+    ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
     let icons = ["💿", "👤", "🔗", "💤", "🗕", "🗖", "📌", "📍", "💖", "⚠", "✖", "📻", "➕", "⬇", "☰", "▶", "⏮", "⏭", "⏸"];
-    let missing: Vec<String> = ctx.fonts(|f| {
+    let missing: Vec<String> = ctx.fonts_mut(|f| {
         icons
             .iter()
             .flat_map(|i| i.chars())

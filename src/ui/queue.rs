@@ -53,7 +53,7 @@ fn nightbot_header(ui: &mut Ui, nb: &NbStatus, out: &mut Vec<Action>) {
         } else {
             "Tocar os pedidos do chat (Nightbot Song Request) antes da fila"
         });
-        resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, nb.mode, NIGHTBOT_MODE));
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, nb.mode, NIGHTBOT_MODE));
         if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
             out.push(Action::NightbotMode(!nb.mode));
         }
@@ -140,6 +140,8 @@ pub fn show(ui: &mut Ui, view: &PlayerView, st: &mut QueueUi, thumbs: &mut Thumb
         for i in range {
             let t = &q.items[i];
             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click_and_drag());
+            // egui 0.37: sem `WidgetInfo` a linha não entra na árvore de acessibilidade.
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{} — {}", t.title, t.artist)));
             let current = q.index == Some(i);
             if resp.drag_started() {
                 st.dragging = Some(i);
@@ -183,18 +185,18 @@ pub fn show(ui: &mut Ui, view: &PlayerView, st: &mut QueueUi, thumbs: &mut Thumb
                     // Promover só faz sentido para quem ainda espera na fila do Nightbot.
                     if r.source == RequestSource::Queue && !current && ui.button(PROMOTE).clicked() {
                         out.push(Action::NightbotPromote(r.id.clone()));
-                        ui.close_menu();
+                        super::widgets::close_menus(ui);
                     }
                     if ui.button(SKIP_UNPOOL).clicked() {
                         out.push(Action::NightbotSkipUnpool(i));
-                        ui.close_menu();
+                        super::widgets::close_menus(ui);
                     }
                 }
                 if !current {
                     ui.separator();
                     if ui.button("✖  Remover da fila").clicked() {
                         out.push(Action::QueueRemove(i));
-                        ui.close_menu();
+                        super::widgets::close_menus(ui);
                     }
                 }
             });

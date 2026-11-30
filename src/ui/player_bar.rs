@@ -131,8 +131,8 @@ fn song_video_switch(ui: &mut Ui, rect: Rect, is_video: bool) -> bool {
     ui.painter().rect_filled(rect, 14, theme::surface());
     for (i, (label, active)) in [("Música", !is_video), ("Vídeo", is_video)].into_iter().enumerate() {
         let r = Rect::from_min_size(pos2(rect.left() + half * i as f32, rect.top()), vec2(half, rect.height()));
-        let resp = ui.interact(r, ui.id().with(("song-video", i)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+        let resp = ui.interact(r, ui.scope_id().with(("song-video", i)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
         if active {
             ui.painter().rect_filled(r.shrink(2.0), 12, theme::text());
         }
@@ -230,7 +230,7 @@ pub fn show(
     });
     let time = format!("{} / {}", fmt_duration(Duration::from_secs_f32(pos_s)), fmt_duration(dur));
     let r = ui.painter().text(pos2(controls.right() + 4.0, cy), Align2::LEFT_CENTER, &time, theme::font(12.0), theme::text_dim());
-    ui.interact(r, ui.id().with("time"), Sense::hover()).widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &time));
+    ui.interact(r, ui.scope_id().with("time"), Sense::hover()).widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &time));
     let mut left_edge = r.right();
     // Origem do áudio (acima do tempo): arquivo baixado ou rede.
     if track.is_some() && status.state != PlaybackState::Stopped {
@@ -241,16 +241,16 @@ pub fn show(
         };
         let r = ui.painter().text(pos2(controls.right() + 4.0, cy - 16.0), Align2::LEFT_CENTER, label, theme::font(11.0), color);
         left_edge = left_edge.max(r.right());
-        let resp = ui.interact(r, ui.id().with("source"), Sense::hover());
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label));
+        let resp = ui.interact(r, ui.scope_id().with("source"), Sense::hover());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, label));
         resp.on_hover_text(hint);
     }
     if let Some(s) = bar.sleep {
         let label = sleep_label(s);
         let r = ui.painter().text(pos2(controls.right() + 4.0, cy + 16.0), Align2::LEFT_CENTER, &label, theme::font(12.0), theme::accent());
         left_edge = left_edge.max(r.right());
-        let resp = ui.interact(r, ui.id().with("sleep-indicator"), Sense::hover());
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &label));
+        let resp = ui.interact(r, ui.scope_id().with("sleep-indicator"), Sense::hover());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &label));
         resp.on_hover_text("Timer de desligamento ativo");
     }
 
@@ -287,13 +287,13 @@ pub fn show(
                 let disliked = bar.like == Some(LikeStatus::Dislike);
                 if !compact {
                     let r = toggle_button(ui, "👍", 16.0, liked).on_hover_text(if liked { "Remover Gostei" } else { "Gostei" });
-                    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Gostei"));
+                    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Gostei"));
                     if r.clicked() {
                         action = Some(PlayerAction::SetLike(if liked { LikeStatus::Indifferent } else { LikeStatus::Like }));
                     }
                     let r = toggle_button(ui, "👎", 16.0, disliked)
                         .on_hover_text(if disliked { "Remover Não gostei" } else { "Não gostei" });
-                    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Não gostei"));
+                    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Não gostei"));
                     if r.clicked() {
                         action = Some(PlayerAction::SetLike(if disliked { LikeStatus::Indifferent } else { LikeStatus::Dislike }));
                     }
@@ -303,7 +303,7 @@ pub fn show(
                 let mut sleep_pick = None;
                 let mut mini = false;
                 let mut like_pick = None;
-                kebab(ui, k, ui.id().with("bar-menu"), true, |ui| {
+                kebab(ui, k, ui.scope_id().with("bar-menu"), true, |ui| {
                     if compact {
                         let label = if liked { "👍  Remover Gostei" } else { "👍  Gostei" };
                         if ui.button(label).clicked() {
@@ -366,20 +366,20 @@ pub fn show(
                 Repeat::One => ("🔂", true),
             };
             let r = toggle_button(ui, icon, 18.0, on).on_hover_text(bar.repeat.label());
-            r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Repetir"));
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Repetir"));
             if r.clicked() {
                 action = Some(PlayerAction::Repeat);
             }
             let r = toggle_button(ui, "🔀", 18.0, bar.shuffle)
                 .on_hover_text(if bar.shuffle { "Aleatório: ligado" } else { "Aleatório: desligado" });
-            r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Aleatório"));
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Aleatório"));
             if r.clicked() {
                 action = Some(PlayerAction::Shuffle);
             }
             ui.add_space(6.0);
             ui.spacing_mut().slider_width = if narrow { 64.0 } else { 100.0 };
             let before = st.volume;
-            let slider = ui.add(egui::Slider::new(&mut st.volume, 0.0..=1.0).show_value(false));
+            let slider = ui.name_inputs("Volume", |ui| ui.add(egui::Slider::new(&mut st.volume, 0.0..=1.0).show_value(false)));
             if slider.changed() && st.volume != before {
                 st.muted = false;
                 action = Some(PlayerAction::Volume(st.effective_volume()));

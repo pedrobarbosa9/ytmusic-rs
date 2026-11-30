@@ -69,7 +69,7 @@ fn v12_app_close_asks_then_remembers() {
     h.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
     h.run_steps(2);
     assert!(matches!(h.state().dialog, Some(Dialog::Close { remember: true })), "o X abre o diálogo");
-    h.get_by_label(dialogs::CLOSE_EXIT).click();
+    h.get_by_label(dialogs::CLOSE_EXIT).click_accesskit();
     h.run_steps(2);
     assert!(h.state().exiting, "Sair confirmado");
     assert_eq!(h.state().settings.close_action, CloseAction::Exit, "escolha lembrada");
@@ -82,7 +82,7 @@ fn v12_app_filter_with_shortcut() {
     let total = h.state().nav.current().page().map_or(0, |p| p.tracks.len());
     assert!(total > 3, "fixture com faixas ({total})");
     let first = h.state().nav.current().page().unwrap().tracks[2].title.clone();
-    h.press_key_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, Key::F);
+    h.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, Key::F);
     h.run_steps(3);
     let word: String = first.split_whitespace().max_by_key(|w| w.chars().count()).unwrap_or(&first).to_owned();
     // Dois campos (busca do topo e filtro): o atalho deixa o filtro com o foco.

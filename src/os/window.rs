@@ -290,9 +290,19 @@ mod tests {
     #[test]
     fn hidden_window_never_requests_repaint() {
         let ctx = egui::Context::default();
+        // egui 0.37: um contexto novo pede alguns frames iniciais (layout/fontes).
+        for _ in 0..8 {
+            if !ctx.has_requested_repaint() {
+                break;
+            }
+            ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
+        }
+        assert!(!ctx.has_requested_repaint(), "contexto ocioso");
         HIDDEN.store(true, Ordering::Release);
         request_repaint(&ctx);
-        assert!(!ctx.has_requested_repaint(), "oculta: nada acorda o egui");
+        let woke = ctx.has_requested_repaint();
+        HIDDEN.store(false, Ordering::Release);
+        assert!(!woke, "oculta: nada acorda o egui");
         HIDDEN.store(false, Ordering::Release);
         request_repaint(&ctx);
         assert!(ctx.has_requested_repaint());

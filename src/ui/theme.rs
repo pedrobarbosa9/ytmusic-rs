@@ -642,7 +642,7 @@ pub fn install(ctx: &egui::Context) {
 
     apply(ctx, Palette::DEFAULT);
 
-    ctx.style_mut(|s| {
+    ctx.global_style_mut(|s| {
         s.spacing.item_spacing = egui::vec2(8.0, 6.0);
         s.spacing.button_padding = egui::vec2(12.0, 6.0);
         s.spacing.scroll.floating = true;

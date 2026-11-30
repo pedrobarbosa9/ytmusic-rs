@@ -20,7 +20,7 @@ use crate::audio::eq::{EqPreset, EqSettings};
 use crate::models::{RequestSource, Settings, SongRequest, Track, Vote, VoteStatus};
 
 fn themed(ctx: &egui::Context) -> bool {
-    let id = egui::Id::new("v12-themed");
+    let id = egui::Id::unique("v12-themed");
     if ctx.data(|d| d.get_temp::<bool>(id).unwrap_or(false)) {
         return true;
     }
@@ -43,20 +43,21 @@ fn track(id: &str, title: &str, artist: &str, secs: u64) -> Track {
 
 #[test]
 fn v12_shortcuts_volume_shuffle_repeat_queue_filter() {
-    let mut h = Harness::builder().with_size(vec2(300.0, 200.0)).build_state(
-        |ctx, seen: &mut Vec<Shortcuts>| {
+    let mut h = Harness::builder().with_size(vec2(300.0, 200.0)).build_ui_state(
+        |ui, seen: &mut Vec<Shortcuts>| {
+            let ctx = &ui.ctx().clone();
             let s = ctx.input(Shortcuts::read);
             if s != Shortcuts::default() {
                 seen.push(s);
             }
-            egui::CentralPanel::default().show(ctx, |_| {});
+            egui::CentralPanel::default().show(ui, |_| {});
         },
         Vec::new(),
     );
     h.run();
     let mut press = |m: Modifiers, k: Key| {
         h.state_mut().clear();
-        h.press_key_modifiers(m, k);
+        h.key_press_modifiers(m, k);
         h.run();
         h.state_mut().pop()
     };
@@ -83,8 +84,9 @@ struct DialogState {
 }
 
 fn dialog_harness(dialog: Dialog) -> Harness<'static, DialogState> {
-    Harness::builder().with_size(vec2(900.0, 900.0)).build_state(
-        |ctx, s: &mut DialogState| {
+    Harness::builder().with_size(vec2(900.0, 900.0)).build_ui_state(
+        |ui, s: &mut DialogState| {
+            let ctx = &ui.ctx().clone();
             if !themed(ctx) {
                 return;
             }
@@ -100,15 +102,15 @@ fn dialog_harness(dialog: Dialog) -> Harness<'static, DialogState> {
 fn v12_close_dialog_choices_and_remember() {
     let mut h = dialog_harness(Dialog::Close { remember: true });
     h.run();
-    h.get_by_label(dialogs::CLOSE_TRAY).click();
+    h.get_by_label(dialogs::CLOSE_TRAY).click_accesskit();
     h.run();
     assert!(matches!(h.state().action, Some(DialogAction::CloseChoice { tray: true, remember: true })));
 
     let mut h = dialog_harness(Dialog::Close { remember: true });
     h.run();
-    h.get_by_label(dialogs::CLOSE_REMEMBER).click();
+    h.get_by_label(dialogs::CLOSE_REMEMBER).click_accesskit();
     h.run();
-    h.get_by_label(dialogs::CLOSE_EXIT).click();
+    h.get_by_label(dialogs::CLOSE_EXIT).click_accesskit();
     h.run();
     assert!(
         matches!(h.state().action, Some(DialogAction::CloseChoice { tray: false, remember: false })),
@@ -117,7 +119,7 @@ fn v12_close_dialog_choices_and_remember() {
 
     let mut h = dialog_harness(Dialog::Close { remember: true });
     h.run();
-    h.get_by_label("Cancelar").click();
+    h.get_by_label("Cancelar").click_accesskit();
     h.run();
     assert!(matches!(h.state().action, Some(DialogAction::Close)));
 }
@@ -136,7 +138,7 @@ fn v12_duplicates_dialog_adds_all_or_only_missing() {
     let mut h = dialog_harness(mk());
     h.run();
     assert!(h.query_by_label_contains("1 das 3 músicas já estão na playlist \"Rock\"").is_some());
-    h.get_by_label(dialogs::DUP_SKIP).click();
+    h.get_by_label(dialogs::DUP_SKIP).click_accesskit();
     h.run();
     match &h.state().action {
         Some(DialogAction::AddToConfirmed { playlist_id, video_ids }) => {
@@ -147,7 +149,7 @@ fn v12_duplicates_dialog_adds_all_or_only_missing() {
     }
     let mut h = dialog_harness(mk());
     h.run();
-    h.get_by_label(dialogs::DUP_ADD_ANYWAY).click();
+    h.get_by_label(dialogs::DUP_ADD_ANYWAY).click_accesskit();
     h.run();
     assert!(matches!(&h.state().action, Some(DialogAction::AddToConfirmed { video_ids, .. }) if video_ids.len() == 3));
     assert_eq!(
@@ -172,7 +174,7 @@ fn settings_dialog(draft: Settings, system: SystemPanel) -> Harness<'static, Dia
 fn v12_settings_eq_preset_previews_and_marks_custom() {
     let mut h = settings_dialog(Settings::default(), SystemPanel::default());
     h.run();
-    h.get_by_label(dialogs::EQ_ENABLE).click();
+    h.get_by_label(dialogs::EQ_ENABLE).click_accesskit();
     h.run();
     assert!(matches!(h.state().action, Some(DialogAction::PreviewEq(EqSettings { enabled: true, .. }))));
     // Preset pelo ComboBox (o 2º combo da seção de áudio, logo depois do dispositivo).
@@ -181,9 +183,9 @@ fn v12_settings_eq_preset_previews_and_marks_custom() {
     let combos: Vec<_> = h.query_all_by_role(egui::accesskit::Role::ComboBox).collect();
     assert!(combos.len() >= 5, "{} combos", combos.len());
     let flat = combos.get(3);
-    flat.expect("combo do preset").click();
+    flat.expect("combo do preset").click_accesskit();
     h.run();
-    h.get_by_label(EqPreset::BassBoost.label()).click();
+    h.get_by_label(EqPreset::BassBoost.label()).click_accesskit();
     h.run();
     let Dialog::Settings { draft, .. } = &h.state().dialog else { panic!() };
     assert_eq!(draft.eq_preset, EqPreset::BassBoost);
@@ -203,15 +205,15 @@ fn v12_settings_device_autostart_and_shortcut() {
     let mut h = settings_dialog(Settings::default(), system);
     h.run();
     let device = h.query_all_by_role(egui::accesskit::Role::ComboBox).nth(2).expect("combo do dispositivo");
-    device.click();
+    device.click_accesskit();
     h.run();
-    h.get_by_label("Voicemeeter Input").click();
+    h.get_by_label("Voicemeeter Input").click_accesskit();
     h.run();
     assert!(matches!(&h.state().action, Some(DialogAction::PreviewDevice(d)) if d == "Voicemeeter Input"));
-    h.get_by_label(dialogs::AUTOSTART).click();
+    h.get_by_label(dialogs::AUTOSTART).click_accesskit();
     h.run();
     assert!(matches!(h.state().action, Some(DialogAction::SetAutostart(true))));
-    h.get_by_label(dialogs::START_MENU_SHORTCUT).click();
+    h.get_by_label(dialogs::START_MENU_SHORTCUT).click_accesskit();
     h.run();
     assert!(matches!(h.state().action, Some(DialogAction::CreateStartMenuShortcut)));
 }
@@ -221,7 +223,7 @@ fn v12_settings_save_keeps_new_fields() {
     let draft = Settings { crossfade_secs: 3, nightbot_max_minutes: 7, obs_files: true, ..Default::default() };
     let mut h = settings_dialog(draft.clone(), SystemPanel::default());
     h.run();
-    h.get_by_label(dialogs::SETTINGS_SAVE).click();
+    h.get_by_label(dialogs::SETTINGS_SAVE).click_accesskit();
     h.run();
     match &h.state().action {
         Some(DialogAction::SaveSettings(s)) => assert_eq!(**s, draft),
@@ -243,12 +245,13 @@ fn rows_harness(tracks: Vec<Track>, logged_in: bool) -> Harness<'static, RowStat
     let rt = Box::leak(Box::new(tokio::runtime::Builder::new_current_thread().build().unwrap()));
     let store = std::sync::Arc::new(crate::cache::store::Store::in_memory(1).unwrap());
     let thumbs = ThumbCache::new(reqwest::Client::new(), rt.handle().clone(), store);
-    Harness::builder().with_size(vec2(900.0, 300.0)).build_state(
-        |ctx, s: &mut RowState| {
+    Harness::builder().with_size(vec2(900.0, 300.0)).build_ui_state(
+        |ui, s: &mut RowState| {
+            let ctx = &ui.ctx().clone();
             if !themed(ctx) {
                 return;
             }
-            egui::CentralPanel::default().show(ctx, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 let rows = RowLikes::new(&s.likes, s.logged_in);
                 for (i, t) in s.tracks.iter().enumerate() {
                     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), TRACK_ROW_H), egui::Sense::hover());
@@ -296,7 +299,7 @@ fn v12_vote_buttons_in_collaborative_rows() {
     h.run();
     let ups: Vec<_> = h.query_all_by_label(widgets::VOTE_UP).collect();
     assert_eq!(ups.len(), 1, "só a faixa da colaborativa tem votos");
-    h.get_by_label(widgets::VOTE_DOWN).click();
+    h.get_by_label(widgets::VOTE_DOWN).click_accesskit();
     h.run();
     assert!(matches!(h.state().actions.last(), Some(Action::Vote { item_id, up: false }) if item_id == "56B44F6D10557CC6"));
     // Sem login: placar visível, botões desabilitados (nenhuma ação).
@@ -304,7 +307,7 @@ fn v12_vote_buttons_in_collaborative_rows() {
     t.vote = Some(Box::new(vote(VoteStatus::None, 1)));
     let mut h = rows_harness(vec![t], false);
     h.run();
-    h.get_by_label(widgets::VOTE_UP).click();
+    h.get_by_label(widgets::VOTE_UP).click_accesskit();
     h.run();
     assert!(h.state().actions.is_empty());
 }

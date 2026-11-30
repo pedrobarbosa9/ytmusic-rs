@@ -257,7 +257,7 @@ mod tests {
         for i in 0..300u32 {
             let key: Key = (format!("https://i.ytimg.com/{i}"), 64, Shape::Square);
             cache.frame += 1;
-            let tex = ctx.load_texture("t", ColorImage::new([4, 4], egui::Color32::RED), TextureOptions::LINEAR);
+            let tex = ctx.load_texture("t", ColorImage::filled([4, 4], egui::Color32::RED), TextureOptions::LINEAR);
             cache.entries.insert(key, Entry::Ready { tex, last_used: cache.frame });
             cache.frame += 1;
             cache.end_frame();

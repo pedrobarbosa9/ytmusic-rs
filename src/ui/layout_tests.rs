@@ -120,7 +120,7 @@ fn bands(h: &Harness<'_, YtmApp>, screen: Rect) -> (f32, f32) {
 
 /// Retorna a lista de problemas encontrados.
 fn audit(h: &Harness<'_, YtmApp>, label: &str, whole_screen: bool) -> Vec<String> {
-    let screen = Rect::from_min_size(pos2(0.0, 0.0), h.state().ctx.screen_rect().size());
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), h.state().ctx.content_rect().size());
     let (top, bottom) = bands(h, screen);
     let top_band = Rect::from_min_max(screen.min, pos2(screen.right(), top));
     let bottom_band = Rect::from_min_max(pos2(0.0, bottom), screen.max);
@@ -149,8 +149,10 @@ fn audit(h: &Harness<'_, YtmApp>, label: &str, whole_screen: bool) -> Vec<String
     let ppp = h.state().ctx.pixels_per_point();
     let mut ctrls: Vec<(Rect, String)> = Vec::new();
     for group in ["top-bar", "banner", "player-bar", "mini-player"] {
-        let id = egui::accesskit::NodeId(egui::Id::new(("a11y-group", group)).value());
-        if let Some(node) = find_node(h.kittest_state().root(), id) {
+        // egui 0.37: o grupo é o próprio `Ui` do painel, rotulado por `a11y_group`.
+        let mut nodes = Vec::new();
+        find_groups(h.root(), group, &mut nodes);
+        for node in nodes {
             collect_controls(node, &mut ctrls);
         }
     }
@@ -162,7 +164,7 @@ fn audit(h: &Harness<'_, YtmApp>, label: &str, whole_screen: bool) -> Vec<String
     println!("{label}: {band_texts} textos e {} controles nas faixas fixas", ctrls.len());
     if std::env::var_os("YTM_LAYOUT_DEBUG").is_some() {
         let mut every = Vec::new();
-        collect_controls(h.kittest_state().root(), &mut every);
+        collect_controls(h.root(), &mut every);
         println!("  faixas: topo<{top:.0} rodapé>{bottom:.0}; na faixa: {:?}", ctrls.iter().map(|(r, n)| format!("{n}@{:.0},{:.0}", r.center().x, r.center().y)).collect::<Vec<_>>());
         println!("  todos: {:?}", every.iter().map(|(r, n)| format!("{n}@{:.0},{:.0}", r.center().x, r.center().y)).collect::<Vec<_>>());
     }
@@ -185,27 +187,45 @@ fn audit(h: &Harness<'_, YtmApp>, label: &str, whole_screen: bool) -> Vec<String
     problems
 }
 
-fn find_node(node: egui_kittest::kittest::Node<'_>, id: egui::accesskit::NodeId) -> Option<egui_kittest::kittest::Node<'_>> {
-    if node.id() == id {
-        return Some(node);
+/// Nós `Group` com o rótulo do painel fixo (pode haver mais de um banner).
+fn find_groups<'t>(node: egui_kittest::Node<'t>, label: &str, out: &mut Vec<egui_kittest::Node<'t>>) {
+    use egui_kittest::kittest::NodeT;
+    let ak = node.accesskit_node();
+    if ak.role() == egui::accesskit::Role::Group && ak.label().as_deref() == Some(label) {
+        out.push(node);
+        return;
     }
-    node.query_all(egui_kittest::kittest::by().recursive(false)).find_map(|c| find_node(c, id))
+    for c in node.children() {
+        find_groups(c, label, out);
+    }
 }
 
-fn collect_controls(node: egui_kittest::kittest::Node<'_>, out: &mut Vec<(Rect, String)>) {
+fn collect_controls(node: egui_kittest::Node<'_>, out: &mut Vec<(Rect, String)>) {
     use egui::accesskit::Role;
-    let control = matches!(node.role(), Role::Button | Role::Slider | Role::Link | Role::CheckBox | Role::TextInput | Role::ComboBox)
-        || node.is_clickable();
-    if control && !node.is_hidden()
-    {
-        if let Some(b) = node.bounding_box() {
+    use egui_kittest::kittest::NodeT;
+    let ak = node.accesskit_node();
+    let control = matches!(
+        ak.role(),
+        Role::Button
+            | Role::Slider
+            | Role::Link
+            | Role::CheckBox
+            | Role::TextInput
+            | Role::ComboBox
+            | Role::RadioButton
+            | Role::ColorWell
+            | Role::MenuItem
+            | Role::MenuItemCheckBox
+    );
+    if control && !ak.is_hidden() {
+        if let Some(b) = ak.bounding_box() {
             let r = Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32));
             if r.is_positive() {
-                out.push((r, node.label().unwrap_or_default()));
+                out.push((r, ak.label().unwrap_or_default()));
             }
         }
     }
-    for child in node.query_all(egui_kittest::kittest::by().recursive(false)) {
+    for child in node.children() {
         collect_controls(child, out);
     }
 }
@@ -267,15 +287,10 @@ fn layout_mini_player() {
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
-fn physical_to_logical(h: &Harness<'_, YtmApp>, b: egui::accesskit::Rect) -> Rect {
-    let ppp = h.state().ctx.pixels_per_point();
-    Rect::from_min_max(pos2(b.x0 as f32 / ppp, b.y0 as f32 / ppp), pos2(b.x1 as f32 / ppp, b.y1 as f32 / ppp))
-}
-
 /// Botões presentes agora (para descobrir os itens de um menu recém-aberto).
 fn buttons(h: &Harness<'_, YtmApp>) -> Vec<(Rect, String)> {
     let mut v = Vec::new();
-    collect_controls(h.kittest_state().root(), &mut v);
+    collect_controls(h.root(), &mut v);
     let ppp = h.state().ctx.pixels_per_point();
     v.into_iter().map(|(r, n)| (Rect::from_min_max((r.min.to_vec2() / ppp).to_pos2(), (r.max.to_vec2() / ppp).to_pos2()), n)).collect()
 }
@@ -297,11 +312,10 @@ fn layout_menus_near_edges_stay_on_screen() {
         let button = {
             let node = h
                 .get_all_by_label(widgets::labels::MORE)
-                .filter(|n| n.bounding_box().is_some_and(|b| physical_to_logical(&h, b).center().y > bar_top))
-                .last()
+                .rfind(|n| n.rect().center().y > bar_top)
                 .expect("⋮ da barra do player");
-            let r = physical_to_logical(&h, node.bounding_box().unwrap());
-            node.click();
+            let r = node.rect();
+            node.click_accesskit();
             r
         };
         h.run_steps(3);
@@ -311,24 +325,26 @@ fn layout_menus_near_edges_stay_on_screen() {
             assert!(screen.contains_rect(*r), "{size:?}: item {name:?} fora da tela: {r:?}");
             assert!(r.bottom() <= button.top() + 1.0, "{size:?}: menu do rodapé deveria abrir para cima ({name:?} {r:?}, botão {button:?})");
         }
-        h.press_key(egui::Key::Escape);
+        h.key_press(egui::Key::Escape);
         h.run_steps(2);
 
         // 2) Clique direito na última linha visível da fila (canto inferior direito).
+        h.run_steps(2);
         let before = buttons(&h);
-        let at = pos2(size[0] - 20.0, bar_top - 12.0);
-        for pressed in [true, false] {
-            h.input_mut().events.push(egui::Event::PointerMoved(at));
-            h.input_mut().events.push(egui::Event::PointerButton {
-                pos: at,
-                button: egui::PointerButton::Secondary,
-                pressed,
-                modifiers: Default::default(),
-            });
-            h.run_steps(1);
-        }
+        let row_rect = {
+            // Linhas da fila têm nome acessível "título — artista" desde o egui 0.37.
+            let row = h
+                .get_all_by_label_contains(" — ")
+                .filter(|n| n.rect().left() > size[0] - crate::ui::panel::WIDTH - 1.0 && n.rect().bottom() <= bar_top)
+                .max_by(|a, b| a.rect().bottom().total_cmp(&b.rect().bottom()))
+                .expect("linha visível da fila");
+            let r = row.rect();
+            row.click_secondary();
+            r
+        };
         h.run_steps(3);
-        let items = new_items(&before, buttons(&h));
+        let items: Vec<(Rect, String)> = new_items(&before, buttons(&h)).into_iter().filter(|(_, n)| !n.contains(" — ")).collect();
+        assert!(row_rect.bottom() > bar_top - 120.0, "{size:?}: a linha escolhida fica perto do rodapé ({row_rect:?})");
         assert!(items.len() >= 5, "{size:?}: menu de contexto da fila com {} itens: {items:?}", items.len());
         for (r, name) in &items {
             assert!(screen.contains_rect(*r), "{size:?}: item {name:?} do menu da fila fora da tela: {r:?}");
@@ -345,7 +361,7 @@ fn layout_menus_near_edges_stay_on_screen() {
 fn layout_no_tofu_in_ui_strings() {
     let ctx = egui::Context::default();
     crate::ui::theme::install(&ctx);
-    let _ = ctx.run(egui::RawInput::default(), |_| {});
+    ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
     let root = format!("{}/src", env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
     fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -376,7 +392,7 @@ fn layout_no_tofu_in_ui_strings() {
                     continue;
                 }
                 checked.insert(c);
-                if !ctx.fonts(|fo| fo.has_glyph(&crate::ui::theme::font(14.0), c)) {
+                if !ctx.fonts_mut(|fo| fo.has_glyph(&crate::ui::theme::font(14.0), c)) {
                     missing.entry(c).or_insert_with(|| format!("{name}: {lit:?}"));
                 }
             }
@@ -448,7 +464,7 @@ fn layout_themes_and_nightbot_request() {
     for (id, _, pal) in theme::presets() {
         h.state_mut().handle_dialog(DialogAction::PreviewTheme(id.into()));
         h.run_steps(2);
-        let v = h.state().ctx.style().visuals.clone();
+        let v = h.state().ctx.global_style().visuals.clone();
         assert_eq!((v.panel_fill, v.window_fill, v.override_text_color), (pal.bg, pal.window, Some(pal.text)), "{id}");
         problems.extend(audit(&h, &format!("tema {id}"), false));
     }
@@ -459,6 +475,6 @@ fn layout_themes_and_nightbot_request() {
     }
     h.state_mut().handle_dialog(DialogAction::Close);
     h.run_steps(2);
-    assert_eq!(h.state().ctx.style().visuals.panel_fill, theme::Palette::DEFAULT.bg);
+    assert_eq!(h.state().ctx.global_style().visuals.panel_fill, theme::Palette::DEFAULT.bg);
     assert!(problems.is_empty(), "problemas de layout:\n{}", problems.join("\n"));
 }

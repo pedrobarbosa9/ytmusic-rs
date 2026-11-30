@@ -23,7 +23,7 @@ pub const SECTION_GAP: f32 = 28.0;
 pub fn text_line(ui: &Ui, pos: egui::Pos2, text: &str, font: FontId, color: Color32, max_w: f32) -> Rect {
     let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
     job.wrap = egui::text::TextWrapping::truncate_at_width(max_w.max(10.0));
-    let galley = ui.fonts(|f| f.layout_job(job));
+    let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
     let rect = Rect::from_min_size(pos, galley.size());
     ui.painter().galley(pos, galley, color);
     rect
@@ -114,8 +114,10 @@ fn menu_item(ui: &mut Ui, label: &str, action: impl FnOnce() -> Action, out: &mu
 /// Fecha o menu de contexto e o popup do "⋮" (que não fecha sozinho ao
 /// clicar dentro, para os submenus funcionarem).
 pub fn close_menus(ui: &mut Ui) {
-    ui.close_menu();
-    ui.memory_mut(|m| m.close_popup());
+    // egui 0.37: menus de contexto e o popup do "⋮" são `Popup`s; um item clicado
+    // fecha todos (inclusive os submenus abertos).
+    ui.close();
+    egui::Popup::close_all(ui.ctx());
 }
 
 /// Rótulos do menu de música (os testes de UI clicam por eles).
@@ -252,9 +254,9 @@ fn item_menu_items(ui: &mut Ui, item: &MediaItem, out: &mut Vec<Action>) {
 /// Botão "⋮" (aparece com o mouse em cima do card/linha) com um menu.
 pub fn kebab(ui: &mut Ui, rect: Rect, id: egui::Id, show: bool, add: impl FnOnce(&mut Ui)) -> Response {
     let resp = ui.interact(rect, id, Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, labels::MORE));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, labels::MORE));
     let popup = id.with("popup");
-    let open = ui.memory(|m| m.is_popup_open(popup));
+    let open = egui::Popup::is_id_open(ui.ctx(), popup);
     if show || resp.hovered() || open {
         if resp.hovered() || open {
             ui.painter().circle_filled(rect.center(), rect.width() / 2.0, theme::scrim_strong());
@@ -266,15 +268,16 @@ pub fn kebab(ui: &mut Ui, rect: Rect, id: egui::Id, show: bool, add: impl FnOnce
     }
     // Na metade de baixo da janela (barra do player, fim das listas) o menu abre
     // para cima; a área do popup é limitada à tela, então também nunca sai pela direita.
-    let above = rect.center().y > ui.ctx().screen_rect().center().y;
-    let side = if above { egui::AboveOrBelow::Above } else { egui::AboveOrBelow::Below };
-    egui::popup::popup_above_or_below_widget(ui, popup, &resp, side, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
-        ui.set_min_width(220.0);
-        add(ui);
-    });
-    if resp.clicked() {
-        ui.memory_mut(|m| m.toggle_popup(popup));
-    }
+    let above = rect.center().y > ui.ctx().content_rect().center().y;
+    let align = if above { egui::RectAlign::TOP_START } else { egui::RectAlign::BOTTOM_START };
+    egui::Popup::from_toggle_button_response(&resp)
+        .id(popup)
+        .align(align)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.set_min_width(220.0);
+            add(ui);
+        });
     hover_cursor(resp)
 }
 
@@ -314,7 +317,7 @@ pub fn card(ui: &mut Ui, item: &MediaItem, thumbs: &mut ThumbCache, playing: Opt
     if has_menu(item) {
         resp.context_menu(|ui| item_menu_items(ui, item, out));
         let k = Rect::from_center_size(img.right_top() + vec2(-20.0, 20.0), vec2(30.0, 30.0));
-        kebab(ui, k, ui.id().with(("card-menu", &item.title, &item.video_id, &item.browse)), hovered, |ui| {
+        kebab(ui, k, ui.scope_id().with(("card-menu", &item.title, &item.video_id, &item.browse)), hovered, |ui| {
             item_menu_items(ui, item, out)
         });
     }
@@ -379,7 +382,7 @@ pub fn list_row(
     if let Some(id) = song_id {
         let status = rows.status(id, item.like);
         let center = pos2(rect.right() - 40.0 - likes::BUTTON_W / 2.0, rect.center().y);
-        let bid = ui.id().with(("row-like", &item.title, id));
+        let bid = ui.scope_id().with(("row-like", &item.title, id));
         if let Some(status) = likes::row_button(ui, center, bid, status, hovered, rows.logged_in) {
             out.push(Action::SetLike { video_id: id.to_owned(), status });
         }
@@ -390,7 +393,7 @@ pub fn list_row(
     if has_menu(item) {
         resp.context_menu(|ui| item_menu_items(ui, item, out));
         let k = Rect::from_center_size(pos2(rect.right() - 20.0, rect.center().y), vec2(30.0, 30.0));
-        kebab(ui, k, ui.id().with(("row-menu", &item.title, &item.video_id, &item.browse)), hovered, |ui| {
+        kebab(ui, k, ui.scope_id().with(("row-menu", &item.title, &item.video_id, &item.browse)), hovered, |ui| {
             item_menu_items(ui, item, out)
         });
     }
@@ -416,7 +419,7 @@ pub fn vote_widget(ui: &mut Ui, center: Pos2, id: egui::Id, v: &crate::models::V
         let resp = ui.interact(r, id.with(up), if enabled { Sense::click() } else { Sense::hover() });
         let on = (up && v.status == VoteStatus::Up) || (!up && v.status == VoteStatus::Down);
         let label = if up { VOTE_UP } else { VOTE_DOWN };
-        resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, on, label));
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, on, label));
         let color = if on {
             theme::accent()
         } else if resp.hovered() && enabled {
@@ -462,7 +465,7 @@ pub fn track_row(
     rows: RowLikes<'_>,
 ) -> (Response, Vec<Action>) {
     let mut out = Vec::new();
-    let resp = ui.interact(rect, ui.id().with(("track", idx)), Sense::click());
+    let resp = ui.interact(rect, ui.scope_id().with(("track", idx)), Sense::click());
     if resp.hovered() || playing {
         ui.painter().rect_filled(rect, 4, if playing { theme::row_active() } else { theme::row_hover() });
     }
@@ -502,20 +505,20 @@ pub fn track_row(
     let hovered = resp.hovered();
     let like_center = pos2(rect.right() - menu_w - dur_w - like_w / 2.0, cy);
     let status = rows.status(&t.video_id, t.like);
-    if let Some(status) = likes::row_button(ui, like_center, ui.id().with(("track-like", idx)), status, hovered, rows.logged_in) {
+    if let Some(status) = likes::row_button(ui, like_center, ui.scope_id().with(("track-like", idx)), status, hovered, rows.logged_in) {
         out.push(Action::SetLike { video_id: t.video_id.clone(), status });
     }
     // Playlist colaborativa: votos (apoiar/reprovar) antes do polegar.
     if let Some(v) = &t.vote {
         let center = pos2(like_center.x - like_w / 2.0 - 4.0 - VOTE_W / 2.0, cy);
-        if let Some(up) = vote_widget(ui, center, ui.id().with(("track-vote", idx)), v, rows.logged_in) {
+        if let Some(up) = vote_widget(ui, center, ui.scope_id().with(("track-vote", idx)), v, rows.logged_in) {
             out.push(Action::Vote { item_id: v.item_id.clone(), up });
         }
     }
 
     // Botão "⋮" com o mesmo menu do clique direito.
     let menu_rect = Rect::from_center_size(pos2(rect.right() - menu_w / 2.0, cy), vec2(32.0, 32.0));
-    kebab(ui, menu_rect, ui.id().with(("track-menu", idx)), hovered, |ui| song_menu_items(ui, t, extra, &mut out));
+    kebab(ui, menu_rect, ui.scope_id().with(("track-menu", idx)), hovered, |ui| song_menu_items(ui, t, extra, &mut out));
     resp.context_menu(|ui| song_menu_items(ui, t, extra, &mut out));
     (hover_cursor(resp), out)
 }
@@ -583,7 +586,7 @@ fn grid_cell(sec: &Section) -> egui::Vec2 {
 /// Seções com virtualização vertical (as fora da tela só reservam espaço).
 pub fn sections(
     ui: &mut Ui,
-    salt: impl std::hash::Hash + Copy,
+    salt: impl std::hash::Hash + std::fmt::Debug + Copy,
     secs: &[Section],
     thumbs: &mut ThumbCache,
     playing: Option<&str>,
@@ -631,7 +634,7 @@ fn section_header(ui: &mut Ui, sec: &Section, out: &mut Vec<Action>) {
 
 fn carousel(
     ui: &mut Ui,
-    salt: impl std::hash::Hash,
+    salt: impl std::hash::Hash + std::fmt::Debug,
     sec: &Section,
     thumbs: &mut ThumbCache,
     playing: Option<&str>,
@@ -654,7 +657,7 @@ fn carousel(
 
 fn list_grid(
     ui: &mut Ui,
-    salt: impl std::hash::Hash,
+    salt: impl std::hash::Hash + std::fmt::Debug,
     sec: &Section,
     thumbs: &mut ThumbCache,
     playing: Option<&str>,
@@ -690,10 +693,29 @@ fn grid(ui: &mut Ui, sec: &Section, thumbs: &mut ThumbCache, playing: Option<&st
     });
 }
 
+/// Nome acessível padrão dos ícones (quem chama pode trocar com `widget_info`).
+fn icon_name(icon: &str) -> &str {
+    match icon {
+        "⏮" => "Anterior",
+        "⏭" => "Próxima",
+        "⏸" => "Pausar",
+        "▶" => "Reproduzir",
+        "☰" => "Menu",
+        "←" => "Voltar",
+        "→" => "Avançar",
+        "✖" => "Fechar",
+        "⚙" => "Configurações",
+        other => other,
+    }
+}
+
 /// Ícone clicável redondo.
 pub fn icon_button(ui: &mut Ui, icon: &str, size: f32, enabled: bool) -> Response {
     let side = size + 16.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(side, side), if enabled { Sense::click() } else { Sense::hover() });
+    // egui 0.37: só widgets com `WidgetInfo` entram na árvore de acessibilidade.
+    let name = icon_name(icon).to_owned();
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &name));
     if enabled && resp.hovered() {
         ui.painter().circle_filled(rect.center(), side / 2.0, theme::icon_hover());
     }

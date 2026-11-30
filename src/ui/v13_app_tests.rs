@@ -83,13 +83,13 @@ fn v13_stats_tab_works_offline_without_login() {
         assert!(s.top_artists.iter().any(|a| a.name == "Artista V13"), "artista principal agrupado");
         assert!(s.history.tracks.iter().any(|x| x.video_id == "v13StatsAAA" && x.album.as_deref().is_some_and(|a| a.contains("reproduções"))));
     }
-    h.get_by_label_contains("Artista V13, ").click();
+    h.get_by_label_contains("Artista V13, ").click_accesskit();
     h.run_steps(1);
     assert!(matches!(&h.state().nav.current().route, Route::Search { query, .. } if query == "Artista V13"), "clique no artista busca por ele");
 
     h.state_mut().handle_action(Action::Navigate(Route::Library(LibraryTab::Stats)));
     run_until(&mut h, |app| app.nav.current().stats().is_some());
-    h.get_by_label(StatsPeriod::Week.label()).click();
+    h.get_by_label(StatsPeriod::Week.label()).click_accesskit();
     h.run_steps(1);
     run_until(&mut h, |app| app.nav.current().stats().is_some_and(|s| s.period == StatsPeriod::Week));
     assert_eq!(h.state().nav.current().stats_period, StatsPeriod::Week);
@@ -103,7 +103,7 @@ fn v13_downloads_batch_progress_and_cancel() {
     h.run_steps(3);
     h.get_by_label("Baixando 14 de 80…");
     h.get_by_label_contains("Agora: “Faixa 14”");
-    h.get_by_label(library::CANCEL_BATCH).click();
+    h.get_by_label(library::CANCEL_BATCH).click_accesskit();
     h.run_steps(2);
     assert!(h.state().offline.status().batch.is_none(), "lote cancelado");
     assert!(h.state().toasts.iter().any(|(t, _)| t.contains("Lote cancelado (67 faixas")), "{:?}", h.state().toasts);
@@ -111,7 +111,7 @@ fn v13_downloads_batch_progress_and_cancel() {
 }
 
 fn open_settings(h: &mut Harness<'static, YtmApp>, scroll_to_system: bool) {
-    h.state().ctx.data_mut(|d| d.insert_temp(egui::Id::new(super::SHOTS_SETTINGS_SYSTEM), scroll_to_system));
+    h.state().ctx.data_mut(|d| d.insert_temp(egui::Id::unique(super::SHOTS_SETTINGS_SYSTEM), scroll_to_system));
     h.state_mut().handle_action(Action::OpenSettings);
     h.run_steps(3);
 }
@@ -127,15 +127,15 @@ fn draft_accent(h: &Harness<'static, YtmApp>) -> String {
 fn v13_settings_accent_and_duplicate_theme() {
     let mut h = harness();
     open_settings(&mut h, false);
-    h.get_by_label("Destaque Verde").click();
+    h.get_by_label("Destaque Verde").click_accesskit();
     h.run_steps(2);
     assert_eq!(draft_accent(&h), "#22c55e");
-    h.get_by_label(dialogs::ACCENT_THEME).click();
+    h.get_by_label(dialogs::ACCENT_THEME).click_accesskit();
     h.run_steps(2);
     assert_eq!(draft_accent(&h), "", "volta à cor do tema");
-    h.get_by_label("Destaque Roxo").click();
+    h.get_by_label("Destaque Roxo").click_accesskit();
     h.run_steps(1);
-    h.get_by_label(dialogs::DUPLICATE_THEME).click();
+    h.get_by_label(dialogs::DUPLICATE_THEME).click_accesskit();
     h.run_steps(2);
     let (theme_id, accent) = match &h.state().dialog {
         Some(Dialog::Settings { draft, .. }) => (draft.theme.clone(), draft.accent.clone()),
@@ -148,7 +148,7 @@ fn v13_settings_accent_and_duplicate_theme() {
     assert!(json.contains("\"accent\": \"#8b5cf6\""), "{json}");
     assert!(h.state().toasts.iter().any(|(t, _)| t.contains("Tema duplicado")));
     // Cancelar não salva nada.
-    h.get_by_label("Cancelar").click();
+    h.get_by_label("Cancelar").click_accesskit();
     h.run_steps(2);
     assert!(h.state().dialog.is_none());
     assert_eq!(h.state().settings.accent, "");
@@ -166,7 +166,7 @@ fn v13_settings_system_versions_diagnostics_and_update() {
     h.get_by_label(dialogs::UPDATE_TOGGLE);
     #[cfg(feature = "opus")]
     h.get_by_label_contains("libopus 1.");
-    h.get_by_label(dialogs::COPY_DIAG).click();
+    h.get_by_label(dialogs::COPY_DIAG).click_accesskit();
     h.run_steps(2);
     assert!(h.state().toasts.iter().any(|(t, _)| t.contains("Resumo de diagnóstico copiado")));
     let summary = h.state().diagnostics();
@@ -182,7 +182,8 @@ fn v13_settings_system_versions_diagnostics_and_update() {
     h.run_steps(2);
     h.get_by_label("Versão 9.9.9 disponível");
     h.get_by_label(dialogs::OPEN_RELEASES);
-    h.get_by_label("Cancelar").click();
+    h.get_by_label("Cancelar").click_accesskit();
     h.run_steps(2);
     h.get_by_label("⬆ v9.9.9");
 }
+

@@ -1952,15 +1952,12 @@ impl YtmApp {
 
     // ---- desenho -------------------------------------------------------------
 
-    fn top_bar(&mut self, ctx: &egui::Context, out: &mut Vec<Action>) {
-        a11y_group(ctx, "top-bar", || self.top_bar_inner(ctx, out));
-    }
-
-    fn top_bar_inner(&mut self, ctx: &egui::Context, out: &mut Vec<Action>) {
-        egui::TopBottomPanel::top("top")
-            .exact_height(64.0)
+    fn top_bar(&mut self, root: &mut egui::Ui, out: &mut Vec<Action>) {
+        egui::Panel::top("top")
+            .exact_size(64.0)
             .frame(egui::Frame::new().fill(theme::bg()).inner_margin(egui::Margin::symmetric(16, 0)))
-            .show(ctx, |ui| {
+            .show(root, |ui| {
+                a11y_group(ui, "top-bar");
                 ui.horizontal_centered(|ui| {
                     if widgets::icon_button(ui, "☰", 18.0, true).on_hover_text("Menu").clicked() {
                         self.sidebar_open = !self.sidebar_open;
@@ -1988,12 +1985,12 @@ impl YtmApp {
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let gear = widgets::icon_button(ui, "⚙", 18.0, true).on_hover_text("Configurações");
-                        gear.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Configurações"));
+                        gear.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Configurações"));
                         if gear.clicked() {
                             out.push(Action::OpenSettings);
                         }
                         let mini = widgets::icon_button(ui, "🗕", 18.0, true).on_hover_text("Mini-player (Ctrl+M)");
-                        mini.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Mini-player"));
+                        mini.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Mini-player"));
                         if mini.clicked() {
                             out.push(Action::ToggleMini);
                         }
@@ -2044,7 +2041,7 @@ impl YtmApp {
         if self.toasts.is_empty() {
             return;
         }
-        egui::Area::new(egui::Id::new("toasts"))
+        egui::Area::new(egui::Id::unique("toasts"))
             .anchor(Align2::LEFT_BOTTOM, [16.0, -(player_bar::BAR_HEIGHT + 16.0)])
             .order(egui::Order::Foreground)
             .interactable(false)
@@ -2091,7 +2088,7 @@ impl YtmApp {
 
     /// Atalhos dentro do app (fora de campos de texto).
     fn keyboard(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
-        if ctx.wants_keyboard_input() {
+        if ctx.egui_wants_keyboard_input() {
             return;
         }
         let k = ctx.input(Shortcuts::read);
@@ -2165,11 +2162,11 @@ impl YtmApp {
     }
 
     /// Faixa de aviso: a sessão salva expirou (a reprodução local segue normal).
-    fn expired_banner(&mut self, ctx: &egui::Context, out: &mut Vec<Action>) {
+    fn expired_banner(&mut self, ui: &mut egui::Ui, out: &mut Vec<Action>) {
         if !self.api.session_expired() || self.expired_dismissed || self.login.busy.is_some() {
             return;
         }
-        match banner(ctx, "session-expired", SESSION_EXPIRED, &[RENEW_LOGIN], true) {
+        match banner(ui, "session-expired", SESSION_EXPIRED, &[RENEW_LOGIN], true) {
             Some(BannerClick::Button(_)) => out.push(Action::RenewLogin),
             Some(BannerClick::Dismiss) => self.expired_dismissed = true,
             None => {}
@@ -2178,18 +2175,18 @@ impl YtmApp {
 
     /// Programas externos ausentes: yt-dlp (nada toca sem ele) e, logado,
     /// deno/node (faixas que exigem conta e qualidade Alta).
-    fn deps_banner(&mut self, ctx: &egui::Context, out: &mut Vec<Action>) {
+    fn deps_banner(&mut self, ui: &mut egui::Ui, out: &mut Vec<Action>) {
         if self.soak.is_some() || self.shots.is_some() {
             return;
         }
         if self.tools.ytdlp.is_none() {
-            match banner(ctx, "deps-ytdlp", YTDLP_BANNER, &[RESCAN, DOWNLOAD_YTDLP], false) {
+            match banner(ui, "deps-ytdlp", YTDLP_BANNER, &[RESCAN, DOWNLOAD_YTDLP], false) {
                 Some(BannerClick::Button(0)) => out.push(Action::RescanTools),
                 Some(BannerClick::Button(_)) => out.push(Action::OpenUrl(YTDLP_RELEASES)),
                 _ => {}
             }
         } else if self.logged_in && self.tools.js_runtime.is_none() && !self.js_hint_dismissed {
-            match banner(ctx, "deps-js", JS_RUNTIME_BANNER, &[RESCAN, DOWNLOAD_NODE], true) {
+            match banner(ui, "deps-js", JS_RUNTIME_BANNER, &[RESCAN, DOWNLOAD_NODE], true) {
                 Some(BannerClick::Button(0)) => out.push(Action::RescanTools),
                 Some(BannerClick::Button(_)) => out.push(Action::OpenUrl(NODE_DOWNLOAD)),
                 Some(BannerClick::Dismiss) => self.js_hint_dismissed = true,
@@ -2199,13 +2196,16 @@ impl YtmApp {
     }
 
     /// Janela compacta: capa, título, artista, controles, curtir e "sempre no topo".
-    fn mini_ui(&mut self, ctx: &egui::Context, current: Option<&Track>, status: &crate::audio::engine::Status, loading: bool) {
+    fn mini_ui(&mut self, root: &mut egui::Ui, current: Option<&Track>, status: &crate::audio::engine::Status, loading: bool) {
+        let ctx = root.ctx().clone();
+        let ctx = &ctx;
         let mut player_action = None;
         let mut toggle_top = false;
         let mut expand = false;
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::player()).inner_margin(egui::Margin::same(10)))
-            .show(ctx, |ui| {
+            .show(root, |ui| {
+                a11y_group(ui, "mini-player");
                 let full = ui.max_rect();
                 let img = egui::Rect::from_min_size(full.min, vec2(full.height() - 6.0, full.height() - 6.0));
                 widgets::thumb(ui, &mut self.thumbs, current.and_then(|t| t.thumbnail.as_deref()), img, 4);
@@ -2230,7 +2230,7 @@ impl YtmApp {
                             ui.add(egui::Spinner::new().size(22.0).color(theme::text()));
                         } else {
                             let r = widgets::icon_button(ui, if playing { "⏸" } else { "▶" }, 22.0, has);
-                            r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Reproduzir/pausar"));
+                            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Reproduzir/pausar"));
                             if r.clicked() {
                                 player_action = Some(PlayerAction::TogglePause);
                             }
@@ -2244,7 +2244,7 @@ impl YtmApp {
                             let status = self.current_like();
                             // `--shots`: desenha o polegar mesmo sem conta (auditoria do layout).
                             let logged = self.logged_in || self.shots.is_some();
-                            if let Some(s) = super::likes::row_button(ui, r.center(), ui.id().with("mini-like"), status, true, logged) {
+                            if let Some(s) = super::likes::row_button(ui, r.center(), ui.scope_id().with("mini-like"), status, true, logged) {
                                 player_action = Some(PlayerAction::SetLike(s));
                             }
                         }
@@ -2254,17 +2254,17 @@ impl YtmApp {
                         } else {
                             "Sempre no topo: desligado"
                         });
-                        r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Sempre no topo"));
+                        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Sempre no topo"));
                         toggle_top = r.clicked();
                         let r = widgets::icon_button(ui, "🗖", 15.0, true).on_hover_text("Voltar à janela completa (Ctrl+M)");
-                        r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Janela completa"));
+                        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Janela completa"));
                         expand = r.clicked();
                     });
                 });
                 // Progresso fino no rodapé: clique ou arraste para pular (engrossa sob o mouse).
                 let dur = status.duration.or(current.and_then(|t| t.duration)).unwrap_or_default();
                 let hit_rect = egui::Rect::from_min_size(pos2(x, full.bottom() - 10.0), vec2(w, 12.0));
-                let hit = ui.interact(hit_rect, ui.id().with("mini-seek"), Sense::click_and_drag());
+                let hit = ui.interact(hit_rect, ui.scope_id().with("mini-seek"), Sense::click_and_drag());
                 let hot = (hit.hovered() || hit.dragged()) && !dur.is_zero();
                 let thick = if hot { 5.0 } else { 3.0 };
                 let bar = egui::Rect::from_min_size(pos2(x, full.bottom() - 2.0 - thick), vec2(w, thick));
@@ -2415,11 +2415,11 @@ impl YtmApp {
                 None
             }
             ShotStep::Settings(to_nightbot) => {
-                ctx.data_mut(|d| d.insert_temp(egui::Id::new(SHOTS_SETTINGS_SCROLL), to_nightbot));
+                ctx.data_mut(|d| d.insert_temp(egui::Id::unique(SHOTS_SETTINGS_SCROLL), to_nightbot));
                 Some(Action::OpenSettings)
             }
             ShotStep::SettingsAudio => {
-                ctx.data_mut(|d| d.insert_temp(egui::Id::new(SHOTS_SETTINGS_AUDIO), true));
+                ctx.data_mut(|d| d.insert_temp(egui::Id::unique(SHOTS_SETTINGS_AUDIO), true));
                 Some(Action::OpenSettings)
             }
             ShotStep::SeedEq => {
@@ -2444,7 +2444,7 @@ impl YtmApp {
             }
             ShotStep::Album(id) => Some(Action::Navigate(Route::Browse(BrowseTarget::new(id)))),
             ShotStep::Filter(q) => {
-                ctx.data_mut(|d| d.insert_temp(egui::Id::new(SHOTS_FILTER), q.to_owned()));
+                ctx.data_mut(|d| d.insert_temp(egui::Id::unique(SHOTS_FILTER), q.to_owned()));
                 None
             }
             ShotStep::Stats => Some(Action::Navigate(Route::Library(LibraryTab::Stats))),
@@ -2457,7 +2457,7 @@ impl YtmApp {
                 None
             }
             ShotStep::SettingsSystem => {
-                ctx.data_mut(|d| d.insert_temp(egui::Id::new(SHOTS_SETTINGS_SYSTEM), true));
+                ctx.data_mut(|d| d.insert_temp(egui::Id::unique(SHOTS_SETTINGS_SYSTEM), true));
                 self.app_update = crate::api::github::parse_release(br#"{"tag_name":"v9.9.9"}"#).ok().flatten();
                 Some(Action::OpenSettings)
             }
@@ -2470,9 +2470,9 @@ impl YtmApp {
             }
             ShotStep::CloseDialog => {
                 ctx.data_mut(|d| {
-                    d.remove::<bool>(egui::Id::new(SHOTS_SETTINGS_SCROLL));
-                    d.remove::<bool>(egui::Id::new(SHOTS_SETTINGS_AUDIO));
-                    d.remove::<bool>(egui::Id::new(SHOTS_SETTINGS_SYSTEM));
+                    d.remove::<bool>(egui::Id::unique(SHOTS_SETTINGS_SCROLL));
+                    d.remove::<bool>(egui::Id::unique(SHOTS_SETTINGS_AUDIO));
+                    d.remove::<bool>(egui::Id::unique(SHOTS_SETTINGS_SYSTEM));
                 });
                 // Prévia do destaque (só no tema padrão do roteiro) volta ao preset.
                 if matches!(&self.dialog, Some(Dialog::Settings { draft, .. }) if !draft.accent.is_empty()) {
@@ -2775,24 +2775,16 @@ pub const DOWNLOAD_NODE: &str = "Baixar Node.js";
 pub const YTDLP_RELEASES: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest";
 pub const NODE_DOWNLOAD: &str = "https://nodejs.org/pt/download";
 
-/// Agrupa os widgets de um painel fixo num nó da árvore de acessibilidade (o
-/// egui 0.31 deixa a árvore plana). Usado pela auditoria de layout para separar
-/// as barras fixas do conteúdo rolável; sem accesskit é só `f()`.
-pub fn a11y_group<R>(ctx: &egui::Context, name: &'static str, f: impl FnOnce() -> R) -> R {
-    #[cfg(test)]
-    {
-        let id = egui::Id::new(("a11y-group", name));
-        ctx.accesskit_node_builder(id, |n| {
-            n.set_role(egui::accesskit::Role::Group);
-            n.set_label(name);
-        });
-        ctx.with_accessibility_parent(id, f)
-    }
-    #[cfg(not(test))]
-    {
-        let _ = (ctx, name);
-        f()
-    }
+/// Nomeia o `Ui` de um painel fixo como grupo na árvore de acessibilidade. No
+/// egui 0.37 a árvore já segue a hierarquia dos `Ui`s (no 0.31 era plana e o
+/// app criava o nó à mão, só nos testes): basta rotular o nó do painel. A
+/// auditoria de layout usa esses grupos para separar as barras fixas do conteúdo
+/// rolável. Sem AccessKit ligado (uso normal) não custa nada.
+pub fn a11y_group(ui: &egui::Ui, name: &'static str) {
+    ui.ctx().accesskit_node_builder(ui.unique_id(), |n| {
+        n.set_role(egui::accesskit::Role::Group);
+        n.set_label(name);
+    });
 }
 
 pub enum BannerClick {
@@ -2802,16 +2794,17 @@ pub enum BannerClick {
 
 /// Faixa de aviso no topo: ícone, texto que quebra linha (nunca passa por baixo
 /// dos botões em janelas estreitas) e botões à direita.
-pub fn banner(ctx: &egui::Context, id: &str, text: &str, buttons: &[&str], dismissible: bool) -> Option<BannerClick> {
+pub fn banner(root: &mut egui::Ui, id: &str, text: &str, buttons: &[&str], dismissible: bool) -> Option<BannerClick> {
     let mut click = None;
-    a11y_group(ctx, "banner", || egui::TopBottomPanel::top(id.to_owned())
+    egui::Panel::top(id.to_owned())
         .frame(egui::Frame::new().fill(theme::warning_bg()).inner_margin(egui::Margin::symmetric(16, 8)))
-        .show(ctx, |ui| {
+        .show(root, |ui| {
+            a11y_group(ui, "banner");
             ui.horizontal(|ui| {
                 // Largura dos botões medida pelo texto (o resto fica para a mensagem).
                 let btn_w: f32 = buttons
                     .iter()
-                    .map(|b| ui.fonts(|f| f.layout_no_wrap((*b).to_owned(), theme::font(14.0), theme::text()).size().x) + 44.0)
+                    .map(|b| ui.ctx().fonts_mut(|f| f.layout_no_wrap((*b).to_owned(), theme::font(14.0), theme::text()).size().x) + 44.0)
                     .sum::<f32>()
                     + if dismissible { 34.0 } else { 0.0 };
                 ui.label(egui::RichText::new("⚠").font(theme::font(16.0)).color(theme::warning()));
@@ -2831,7 +2824,7 @@ pub fn banner(ctx: &egui::Context, id: &str, text: &str, buttons: &[&str], dismi
                     }
                 });
             });
-        }));
+        });
     click
 }
 
@@ -2916,7 +2909,9 @@ fn trim_working_set() {
 }
 
 impl eframe::App for YtmApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = root.ctx().clone();
+        let ctx = &ctx;
         // Oculta na bandeja: frame vazio, sem pedir outro (0% de GPU). Só
         // acontece se o SO mandar algum evento à janela invisível.
         // Conta todo frame, inclusive os que chegassem com a janela oculta.
@@ -3014,7 +3009,7 @@ impl eframe::App for YtmApp {
         self.keyboard(ctx, &mut actions);
 
         if self.mini.is_some() {
-            a11y_group(ctx, "mini-player", || self.mini_ui(ctx, current.as_ref(), &status, loading));
+            self.mini_ui(root, current.as_ref(), &status, loading);
             let dialog_action = match &mut self.dialog {
                 Some(d) => dialogs::show(ctx, d, &self.playlists, self.playlists_loading),
                 None => None,
@@ -3031,15 +3026,16 @@ impl eframe::App for YtmApp {
             return;
         }
 
-        self.deps_banner(ctx, &mut actions);
-        self.expired_banner(ctx, &mut actions);
-        self.top_bar(ctx, &mut actions);
+        self.deps_banner(root, &mut actions);
+        self.expired_banner(root, &mut actions);
+        self.top_bar(root, &mut actions);
 
         let mut player_action = None;
-        a11y_group(ctx, "player-bar", || egui::TopBottomPanel::bottom("player")
-            .exact_height(player_bar::BAR_HEIGHT)
+        egui::Panel::bottom("player")
+            .exact_size(player_bar::BAR_HEIGHT)
             .frame(egui::Frame::new().fill(theme::player()))
-            .show(ctx, |ui| {
+            .show(root, |ui| {
+                a11y_group(ui, "player-bar");
                 let bar = BarState {
                     track: current.as_ref(),
                     loading,
@@ -3052,23 +3048,23 @@ impl eframe::App for YtmApp {
                     local,
                 };
                 player_action = player_bar::show(ui, &bar, &status, &mut self.player_ui, &mut self.thumbs);
-            }));
+            });
 
         let sidebar_idx = self.nav.current().route.sidebar_index();
-        egui::SidePanel::left("sidebar")
+        egui::Panel::left("sidebar")
             .resizable(false)
-            .exact_width(if self.sidebar_open { sidebar::WIDTH_OPEN } else { sidebar::WIDTH_COLLAPSED })
+            .exact_size(if self.sidebar_open { sidebar::WIDTH_OPEN } else { sidebar::WIDTH_COLLAPSED })
             .frame(egui::Frame::new().fill(theme::sidebar()).inner_margin(egui::Margin::symmetric(8, 0)))
-            .show(ctx, |ui| {
+            .show(root, |ui| {
                 sidebar::show(ui, self.sidebar_open, self.logged_in, sidebar_idx, &self.playlists, &mut actions)
             });
 
         if self.panel.open {
-            egui::SidePanel::right("player-panel")
+            egui::Panel::right("player-panel")
                 .resizable(false)
-                .exact_width(panel::WIDTH)
+                .exact_size(panel::WIDTH)
                 .frame(egui::Frame::new().fill(theme::sidebar()).inner_margin(egui::Margin::symmetric(12, 0)))
-                .show(ctx, |ui| {
+                .show(root, |ui| {
                     let view = self.player.view().clone();
                     let playing = current.as_ref().map(|t| t.video_id.as_str());
                     self.panel.nightbot = Some(self.nb_status());
@@ -3078,7 +3074,7 @@ impl eframe::App for YtmApp {
 
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::bg()).inner_margin(egui::Margin { left: 32, right: 16, top: 0, bottom: 0 }))
-            .show(ctx, |ui| {
+            .show(root, |ui| {
                 let playing = current.as_ref().map(|t| t.video_id.as_str());
                 let mut cx = pages::Ctx {
                     thumbs: &mut self.thumbs,

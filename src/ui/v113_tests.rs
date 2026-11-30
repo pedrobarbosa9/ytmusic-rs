@@ -18,7 +18,7 @@ const LIKED: &str = "dQw4w9WgXcQ";
 const OTHER: &str = "jNQXAC9IVRw";
 
 fn themed(ctx: &egui::Context) -> bool {
-    let id = egui::Id::new("v113-themed");
+    let id = egui::Id::unique("v113-themed");
     if ctx.data(|d| d.get_temp::<bool>(id).unwrap_or(false)) {
         return true;
     }
@@ -40,12 +40,13 @@ fn harness(tracks: Vec<Track>, items: Vec<MediaItem>, logged_in: bool) -> Harnes
     let rt = Box::leak(Box::new(tokio::runtime::Builder::new_current_thread().build().unwrap()));
     let store = std::sync::Arc::new(crate::cache::store::Store::in_memory(1).unwrap());
     let thumbs = ThumbCache::new(reqwest::Client::new(), rt.handle().clone(), store);
-    Harness::builder().with_size(vec2(900.0, 420.0)).build_state(
-        |ctx, s: &mut State| {
+    Harness::builder().with_size(vec2(900.0, 420.0)).build_ui_state(
+        |ui, s: &mut State| {
+            let ctx = &ui.ctx().clone();
             if !themed(ctx) {
                 return;
             }
-            egui::CentralPanel::default().show(ctx, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 let rows = RowLikes::new(&s.likes, s.logged_in);
                 for (i, t) in s.tracks.iter().enumerate() {
                     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), TRACK_ROW_H), egui::Sense::hover());
@@ -107,7 +108,7 @@ fn liked_rows_show_thumb_and_toggle() {
     let mut h = harness(tracks, items, true);
     h.run_steps(2);
     assert_eq!(liked_buttons(&h), 2, "faixa do álbum + resultado da busca");
-    h.query_all_by_label(likes::label(true)).next().unwrap().click();
+    h.query_all_by_label(likes::label(true)).next().unwrap().click_accesskit();
     h.run_steps(2);
     let acts: Vec<_> = h
         .state()
@@ -156,7 +157,7 @@ fn visitor_and_non_songs() {
     let mut h = harness(vec![track(LIKED, "Curtida", Some(LikeStatus::Like))], vec![album], false);
     h.run_steps(2);
     let node = h.get_by_label(likes::label(true));
-    assert!(node.is_disabled(), "sem conta não dá para avaliar");
+    assert!({ use egui_kittest::kittest::NodeT; node.accesskit_node().is_disabled() }, "sem conta não dá para avaliar");
     assert_eq!(h.query_all_by_label(likes::label(false)).count(), 0);
 }
 
@@ -173,12 +174,13 @@ fn gateway_error_screen_explains_vpn() {
         ("falha de rede em /browse: error sending request: operation timed out", "A conexão demorou demais"),
         ("falha de rede em /browse: invalid peer certificate: UnknownIssuer", "Conexão segura recusada"),
     ] {
-        let mut h = Harness::builder().with_size(vec2(900.0, 600.0)).build_state(
-            |ctx, s: &mut S| {
+        let mut h = Harness::builder().with_size(vec2(900.0, 600.0)).build_ui_state(
+            |ui, s: &mut S| {
+                let ctx = &ui.ctx().clone();
                 if !themed(ctx) {
                     return;
                 }
-                egui::CentralPanel::default().show(ctx, |ui| widgets::error_box(ui, "Não foi possível carregar", &s.err, &mut s.out));
+                egui::CentralPanel::default().show(ui, |ui| widgets::error_box(ui, "Não foi possível carregar", &s.err, &mut s.out));
             },
             S { err: err.into(), out: Vec::new() },
         );
@@ -189,7 +191,7 @@ fn gateway_error_screen_explains_vpn() {
             h.get_by_label_contains("VPN ou proxy");
             h.get_by_label(widgets::SEE_DOWNLOADS);
         }
-        h.get_by_label(widgets::RETRY).click();
+        h.get_by_label(widgets::RETRY).click_accesskit();
         h.run_steps(2);
         assert!(matches!(h.state().out.last(), Some(Action::Retry)));
     }

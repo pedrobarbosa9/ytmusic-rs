@@ -151,7 +151,7 @@ fn tabs(ui: &mut Ui, st: &mut PanelState) {
             ui.painter().hline(rect.x_range(), rect.bottom() - line / 2.0, egui::Stroke::new(line, stroke_color));
             // Rótulo acessível (testes de UI e leitores de tela).
             let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-            resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, t.label()));
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, t.label()));
             if resp.clicked() {
                 st.tab = t;
             }
@@ -212,7 +212,7 @@ fn lyrics_tab(ui: &mut Ui, st: &mut PanelState, view: &PlayerView, position: Dur
         }
     });
     // Rolagem manual pausa o acompanhamento (como no site).
-    let scrolled = ui.input(|i| i.raw_scroll_delta.y != 0.0);
+    let scrolled = ui.input(|i| i.smooth_scroll_delta.y != 0.0);
     if lyrics.synced && scrolled && ui.rect_contains_pointer(out_area.inner_rect) {
         st.follow = false;
     }
@@ -283,14 +283,15 @@ mod tests {
         let mut panel = PanelState { open: true, ..Default::default() };
         panel.reset_for(Some("aaaaaaaaaaa".into()));
         let state = State { panel, view: view(), thumbs: Some(thumbs), actions: Vec::new(), themed: false };
-        Harness::builder().with_size(vec2(WIDTH, 800.0)).build_state(
-            |ctx, s: &mut State| {
+        Harness::builder().with_size(vec2(WIDTH, 800.0)).build_ui_state(
+            |ui, s: &mut State| {
+                let ctx = &ui.ctx().clone();
                 if !s.themed {
                     crate::ui::theme::install(ctx);
                     s.themed = true;
                     return;
                 }
-                egui::CentralPanel::default().show(ctx, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
                     let thumbs = s.thumbs.as_mut().unwrap();
                     show(ui, &mut s.panel, &s.view, Duration::from_millis(6_000), thumbs, None, &mut s.actions);
                 });
@@ -303,7 +304,7 @@ mod tests {
     fn queue_tab_chips_emit_refinement() {
         let mut h = harness();
         h.run();
-        h.get_by_label("Descobrir").click();
+        h.get_by_label("Descobrir").click_accesskit();
         h.run();
         assert!(h.state().actions.iter().any(|a| matches!(a, Action::QueueChip(1))));
     }
@@ -312,7 +313,7 @@ mod tests {
     fn tabs_switch_and_synced_line_seeks() {
         let mut h = harness();
         h.run();
-        h.get_by_label("LETRAS").click();
+        h.get_by_label("LETRAS").click_accesskit();
         // Letra ainda carregando = spinner (repinta sempre): avança frames à mão.
         h.run_steps(3);
         assert_eq!(h.state().panel.tab, PanelTab::Lyrics);
@@ -321,10 +322,10 @@ mod tests {
         h.state_mut().panel.lyrics =
             Load::Ready(Some(Lyrics::new(vec![l(1_000, "Primeiro verso"), l(5_000, "Segundo verso"), l(9_000, "Terceiro verso")], "Fonte: teste")));
         h.run();
-        h.get_by_label("Terceiro verso").click();
+        h.get_by_label("Terceiro verso").click_accesskit();
         h.run();
         assert!(h.state().actions.iter().any(|a| matches!(a, Action::SeekTo(d) if *d == Duration::from_millis(9_000))));
-        h.get_by_label("RELACIONADOS").click();
+        h.get_by_label("RELACIONADOS").click_accesskit();
         h.run_steps(3);
         assert_eq!(h.state().panel.tab, PanelTab::Related);
         assert!(h.state().panel.wants_related() || h.state().panel.info.ready().is_some_and(|i| i.related_id.is_none()));

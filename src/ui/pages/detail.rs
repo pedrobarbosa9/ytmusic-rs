@@ -22,7 +22,7 @@ fn paragraph(ui: &mut Ui, text: &str, rows: usize, width: f32) {
         break_anywhere: false,
         overflow_character: Some('…'),
     };
-    let galley = ui.fonts(|f| f.layout_job(job));
+    let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
     let (rect, resp) = ui.allocate_exact_size(galley.size(), Sense::hover());
     ui.painter().galley(rect.min, galley, theme::text_dim());
     resp.on_hover_text(text);
@@ -215,13 +215,13 @@ fn fingerprint(tracks: &[crate::models::Track]) -> (usize, u64) {
 
 /// Barra "Filtrar" + "Ordenar por" acima da lista. Devolve os índices a exibir.
 fn filter_bar(ui: &mut Ui, tracks: &[crate::models::Track], focus: bool) -> std::sync::Arc<Vec<usize>> {
-    let id = ui.id().with("track-filter");
+    let id = ui.scope_id().with("track-filter");
     let mut f: TrackFilter = ui.data_mut(|d| d.get_temp(id)).unwrap_or_default();
     if focus {
         f.open = true;
     }
     // `--shots`: filtro preenchido pelo roteiro de capturas.
-    if let Some(q) = ui.ctx().data(|d| d.get_temp::<String>(egui::Id::new(crate::ui::app::SHOTS_FILTER))) {
+    if let Some(q) = ui.ctx().data(|d| d.get_temp::<String>(egui::Id::unique(crate::ui::app::SHOTS_FILTER))) {
         if !f.open {
             f.open = true;
             f.query = q;
@@ -253,15 +253,15 @@ fn filter_bar(ui: &mut Ui, tracks: &[crate::models::Track], focus: bool) -> std:
             f.open = true;
             ui.memory_mut(|m| m.request_focus(id.with("edit")));
         }
-        ui.label(egui::RichText::new("Ordenar por").font(theme::font(13.0)).color(theme::text_dim()));
-        egui::ComboBox::from_id_salt(id.with("sort")).selected_text(f.sort.label()).show_ui(ui, |ui| {
+        let sort_label = ui.label(egui::RichText::new("Ordenar por").font(theme::font(13.0)).color(theme::text_dim())).id;
+        ui.label_inputs_by(sort_label, |ui| egui::ComboBox::from_id_salt(id.with("sort")).selected_text(f.sort.label()).show_ui(ui, |ui| {
             for s in TrackSort::ALL {
                 if s == TrackSort::AddedBy && tracks.iter().all(|t| t.added_by.is_none()) {
                     continue;
                 }
                 ui.selectable_value(&mut f.sort, s, s.label());
             }
-        });
+        }));
     });
     let fp = fingerprint(tracks);
     let order = match &f.cache {
@@ -351,7 +351,7 @@ fn collection_header(ui: &mut Ui, p: &Page, h: &PageHeader, browse: Option<Brows
     if let Some(artist) = &h.strapline {
         let r = text_line(ui, pos2(x, y), artist, theme::font_bold(16.0), theme::text(), w);
         if let Some(target) = &h.strapline_target {
-            let resp = ui.interact(r, ui.id().with("strapline"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            let resp = ui.interact(r, ui.scope_id().with("strapline"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
             if resp.hovered() {
                 ui.painter().line_segment([r.left_bottom(), r.right_bottom()], (1.0_f32, theme::text()));
             }

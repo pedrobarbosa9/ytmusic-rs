@@ -16,7 +16,7 @@ use crate::models::{Page, PageHeader, PageKind, Privacy, Track};
 const JAPANESE: &str = "宇多田ヒカル - First Love";
 
 fn themed(ctx: &egui::Context) -> bool {
-    let id = egui::Id::new("v112-themed");
+    let id = egui::Id::unique("v112-themed");
     if ctx.data(|d| d.get_temp::<bool>(id).unwrap_or(false)) {
         return true;
     }
@@ -56,15 +56,16 @@ fn layout_cjk_titles_have_real_glyphs() {
         return;
     }
     let plain = egui::Context::default();
-    let _ = plain.run(Default::default(), |_| {});
+    plain.run_ui(Default::default(), |_| {}).textures_delta.clear();
     let id = super::theme::font(14.0);
-    assert!(!plain.fonts(|f| f.has_glyphs(&id, JAPANESE)), "fontes padrão do egui não têm kana/kanji (premissa do teste)");
+    assert!(!plain.fonts_mut(|f| f.has_glyphs(&id, JAPANESE)), "fontes padrão do egui não têm kana/kanji (premissa do teste)");
 
-    let mut h = Harness::builder().with_size(vec2(600.0, 200.0)).build(|ctx| {
+    let mut h = Harness::builder().with_size(vec2(600.0, 200.0)).build_ui(|ui| {
+        let ctx = &ui.ctx().clone();
         if !themed(ctx) {
             return;
         }
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             ui.label(egui::RichText::new(JAPANESE).font(super::theme::font_bold(18.0)));
         });
     });
@@ -74,18 +75,18 @@ fn layout_cjk_titles_have_real_glyphs() {
     for size in [12.0, 14.0, 18.0, 24.0, 44.0] {
         for font in [super::theme::font(size), super::theme::font_bold(size)] {
             for c in JAPANESE.chars().filter(|c| !c.is_ascii()) {
-                assert!(ctx.fonts(|f| f.has_glyph(&font, c)), "sem glifo para {c:?} em {font:?}");
+                assert!(ctx.fonts_mut(|f| f.has_glyph(&font, c)), "sem glifo para {c:?} em {font:?}");
             }
         }
     }
     if system_font("malgun.ttf") {
-        assert!(ctx.fonts(|f| f.has_glyphs(&id, "아이유 - 좋은 날")), "coreano (Malgun Gothic)");
+        assert!(ctx.fonts_mut(|f| f.has_glyphs(&id, "아이유 - 좋은 날")), "coreano (Malgun Gothic)");
     }
     if system_font("msyh.ttc") {
-        assert!(ctx.fonts(|f| f.has_glyphs(&id, "周杰伦 - 晴天")), "chinês (Microsoft YaHei)");
+        assert!(ctx.fonts_mut(|f| f.has_glyphs(&id, "周杰伦 - 晴天")), "chinês (Microsoft YaHei)");
     }
     // Cada caractere vira um glifo próprio na linha (nenhum some nem vira tofu).
-    let galley = ctx.fonts(|f| f.layout_no_wrap(JAPANESE.into(), id.clone(), egui::Color32::WHITE));
+    let galley = ctx.fonts_mut(|f| f.layout_no_wrap(JAPANESE.into(), id.clone(), egui::Color32::WHITE));
     assert_eq!(galley.rows[0].glyphs.len(), JAPANESE.chars().count());
 }
 
@@ -108,12 +109,13 @@ fn collaborative_rows_show_who_added() {
         ..Default::default()
     };
     let tracks = vec![t("Faixa da Ana", Some("Ana Souza")), t(JAPANESE, Some("ヒカル")), t("Faixa comum", None)];
-    let mut h = Harness::builder().with_size(vec2(900.0, 260.0)).build_state(
-        |ctx, s: &mut RowState| {
+    let mut h = Harness::builder().with_size(vec2(900.0, 260.0)).build_ui_state(
+        |ui, s: &mut RowState| {
+            let ctx = &ui.ctx().clone();
             if !themed(ctx) {
                 return;
             }
-            egui::CentralPanel::default().show(ctx, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 for (i, t) in s.tracks.iter().enumerate() {
                     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), TRACK_ROW_H), egui::Sense::hover());
                     widgets::track_row(ui, rect, i, t, &mut s.thumbs, false, false, RowExtra::None, crate::ui::likes::RowLikes::NONE);
@@ -153,8 +155,9 @@ fn create_dialog_collaborative_toggle() {
         busy: false,
         error: None,
     };
-    let mut h = Harness::builder().with_size(vec2(700.0, 600.0)).build_state(
-        |ctx, s: &mut DialogState| {
+    let mut h = Harness::builder().with_size(vec2(700.0, 600.0)).build_ui_state(
+        |ui, s: &mut DialogState| {
+            let ctx = &ui.ctx().clone();
             if !themed(ctx) {
                 return;
             }
@@ -165,10 +168,10 @@ fn create_dialog_collaborative_toggle() {
         DialogState { dialog, action: None },
     );
     h.run_steps(2);
-    h.get_by_label(dialogs::COLLAB_TOGGLE).click();
+    h.get_by_label(dialogs::COLLAB_TOGGLE).click_accesskit();
     h.run_steps(2);
     h.get_by_label_contains("Gerenciar colaboração");
-    h.get_by_label("Criar").click();
+    h.get_by_label("Criar").click_accesskit();
     h.run_steps(2);
     match &h.state().action {
         Some(DialogAction::Create { title, collaborative, .. }) => assert!(title == "Minha conjunta" && *collaborative),
