@@ -493,8 +493,12 @@ pub struct QueueChip {
 pub struct WatchQueue {
     pub tracks: Vec<Track>,
     pub chips: Vec<QueueChip>,
-    /// `nextRadioContinuationData`: mais faixas do rádio/mix (fila infinita).
+    /// `nextRadioContinuationData`: mais faixas do rádio/mix (fila infinita) —
+    /// recomendação, só com a reprodução automática.
     pub continuation: Option<String>,
+    /// `nextContinuationData`: o resto da própria playlist/álbum (v1.4.1) — parte
+    /// do que o usuário mandou tocar, entra com ou sem reprodução automática.
+    pub list_continuation: Option<String>,
     /// Mix automático oferecido ao fim de álbuns/playlists (`automixPreviewVideoRenderer`).
     pub automix: Option<PlayTarget>,
     pub playlist_id: Option<String>,

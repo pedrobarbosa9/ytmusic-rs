@@ -941,11 +941,13 @@ fn parse_playlist_panel(panel: &Value) -> WatchQueue {
     let mut out = WatchQueue {
         tracks: Vec::with_capacity(contents.len()),
         playlist_id: nav_str(panel, &["playlistId"]).map(str::to_owned),
-        continuation: nav_arr(panel, &["continuations"]).iter().find_map(|c| {
-            nav_str(c, &["nextRadioContinuationData", "continuation"])
-                .or_else(|| nav_str(c, &["nextContinuationData", "continuation"]))
-                .map(str::to_owned)
-        }),
+        // Rádio/mix (`nextRadio…`) é recomendação; `next…` é o resto da playlist/álbum.
+        continuation: nav_arr(panel, &["continuations"])
+            .iter()
+            .find_map(|c| nav_str(c, &["nextRadioContinuationData", "continuation"]).map(str::to_owned)),
+        list_continuation: nav_arr(panel, &["continuations"])
+            .iter()
+            .find_map(|c| nav_str(c, &["nextContinuationData", "continuation"]).map(str::to_owned)),
         ..Default::default()
     };
     for it in contents {
@@ -1462,6 +1464,30 @@ mod tests {
         let more = parse_watch_continuation(&fixture("next_cont"));
         assert_eq!(more.tracks.len(), 6);
         assert!(more.continuation.is_some());
+        assert!(q.list_continuation.is_none() && more.list_continuation.is_none(), "rádio não é resto de lista");
+    }
+
+    /// v1.4.1: `nextContinuationData` (playlist/álbum com mais de 50 faixas no `next`)
+    /// é o resto da própria lista, separado do `nextRadioContinuationData` (rádio).
+    #[test]
+    fn v141_list_and_radio_continuations_are_separate() {
+        let panel = |cont: serde_json::Value| {
+            serde_json::json!({"contents": {"singleColumnMusicWatchNextResultsRenderer": {"tabbedRenderer": {"watchNextTabbedResultsRenderer": {"tabs": [
+                {"tabRenderer": {"content": {"musicQueueRenderer": {"content": {"playlistPanelRenderer": {
+                    "playlistId": "PLlonga", "contents": [{"playlistPanelVideoRenderer": {"videoId": "AAAAAAAAAAA",
+                        "title": {"runs": [{"text": "a"}]}, "navigationEndpoint": {"watchEndpoint": {"videoId": "AAAAAAAAAAA"}}}}],
+                    "continuations": [cont]}}}}}}
+            ]}}}}})
+        };
+        let q = parse_watch_queue(&panel(serde_json::json!({"nextContinuationData": {"continuation": "LISTA"}})));
+        assert_eq!(q.list_continuation.as_deref(), Some("LISTA"));
+        assert!(q.continuation.is_none(), "resto da playlist não é rádio");
+        let q = parse_watch_queue(&panel(serde_json::json!({"nextRadioContinuationData": {"continuation": "RADIO"}})));
+        assert_eq!(q.continuation.as_deref(), Some("RADIO"));
+        assert!(q.list_continuation.is_none());
+        let more = parse_watch_continuation(&serde_json::json!({"continuationContents": {"playlistPanelContinuation": {
+            "contents": [], "continuations": [{"nextContinuationData": {"continuation": "LISTA2"}}]}}}));
+        assert_eq!(more.list_continuation.as_deref(), Some("LISTA2"));
     }
 
     #[test]

@@ -32,7 +32,7 @@ use crate::auth::{self, Session};
 use crate::cache::paths;
 use crate::cache::store::Store;
 use crate::models::{
-    AccountInfo, BrowseTarget, CloseAction, ItemKind, LibrarySort, LibraryTab, LikeStatus, Lyrics, MediaItem, Page, PageChunk,
+    AccountInfo, BrowseTarget, CloseAction, Continuation, ItemKind, LibrarySort, LibraryTab, LikeStatus, Lyrics, MediaItem, Page, PageChunk,
     PageKind, Privacy, Related, RequestSource, SearchResults, Section, SectionLayout, Settings, Suggestions, Track, VoteStatus,
     WatchInfo,
 };
@@ -154,6 +154,9 @@ mod v135_app_tests;
 #[cfg(test)]
 #[path = "v14_app_tests.rs"]
 mod v14_app_tests;
+#[cfg(test)]
+#[path = "v141_app_tests.rs"]
+mod v141_app_tests;
 
 pub struct YtmApp {
     rt: Option<tokio::runtime::Runtime>,
@@ -1774,7 +1777,11 @@ impl YtmApp {
             }
             Action::PlayTracks { tracks, start, shuffle, playlist_id } => {
                 self.sr_leave_for_catalog();
-                self.player.send(PlayerCmd::PlayTracks { tracks, start, shuffle, playlist_id })
+                let rest = self.tracks_rest(&tracks, playlist_id.as_deref());
+                self.player.send(PlayerCmd::PlayTracks { tracks, start, shuffle, playlist_id });
+                if let Some(c) = rest {
+                    self.player.send(PlayerCmd::CollectionRest(c));
+                }
             }
             Action::PlayIndex(i) => {
                 // Pedido do chat/pool (tela Song Request) ativa; faixa normal da fila
@@ -2097,6 +2104,21 @@ impl YtmApp {
                 self.toast("Você saiu da conta");
             }
         }
+    }
+
+    /// v1.4.1: continuação das faixas que a página aberta ainda não carregou quando
+    /// `tracks` é a lista inteira dela ("Reproduzir"/"Aleatório" ou clique sem filtro
+    /// numa playlist com mais de 100 faixas): o player acrescenta o resto ao chegar
+    /// perto do fim, com ou sem reprodução automática. Lista filtrada/ordenada (sem
+    /// `source`) é exatamente o que está na tela.
+    fn tracks_rest(&self, tracks: &[Track], source: Option<&str>) -> Option<Continuation> {
+        let source = source?;
+        let p = self.nav.current().page()?;
+        let c = p.tracks_continuation.clone()?;
+        let same_list = p.header.as_ref().and_then(|h| h.library_playlist_id.as_deref()) == Some(source)
+            && p.tracks.len() == tracks.len()
+            && p.tracks.first().map(|t| &t.video_id) == tracks.first().map(|t| &t.video_id);
+        same_list.then_some(c)
     }
 
     fn open_item(&mut self, item: &MediaItem) {

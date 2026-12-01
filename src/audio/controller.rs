@@ -3,8 +3,11 @@
 //! mesmo com a janela minimizada e sem nenhum repaint.
 //!
 //! Comportamento igual ao site:
-//! - Faixa avulsa inicia o rádio dela (`RDAMVM<id>`); a fila cresce sozinha pela
-//!   continuação do rádio e, ao fim de álbuns/playlists, pelo automix.
+//! - Álbum, playlist e fila escolhidos tocam inteiros, do início ao fim (inclusive
+//!   o resto que chega por continuação), com ou sem reprodução automática.
+//! - Reprodução automática (v1.4.1: só isto): a faixa avulsa inicia o rádio dela
+//!   (`RDAMVM<id>`) e a fila cresce sozinha pela continuação do rádio e, ao fim de
+//!   álbuns/playlists, pelo automix. Desligada, o player para no fim da fila.
 //! - Chips de refinamento trocam as próximas faixas; aleatório/repetir.
 //! - Alternância Música ↔ Vídeo mantendo a posição (`segmentMap`).
 //! - Ordem de origem: arquivo offline → URL em cache → yt-dlp.
@@ -26,7 +29,10 @@ use super::PlaybackState;
 use super::resolver::Resolver;
 use crate::api::innertube::client::new_cpn;
 use crate::api::innertube::InnerTube;
-use crate::models::{Counterpart, MediaItem, PlayTarget, PlayerMeta, QueueChip, SavedPlayer, Settings, Track, WatchQueue};
+use crate::models::{
+    Continuation, Counterpart, ItemKind, MediaItem, PageChunk, PlayTarget, PlayerMeta, QueueChip, SavedPlayer, Settings, Track,
+    WatchQueue,
+};
 use crate::offline::Offline;
 use crate::util::redact;
 
@@ -59,22 +65,90 @@ pub enum SleepTimer {
     EndOfTrack,
 }
 
-/// A fila pode buscar mais faixas sozinha (rádio, automix, semente de pedido)?
-/// Só com a reprodução automática ligada, perto do fim, sem busca em andamento e
-/// sem "repetir a fila".
-fn extend_allowed(autoplay: bool, remaining: usize, busy: bool, repeat: Repeat) -> bool {
-    autoplay && !busy && remaining <= EXTEND_WHEN_REMAINING && repeat != Repeat::All
+/// Páginas seguidas do resto de uma coleção sem nenhuma faixa nova (todas já na
+/// fila) antes de parar de pedir a seguinte na hora (a próxima troca de faixa tenta de novo).
+const COLLECTION_DRY_MAX: u8 = 3;
+
+/// Playlist do `next` que é uma coleção fechada — álbum (`OLAK5uy_…`), playlist
+/// (`PL…`, `LM`…) ou playlist curada (`RDCLAK…`, paginada como rádio mas que termina
+/// no fim dela) —, cuja continuação é o resto da própria lista. Os demais `RD…`
+/// são rádios/mixes infinitos: continuação = recomendação.
+fn is_collection(playlist_id: &str) -> bool {
+    !playlist_id.starts_with("RD") || playlist_id.starts_with("RDCLAK")
+}
+
+/// O "play" de um item carrega a fila do `next`? Álbum/playlist/mix (o "play" do
+/// cartão pode trazer o `videoId` da 1ª faixa junto da playlist): sempre, é a própria
+/// lista. Música/vídeo/episódio avulso: só com a reprodução automática (o rádio dele).
+fn item_loads_queue(kind: ItemKind, playlist_id: Option<&str>, autoplay: bool) -> bool {
+    autoplay || (!matches!(kind, ItemKind::Song | ItemKind::Video | ItemKind::Episode) && playlist_id.is_some())
+}
+
+/// Origens de mais faixas guardadas pelo controlador.
+#[derive(Clone, Copy, Default)]
+struct Sources {
+    /// Resto da lista do `PlayTracks` que a página ainda não carregou (`browse`).
+    rest: bool,
+    /// Continuação da própria playlist/álbum no `next`.
+    list: bool,
+    /// Continuação do rádio/mix.
+    radio: bool,
+    automix: bool,
+    /// Playlist de origem cujo automix ainda não foi descoberto.
+    origin: bool,
+    /// Fila só de pedidos do chat acabando (rádio do último pedido).
+    seed: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Extend {
+    Rest,
+    List,
+    Radio,
+    Automix,
+    Probe,
+    Seed,
+}
+
+/// Próxima busca de faixas quando faltam [`EXTEND_WHEN_REMAINING`] ou menos (v1.4.1):
+/// 1. o resto da própria coleção (página não carregada, continuação de playlist ou
+///    álbum longo) — **sempre**, com ou sem reprodução automática e mesmo com
+///    "repetir a fila": faz parte do que o usuário mandou tocar;
+/// 2. recomendação (continuação do rádio, automix, descoberta do automix, rádio do
+///    último pedido) — só com a reprodução automática ligada e sem "repetir a fila".
+fn extend_kind(autoplay: bool, remaining: usize, busy: bool, repeat: Repeat, s: Sources) -> Option<Extend> {
+    if busy || remaining > EXTEND_WHEN_REMAINING {
+        return None;
+    }
+    if s.rest {
+        return Some(Extend::Rest);
+    }
+    if s.list {
+        return Some(Extend::List);
+    }
+    if !autoplay || repeat == Repeat::All {
+        return None;
+    }
+    [(s.radio, Extend::Radio), (s.automix, Extend::Automix), (s.origin, Extend::Probe), (s.seed, Extend::Seed)]
+        .into_iter()
+        .find_map(|(on, kind)| on.then_some(kind))
 }
 
 /// Comandos de fila enviados pela UI.
 pub enum PlayerCmd {
-    /// Card/linha clicada (música -> rádio; álbum/playlist/mix -> fila do `next`).
+    /// Card/linha clicada: álbum/playlist/mix -> a lista inteira do `next`, sempre;
+    /// música avulsa -> só ela, mais o rádio dela com a reprodução automática.
     PlayItem(Box<MediaItem>),
     /// Botões Reproduzir/Aleatório/Rádio de cabeçalhos e "Iniciar rádio".
     PlayTarget(PlayTarget),
     /// Lista já carregada (álbum, playlist, curtidas, histórico, downloads).
     /// `playlist_id`: origem, usada para buscar o automix ao fim da lista.
     PlayTracks { tracks: Vec<Track>, start: usize, shuffle: bool, playlist_id: Option<String> },
+    /// v1.4.1: continuação (`browse`) das faixas que a página ainda não carregou,
+    /// mandada logo depois do `PlayTracks` da lista inteira dela (playlist com mais
+    /// de 100 faixas): o resto entra no fim quando a fila chega perto do fim, com ou
+    /// sem reprodução automática.
+    CollectionRest(Continuation),
     PlayIndex(usize),
     PlayNext(Box<Track>),
     Enqueue(Box<Track>),
@@ -179,12 +253,17 @@ enum Msg {
     Meta { id: u64, meta: PlayerMeta },
     QueueLoaded { epoch: u64, anchor: Option<String>, result: anyhow::Result<WatchQueue> },
     MoreLoaded { epoch: u64, kind: MoreKind, result: anyhow::Result<WatchQueue> },
+    /// Página seguinte do resto da lista de um `PlayTracks` ([`PlayerCmd::CollectionRest`]).
+    RestLoaded { epoch: u64, result: anyhow::Result<PageChunk> },
     /// Metadados do `player` buscados junto com a pré-resolução.
     Prefetched { video_id: String, meta: PlayerMeta },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum MoreKind {
+    /// Resto da própria playlist/álbum (`nextContinuationData`, ou a continuação de
+    /// uma playlist curada `RDCLAK…`): acrescenta, com ou sem reprodução automática.
+    List,
     /// Continuação do rádio: acrescenta.
     Continuation,
     /// Automix ao fim da lista: acrescenta.
@@ -212,6 +291,20 @@ impl PlayerHandle {
         settings: Settings,
         repaint: Repaint,
     ) -> Self {
+        let (handle, ctl, rx, ev_rx) = Self::build(rt, api, resolver, offline, settings, repaint);
+        rt.spawn(ctl.run(rx, ev_rx));
+        handle
+    }
+
+    /// Monta o controlador sem iniciar o laço (os testes o conduzem à mão).
+    fn build(
+        rt: &tokio::runtime::Handle,
+        api: Arc<InnerTube>,
+        resolver: Arc<Resolver>,
+        offline: Arc<Offline>,
+        settings: Settings,
+        repaint: Repaint,
+    ) -> (Self, Ctl, UnboundedReceiver<Msg>, UnboundedReceiver<AudioEvent>) {
         let (ev_tx, ev_rx) = unbounded_channel();
         let engine = Arc::new(AudioEngine::new(
             rt.clone(),
@@ -244,6 +337,10 @@ impl PlayerHandle {
             fail_streak: 0,
             error_seq: 0,
             continuation: None,
+            list_continuation: None,
+            rest: None,
+            collection_shuffle: false,
+            collection_dry: 0,
             automix: None,
             automix_from: None,
             metas: HashMap::new(),
@@ -259,9 +356,10 @@ impl PlayerHandle {
             radio_seeded: None,
             prewarm_task: None,
             prefetched: HashMap::new(),
+            #[cfg(test)]
+            fetches: Vec::new(),
         };
-        rt.spawn(ctl.run(rx, ev_rx));
-        Self { tx, view, engine, events }
+        (Self { tx, view, engine, events }, ctl, rx, ev_rx)
     }
 
     /// Assina os eventos do player (letras, scrobbling, Discord RPC...).
@@ -340,7 +438,17 @@ struct Ctl {
     more_epoch: u64,
     fail_streak: u32,
     error_seq: u64,
+    /// Continuação do rádio/mix (recomendação: só com a reprodução automática).
     continuation: Option<String>,
+    /// Continuação da própria playlist/álbum (sempre). Fica guardada até a página
+    /// chegar: falha de rede tenta de novo na próxima troca de faixa.
+    list_continuation: Option<String>,
+    /// Resto da lista de um `PlayTracks` que a página não tinha carregado (sempre).
+    rest: Option<Continuation>,
+    /// O `PlayTracks` veio do "Aleatório": o resto entra embaralhado também.
+    collection_shuffle: bool,
+    /// Páginas seguidas do resto da coleção sem faixa nova ([`COLLECTION_DRY_MAX`]).
+    collection_dry: u8,
     automix: Option<PlayTarget>,
     automix_from: Option<String>,
     /// Metadados do `player` por slot (atual e pré-carregado).
@@ -369,6 +477,9 @@ struct Ctl {
     prewarm_task: Option<tokio::task::AbortHandle>,
     /// `player` (normalização/telemetria) já buscado pela pré-resolução, por videoId.
     prefetched: HashMap<String, (PlayerMeta, Instant)>,
+    /// Buscas de fila pedidas à API, em ordem (os testes não rodam as tarefas).
+    #[cfg(test)]
+    fetches: Vec<String>,
 }
 
 impl Ctl {
@@ -524,6 +635,7 @@ impl Ctl {
             }
             Msg::QueueLoaded { epoch, anchor, result } => self.on_queue(epoch, anchor, result),
             Msg::MoreLoaded { epoch, kind, result } => self.on_more(epoch, kind, result),
+            Msg::RestLoaded { epoch, result } => self.on_rest(epoch, result),
             Msg::Prefetched { video_id, meta } => {
                 self.prefetched.retain(|_, (_, at)| at.elapsed() < PREFETCH_TTL);
                 if self.prefetched.len() >= PREFETCH_CAP {
@@ -543,6 +655,10 @@ impl Ctl {
             PlayerCmd::PlayTarget(t) => self.play_target(t),
             PlayerCmd::PlayTracks { tracks, start, shuffle, playlist_id } => {
                 self.play_tracks(tracks, start, shuffle, playlist_id)
+            }
+            PlayerCmd::CollectionRest(c) => {
+                self.rest = Some(c);
+                self.maybe_extend();
             }
             PlayerCmd::PlayNext(t) => self.insert_track(*t, true),
             PlayerCmd::Enqueue(t) => self.insert_track(*t, false),
@@ -773,6 +889,10 @@ impl Ctl {
 
     fn reset_sources(&mut self) {
         self.continuation = None;
+        self.list_continuation = None;
+        self.rest = None;
+        self.collection_shuffle = false;
+        self.collection_dry = 0;
         self.automix = None;
         self.automix_from = None;
         self.more_epoch += 1;
@@ -790,11 +910,13 @@ impl Ctl {
             let vid = track.video_id.clone();
             self.view().queue.set(vec![track], Some(0));
             self.play_index(0);
-            // Reprodução automática desligada: toca só esta música.
-            if !self.settings.autoplay {
+            // Música avulsa com a reprodução automática desligada: toca só ela. Álbum/
+            // playlist cujo "play" traz a 1ª faixa (v1.4.1: antes caía aqui e tocava
+            // só a 1ª faixa): a lista inteira entra sempre.
+            if !item_loads_queue(item.kind, target.playlist_id.as_deref(), self.settings.autoplay) {
                 return;
             }
-            // Toca já e, em paralelo, monta o rádio/automix da faixa (como no site).
+            // Toca já e, em paralelo, monta a lista/rádio da faixa (como no site).
             self.load_queue(epoch, Some(vid.clone()), Some(vid), target.playlist_id, target.params);
         } else if target.playlist_id.is_some() {
             self.play_target(target);
@@ -834,6 +956,7 @@ impl Ctl {
         }
         self.new_queue();
         self.automix_from = playlist_id.filter(|p| !p.is_empty());
+        self.collection_shuffle = shuffle;
         let start = start.min(tracks.len() - 1);
         {
             let mut v = self.view();
@@ -883,13 +1006,15 @@ impl Ctl {
     }
 
     fn load_queue(
-        &self,
+        &mut self,
         epoch: u64,
         anchor: Option<String>,
         video: Option<String>,
         playlist: Option<String>,
         params: Option<String>,
     ) {
+        #[cfg(test)]
+        self.fetches.push(format!("Queue {}", playlist.as_deref().unwrap_or("-")));
         let api = self.api.clone();
         let tx = self.tx.clone();
         tokio::spawn(async move {
@@ -902,7 +1027,7 @@ impl Ctl {
         if epoch != self.queue_epoch {
             return;
         }
-        let wq = match result {
+        let mut wq = match result {
             Ok(q) => q,
             Err(e) => {
                 self.view().loading = false;
@@ -914,7 +1039,7 @@ impl Ctl {
                 return;
             }
         };
-        self.continuation = wq.continuation;
+        self.take_continuations(&mut wq);
         self.automix = wq.automix;
         self.view().playlist_id = wq.playlist_id;
         let mut list = wq.tracks;
@@ -964,40 +1089,75 @@ impl Ctl {
         self.prewarm_upcoming();
     }
 
-    /// Fila infinita: continuação do rádio, automix ou descoberta do automix.
-    /// Reprodução automática desligada (v1.3.5): **nada** entra sozinho — nem a
-    /// continuação de um rádio carregado antes (era a origem das "músicas do nada"
-    /// na aba A seguir com a opção desligada). Religar chama esta função de novo.
+    /// Continuações de uma fila nova do `next` (fila inicial ou chip): numa coleção
+    /// ([`is_collection`]) qualquer continuação é o resto dela; num rádio/mix é
+    /// recomendação.
+    fn take_continuations(&mut self, wq: &mut WatchQueue) {
+        let (radio, list) = (wq.continuation.take(), wq.list_continuation.take());
+        if wq.playlist_id.as_deref().is_some_and(is_collection) {
+            self.list_continuation = list.or(radio);
+            self.continuation = None;
+        } else {
+            self.continuation = radio.or(list);
+            self.list_continuation = None;
+        }
+    }
+
+    /// Perto do fim da fila, busca mais faixas ([`extend_kind`]): primeiro o resto da
+    /// própria coleção (sempre), depois as recomendações — continuação do rádio,
+    /// automix, descoberta do automix, rádio do último pedido — só com a reprodução
+    /// automática (desligada, nada disso entra, nem a continuação de um rádio
+    /// carregado antes; religar chama esta função de novo).
     fn maybe_extend(&mut self) {
         let (remaining, busy, repeat) = {
             let v = self.view();
             (v.queue.remaining(), v.loading_more, v.queue.repeat)
         };
-        if !extend_allowed(self.settings.autoplay, remaining, busy, repeat) {
-            return;
-        }
-        let (kind, fut): (MoreKind, std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<WatchQueue>> + Send>>) =
-            if let Some(token) = self.continuation.take() {
-                let api = self.api.clone();
+        let sources = Sources {
+            rest: self.rest.is_some(),
+            list: self.list_continuation.is_some(),
+            radio: self.continuation.is_some(),
+            automix: self.automix.is_some(),
+            origin: self.automix_from.is_some(),
+            seed: self.request_seed().is_some(),
+        };
+        let Some(kind) = extend_kind(self.settings.autoplay, remaining, busy, repeat, sources) else { return };
+        let api = self.api.clone();
+        type Fut = std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<WatchQueue>> + Send>>;
+        let (kind, fut): (MoreKind, Fut) = match kind {
+            Extend::Rest => {
+                // O token só sai quando a página chega (falha = tenta na próxima troca).
+                let Some(c) = self.rest.clone() else { return };
+                self.spawn_rest(c);
+                return;
+            }
+            Extend::List => {
+                let Some(token) = self.list_continuation.clone() else { return };
+                (MoreKind::List, Box::pin(async move { api.watch_continuation(&token).await }))
+            }
+            Extend::Radio => {
+                let Some(token) = self.continuation.take() else { return };
                 (MoreKind::Continuation, Box::pin(async move { api.watch_continuation(&token).await }))
-            } else if let Some(a) = self.automix.take() {
-                let api = self.api.clone();
+            }
+            Extend::Automix => {
+                let Some(a) = self.automix.take() else { return };
                 (
                     MoreKind::Automix,
                     Box::pin(async move { api.watch_queue(None, a.playlist_id.as_deref(), a.params.as_deref()).await }),
                 )
-            } else if let Some(pid) = self.automix_from.take() {
-                let api = self.api.clone();
+            }
+            Extend::Probe => {
+                let Some(pid) = self.automix_from.take() else { return };
                 (MoreKind::AutomixProbe, Box::pin(async move { api.watch_queue(None, Some(&pid), None).await }))
-            } else if let Some(vid) = self.request_seed() {
+            }
+            Extend::Seed => {
                 // Fila só de pedidos do chat acabando: rádio do último pedido (sem silêncio).
+                let Some(vid) = self.request_seed() else { return };
                 self.radio_seeded = Some(vid.clone());
-                let api = self.api.clone();
                 let pid = format!("RDAMVM{vid}");
                 (MoreKind::Automix, Box::pin(async move { api.watch_queue(Some(&vid), Some(&pid), None).await }))
-            } else {
-                return;
-            };
+            }
+        };
         self.spawn_more(kind, fut);
     }
 
@@ -1013,6 +1173,8 @@ impl Ctl {
         kind: MoreKind,
         fut: std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<WatchQueue>> + Send>>,
     ) {
+        #[cfg(test)]
+        self.fetches.push(format!("{kind:?}"));
         self.more_epoch += 1;
         let epoch = self.more_epoch;
         self.view().loading_more = true;
@@ -1021,6 +1183,73 @@ impl Ctl {
             let result = fut.await;
             let _ = tx.send(Msg::MoreLoaded { epoch, kind, result });
         });
+    }
+
+    /// Próxima página do resto da lista de um `PlayTracks` (mesmo `browse` da página).
+    fn spawn_rest(&mut self, c: Continuation) {
+        #[cfg(test)]
+        self.fetches.push("Rest".into());
+        self.more_epoch += 1;
+        let epoch = self.more_epoch;
+        self.view().loading_more = true;
+        let api = self.api.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let result = api.browse_continuation(&c).await;
+            let _ = tx.send(Msg::RestLoaded { epoch, result });
+        });
+    }
+
+    fn on_rest(&mut self, epoch: u64, result: anyhow::Result<PageChunk>) {
+        if epoch != self.more_epoch {
+            return;
+        }
+        self.view().loading_more = false;
+        match result {
+            // O token continua guardado: a próxima troca de faixa tenta de novo.
+            Err(e) => tracing::warn!("resto da lista: {}", redact::error(&e)),
+            Ok(chunk) => {
+                self.rest = if chunk.tracks.is_empty() { None } else { chunk.continuation };
+                let added = self.append_collection(chunk.tracks);
+                tracing::debug!("resto da lista: +{added}");
+                self.after_collection_page(added);
+            }
+        }
+    }
+
+    /// Acrescenta o resto da coleção; no aleatório, as novas entram embaralhadas
+    /// entre si (as já tocadas/na fila não mudam de lugar).
+    fn append_collection(&mut self, tracks: Vec<Track>) -> usize {
+        let shuffle = self.collection_shuffle;
+        let mut v = self.view();
+        let before = v.queue.len();
+        let added = v.queue.append(tracks);
+        if added > 1 && (shuffle || v.queue.shuffled()) {
+            super::queue::shuffle_in_place(&mut v.queue.items[before..]);
+        }
+        added
+    }
+
+    /// Depois de uma página do resto da coleção: pré-carga da nova próxima; se a
+    /// fila já tinha terminado esperando a página (rede lenta), segue tocando; página
+    /// só com faixas repetidas pede a seguinte na hora (até [`COLLECTION_DRY_MAX`]).
+    fn after_collection_page(&mut self, added: usize) {
+        if added == 0 {
+            self.collection_dry += 1;
+            if self.collection_dry < COLLECTION_DRY_MAX {
+                self.maybe_extend();
+            }
+            return;
+        }
+        self.collection_dry = 0;
+        if self.ended && self.current.is_none() && self.loading.is_none() {
+            let next = self.view().queue.auto_next();
+            if let Some(i) = next {
+                self.play_index(i);
+                return;
+            }
+        }
+        self.preload_next();
     }
 
     fn apply_chip(&mut self, i: usize) {
@@ -1042,7 +1271,7 @@ impl Ctl {
             return;
         }
         self.view().loading_more = false;
-        let wq = match result {
+        let mut wq = match result {
             Ok(q) => q,
             Err(e) => {
                 tracing::warn!("mais faixas ({kind:?}): {}", redact::error(&e));
@@ -1053,6 +1282,18 @@ impl Ctl {
             }
         };
         match kind {
+            MoreKind::List => {
+                // Resto da própria coleção: entra com ou sem reprodução automática. Na
+                // última página vem o automix (só usado com a reprodução automática).
+                self.list_continuation = if wq.tracks.is_empty() { None } else { wq.list_continuation.or(wq.continuation) };
+                if wq.automix.is_some() {
+                    self.automix = wq.automix;
+                }
+                let added = self.append_collection(wq.tracks);
+                tracing::debug!("resto da coleção: +{added}");
+                self.after_collection_page(added);
+                return;
+            }
             MoreKind::Continuation | MoreKind::Automix if !self.settings.autoplay => {
                 // Pedida antes de desligar a reprodução automática: não entra. O
                 // token continua guardado para quando religar.
@@ -1061,7 +1302,7 @@ impl Ctl {
             }
             MoreKind::Continuation | MoreKind::Automix => {
                 let added = self.view().queue.append(wq.tracks);
-                self.continuation = wq.continuation;
+                self.continuation = wq.continuation.or(wq.list_continuation);
                 if wq.automix.is_some() {
                     self.automix = wq.automix;
                 }
@@ -1073,6 +1314,9 @@ impl Ctl {
                 return;
             }
             MoreKind::Chip(i) => {
+                // As próximas viraram outra lista: o resto da anterior não entra mais.
+                self.rest = None;
+                self.take_continuations(&mut wq);
                 {
                     let mut v = self.view();
                     v.queue.replace_upcoming(wq.tracks);
@@ -1080,7 +1324,6 @@ impl Ctl {
                         c.selected = j == i;
                     }
                 }
-                self.continuation = wq.continuation;
                 self.automix = wq.automix;
                 self.reset_preload();
             }
@@ -1812,6 +2055,90 @@ mod live_qa {
         r.p.send(PlayerCmd::Stop);
     }
 
+    /// v1.4.1 com rede, yt-dlp e motor reais, reprodução automática desligada:
+    /// 1. cartão do álbum com a 1ª faixa no "play" (o bug da v1.4.0) → fila = o
+    ///    álbum inteiro; fim natural da 1ª segue para a 2ª; a última termina e o
+    ///    player para, sem rádio nem automix;
+    /// 2. playlist com mais de 50 faixas no `next` e playlist curada `RDCLAK…`:
+    ///    perto do fim da 1ª página, o resto entra.
+    ///
+    /// `cargo test live_qa_v141 -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore]
+    fn live_qa_v141_autoplay_off_collections_play_through() {
+        let r = rig();
+        let off = Settings { report_history: false, autoplay: false, ..Default::default() };
+        r.p.send(PlayerCmd::Settings(Box::new(off)));
+        let mut events = r.p.subscribe();
+        let ids = |p: &PlayerHandle| p.view().queue.items.iter().map(|t| t.video_id.clone()).collect::<Vec<_>>();
+        let playing = |p: &PlayerHandle| p.engine().status().state == PlaybackState::Playing;
+
+        // 1) The Stage: página do álbum (referência) e cartão com a 1ª faixa.
+        let res = r.rt.block_on(r.api.search("Avenged Sevenfold The Stage", None)).expect("busca");
+        let card = res
+            .top
+            .iter()
+            .map(|t| &t.item)
+            .chain(&res.items)
+            .find(|i| i.kind == crate::models::ItemKind::Album && i.title == "The Stage")
+            .expect("álbum The Stage")
+            .clone();
+        let page = r.rt.block_on(r.api.browse(card.browse.as_ref().unwrap())).expect("página do álbum");
+        let album: Vec<String> = page.tracks.iter().map(|t| t.video_id.clone()).collect();
+        let olak = page.header.as_ref().and_then(|h| h.library_playlist_id.clone()).expect("playlist do álbum");
+        assert!(album.len() >= 10, "álbum com {} faixas", album.len());
+        let mut item = card.clone();
+        item.play = Some(PlayTarget { video_id: Some(album[0].clone()), playlist_id: Some(olak.clone()), params: None });
+        r.p.send(PlayerCmd::PlayItem(Box::new(item)));
+        wait("fila = álbum inteiro", 30, &|| ids(&r.p) == album);
+        wait("1ª faixa tocando", 60, &|| playing(&r.p) && r.p.view().index() == Some(0));
+        // Fim natural da 1ª → 2ª.
+        let dur = r.p.engine().status().duration.expect("duração");
+        r.p.send(PlayerCmd::SeekTo(dur.saturating_sub(Duration::from_secs(4))));
+        wait("fim natural da 1ª → 2ª", 60, &|| r.p.view().index() == Some(1) && playing(&r.p));
+        // Última faixa: termina e o player para.
+        let last = album.len() - 1;
+        r.p.send(PlayerCmd::PlayIndex(last));
+        wait("última tocando", 60, &|| playing(&r.p) && r.p.view().index() == Some(last));
+        let dur = r.p.engine().status().duration.expect("duração");
+        r.p.send(PlayerCmd::SeekTo(dur.saturating_sub(Duration::from_secs(4))));
+        wait("parou depois da última", 60, &|| r.p.engine().status().state == PlaybackState::Stopped);
+        std::thread::sleep(Duration::from_secs(3));
+        {
+            let v = r.p.view();
+            assert_eq!(v.queue.index, Some(last), "não voltou nem pulou");
+            assert!(!v.loading_more, "sem rádio/automix");
+        }
+        assert_eq!(ids(&r.p), album, "nenhuma faixa nova");
+        assert_eq!(r.p.engine().status().state, PlaybackState::Stopped);
+        let evs: Vec<String> = std::iter::from_fn(|| events.try_recv().ok())
+            .map(|e| match e {
+                PlayerEvent::Finished(t) => format!("Finished:{}", t.video_id),
+                PlayerEvent::TrackChanged(t) => format!("TrackChanged:{}", t.video_id),
+                PlayerEvent::Stopped => "Stopped".into(),
+            })
+            .collect();
+        println!("eventos: {evs:?}");
+        assert!(evs.contains(&format!("Finished:{}", album[0])), "fim natural da 1ª");
+        assert!(evs.ends_with(&[format!("Finished:{}", album[last]), "Stopped".to_owned()]), "Stopped só depois da última");
+
+        // 2) Coleções maiores que a 1ª página do `next`: o resto entra com a opção desligada.
+        for pid in ["PL4fGSI1pDJn4Gs2meaJRo9O8PNYvhjHIg", "RDCLAK5uy_nZiG9ehz_MQoWQxY5yElsLHCcG0tv9PRg"] {
+            r.p.send(PlayerCmd::PlayTarget(PlayTarget { playlist_id: Some(pid.into()), ..Default::default() }));
+            wait(&format!("{pid}: 1ª página"), 30, &|| {
+                let v = r.p.view();
+                !v.loading && v.playlist_id.as_deref() == Some(pid) && v.queue.len() >= 20
+            });
+            let first = r.p.view().queue.len();
+            r.p.send(PlayerCmd::PlayIndex(first - 2));
+            wait(&format!("{pid}: resto entrou ({first} → mais)"), 60, &|| r.p.view().queue.len() > first);
+            println!("{pid}: {first} → {} faixas", r.p.view().queue.len());
+            r.p.send(PlayerCmd::Stop);
+        }
+        r.p.engine().stop();
+        let _ = std::fs::remove_dir_all(&r.dir);
+    }
+
     /// 10 cliques em "Próxima" sem pausa: termina na 11ª faixa, só ela toca e
     /// as resoluções abandonadas são abortadas (yt-dlp não se acumula). Depois,
     /// 31 seeks durante o download e 5 alternâncias Música↔Vídeo em buffering.
@@ -1907,16 +2234,404 @@ mod live_qa {
 mod tests {
     use super::*;
 
-    /// v1.3.5: com a reprodução automática desligada nada estende a fila —
-    /// nem a continuação de um rádio já carregado.
+    /// v1.3.5 + v1.4.1: com a reprodução automática desligada nenhuma recomendação
+    /// estende a fila (nem a continuação de um rádio já carregado); o resto da
+    /// própria coleção entra sempre, antes de qualquer recomendação.
     #[test]
-    fn autoplay_off_never_extends_the_queue() {
-        assert!(extend_allowed(true, 3, false, Repeat::Off));
-        assert!(!extend_allowed(false, 0, false, Repeat::Off), "desligada: nem no fim da fila");
-        assert!(!extend_allowed(false, 3, false, Repeat::One));
-        assert!(!extend_allowed(true, 4, false, Repeat::Off), "ainda sobram faixas");
-        assert!(!extend_allowed(true, 0, true, Repeat::Off), "já buscando");
-        assert!(!extend_allowed(true, 0, false, Repeat::All), "repetir a fila não estende");
+    fn v141_extend_kind_collection_always_recommendations_only_with_autoplay() {
+        let rec = Sources { radio: true, automix: true, origin: true, seed: true, ..Default::default() };
+        assert_eq!(extend_kind(true, 3, false, Repeat::Off, rec), Some(Extend::Radio));
+        assert_eq!(extend_kind(false, 0, false, Repeat::Off, rec), None, "desligada: nem no fim da fila");
+        assert_eq!(extend_kind(false, 3, false, Repeat::One, rec), None);
+        assert_eq!(extend_kind(true, 4, false, Repeat::Off, rec), None, "ainda sobram faixas");
+        assert_eq!(extend_kind(true, 0, true, Repeat::Off, rec), None, "já buscando");
+        assert_eq!(extend_kind(true, 0, false, Repeat::All, rec), None, "repetir a fila não recomenda");
+        let only = |f: fn(&mut Sources)| {
+            let mut s = Sources::default();
+            f(&mut s);
+            extend_kind(true, 0, false, Repeat::Off, s)
+        };
+        assert_eq!(only(|s| s.automix = true), Some(Extend::Automix));
+        assert_eq!(only(|s| s.origin = true), Some(Extend::Probe));
+        assert_eq!(only(|s| s.seed = true), Some(Extend::Seed));
+        assert_eq!(only(|_| {}), None);
+
+        let list = Sources { list: true, ..rec };
+        assert_eq!(extend_kind(false, 3, false, Repeat::Off, list), Some(Extend::List), "resto do álbum com a opção desligada");
+        assert_eq!(extend_kind(true, 0, false, Repeat::Off, list), Some(Extend::List), "resto antes do automix");
+        assert_eq!(extend_kind(false, 0, false, Repeat::All, list), Some(Extend::List), "repetir a fila espera a coleção inteira");
+        assert_eq!(extend_kind(false, 4, false, Repeat::Off, list), None);
+        assert_eq!(extend_kind(false, 0, true, Repeat::Off, list), None);
+        let rest = Sources { rest: true, ..list };
+        assert_eq!(extend_kind(false, 2, false, Repeat::Off, rest), Some(Extend::Rest), "página ainda não carregada vem primeiro");
+    }
+
+    #[test]
+    fn v141_collections_and_what_play_item_loads() {
+        for pid in ["OLAK5uy_mAtgy6sw0rcFYFED3seFZcUsF4wwLCGJQ", "PL4fGSI1pDJn4Gs2meaJRo9O8PNYvhjHIg", "LM", "RDCLAK5uy_k8XHur6m_KY0"] {
+            assert!(is_collection(pid), "{pid}");
+        }
+        for pid in ["RDAMVMdQw4w9WgXcQ", "RDAMPLOLAK5uy_x", "RDTMAK5uy_x", "RDEMx", "RDCMUCx"] {
+            assert!(!is_collection(pid), "{pid} é rádio/mix");
+        }
+        let pl = Some("OLAK5uy_stage");
+        for kind in [ItemKind::Album, ItemKind::Playlist, ItemKind::Radio, ItemKind::Podcast] {
+            assert!(item_loads_queue(kind, pl, false), "{kind:?}: a lista inteira mesmo desligada");
+        }
+        assert!(!item_loads_queue(ItemKind::Album, None, false), "sem playlist não há lista (seria rádio)");
+        for kind in [ItemKind::Song, ItemKind::Video, ItemKind::Episode] {
+            assert!(!item_loads_queue(kind, pl, false), "{kind:?} avulso: só ele");
+            assert!(item_loads_queue(kind, pl, true), "{kind:?}: rádio com a opção ligada");
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // v1.4.1: controlador conduzido à mão. O runtime de 1 thread nunca é dirigido,
+    // então nenhuma tarefa roda (sem rede nem yt-dlp) e o motor nunca recebe `load`
+    // (nada abre o dispositivo de áudio). "Resolver/começar" e "terminar sozinha"
+    // são simulados; as buscas pedidas ficam em `Ctl::fetches` e o teste responde.
+    // -----------------------------------------------------------------------
+
+    struct Rig {
+        ctl: Ctl,
+        events: broadcast::Receiver<PlayerEvent>,
+        _rx: UnboundedReceiver<Msg>,
+        _ev_rx: UnboundedReceiver<AudioEvent>,
+        _handle: PlayerHandle,
+        dir: std::path::PathBuf,
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn rig(rt: &tokio::runtime::Runtime, autoplay: bool, tag: &str) -> Rig {
+        let store = Arc::new(crate::cache::store::Store::in_memory(1).unwrap());
+        let api = Arc::new(InnerTube::new(crate::api::build_http_client().unwrap(), "pt", "BR"));
+        let resolver = Arc::new(Resolver::with_tools(store.clone(), crate::audio::resolver::Tools::default()));
+        let dir = std::env::temp_dir().join(format!("ytm-v141-{tag}-{}", std::process::id()));
+        let offline = Offline::new(store, dir.clone(), api.clone(), resolver.clone(), rt.handle().clone(), Arc::new(|| {}));
+        let settings = Settings { normalize: false, report_history: false, autoplay, ..Default::default() };
+        let (handle, ctl, rx, ev_rx) = PlayerHandle::build(rt.handle(), api, resolver, offline, settings, Arc::new(|| {}));
+        let events = handle.subscribe();
+        Rig { ctl, events, _rx: rx, _ev_rx: ev_rx, _handle: handle, dir }
+    }
+
+    fn rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+    }
+
+    fn t(id: &str) -> Track {
+        Track { video_id: id.into(), title: id.into(), ..Default::default() }
+    }
+
+    /// `n` videoIds válidos (11 caracteres) com prefixo.
+    fn ids(prefix: char, n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("{prefix}{i:010}")).collect()
+    }
+
+    fn wq(ids: &[String], playlist: &str) -> WatchQueue {
+        WatchQueue { tracks: ids.iter().map(|i| t(i)).collect(), playlist_id: Some(playlist.into()), ..Default::default() }
+    }
+
+    fn item(kind: ItemKind, video: Option<&str>, play: PlayTarget) -> MediaItem {
+        MediaItem {
+            title: "The Stage".into(),
+            subtitle: "Álbum • Avenged Sevenfold".into(),
+            artists: "Avenged Sevenfold".into(),
+            thumbnail: None,
+            kind,
+            video_id: video.map(str::to_owned),
+            browse: None,
+            play: Some(play),
+            explicit: false,
+            color: None,
+            artist_refs: Vec::new(),
+            album_id: None,
+            like: None,
+        }
+    }
+
+    impl Rig {
+        /// A faixa em carregamento resolveu e começou a soar (o caminho de sucesso
+        /// de `on_resolved`, sem o motor).
+        fn start(&mut self) -> u64 {
+            let l = self.ctl.loading.take().expect("nenhuma faixa carregando");
+            self.ctl.view().loading = false;
+            self.ctl.current = Some(Slot { id: l.id, idx: l.idx });
+            self.ctl.announce(l.idx);
+            l.id
+        }
+
+        fn queue(&self) -> Vec<String> {
+            self.ctl.view().queue.items.iter().map(|t| t.video_id.clone()).collect()
+        }
+
+        fn events(&mut self) -> Vec<String> {
+            let mut out = Vec::new();
+            while let Ok(e) = self.events.try_recv() {
+                out.push(match e {
+                    PlayerEvent::Finished(t) => format!("Finished:{}", t.video_id),
+                    PlayerEvent::TrackChanged(t) => format!("TrackChanged:{}", t.video_id),
+                    PlayerEvent::Stopped => "Stopped".into(),
+                });
+            }
+            out
+        }
+
+        /// Toca da faixa em carregamento até o player parar sozinho: cada faixa
+        /// começa e termina naturalmente (`AudioEvent::Finished`); cada busca nova
+        /// é respondida por `answer`. Devolve os videoIds na ordem em que tocaram.
+        fn play_to_end(&mut self, mut answer: impl FnMut(&mut Ctl, &str)) -> Vec<String> {
+            let mut played = Vec::new();
+            let mut seen = self.ctl.fetches.len();
+            for _ in 0..100 {
+                let id = self.start();
+                played.push(self.ctl.view().current().expect("faixa atual").video_id.clone());
+                while seen < self.ctl.fetches.len() {
+                    let f = self.ctl.fetches[seen].clone();
+                    seen += 1;
+                    answer(&mut self.ctl, &f);
+                }
+                self.ctl.on_audio(AudioEvent::Finished(id));
+                if self.ctl.ended {
+                    assert!(self.ctl.current.is_none() && self.ctl.loading.is_none(), "parou de verdade");
+                    return played;
+                }
+                assert!(self.ctl.loading.is_some(), "a seguinte não começou depois de {played:?}");
+            }
+            panic!("a fila não terminou: {played:?}");
+        }
+    }
+
+    /// Eventos de uma fila tocada inteira: TrackChanged/Finished de cada faixa e
+    /// `Stopped` só depois da última.
+    fn through(played: &[String]) -> Vec<String> {
+        let mut want: Vec<String> = played.iter().flat_map(|v| [format!("TrackChanged:{v}"), format!("Finished:{v}")]).collect();
+        want.push("Stopped".into());
+        want
+    }
+
+    /// Bug da v1.4.0: com a reprodução automática desligada, o "play" de um álbum
+    /// cujo cartão traz a 1ª faixa (`watchEndpoint{videoId, playlistId}`) tocava só
+    /// ela e parava. Agora (cartão, cartão sem faixa e página do álbum) a fila é o
+    /// álbum inteiro, avança da 1ª à última com o fim natural e só então para — sem
+    /// buscar rádio/automix.
+    #[test]
+    fn v141_autoplay_off_album_plays_every_track_then_stops() {
+        let rt = rt();
+        let _g = rt.enter();
+        let album = ids('a', 5);
+        let olak = "OLAK5uy_stage";
+        let full = || WatchQueue {
+            automix: Some(PlayTarget { playlist_id: Some(format!("RDAMPL{olak}")), ..Default::default() }),
+            ..wq(&album, olak)
+        };
+        let no_fetch = |_: &mut Ctl, f: &str| panic!("nenhuma busca na fila de um álbum curto com a opção desligada: {f}");
+
+        // 1) Cartão com a 1ª faixa no "play" (o caminho do bug).
+        let mut r = rig(&rt, false, "card");
+        let play = PlayTarget { video_id: Some(album[0].clone()), playlist_id: Some(olak.into()), params: None };
+        r.ctl.on_cmd(PlayerCmd::PlayItem(Box::new(item(ItemKind::Album, None, play))));
+        assert_eq!(r.ctl.fetches, [format!("Queue {olak}")], "o álbum é carregado mesmo com a reprodução automática desligada");
+        let epoch = r.ctl.queue_epoch;
+        r.ctl.on_queue(epoch, Some(album[0].clone()), Ok(full()));
+        assert_eq!(r.queue(), album, "fila = álbum inteiro");
+        let played = r.play_to_end(no_fetch);
+        assert_eq!(played, album, "da 1ª à última, em ordem");
+        assert_eq!(r.events(), through(&album), "Finished de cada faixa e Stopped só no fim");
+        assert_eq!(r.ctl.view().queue.index, Some(4));
+        assert!(!r.ctl.view().loading_more);
+        assert_eq!(r.ctl.fetches.len(), 1, "sem rádio/automix: {:?}", r.ctl.fetches);
+
+        // 2) Cartão com `watchPlaylistEndpoint` (sem faixa): fila do `next`.
+        let mut r = rig(&rt, false, "target");
+        r.ctl.on_cmd(PlayerCmd::PlayTarget(PlayTarget { playlist_id: Some(olak.into()), ..Default::default() }));
+        let epoch = r.ctl.queue_epoch;
+        r.ctl.on_queue(epoch, None, Ok(full()));
+        assert_eq!(r.play_to_end(no_fetch), album);
+        assert_eq!(r.events(), through(&album));
+
+        // 3) "Reproduzir" na página do álbum (lista já carregada, com origem).
+        let mut r = rig(&rt, false, "page");
+        let tracks = album.iter().map(|i| t(i)).collect();
+        r.ctl.on_cmd(PlayerCmd::PlayTracks { tracks, start: 0, shuffle: false, playlist_id: Some(olak.into()) });
+        assert_eq!(r.play_to_end(no_fetch), album);
+        assert_eq!(r.events(), through(&album));
+        assert!(r.ctl.fetches.is_empty(), "nem a descoberta do automix: {:?}", r.ctl.fetches);
+    }
+
+    /// Coleções maiores que a 1ª resposta tocam até o fim com a opção desligada:
+    /// álbum/playlist longo no `next` (`nextContinuationData`), playlist curada
+    /// `RDCLAK…` (paginada como rádio, termina no fim dela) e playlist com mais de
+    /// 100 faixas aberta na página (resto pelo `browse`, já embaralhado no Aleatório).
+    #[test]
+    fn v141_autoplay_off_long_collections_play_their_rest() {
+        let rt = rt();
+        let _g = rt.enter();
+        let all = ids('b', 10);
+        let (first, second, third) = (&all[..5], &all[5..8], &all[8..]);
+
+        // Álbum longo (`OLAK…`): 5 + resto de 5 (com o automix na última página).
+        let mut r = rig(&rt, false, "olak");
+        r.ctl.on_cmd(PlayerCmd::PlayTarget(PlayTarget { playlist_id: Some("OLAK5uy_longo".into()), ..Default::default() }));
+        let epoch = r.ctl.queue_epoch;
+        r.ctl.on_queue(epoch, None, Ok(WatchQueue { list_continuation: Some("L1".into()), ..wq(first, "OLAK5uy_longo") }));
+        let played = r.play_to_end(|ctl, f| {
+            assert_eq!(f, "List", "só o resto do álbum");
+            let last = WatchQueue {
+                automix: Some(PlayTarget { playlist_id: Some("RDAMPLOLAK5uy_longo".into()), ..Default::default() }),
+                ..wq(&all[5..], "OLAK5uy_longo")
+            };
+            ctl.on_more(ctl.more_epoch, MoreKind::List, Ok(last));
+        });
+        assert_eq!(played, all, "as 10 faixas, em ordem");
+        assert_eq!(r.events(), through(&all));
+        assert_eq!(r.ctl.fetches, ["Queue OLAK5uy_longo", "List"], "sem automix com a opção desligada");
+
+        // Playlist curada `RDCLAK…`: a continuação "de rádio" é o resto dela.
+        let mut r = rig(&rt, false, "rdclak");
+        r.ctl.on_cmd(PlayerCmd::PlayTarget(PlayTarget { playlist_id: Some("RDCLAK5uy_rock".into()), ..Default::default() }));
+        let epoch = r.ctl.queue_epoch;
+        r.ctl.on_queue(epoch, None, Ok(WatchQueue { continuation: Some("R1".into()), ..wq(first, "RDCLAK5uy_rock") }));
+        let mut pages = vec![
+            WatchQueue { continuation: Some("R2".into()), ..wq(second, "RDCLAK5uy_rock") },
+            wq(third, "RDCLAK5uy_rock"),
+        ]
+        .into_iter();
+        let played = r.play_to_end(|ctl, f| {
+            assert_eq!(f, "List", "playlist curada não é rádio");
+            ctl.on_more(ctl.more_epoch, MoreKind::List, Ok(pages.next().expect("página demais")));
+        });
+        assert_eq!(played, all);
+        assert_eq!(r.ctl.fetches, ["Queue RDCLAK5uy_rock", "List", "List"]);
+
+        // Página de playlist com 5 de 10 faixas carregadas: o resto vem do `browse`.
+        let mut r = rig(&rt, false, "rest");
+        let tracks = first.iter().map(|i| t(i)).collect();
+        r.ctl.on_cmd(PlayerCmd::PlayTracks { tracks, start: 0, shuffle: false, playlist_id: Some("PLlonga".into()) });
+        r.ctl.on_cmd(PlayerCmd::CollectionRest(Continuation::Command("P2".into())));
+        let mut pages = vec![
+            PageChunk { tracks: second.iter().map(|i| t(i)).collect(), continuation: Some(Continuation::Command("P3".into())), ..Default::default() },
+            PageChunk { tracks: third.iter().map(|i| t(i)).collect(), ..Default::default() },
+        ]
+        .into_iter();
+        let played = r.play_to_end(|ctl, f| {
+            assert_eq!(f, "Rest", "só o resto da página");
+            ctl.on_rest(ctl.more_epoch, Ok(pages.next().expect("página demais")));
+        });
+        assert_eq!(played, all);
+        assert_eq!(r.ctl.fetches, ["Rest", "Rest"]);
+
+        // Aleatório na mesma página: as 10 tocam (o resto também embaralhado), sem repetir.
+        let mut r = rig(&rt, false, "rest-shuffle");
+        let tracks = first.iter().map(|i| t(i)).collect();
+        r.ctl.on_cmd(PlayerCmd::PlayTracks { tracks, start: 0, shuffle: true, playlist_id: Some("PLlonga".into()) });
+        r.ctl.on_cmd(PlayerCmd::CollectionRest(Continuation::Command("P2".into())));
+        let played = r.play_to_end(|ctl, _| {
+            ctl.on_rest(ctl.more_epoch, Ok(PageChunk { tracks: all[5..].iter().map(|i| t(i)).collect(), ..Default::default() }));
+        });
+        let mut sorted = played.clone();
+        sorted.sort();
+        assert_eq!(sorted, all, "todas, uma vez cada");
+        assert!(played[..5].iter().all(|v| first.contains(v)), "as carregadas primeiro");
+
+        // Rede lenta: a fila terminou esperando a página — quando ela chega, segue tocando.
+        let mut r = rig(&rt, false, "late");
+        let tracks = first[..2].iter().map(|i| t(i)).collect();
+        r.ctl.on_cmd(PlayerCmd::PlayTracks { tracks, start: 0, shuffle: false, playlist_id: Some("PLlonga".into()) });
+        r.ctl.on_cmd(PlayerCmd::CollectionRest(Continuation::Command("P2".into())));
+        let played = r.play_to_end(|_, _| {});
+        assert_eq!(played, first[..2], "a página ainda não chegou");
+        let epoch = r.ctl.more_epoch;
+        r.ctl.on_rest(epoch, Ok(PageChunk { tracks: vec![t(&first[2])], ..Default::default() }));
+        assert!(r.ctl.loading.is_some() && r.ctl.view().queue.index == Some(2), "a 3ª começou quando a página chegou");
+    }
+
+    /// Música avulsa com a reprodução automática desligada (busca, cartão de música,
+    /// música no contexto de um álbum, lista de 1): toca só ela e para no fim, sem
+    /// pedir rádio.
+    #[test]
+    fn v141_autoplay_off_single_song_plays_alone_and_stops() {
+        let rt = rt();
+        let _g = rt.enter();
+        let song = "s0000000000".to_owned();
+        let radio = PlayTarget { video_id: Some(song.clone()), playlist_id: Some(format!("RDAMVM{song}")), params: None };
+        let in_album = PlayTarget { video_id: Some(song.clone()), playlist_id: Some("OLAK5uy_stage".into()), params: None };
+        for (tag, cmd) in [
+            ("song", PlayerCmd::PlayItem(Box::new(item(ItemKind::Song, Some(&song), radio)))),
+            ("video", PlayerCmd::PlayItem(Box::new(item(ItemKind::Video, Some(&song), in_album)))),
+            ("one", PlayerCmd::PlayTracks { tracks: vec![t(&song)], start: 0, shuffle: false, playlist_id: None }),
+        ] {
+            let mut r = rig(&rt, false, tag);
+            r.ctl.on_cmd(cmd);
+            let played = r.play_to_end(|_, f| panic!("{tag}: nenhuma busca com a opção desligada ({f})"));
+            assert_eq!(played, std::slice::from_ref(&song), "{tag}");
+            assert_eq!(r.events(), through(&played), "{tag}");
+            assert_eq!(r.queue(), std::slice::from_ref(&song), "{tag}: sem rádio");
+            assert!(r.ctl.fetches.is_empty() && !r.ctl.view().loading_more, "{tag}: {:?}", r.ctl.fetches);
+        }
+    }
+
+    /// Reprodução automática ligada: a música avulsa vira rádio e a fila cresce pela
+    /// continuação; ao fim de um álbum entra o automix e o player segue tocando.
+    #[test]
+    fn v141_autoplay_on_extends_with_recommendations() {
+        let rt = rt();
+        let _g = rt.enter();
+        let song = "s0000000000".to_owned();
+        let mut radio = vec![song.clone()];
+        radio.extend(ids('r', 2));
+        let more = ids('m', 4);
+
+        let mut r = rig(&rt, true, "radio");
+        let play = PlayTarget { video_id: Some(song.clone()), playlist_id: Some(format!("RDAMVM{song}")), params: None };
+        r.ctl.on_cmd(PlayerCmd::PlayItem(Box::new(item(ItemKind::Song, Some(&song), play))));
+        assert_eq!(r.ctl.fetches, [format!("Queue RDAMVM{song}")], "rádio da música");
+        let epoch = r.ctl.queue_epoch;
+        let first = WatchQueue { continuation: Some("RAD1".into()), ..wq(&radio, &format!("RDAMVM{song}")) };
+        r.ctl.on_queue(epoch, Some(song.clone()), Ok(first));
+        assert_eq!(r.ctl.fetches.last().map(String::as_str), Some("Continuation"), "perto do fim: continuação do rádio");
+        let epoch = r.ctl.more_epoch;
+        r.ctl.on_more(epoch, MoreKind::Continuation, Ok(WatchQueue { continuation: Some("RAD2".into()), ..wq(&more, "RDAMVMx") }));
+        assert_eq!(r.queue().len(), 7, "rádio estendido");
+        // Toca até a 1ª recomendação da continuação: o player não para.
+        for _ in 0..3 {
+            let id = r.start();
+            r.ctl.on_audio(AudioEvent::Finished(id));
+        }
+        assert!(!r.ctl.ended && r.ctl.view().queue.index == Some(3), "seguiu para a continuação");
+
+        // Álbum (página) com a opção ligada: automix depois da última faixa.
+        let album = ids('a', 3);
+        let mut r = rig(&rt, true, "automix");
+        let tracks = album.iter().map(|i| t(i)).collect();
+        r.ctl.on_cmd(PlayerCmd::PlayTracks { tracks, start: 0, shuffle: false, playlist_id: Some("OLAK5uy_x".into()) });
+        let mut played = Vec::new();
+        for _ in 0..4 {
+            let id = r.start();
+            played.push(r.ctl.view().current().unwrap().video_id.clone());
+            match r.ctl.fetches.last().map(String::as_str) {
+                Some("AutomixProbe") if r.ctl.view().loading_more => {
+                    let probe = WatchQueue {
+                        automix: Some(PlayTarget { playlist_id: Some("RDAMPLOLAK5uy_x".into()), ..Default::default() }),
+                        ..wq(&album, "OLAK5uy_x")
+                    };
+                    r.ctl.on_more(r.ctl.more_epoch, MoreKind::AutomixProbe, Ok(probe));
+                    assert_eq!(r.ctl.fetches.last().map(String::as_str), Some("Automix"));
+                    let mix = WatchQueue { continuation: Some("MIX".into()), ..wq(&more, "RDAMPLOLAK5uy_x") };
+                    r.ctl.on_more(r.ctl.more_epoch, MoreKind::Automix, Ok(mix));
+                }
+                _ => {}
+            }
+            r.ctl.on_audio(AudioEvent::Finished(id));
+            assert!(!r.ctl.ended, "não parou no fim do álbum");
+        }
+        assert_eq!(played[..3], album[..], "o álbum inteiro primeiro");
+        assert_eq!(played[3], more[0], "depois a recomendação");
+        assert_eq!(&r.ctl.fetches[..2], ["AutomixProbe", "Automix"]);
     }
 
     #[test]

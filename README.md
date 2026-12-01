@@ -15,7 +15,7 @@ Fala direto com a API do YouTube Music, sem navegador embutido nem Electron.
 ## Recursos
 
 - Início, Explorar, busca com autocomplete, artistas, álbuns, playlists e a biblioteca da sua conta (curtidas, playlists, histórico), com edição de playlists e playlists colaborativas.
-- Player completo: rádio e automix como no site, **Reprodução automática** (liga/desliga na aba **A seguir**), fila arrastável, aleatório, repetir, Gostei, Música ↔ Vídeo.
+- Player completo: rádio e automix como no site, **Reprodução automática** (liga/desliga na aba **A seguir**; controla só as recomendações — álbuns, playlists e a fila que você escolheu tocam sempre até o fim), fila arrastável, aleatório, repetir, Gostei, Música ↔ Vídeo.
 - Letras sincronizadas (YouTube Music ou LRCLIB), guardadas para funcionar offline.
 - **Modo offline**: baixe faixas ou fixe álbuns e playlists em AAC/M4A ou Opus/WebM (metade do espaço).
 - Áudio: escolha do dispositivo de saída, **equalizador de 10 bandas** com presets, normalização de volume, crossfade (aleatório e rádio) e reprodução sem lacuna (gapless) em álbuns.
