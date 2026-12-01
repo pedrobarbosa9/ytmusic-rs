@@ -95,6 +95,12 @@ pub enum Action {
     NightbotPoolRemove(String),
     /// Esvazia o pool comunitário (tela Song Request, depois da confirmação).
     NightbotPoolClear,
+    /// "Tocar pool agora" (tela Song Request): sorteia do pool e toca já.
+    NightbotPoolPlayNow,
+    /// Duplo clique numa música do pool (videoId): toca já (tela Song Request).
+    NightbotPoolPlay(String),
+    /// Retoma a faixa atual parada/pausada ("▶ Tocar fila" com um pedido atual).
+    ResumePlayback,
     /// "Pular" do cartão Tocando agora (= Próxima).
     SkipCurrent,
     /// Abre o painel lateral na aba Letras.

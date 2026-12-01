@@ -59,6 +59,13 @@ pub enum SleepTimer {
     EndOfTrack,
 }
 
+/// A fila pode buscar mais faixas sozinha (rádio, automix, semente de pedido)?
+/// Só com a reprodução automática ligada, perto do fim, sem busca em andamento e
+/// sem "repetir a fila".
+fn extend_allowed(autoplay: bool, remaining: usize, busy: bool, repeat: Repeat) -> bool {
+    autoplay && !busy && remaining <= EXTEND_WHEN_REMAINING && repeat != Repeat::All
+}
+
 /// Comandos de fila enviados pela UI.
 pub enum PlayerCmd {
     /// Card/linha clicada (música -> rádio; álbum/playlist/mix -> fila do `next`).
@@ -98,6 +105,11 @@ pub enum PlayerCmd {
     /// Pedidos do Nightbot (ordem do chat): logo depois da faixa atual. Lista
     /// vazia tira os pendentes. Player ocioso (fila vazia/terminada) começa a tocar.
     Requests(Vec<Track>),
+    /// Pedido/sorteado do pool tocado **agora** ("Tocar pool agora" da tela Song
+    /// Request): entra logo depois da atual (como em `Requests`, tirando os outros
+    /// pendentes, que o próximo ciclo do Nightbot repõe) e começa já. Troca manual:
+    /// a faixa interrompida não gera `Finished`.
+    PlayRequest(Box<Track>),
     /// Pré-resolução especulativa (só a URL, sem baixar) das primeiras faixas de
     /// um álbum/playlist aberto: o clique em "Reproduzir" não espera o yt-dlp.
     Prewarm(Vec<String>),
@@ -628,6 +640,7 @@ impl Ctl {
             PlayerCmd::Restore(saved) => self.restore(*saved),
             PlayerCmd::Sleep(t) => self.set_sleep(t),
             PlayerCmd::Requests(reqs) => self.set_requests(reqs),
+            PlayerCmd::PlayRequest(t) => self.play_request(*t),
         }
     }
 
@@ -727,6 +740,18 @@ impl Ctl {
             }
         }
         self.after_reorder();
+    }
+
+    fn play_request(&mut self, t: Track) {
+        let Some(id) = t.request.as_ref().map(|r| r.id.clone()) else { return };
+        if self.view().queue.set_requests(vec![t]) {
+            // Índices das próximas mudaram: a pré-carga apontaria para outra faixa.
+            self.reset_preload();
+        }
+        let idx = self.view().queue.items.iter().position(|x| x.request.as_ref().is_some_and(|r| r.id == id));
+        if let Some(i) = idx {
+            self.play_index(i);
+        }
     }
 
     /// Depois de mover/remover/embaralhar: os slots seguem o índice atual da fila
@@ -940,23 +965,21 @@ impl Ctl {
     }
 
     /// Fila infinita: continuação do rádio, automix ou descoberta do automix.
+    /// Reprodução automática desligada (v1.3.5): **nada** entra sozinho — nem a
+    /// continuação de um rádio carregado antes (era a origem das "músicas do nada"
+    /// na aba A seguir com a opção desligada). Religar chama esta função de novo.
     fn maybe_extend(&mut self) {
         let (remaining, busy, repeat) = {
             let v = self.view();
             (v.queue.remaining(), v.loading_more, v.queue.repeat)
         };
-        if busy || remaining > EXTEND_WHEN_REMAINING || repeat == Repeat::All {
+        if !extend_allowed(self.settings.autoplay, remaining, busy, repeat) {
             return;
         }
         let (kind, fut): (MoreKind, std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<WatchQueue>> + Send>>) =
             if let Some(token) = self.continuation.take() {
                 let api = self.api.clone();
                 (MoreKind::Continuation, Box::pin(async move { api.watch_continuation(&token).await }))
-            } else if !self.settings.autoplay {
-                // Sem reprodução automática: o fim da fila (álbum, playlist, manual)
-                // para em vez de buscar recomendações. A continuação de um rádio
-                // iniciado de propósito segue acima.
-                return;
             } else if let Some(a) = self.automix.take() {
                 let api = self.api.clone();
                 (
@@ -1030,6 +1053,12 @@ impl Ctl {
             }
         };
         match kind {
+            MoreKind::Continuation | MoreKind::Automix if !self.settings.autoplay => {
+                // Pedida antes de desligar a reprodução automática: não entra. O
+                // token continua guardado para quando religar.
+                self.continuation = wq.continuation.or(self.continuation.take());
+                return;
+            }
             MoreKind::Continuation | MoreKind::Automix => {
                 let added = self.view().queue.append(wq.tracks);
                 self.continuation = wq.continuation;
@@ -1877,6 +1906,18 @@ mod live_qa {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// v1.3.5: com a reprodução automática desligada nada estende a fila —
+    /// nem a continuação de um rádio já carregado.
+    #[test]
+    fn autoplay_off_never_extends_the_queue() {
+        assert!(extend_allowed(true, 3, false, Repeat::Off));
+        assert!(!extend_allowed(false, 0, false, Repeat::Off), "desligada: nem no fim da fila");
+        assert!(!extend_allowed(false, 3, false, Repeat::One));
+        assert!(!extend_allowed(true, 4, false, Repeat::Off), "ainda sobram faixas");
+        assert!(!extend_allowed(true, 0, true, Repeat::Off), "já buscando");
+        assert!(!extend_allowed(true, 0, false, Repeat::All), "repetir a fila não estende");
+    }
 
     #[test]
     fn preload_starts_twenty_seconds_before_the_end() {

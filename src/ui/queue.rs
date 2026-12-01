@@ -5,6 +5,9 @@
 //! do pool (que continuam na fila do player, logo depois da atual) ficam fora da
 //! lista e são geridos na tela Song Request; com o Modo Nightbot ativo e pedidos
 //! aguardando, um cartão compacto no topo leva até ela.
+//!
+//! v1.3.5: só a atual e as próximas (sem o histórico do que já tocou) e nenhum
+//! pedido/sorteado na lista, nem como faixa atual.
 
 use eframe::egui::{self, pos2, vec2, CursorIcon, Rect, Sense, Ui};
 
@@ -46,11 +49,15 @@ pub fn subtitle(t: &Track) -> String {
     }
 }
 
-/// Linhas visíveis (índices reais da fila): pedidos do chat e faixas do pool
-/// ficam na tela Song Request; só a atual aparece mesmo sendo um pedido.
+/// Linhas visíveis (índices reais da fila): a faixa atual e as próximas do
+/// YouTube Music. v1.3.5: o que já tocou não aparece (a fila guardava todo o
+/// histórico acima da atual, que parecia fila acumulada; "Anterior" continua
+/// voltando por ele) e pedidos do chat/pool nunca entram, nem sendo a atual —
+/// eles vivem na tela Song Request.
 pub fn visible_rows(view: &PlayerView) -> Vec<usize> {
     let q = &view.queue;
-    (0..q.items.len()).filter(|&i| q.items[i].request.is_none() || q.index == Some(i)).collect()
+    let from = q.index.unwrap_or(0).min(q.items.len());
+    (from..q.items.len()).filter(|&i| q.items[i].request.is_none()).collect()
 }
 
 pub fn show(ui: &mut Ui, view: &PlayerView, st: &mut QueueUi, thumbs: &mut ThumbCache, nb: Option<&Summary>, out: &mut Vec<Action>) {

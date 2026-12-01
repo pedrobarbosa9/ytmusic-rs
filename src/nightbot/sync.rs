@@ -17,6 +17,12 @@
 //!   entra. Com a opção ligada e nenhum pedido do chat, o próximo sai do pool
 //!   (sorteio sem repetir até percorrer o pool inteiro); um pedido novo do chat
 //!   substitui o sorteado pendente e toca logo depois da faixa atual.
+//!   O pedido que **está tocando** não conta como "fila do chat": com ele sendo o
+//!   último, o sorteado já entra como próximo enquanto ele toca (pré-carga e troca
+//!   sem silêncio, sem o rádio do pedido no meio). Se o fim natural chegar sem
+//!   sorteado na fila (pool vazio até esse fim, ciclo atrasado), a faixa que o
+//!   player puxou sozinho (rádio) é trocada na hora por um sorteado
+//!   (`pool_rescue`). "Tocar pool agora" ([`NbCmd::PoolPlayNow`]) sorteia e toca já.
 //! - Sem pedidos nem pool: a fila/rádio do app continua; com "playlist reserva",
 //!   um item aleatório da playlist do Nightbot entra como próximo.
 //!
@@ -63,6 +69,11 @@ pub enum NbCmd<A = NightbotAuth> {
     PoolClear,
     /// Tira uma música (videoId) do pool.
     PoolRemove(String),
+    /// "Tocar pool agora": sorteia (ou usa o sorteado pendente) e toca já; os
+    /// ciclos seguintes continuam sorteando enquanto o chat não pedir nada.
+    PoolPlayNow,
+    /// Duplo clique numa música do pool (videoId): toca já; o sorteio segue depois.
+    PoolPlay(String),
 }
 
 /// Estado mostrado na aba A seguir / Configurações.
@@ -90,16 +101,21 @@ pub struct NightbotHandle {
 }
 
 pub type RequestSink = Box<dyn Fn(Vec<Track>) + Send + Sync>;
+/// Toca uma faixa já (`PlayerCmd::PlayRequest`): "Tocar pool agora" e o resgate
+/// do pool quando o último pedido termina sem sorteado na fila.
+pub type PlaySink = Box<dyn Fn(Track) + Send + Sync>;
 
 impl NightbotHandle {
-    /// `send` entrega os pedidos ao player; `save` grava tokens renovados (DPAPI);
-    /// `pool` = banco do app (tabela `nightbot_request_pool`).
+    /// `send` entrega os pedidos ao player; `play` toca uma faixa já (pool);
+    /// `save` grava tokens renovados (DPAPI); `pool` = banco do app (tabela
+    /// `nightbot_request_pool`).
     #[allow(clippy::too_many_arguments)] // dependências injetadas (o teste troca player e disco por fakes)
     pub fn spawn(
         rt: &tokio::runtime::Handle,
         api: NightbotApi,
         events: broadcast::Receiver<PlayerEvent>,
         send: RequestSink,
+        play: PlaySink,
         save: TokenSaver,
         settings: &Settings,
         auth: Option<NightbotAuth>,
@@ -120,6 +136,7 @@ impl NightbotHandle {
         let task = SyncTask {
             provider: NightbotProvider::new(api, save, auth),
             send,
+            play,
             mode: settings.nightbot_mode,
             poll: poll_interval(settings),
             fallback: settings.nightbot_fallback,
@@ -133,6 +150,9 @@ impl NightbotHandle {
             repaint,
             done: VecDeque::new(),
             playing: None,
+            now_video: None,
+            live_chat: Vec::new(),
+            pool_rescue: None,
             reserve: None,
             reserve_seq: 0,
             backoff: Duration::ZERO,
@@ -216,6 +236,7 @@ fn is_local_reserve(r: &SongRequest) -> bool {
 struct SyncTask<P: SongRequestProvider> {
     provider: P,
     send: RequestSink,
+    play: PlaySink,
     mode: bool,
     poll: Duration,
     fallback: NightbotFallback,
@@ -233,6 +254,15 @@ struct SyncTask<P: SongRequestProvider> {
     done: VecDeque<String>,
     /// Pedido que o player está tocando.
     playing: Option<SongRequest>,
+    /// videoId da faixa atual (qualquer origem; fica com a última depois de parar):
+    /// o sorteio evita repeti-la logo em seguida.
+    now_video: Option<String>,
+    /// Ids dos pedidos do chat vistos no último ciclo.
+    live_chat: Vec<String>,
+    /// O último pedido do chat terminou sozinho sem sorteado na fila: se o player
+    /// seguir para uma faixa que não é pedido (rádio), ela vira um sorteado. Guarda
+    /// o videoId que terminou (não sortear a mesma de novo).
+    pool_rescue: Option<String>,
     /// Próxima da playlist reserva ou do pool (já entregue ao player).
     reserve: Option<Track>,
     reserve_seq: u64,
@@ -434,7 +464,47 @@ impl<P: SongRequestProvider> SyncTask<P> {
                 }
                 self.refresh_pool_count();
             }
+            NbCmd::PoolPlayNow => {
+                self.pool_rescue = None;
+                let avoid = self.now_video.clone();
+                if !self.pick_pool(avoid.as_deref()) {
+                    self.set_status(|s| s.error = Some("O pool da comunidade está vazio".into()));
+                    return;
+                }
+                self.play_reserve();
+            }
+            NbCmd::PoolPlay(video_id) => {
+                self.pool_rescue = None;
+                let Some(e) = self.pool.pool_list().into_iter().find(|e| e.video_id == video_id) else {
+                    self.set_status(|s| s.error = Some("Essa música não está mais no pool".into()));
+                    return;
+                };
+                self.reserve_seq += 1;
+                self.drawn.insert(e.video_id.clone());
+                self.last_drawn = Some(e.video_id.clone());
+                self.reserve = Some(e.to_track(self.reserve_seq));
+                self.play_reserve();
+            }
         }
+    }
+
+    /// Toca já o sorteado do pool em `reserve` (consumido no `TrackChanged`).
+    fn play_reserve(&mut self) {
+        let Some(t) = self.reserve.clone().filter(|t| t.request.as_ref().is_some_and(|r| r.source == RequestSource::Pool)) else {
+            return;
+        };
+        tracing::info!("pool do Nightbot tocado agora");
+        self.cleared = false;
+        (self.play)(t);
+        self.set_status(|s| {
+            s.pool_active = true;
+            s.pending = 0;
+        });
+    }
+
+    /// Algum pedido do chat (visto no último ciclo) ainda vai tocar além de `id`?
+    fn chat_waiting_besides(&self, id: &str) -> bool {
+        self.live_chat.iter().any(|c| c != id && !self.is_done(c))
     }
 
     async fn on_event(&mut self, ev: PlayerEvent) {
@@ -445,10 +515,27 @@ impl<P: SongRequestProvider> SyncTask<P> {
                     self.pool.pool_add(&t, r.user.as_deref());
                     self.refresh_pool_count();
                     tracing::info!("pedido concluído entrou no pool do Nightbot");
+                    // Último pedido e nenhum sorteado na fila (pool estava vazio ou o
+                    // ciclo não chegou a rodar): o pool assume já na próxima faixa.
+                    if self.mode && self.pool_on && !self.reserve_is(RequestSource::Pool) && !self.chat_waiting_besides(&r.id) {
+                        self.pool_rescue = Some(t.video_id.clone());
+                    }
                 }
             }
             PlayerEvent::TrackChanged(t) => {
                 let new = t.request.clone();
+                self.now_video = Some(t.video_id.clone());
+                if let Some(avoid) = self.pool_rescue.take() {
+                    // O player seguiu sozinho para o rádio/fila normal: troca por um
+                    // sorteado (um pedido do chat ou repetir a faixa ficam como estão).
+                    if new.is_none() && self.mode && self.pool_on && self.pick_pool(Some(&avoid)) {
+                        if let Some(prev) = self.playing.take() {
+                            self.complete(prev).await;
+                        }
+                        self.play_reserve();
+                        return;
+                    }
+                }
                 if let Some(prev) = self.playing.take() {
                     if new.as_ref().is_some_and(|n| n.id == prev.id) {
                         self.playing = Some(prev); // mesma faixa (repetir/Música↔Vídeo)
@@ -469,6 +556,9 @@ impl<P: SongRequestProvider> SyncTask<P> {
                 self.playing = new;
             }
             PlayerEvent::Stopped => {
+                // Fim da fila (o próximo ciclo entrega o sorteado e o player ocioso
+                // começa) ou timer "fim da faixa" (parar é o que o usuário quer).
+                self.pool_rescue = None;
                 if let Some(prev) = self.playing.take() {
                     self.complete(prev).await;
                 }
@@ -519,11 +609,18 @@ impl<P: SongRequestProvider> SyncTask<P> {
                     self.complete(r).await;
                 }
                 let live = plan(&state, self.fallback, &|id| self.is_done(id));
-                let chat = live.iter().any(|t| t.request.as_ref().is_some_and(is_chat_request));
+                self.live_chat =
+                    live.iter().filter_map(|t| t.request.as_ref()).filter(|r| is_chat_request(r)).map(|r| r.id.clone()).collect();
+                // O pedido que já está tocando não "espera": sendo o último, o
+                // sorteado entra como próximo enquanto ele toca (sem silêncio e sem
+                // o rádio do pedido no meio).
+                let playing = self.playing.as_ref().map(|p| p.id.clone());
+                let chat = self.live_chat.iter().any(|id| Some(id) != playing.as_ref());
                 let mut pending = live.len();
                 let mut reqs = live;
                 let mut pool_active = false;
-                if !chat && self.pool_on && self.pick_pool() {
+                let avoid = self.now_video.clone();
+                if !chat && self.pool_on && self.pick_pool(avoid.as_deref()) {
                     // Sem pedido do chat: o pool fura a playlist reserva/AutoDJ.
                     reqs = self.reserve.clone().into_iter().collect();
                     pending = 0;
@@ -563,13 +660,19 @@ impl<P: SongRequestProvider> SyncTask<P> {
         }
     }
 
-    /// Garante um sorteado do pool em `reserve`. `false` = pool vazio.
-    fn pick_pool(&mut self) -> bool {
+    /// Garante um sorteado do pool em `reserve`. `false` = pool vazio. `avoid` =
+    /// faixa que está tocando/acabou de tocar: só volta com o pool de 1 música.
+    fn pick_pool(&mut self, avoid: Option<&str>) -> bool {
         if self.reserve_is(RequestSource::Pool) {
             return true;
         }
         let max = self.max_len;
-        let entries: Vec<PoolEntry> = self.pool.pool_list().into_iter().filter(|e| !too_long(e.duration, max)).collect();
+        let mut entries: Vec<PoolEntry> = self.pool.pool_list().into_iter().filter(|e| !too_long(e.duration, max)).collect();
+        if entries.len() > 1 {
+            if let Some(a) = avoid {
+                entries.retain(|e| e.video_id != a);
+            }
+        }
         let r = self.rand();
         let Some(i) = draw_from_pool(&entries, &mut self.drawn, self.last_drawn.as_deref(), r) else {
             return false;

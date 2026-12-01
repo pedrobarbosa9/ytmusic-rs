@@ -144,6 +144,9 @@ mod v133_app_tests;
 #[cfg(test)]
 #[path = "v134_app_tests.rs"]
 mod v134_app_tests;
+#[cfg(test)]
+#[path = "v135_app_tests.rs"]
+mod v135_app_tests;
 
 pub struct YtmApp {
     rt: Option<tokio::runtime::Runtime>,
@@ -281,11 +284,13 @@ impl YtmApp {
         let nightbot_api = nightbot::api::NightbotApi::new(http.clone(), nightbot::api::API_BASE);
         let nb_auth = if opts.automated() { None } else { nightbot::token::load() };
         let nb_player = player.clone();
+        let nb_play = player.clone();
         let nightbot = NightbotHandle::spawn(
             &handle,
             nightbot_api.clone(),
             player.subscribe(),
             Box::new(move |reqs| nb_player.send(PlayerCmd::Requests(reqs))),
+            Box::new(move |t| nb_play.send(PlayerCmd::PlayRequest(Box::new(t)))),
             Box::new(|auth| {
                 if let Err(e) = nightbot::token::save(auth) {
                     tracing::warn!("token do Nightbot não salvo: {}", redact::error(&e));
@@ -1102,6 +1107,40 @@ impl YtmApp {
         });
     }
 
+    /// "Tocar pool agora" (`None` = sorteio) ou duplo clique numa música do pool
+    /// (tela Song Request): liga o Modo Nightbot e o pool se preciso (é o que
+    /// mantém o sorteio contínuo) e pede à tarefa do Nightbot, que toca já. Pedido
+    /// novo do chat continua furando o pool.
+    fn play_pool_now(&mut self, video_id: Option<String>) {
+        let nb = self.nb_status();
+        if nb.user.is_none() {
+            self.set_nightbot_mode(true); // leva às Integrações
+            return;
+        }
+        if nb.pool == 0 && self.song_request.pool.is_empty() {
+            self.toast("O pool da comunidade está vazio");
+            return;
+        }
+        if !self.settings.nightbot_mode || !self.settings.nightbot_pool {
+            self.settings.nightbot_mode = true;
+            self.settings.nightbot_pool = true;
+            if let Some(f) = &mut self.nb_fake {
+                f.mode = true;
+                f.pool_on = true;
+            }
+            self.store.save_settings(&self.settings);
+            self.nightbot.send(NbCmd::Settings(Box::new(self.settings.clone())));
+        }
+        if let Some(f) = &mut self.nb_fake {
+            f.pool_active = true;
+        }
+        match video_id {
+            Some(v) => self.nightbot.send(NbCmd::PoolPlay(v)),
+            None => self.nightbot.send(NbCmd::PoolPlayNow),
+        }
+        self.toast("Tocando o pool da comunidade: segue sorteando até chegar um pedido do chat");
+    }
+
     /// Interruptor "Reprodução automática" da aba A seguir (salvo na hora).
     fn set_autoplay(&mut self, on: bool) {
         if self.settings.autoplay == on {
@@ -1566,6 +1605,9 @@ impl YtmApp {
                 self.nightbot.send(NbCmd::PoolRemove(video_id));
                 self.toast("Música tirada do pool da comunidade");
             }
+            Action::NightbotPoolPlayNow => self.play_pool_now(None),
+            Action::NightbotPoolPlay(video_id) => self.play_pool_now(Some(video_id)),
+            Action::ResumePlayback => self.player.send(PlayerCmd::Play),
             Action::NightbotPoolClear => {
                 self.song_request.pool.clear();
                 self.song_request.pool_count = Some(0);
@@ -3309,7 +3351,11 @@ impl eframe::App for YtmApp {
                     let store = self.store.clone();
                     self.song_request.sync_pool(nb.pool, || store.pool_list());
                     let view = self.player.view().clone();
-                    song_request::show(ui, &mut self.song_request, &view, &nb, cx.thumbs, &mut actions);
+                    let playing = matches!(
+                        self.player.engine().status().state,
+                        PlaybackState::Playing | PlaybackState::Buffering | PlaybackState::Loading
+                    ) || view.loading;
+                    song_request::show(ui, &mut self.song_request, &view, &nb, playing, cx.thumbs, &mut actions);
                 } else {
                     pages::show(ui, self.nav.current_mut(), &mut cx, &mut actions);
                 }

@@ -37,6 +37,10 @@ pub const LYRICS: &str = "Abrir letras";
 pub const CHAT_QUEUE: &str = "Fila de pedidos do chat";
 pub const POOL_TITLE: &str = "Pool da comunidade";
 pub const POOL_CLEAR: &str = "Limpar pool";
+/// Botão discreto do cabeçalho do pool: sorteia e toca já.
+pub const POOL_PLAY: &str = "▶  Tocar pool agora";
+/// Ação primária da fila do chat (pedidos aguardando e o Song Request parado).
+pub const PLAY_CHAT: &str = "▶  Tocar fila";
 pub const POOL_FILTER: &str = "Buscar no pool";
 pub const NOW_PLAYING: &str = "Tocando agora";
 pub const BADGE_CHAT: &str = "PEDIDO DO CHAT";
@@ -132,6 +136,43 @@ pub fn chat_queue(view: &PlayerView) -> Vec<usize> {
     let q = &view.queue;
     let start = q.index.map_or(0, |i| i + 1);
     (start..q.items.len()).filter(|&i| is_chat(&q.items[i])).collect()
+}
+
+/// Indicador "o que toca em seguida" da tela Song Request (atualizado a cada
+/// frame pela fila do player + `NbStatus`): pedido do chat (com quem pediu), pool
+/// (com a contagem), playlist reserva ou a fila/rádio do YouTube Music.
+pub fn next_hint(view: &PlayerView, nb: &NbStatus) -> String {
+    let q = &view.queue;
+    let has_next = q.items.get(q.index.map_or(0, |i| i + 1)).is_some();
+    if !nb.mode {
+        return if has_next {
+            "Continuando a fila do YouTube Music  •  Modo Nightbot desligado".into()
+        } else {
+            "Modo Nightbot desligado".into()
+        };
+    }
+    if let Some(&i) = chat_queue(view).first() {
+        return match q.items[i].request.as_ref().and_then(|r| r.user.as_deref()).filter(|u| !u.is_empty()) {
+            Some(u) => format!("Próximo: Pedido do chat (@{u})"),
+            None => "Próximo: Pedido do chat".into(),
+        };
+    }
+    let pool = format!("Próximo: Pool da comunidade ({})", plural(nb.pool, "música", "músicas"));
+    match next_source(view) {
+        Some(RequestSource::Pool) => return pool,
+        Some(RequestSource::Playlist) => return "Próximo: Playlist reserva do Nightbot".into(),
+        _ => {}
+    }
+    // O próximo ciclo do Nightbot põe o sorteado logo depois da atual.
+    if nb.pool_on && nb.pool > 0 {
+        return pool;
+    }
+    let why = if nb.pool_on { "Pool vazio" } else { "Pool desativado" };
+    if has_next {
+        format!("Continuando rádio do YouTube Music  •  {why}")
+    } else {
+        format!("Fila vazia  •  {why}")
+    }
 }
 
 /// Origem da faixa logo depois da atual (`None` = fila normal ou nada).
@@ -243,7 +284,9 @@ pub fn top_pill_width(ui: &Ui, s: &Summary, compact: bool) -> f32 {
 
 /// Tela dedicada. Ordem pensada para a live: controles e o que toca agora em
 /// faixas baixas no topo, para a fila do chat aparecer sem rolar já em 1280×720.
-pub fn show(ui: &mut Ui, st: &mut SongRequestUi, view: &PlayerView, nb: &NbStatus, thumbs: &mut ThumbCache, out: &mut Vec<Action>) {
+/// `playing` = o player está tocando/carregando (o "▶ Tocar fila" só aparece com
+/// o Song Request parado: player parado/pausado ou tocando outra coisa).
+pub fn show(ui: &mut Ui, st: &mut SongRequestUi, view: &PlayerView, nb: &NbStatus, playing: bool, thumbs: &mut ThumbCache, out: &mut Vec<Action>) {
     egui::ScrollArea::vertical().id_salt("song-request").auto_shrink([false, false]).show(ui, |ui| {
         ui.add_space(14.0);
         if nb.user.is_none() {
@@ -254,10 +297,10 @@ pub fn show(ui: &mut Ui, st: &mut SongRequestUi, view: &PlayerView, nb: &NbStatu
         }
         header(ui, nb);
         ui.add_space(10.0);
-        controls(ui, nb, out);
+        controls(ui, view, nb, out);
         ui.add_space(10.0);
         now_playing(ui, view, thumbs, out);
-        lists(ui, st, view, nb, thumbs, out);
+        lists(ui, st, view, nb, sr_playing(view, playing), thumbs, out);
         ui.add_space(24.0);
     });
 }
@@ -322,9 +365,10 @@ fn header(ui: &mut Ui, nb: &NbStatus) {
     }
 }
 
-/// Cabeçalho de controle da live: modo (destacado), pool e atalho para as
-/// Configurações. ≥ 560 px: 2 linhas com o atalho à direita; abaixo, 3 linhas.
-fn controls(ui: &mut Ui, nb: &NbStatus, out: &mut Vec<Action>) {
+/// Cabeçalho de controle da live: modo (destacado), pool, o que toca em seguida
+/// e atalho para as Configurações. ≥ 560 px: 3 linhas com o atalho à direita;
+/// abaixo, 4 linhas.
+fn controls(ui: &mut Ui, view: &PlayerView, nb: &NbStatus, out: &mut Vec<Action>) {
     let stroke = if nb.mode { theme::offline() } else { theme::window_stroke() };
     let wide = ui.available_width() >= CONTROLS_INLINE_W;
     egui::Frame::new()
@@ -364,6 +408,11 @@ fn controls(ui: &mut Ui, nb: &NbStatus, out: &mut Vec<Action>) {
                 let text = format!("{POOL_SWITCH}  ({})", plural(nb.pool, "música salva", "músicas salvas"));
                 ui.add(egui::Label::new(egui::RichText::new(text).font(theme::font(13.0))).wrap());
             });
+            ui.add_space(6.0);
+            let hint = next_hint(view, nb);
+            let color = if hint.starts_with("Próximo:") { theme::text() } else { theme::text_dim() };
+            ui.add(egui::Label::new(egui::RichText::new(format!("⏭  {hint}")).font(theme::font_bold(13.0)).color(color)).truncate())
+                .on_hover_text(hint);
             if !wide {
                 ui.add_space(4.0);
                 settings_link(ui, out);
@@ -465,19 +514,36 @@ fn now_playing(ui: &mut Ui, view: &PlayerView, thumbs: &mut ThumbCache, out: &mu
     ui.add_space(12.0);
 }
 
-fn lists(ui: &mut Ui, st: &mut SongRequestUi, view: &PlayerView, nb: &NbStatus, thumbs: &mut ThumbCache, out: &mut Vec<Action>) {
+/// O Song Request está tocando: player ativo numa faixa que é pedido/sorteado.
+pub fn sr_playing(view: &PlayerView, playing: bool) -> bool {
+    playing && view.current().is_some_and(|t| t.request.is_some())
+}
+
+#[allow(clippy::too_many_arguments)] // estado da tela + dependências do desenho
+fn lists(ui: &mut Ui, st: &mut SongRequestUi, view: &PlayerView, nb: &NbStatus, sr_on: bool, thumbs: &mut ThumbCache, out: &mut Vec<Action>) {
     let chat = chat_queue(view);
     if ui.available_width() >= SPLIT_MIN_W {
         ui.columns(2, |cols| {
-            chat_section(&mut cols[0], &chat, view, nb, thumbs, true, out);
+            chat_section(&mut cols[0], &chat, view, nb, sr_on, thumbs, true, out);
             pool_section(&mut cols[1], st, thumbs, true, out);
         });
         return;
     }
-    // Janela compacta: abas.
+    // Janela compacta: abas, com o botão da aba ativa na mesma linha (uma linha a
+    // menos: a fila do chat continua visível sem rolar em 900×560).
+    let play = play_chat_action(view, &chat, sr_on);
+    let button = match st.tab {
+        SrTab::Chat => play.as_ref().map(|_| (PLAY_CHAT, theme::font_bold(13.0))),
+        SrTab::Pool => Some((POOL_PLAY, theme::font(13.0))),
+    };
+    let button_w = button.as_ref().map_or(0.0, |(text, font)| {
+        let w = ui.ctx().fonts_mut(|f| f.layout_no_wrap((*text).to_owned(), font.clone(), theme::text()).size().x);
+        w + 2.0 * ui.spacing().button_padding.x + 8.0
+    });
+    let has_pool = !st.pool.is_empty();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        let w = ui.available_width() / 2.0;
+        let w = (ui.available_width() - button_w - if button.is_some() { 8.0 } else { 0.0 }) / 2.0;
         let counts = [(SrTab::Chat, format!("Fila do chat ({})", chat.len())), (SrTab::Pool, format!("Pool ({})", st.pool.len()))];
         for (tab, text) in counts {
             let (rect, resp) = ui.allocate_exact_size(vec2(w, 36.0), Sense::click());
@@ -492,21 +558,21 @@ fn lists(ui: &mut Ui, st: &mut SongRequestUi, view: &PlayerView, nb: &NbStatus, 
                 st.tab = tab;
             }
         }
+        if button.is_some() {
+            ui.add_space(8.0);
+            match (st.tab, play) {
+                (SrTab::Chat, Some(action)) => play_chat_button(ui, action, out),
+                (SrTab::Pool, _) => play_pool_button(ui, has_pool, out),
+                _ => {}
+            }
+        }
     });
     ui.add_space(10.0);
-    // A aba já tem o título e a contagem.
+    // A aba já tem o título, a contagem e o botão.
     match st.tab {
-        SrTab::Chat => chat_section(ui, &chat, view, nb, thumbs, false, out),
+        SrTab::Chat => chat_section(ui, &chat, view, nb, sr_on, thumbs, false, out),
         SrTab::Pool => pool_section(ui, st, thumbs, false, out),
     }
-}
-
-fn section_title(ui: &mut Ui, title: &str, count: String) {
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(title).font(theme::font_bold(18.0)));
-        ui.label(egui::RichText::new(count).font(theme::font(13.0)).color(theme::text_dim()));
-    });
-    ui.add_space(8.0);
 }
 
 /// Botão de ícone dentro de uma linha desenhada à mão (nome acessível próprio).
@@ -525,10 +591,53 @@ fn row_button(ui: &mut Ui, rect: Rect, id: egui::Id, icon: &str, name: String, e
     }
 }
 
+/// Cabeçalho de seção em tela larga: título + contagem e um botão à direita
+/// (altura fixa, para as duas colunas alinharem). Nas abas, o botão vai na linha
+/// das abas.
+fn section_header(ui: &mut Ui, (title, count): (&str, String), button: impl FnOnce(&mut Ui)) {
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), 28.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.label(egui::RichText::new(title).font(theme::font_bold(18.0)));
+        ui.label(egui::RichText::new(count).font(theme::font(13.0)).color(theme::text_dim()));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), button);
+    });
+    ui.add_space(8.0);
+}
+
+/// "▶ Tocar fila": a única ação primária (destaque) da tela; só com pedidos
+/// aguardando e o Song Request parado.
+/// O que "▶ Tocar fila" faz (`None` = sem botão: o Song Request já está tocando
+/// ou não há pedido). Pedido pausado/parado como faixa atual = retoma ele (não
+/// pula para o seguinte); senão começa pelo 1º pedido aguardando.
+pub fn play_chat_action(view: &PlayerView, chat: &[usize], sr_on: bool) -> Option<Action> {
+    if sr_on {
+        return None;
+    }
+    if view.current().is_some_and(is_chat) {
+        return Some(Action::ResumePlayback);
+    }
+    chat.first().map(|&i| Action::PlayIndex(i))
+}
+
+fn play_chat_button(ui: &mut Ui, action: Action, out: &mut Vec<Action>) {
+    let btn = egui::Button::new(egui::RichText::new(PLAY_CHAT).font(theme::font_bold(13.0)).color(theme::on_accent()))
+        .fill(theme::accent())
+        .corner_radius(14)
+        .min_size(vec2(0.0, 28.0));
+    let resp = ui.add(btn).on_hover_text("Começa já pelo 1º pedido; os seguintes tocam em ordem").on_hover_cursor(CursorIcon::PointingHand);
+    if resp.clicked() {
+        out.push(action);
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // estado da tela + dependências do desenho
-fn chat_section(ui: &mut Ui, chat: &[usize], view: &PlayerView, nb: &NbStatus, thumbs: &mut ThumbCache, title: bool, out: &mut Vec<Action>) {
+fn chat_section(ui: &mut Ui, chat: &[usize], view: &PlayerView, nb: &NbStatus, sr_on: bool, thumbs: &mut ThumbCache, title: bool, out: &mut Vec<Action>) {
     if title {
-        section_title(ui, CHAT_QUEUE, plural(chat.len(), "pedido", "pedidos"));
+        let play = play_chat_action(view, chat, sr_on);
+        section_header(ui, (CHAT_QUEUE, plural(chat.len(), "pedido", "pedidos")), |ui| {
+            if let Some(action) = play {
+                play_chat_button(ui, action, out);
+            }
+        });
     }
     if chat.is_empty() {
         chat_empty(ui, view, nb);
@@ -539,11 +648,15 @@ fn chat_section(ui: &mut Ui, chat: &[usize], view: &PlayerView, nb: &NbStatus, t
         let i = chat[k];
         let t = &items[i];
         let Some(req) = t.request.as_ref() else { return };
-        let resp = ui.interact(rect, egui::Id::unique(("sr-chat-row", &req.id)), Sense::hover());
+        let resp = ui.interact(rect, egui::Id::unique(("sr-chat-row", &req.id)), Sense::click());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ListItem, true, format!("#{} {} — {}", k + 1, t.title, t.artist)));
         if resp.hovered() {
             ui.painter().rect_filled(rect, 6, theme::row_hover());
         }
+        if resp.double_clicked() {
+            out.push(Action::PlayIndex(i));
+        }
+        resp.on_hover_text("Duplo clique para tocar agora");
         let p = ui.painter();
         p.text(pos2(rect.left() + 6.0, rect.center().y), Align2::LEFT_CENTER, format!("#{}", k + 1), theme::font_bold(15.0), theme::text_dim());
         let img = Rect::from_min_size(pos2(rect.left() + 40.0, rect.top() + 8.0), vec2(40.0, 40.0));
@@ -594,7 +707,7 @@ fn chat_empty(ui: &mut Ui, view: &PlayerView, nb: &NbStatus) {
         let hint = if !nb.mode {
             "Ligue o Modo Nightbot para os pedidos do chat (!sr) tocarem antes da fila.".to_owned()
         } else if nb.pool_on && nb.pool > 0 {
-            format!("Quando a música atual acabar, toca o Pool da comunidade ({}).", plural(nb.pool, "música", "músicas"))
+            "Quando a música atual acabar, o pool da comunidade assume e segue sorteando até chegar um pedido.".to_owned()
         } else if !nb.requests_enabled {
             "Pedidos fechados no Nightbot. A seguir: a fila/rádio do YouTube Music.".to_owned()
         } else {
@@ -626,9 +739,25 @@ pub fn pool_matches(pool: &[PoolEntry], filter: &str) -> Vec<usize> {
         .collect()
 }
 
+/// "Tocar pool agora": discreto, à direita do título do pool; desabilitado sem músicas.
+fn play_pool_button(ui: &mut Ui, enabled: bool, out: &mut Vec<Action>) {
+    let btn = egui::Button::new(egui::RichText::new(POOL_PLAY).font(theme::font(13.0))).corner_radius(14).min_size(vec2(0.0, 26.0));
+    let resp = ui.add_enabled(enabled, btn);
+    let resp = if enabled {
+        resp.on_hover_text("Sorteia uma música do pool e toca já; o pool segue tocando até chegar um pedido do chat")
+            .on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp.on_disabled_hover_text("O pool está vazio: pedidos que tocam inteiros entram aqui")
+    };
+    if resp.clicked() {
+        out.push(Action::NightbotPoolPlayNow);
+    }
+}
+
 fn pool_section(ui: &mut Ui, st: &mut SongRequestUi, thumbs: &mut ThumbCache, title: bool, out: &mut Vec<Action>) {
     if title {
-        section_title(ui, POOL_TITLE, plural(st.pool.len(), "música", "músicas"));
+        let has = !st.pool.is_empty();
+        section_header(ui, (POOL_TITLE, plural(st.pool.len(), "música", "músicas")), |ui| play_pool_button(ui, has, out));
     }
     if st.pool.is_empty() {
         egui::Frame::new().fill(theme::faint()).corner_radius(10).inner_margin(egui::Margin::same(16)).show(ui, |ui| {
@@ -681,11 +810,15 @@ fn pool_section(ui: &mut Ui, st: &mut SongRequestUi, thumbs: &mut ThumbCache, ti
     let pool = &st.pool;
     virtual_rows(ui, shown.len(), POOL_ROW_H, |ui, k, rect| {
         let e = &pool[shown[k]];
-        let resp = ui.interact(rect, egui::Id::unique(("sr-pool-row", &e.video_id)), Sense::hover());
+        let resp = ui.interact(rect, egui::Id::unique(("sr-pool-row", &e.video_id)), Sense::click());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ListItem, true, format!("{} — {}", e.title, e.artist)));
         if resp.hovered() {
             ui.painter().rect_filled(rect, 6, theme::row_hover());
         }
+        if resp.double_clicked() {
+            out.push(Action::NightbotPoolPlay(e.video_id.clone()));
+        }
+        resp.on_hover_text("Duplo clique para tocar agora");
         let img = Rect::from_min_size(pos2(rect.left() + 4.0, rect.top() + 6.0), vec2(40.0, 40.0));
         let url = format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", e.video_id);
         thumb(ui, thumbs, Some(&url), img, 4);

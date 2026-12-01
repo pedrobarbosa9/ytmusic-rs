@@ -259,6 +259,8 @@ struct Rig {
     handle: NightbotHandle,
     events: broadcast::Sender<PlayerEvent>,
     sent: Arc<Mutex<Vec<Vec<Track>>>>,
+    /// Faixas tocadas já (`PlayerCmd::PlayRequest`).
+    played: Arc<Mutex<Vec<Track>>>,
     saved: Arc<Mutex<Vec<(String, String)>>>,
     pool: Arc<Store>,
     _rt: tokio::runtime::Runtime,
@@ -288,20 +290,22 @@ fn rig(mock: Mock, a: NightbotAuth, settings: Settings) -> Rig {
     let (events, rx) = broadcast::channel(64);
     let sent: Arc<Mutex<Vec<Vec<Track>>>> = Arc::default();
     let saved: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
-    let (s1, s2) = (sent.clone(), saved.clone());
+    let played: Arc<Mutex<Vec<Track>>> = Arc::default();
+    let (s1, s2, s3) = (sent.clone(), saved.clone(), played.clone());
     let pool = Arc::new(Store::in_memory(1).unwrap());
     let handle = NightbotHandle::spawn(
         rt.handle(),
         api,
         rx,
         Box::new(move |reqs| s1.lock().unwrap().push(reqs)),
+        Box::new(move |t| s3.lock().unwrap().push(t)),
         Box::new(move |a| s2.lock().unwrap().push((a.access_token.clone(), a.refresh_token.clone()))),
         &settings,
         Some(a),
         pool.clone(),
         Arc::new(|| {}),
     );
-    Rig { mock, handle, events, sent, saved, pool, _rt: rt }
+    Rig { mock, handle, events, sent, played, saved, pool, _rt: rt }
 }
 
 impl Rig {
@@ -559,6 +563,150 @@ fn nightbot_pool_finished_vs_skipped_and_live_priority() {
     r.wait("removido do pool", |r| r.handle.status().pool == 1);
     r.handle.send(NbCmd::PoolClear);
     r.wait("pool limpo", |r| r.handle.status().pool == 0);
+}
+
+fn titled(video: &str, title: &str) -> Track {
+    Track { video_id: video.into(), title: title.into(), duration: Some(Duration::from_secs(200)), ..Default::default() }
+}
+
+fn pool_track(r: &Rig) -> Option<Track> {
+    r.last_tracks().into_iter().find(|t| t.request.as_ref().is_some_and(|q| q.source == RequestSource::Pool))
+}
+
+/// v1.3.5 (bug do uso real): o último pedido do chat termina sozinho e o pool
+/// assume sem silêncio. Antes o pedido que tocava ainda contava como "fila do
+/// chat" (`_currentSong`), o sorteio só vinha depois do fim e o rádio do pedido
+/// entrava no lugar. Agora o sorteado já é o próximo enquanto o último pedido
+/// toca.
+fn last_request_hands_over_to_pool(pool_before: &[&str], request_video: &str) -> Rig {
+    let mut mock = Mock::new();
+    mock.current = Some(item("a1", request_video, Some("Fulano")));
+    let r = rig(mock, auth("tok1", "ref1"), settings(NightbotFallback::Radio, true));
+    for v in pool_before {
+        r.pool.pool_add(&titled(v, "do pool"), Some("antigo"));
+    }
+    r.wait("pedido entregue", |r| r.last_sent() == Some(vec![request_video.into()]));
+    let req = r.last_tracks().remove(0);
+    // O pedido começa: é o último do chat → o sorteado entra como próximo já.
+    r.play(req.clone());
+    r.wait("sorteado na fila enquanto o último pedido toca", |r| pool_track(r).is_some());
+    let next = pool_track(&r).unwrap();
+    assert_eq!(r.last_sent().unwrap().len(), 1, "só o sorteado (o pedido atual não é reenviado como pendente)");
+    if pool_before.len() > 1 || pool_before.first() != Some(&request_video) {
+        assert_ne!(next.video_id, request_video, "não repete a música que está tocando");
+    }
+    let st = r.handle.status();
+    assert!(st.pool_active && st.pool_on, "{st:?}");
+    // Fim natural: Finished antes da troca; o player já segue para o sorteado.
+    r.finish(&req);
+    r.play(next.clone());
+    r.wait("pedido concluído no Nightbot", |r| r.count("/skip") == 1);
+    assert!(r.played.lock().unwrap().is_empty(), "nada de resgate: o sorteado já estava na fila");
+    r.wait("pedido entrou no pool", |r| r.pool_ids().contains(&request_video.to_owned()));
+    // Sorteio contínuo: cada sorteado que começa traz o seguinte, sem parar.
+    let mut cur = next;
+    for k in 0..4 {
+        r.wait("próximo sorteio", |r| pool_track(r).is_some_and(|t| t.request.as_ref().map(|q| &q.id) != cur.request.as_ref().map(|q| &q.id)));
+        let nx = pool_track(&r).unwrap();
+        if r.pool.pool_count() > 1 {
+            assert_ne!(nx.video_id, cur.video_id, "volta {k}: sem repetir a atual com 2+ músicas");
+        }
+        r.finish(&cur);
+        r.play(nx.clone());
+        cur = nx;
+    }
+    assert_eq!(r.count("/skip"), 1, "pool não chama a API ao concluir");
+    r
+}
+
+#[test]
+fn nightbot_v135_pool_takes_over_with_one_song() {
+    // Pool de 1 música (o próprio pedido): ela volta sorteada sem silêncio, sempre.
+    let r = last_request_hands_over_to_pool(&["dQw4w9WgXcQ"], "dQw4w9WgXcQ");
+    assert_eq!(r.pool_ids(), ["dQw4w9WgXcQ"]);
+}
+
+#[test]
+fn nightbot_v135_pool_takes_over_with_two_songs() {
+    // O cenário do uso real: 1 no pool enquanto o 2º pedido toca; 2 depois que ele termina.
+    let r = last_request_hands_over_to_pool(&["fJ9rUzIMcZQ"], "dQw4w9WgXcQ");
+    let mut ids = r.pool_ids();
+    ids.sort();
+    assert_eq!(ids, ["dQw4w9WgXcQ", "fJ9rUzIMcZQ"]);
+}
+
+/// Pool vazio até o fim do último pedido (ele é a 1ª música do pool): o player
+/// puxa o rádio sozinho e essa faixa vira um sorteado na hora. Fim da fila
+/// (`Stopped`) não é resgatado aqui: o ciclo entrega o sorteado ao player ocioso.
+/// Pulado nunca dispara nada.
+#[test]
+fn nightbot_v135_pool_rescue_after_natural_end_with_empty_pool() {
+    let mut mock = Mock::new();
+    mock.current = Some(item("a1", "dQw4w9WgXcQ", Some("Fulano")));
+    let r = rig(mock, auth("tok1", "ref1"), settings(NightbotFallback::Radio, true));
+    r.wait("pedido entregue", |r| r.last_sent() == Some(vec!["dQw4w9WgXcQ".into()]));
+    let req = r.last_tracks().remove(0);
+    r.play(req.clone());
+    r.wait("pool vazio: nada sorteado", |r| r.sent.lock().unwrap().len() >= 2);
+    assert!(pool_track(&r).is_none());
+    r.finish(&req);
+    r.play(plain("pMt0tVdInfc")); // rádio do pedido
+    r.wait("resgate tocou o pool já", |r| !r.played.lock().unwrap().is_empty());
+    let t = r.played.lock().unwrap()[0].clone();
+    assert_eq!((t.video_id.as_str(), t.request.as_ref().unwrap().source), ("dQw4w9WgXcQ", RequestSource::Pool));
+    r.wait("pedido concluído", |r| r.count("/skip") == 1);
+    assert!(r.handle.status().pool_active);
+
+    // Pulado (sem Finished) com o pool cheio de novo: nenhum resgate.
+    r.play(t.clone());
+    r.mock.lock().unwrap().current = Some(item("b2", "fJ9rUzIMcZQ", Some("Ciclano")));
+    r.wait("pedido novo fura o pool", |r| r.last_sent() == Some(vec!["fJ9rUzIMcZQ".into()]));
+    let b2 = r.last_tracks().remove(0);
+    r.play(b2.clone());
+    r.play(plain("kJQP7kiw5Fk"));
+    r.wait("b2 pulado", |r| r.count("/skip") == 2);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(r.played.lock().unwrap().len(), 1, "pulado não dispara o resgate");
+    assert_eq!(r.pool_ids(), ["dQw4w9WgXcQ"], "pulado não entra no pool");
+}
+
+/// "Tocar pool agora": sorteia e toca já, segue sorteando, e um pedido novo do
+/// chat assume logo depois da faixa atual. Pool vazio = erro visível, nada toca.
+#[test]
+fn nightbot_v135_pool_play_now_and_live_priority() {
+    let r = rig(Mock::new(), auth("tok1", "ref1"), settings(NightbotFallback::Radio, true));
+    r.wait("1º ciclo (fila vazia)", |r| r.last_sent() == Some(Vec::new()));
+    r.handle.send(NbCmd::PoolPlayNow);
+    r.wait("erro de pool vazio", |r| r.handle.status().error.as_deref() == Some("O pool da comunidade está vazio"));
+    assert!(r.played.lock().unwrap().is_empty());
+
+    for v in ["dQw4w9WgXcQ", "fJ9rUzIMcZQ", "kJQP7kiw5Fk"] {
+        r.pool.pool_add(&titled(v, "do pool"), Some("chat"));
+    }
+    r.play(plain("pMt0tVdInfc")); // tocando algo da fila normal
+    r.handle.send(NbCmd::PoolPlayNow);
+    r.wait("sorteado tocado já", |r| !r.played.lock().unwrap().is_empty());
+    let first = r.played.lock().unwrap()[0].clone();
+    assert_eq!(first.request.as_ref().unwrap().source, RequestSource::Pool);
+    assert!(r.handle.status().pool_active);
+    // Começou: o ciclo seguinte já põe outro sorteado como próximo.
+    r.play(first.clone());
+    r.wait("sorteio contínuo", |r| pool_track(r).is_some_and(|t| t.video_id != first.video_id));
+    // Pedido ao vivo: assume logo depois da atual (o sorteado pendente sai).
+    r.mock.lock().unwrap().queue.push(item("c3", "9bZkp7q19f0", Some("Beltrano")));
+    r.wait("pedido ao vivo na frente", |r| r.last_sent() == Some(vec!["9bZkp7q19f0".into()]));
+    assert!(!r.handle.status().pool_active);
+    assert_eq!(r.played.lock().unwrap().len(), 1, "o clique toca uma vez só");
+
+    // Duplo clique numa música do pool: toca exatamente ela, já.
+    r.handle.send(NbCmd::PoolPlay("kJQP7kiw5Fk".into()));
+    r.wait("escolhida tocada", |r| r.played.lock().unwrap().len() == 2);
+    let chosen = r.played.lock().unwrap()[1].clone();
+    assert_eq!((chosen.video_id.as_str(), chosen.request.as_ref().unwrap().source), ("kJQP7kiw5Fk", RequestSource::Pool));
+    // Já saiu do pool: erro visível, nada toca.
+    r.handle.send(NbCmd::PoolPlay("XnQJbp5JpUs".into()));
+    r.wait("erro de música fora do pool", |r| r.handle.status().error.as_deref() == Some("Essa música não está mais no pool"));
+    assert_eq!(r.played.lock().unwrap().len(), 2);
 }
 
 /// Refresh de uso único sob carga: eventos e comandos chegando juntos de várias

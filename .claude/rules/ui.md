@@ -35,5 +35,5 @@ Detalhes: `docs/ai/technical-map.md` §2 (`ui/`), §3 (`Action`, `DialogAction`,
 - Sliders sempre por `widgets::slider` (o egui estende o preenchimento pelo `corner_radius` de 18 dos botões); valor ao lado em caixa de largura fixa. `TextEdit` em formulários com id fixo (`Id::unique`).
 
 ## Testes
-- `egui_kittest` 0.37 (`cargo test layout_`, `v11_`, `v112_`, `v113_`, `v12_`, `v13_`, `v131_`, `v132_`, `v133_`); spinners repintam sempre: `run_steps`, não `run`. `click()` é clique de ponteiro (precisa estar visível): use `click_accesskit()`; eventos por `h.event(…)`.
+- `egui_kittest` 0.37 (`cargo test layout_`, `v11_`, `v112_`, `v113_`, `v12_`, `v13_`, `v131_`, `v132_`, `v133_`, `v134_`, `v135_`); spinners repintam sempre: `run_steps`, não `run`. `click()` é clique de ponteiro (precisa estar visível): use `click_accesskit()`; eventos por `h.event(…)` (1 frame de 0,25 s por evento: duplo clique = os 2 cliques em `h.input_mut().events` + `h.step()`).
 - Sem mouse real: nunca cliques por PostMessage nem captura de tela inteira; auditoria visual só por `--shots` (PrintWindow).

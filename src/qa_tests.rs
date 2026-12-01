@@ -770,6 +770,94 @@ fn qa_controller_requests_start_idle_player_and_take_priority() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// v1.3.5: "Tocar pool agora" (`PlayerCmd::PlayRequest`) põe o sorteado logo
+/// depois da atual e começa já, mesmo com a fila tocando; os pedidos pendentes
+/// saem (o próximo ciclo do Nightbot repõe) e a troca manual nunca gera `Finished`.
+#[test]
+fn qa_controller_play_request_starts_now_without_finished() {
+    use crate::audio::controller::{PlayerCmd, PlayerEvent, PlayerHandle};
+    use crate::audio::resolver::{Resolver, Tools};
+    use crate::models::{RequestSource, SongRequest};
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let store = Arc::new(crate::cache::store::Store::in_memory(1).unwrap());
+    let api = Arc::new(crate::api::innertube::InnerTube::new(crate::api::build_http_client().unwrap(), "pt", "BR"));
+    let resolver = Arc::new(Resolver::with_tools(store.clone(), Tools::default()));
+    let dir = std::env::temp_dir().join(format!("ytm-qa-poolnow-{}", std::process::id()));
+    let offline = crate::offline::Offline::new(store, dir.clone(), api.clone(), resolver.clone(), rt.handle().clone(), Arc::new(|| {}));
+    let settings = crate::models::Settings { normalize: false, report_history: false, ..Default::default() };
+    let p = PlayerHandle::spawn(rt.handle(), api, resolver, offline, settings, Arc::new(|| {}));
+    let mut events = p.subscribe();
+    let req = |id: &str, rid: &str, source: RequestSource| Track {
+        video_id: id.into(),
+        title: id.into(),
+        request: Some(SongRequest { id: rid.into(), user: Some("chat".into()), source }),
+        ..Default::default()
+    };
+    let wait = |what: &str, cond: &dyn Fn(&crate::audio::controller::PlayerView) -> bool| {
+        let t0 = Instant::now();
+        while !cond(&p.view()) {
+            assert!(t0.elapsed() < Duration::from_secs(5), "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let t = |id: &str| Track { video_id: id.into(), title: id.into(), ..Default::default() };
+    p.send(PlayerCmd::Restore(Box::new(crate::models::SavedPlayer {
+        tracks: vec![t("pMt0tVdInfc"), t("kJQP7kiw5Fk")],
+        index: Some(0),
+        position_secs: 30.0,
+        ..Default::default()
+    })));
+    p.send(PlayerCmd::Requests(vec![req("fJ9rUzIMcZQ", "c", RequestSource::Queue)]));
+    wait("pedido depois da atual", &|v| v.queue.items.get(1).is_some_and(|t| t.video_id == "fJ9rUzIMcZQ"));
+    p.send(PlayerCmd::PlayRequest(Box::new(req("9bZkp7q19f0", "pool.9bZkp7q19f0.1", RequestSource::Pool))));
+    // Sem yt-dlp a resolução falha, mas a tentativa prova que o sorteado começou já.
+    wait("sorteado começou", &|v| v.queue.index == Some(1) && v.queue.items.get(1).is_some_and(|t| t.video_id == "9bZkp7q19f0"));
+    let ids: Vec<String> = p.view().queue.items.iter().map(|t| t.video_id.clone()).collect();
+    assert_eq!(ids, ["pMt0tVdInfc", "9bZkp7q19f0", "kJQP7kiw5Fk"], "a fila normal continua depois");
+    // Sem pedido (id) não faz nada.
+    p.send(PlayerCmd::PlayRequest(Box::new(t("XnQJbp5JpUs"))));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(p.view().queue.len(), 3);
+    while let Ok(ev) = events.try_recv() {
+        assert!(!matches!(ev, PlayerEvent::Finished(_)), "troca manual nunca gera Finished");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// v1.3.5: reprodução automática desligada — chegar ao fim de uma fila com
+/// origem (rádio/automix) não busca nada; a fila fica exatamente como estava.
+#[test]
+fn qa_controller_autoplay_off_never_adds_tracks() {
+    use crate::audio::controller::{PlayerCmd, PlayerHandle};
+    use crate::audio::resolver::{Resolver, Tools};
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let store = Arc::new(crate::cache::store::Store::in_memory(1).unwrap());
+    let api = Arc::new(crate::api::innertube::InnerTube::new(crate::api::build_http_client().unwrap(), "pt", "BR"));
+    let resolver = Arc::new(Resolver::with_tools(store.clone(), Tools::default()));
+    let dir = std::env::temp_dir().join(format!("ytm-qa-noauto-{}", std::process::id()));
+    let offline = crate::offline::Offline::new(store, dir.clone(), api.clone(), resolver.clone(), rt.handle().clone(), Arc::new(|| {}));
+    let settings = crate::models::Settings { normalize: false, report_history: false, autoplay: false, ..Default::default() };
+    let p = PlayerHandle::spawn(rt.handle(), api, resolver, offline, settings, Arc::new(|| {}));
+    let t = |id: &str| Track { video_id: id.into(), title: id.into(), ..Default::default() };
+    p.send(PlayerCmd::Restore(Box::new(crate::models::SavedPlayer {
+        tracks: vec![t("pMt0tVdInfc"), t("kJQP7kiw5Fk")],
+        index: Some(0),
+        playlist_id: Some("RDAMVMpMt0tVdInfc".into()),
+        ..Default::default()
+    })));
+    p.send(PlayerCmd::PlayIndex(1));
+    let t0 = Instant::now();
+    while p.view().queue.index != Some(1) || p.view().error.is_none() {
+        assert!(t0.elapsed() < Duration::from_secs(5), "última faixa não começou");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(400));
+    let v = p.view().clone();
+    assert!(!v.loading_more, "não buscou automix/rádio");
+    assert_eq!(v.queue.len(), 2, "nenhuma faixa nova");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 // ---------------------------------------------------------------------------
 // 4. Primeira execução ("máquina limpa")
 // ---------------------------------------------------------------------------

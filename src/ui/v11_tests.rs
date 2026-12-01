@@ -278,12 +278,16 @@ fn queue_nightbot_card_hides_requests_and_opens_song_request() {
     h.state_mut().nb.mode = false;
     h.run_steps(2);
     assert!(h.query_by_label(song_request::OPEN_SCREEN).is_none());
-    // Faixa atual que é pedido continua à vista (é ela que está tocando).
+    // v1.3.5: pedido nunca entra na lista, nem sendo a atual (a capa/título no
+    // topo já mostram o que toca); o que já tocou também não.
     let mut playing = request("fJ9rUzIMcZQ", "Pedido tocando", "ciclano");
     playing.request.as_mut().unwrap().source = RequestSource::Current;
-    h.state_mut().view.queue.set(vec![playing, radio], Some(0));
+    let old = request("kJQP7kiw5Fk", "Já tocou", "x");
+    let mut old_plain = old.clone();
+    old_plain.request = None;
+    h.state_mut().view.queue.set(vec![old_plain, playing, radio], Some(1));
     h.run_steps(2);
-    assert_eq!(queue::visible_rows(&h.state().view), vec![0, 1]);
+    assert_eq!(queue::visible_rows(&h.state().view), vec![2]);
     assert_eq!(queue::subtitle(&request("dQw4w9WgXcQ", "x", "fulano")), "Pedido por @fulano  •  Canal");
     assert_eq!(queue::subtitle(&pooled), "Pool Nightbot  •  Pedido antes por @fulano  •  Canal");
 }
