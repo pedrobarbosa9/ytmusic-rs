@@ -14,6 +14,7 @@ mod nightbot;
 mod offline;
 mod os;
 mod ui;
+mod update;
 #[cfg(test)]
 mod live_auth;
 #[cfg(test)]
@@ -70,6 +71,14 @@ fn main() -> anyhow::Result<()> {
         }
         // Inicialização com o Windows (valor em HKCU\...\Run): abre escondido na bandeja.
         Some(os::shell::TRAY_ARG) => run_app(ui::StartOptions { start_in_tray: true, ..Default::default() }),
+        // Aberto pelo atualizador assistido (v1.4): espera a versão antiga sair
+        // (até 20 s) antes de pegar a instância única; os `.old` saem no início.
+        Some(update::AFTER_UPDATE_ARG) => {
+            if let Some(pid) = args.next().and_then(|p| p.parse::<u32>().ok()) {
+                update::apply::wait_for_exit(pid, std::time::Duration::from_secs(20));
+            }
+            run_app(ui::StartOptions::default())
+        }
         _ => run_app(ui::StartOptions::default()),
     }
 }
@@ -87,6 +96,8 @@ fn run_app(opts: ui::StartOptions) -> anyhow::Result<()> {
     auth::import::sweep_stale_jars();
     // session.dat/nightbot.dat de versões antigas: ACL só do usuário, sem novo login.
     auth::session::harden_stored_files();
+    // Sobras do atualizador: `*.old` da troca anterior e downloads em `updates\`.
+    update::startup_cleanup();
     ui::run(opts)
 }
 

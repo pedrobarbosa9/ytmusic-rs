@@ -41,11 +41,12 @@ fn track(id: &str, title: &str, req: Option<(&str, RequestSource)>) -> Track {
     }
 }
 
-/// Conta fictícia conectada com `pool` músicas; `mode`/`pool_on` = interruptores.
-fn connect(h: &mut Harness<'static, YtmApp>, mode: bool, pool_on: bool, pool: usize) {
+/// Conta fictícia conectada com `pool` músicas; `active` = Song Request ativo na
+/// sessão, `pool_on` = interruptor do pool.
+fn connect(h: &mut Harness<'static, YtmApp>, active: bool, pool_on: bool, pool: usize) {
     let app = h.state_mut();
-    app.nb_fake = Some(NbStatus { user: Some("MeuCanal".into()), mode, requests_enabled: true, pool_on, pool, ..Default::default() });
-    app.settings.nightbot_mode = mode;
+    app.nb_fake = Some(NbStatus { user: Some("MeuCanal".into()), active, requests_enabled: true, pool_on, pool, ..Default::default() });
+    app.sr.active = active;
     app.settings.nightbot_pool = pool_on;
     app.song_request.pool = (0..pool)
         .map(|i| PoolEntry {
@@ -131,10 +132,11 @@ fn v135_next_indicator_follows_chat_pool_and_radio_in_real_time() {
     h.state_mut().nb_fake.as_mut().unwrap().pool_on = false;
     h.run_steps(2);
     assert_eq!(hint(&h), "⏭  Continuando rádio do YouTube Music  •  Pool desativado");
-    // Modo desligado pela pílula: o indicador acompanha no mesmo frame.
-    h.get_by_label(sr::PILL_TOGGLE).click_accesskit();
-    h.run_steps(3);
-    assert_eq!(hint(&h), "⏭  Continuando a fila do YouTube Music  •  Modo Nightbot desligado");
+    // Tocar algo do catálogo desativa: o indicador acompanha no mesmo frame.
+    let album = vec![track("alb0000000a", "Faixa 1 do álbum", None), track("alb0000000b", "Faixa 2 do álbum", None)];
+    h.state_mut().handle_action(super::Action::PlayTracks { tracks: album, start: 0, shuffle: false, playlist_id: None });
+    settle(&mut h, |v| v.queue.items.first().is_some_and(|t| t.video_id == "alb0000000a"));
+    assert_eq!(hint(&h), "⏭  Continuando a fila do YouTube Music  •  Song Request inativo");
 }
 
 #[test]
@@ -145,16 +147,19 @@ fn v135_play_pool_button_needs_one_song_and_turns_the_pool_on() {
     go(&mut h, Route::SongRequest);
     let b = h.get_by_role_and_label(Role::Button, sr::POOL_PLAY);
     assert!(b.accesskit_node().is_disabled(), "sem música no pool não toca");
-    // 1 música basta; modo e pool desligados: o clique liga os dois (sorteio contínuo).
+    // 1 música basta; Song Request inativo e pool desligado: o clique ativa a
+    // sessão e liga o pool (sorteio contínuo).
     connect(&mut h, false, false, 1);
+    h.run_steps(2);
+    h.get_by_label(sr::RESUME);
     let b = h.get_by_role_and_label(Role::Button, sr::POOL_PLAY);
     assert!(!b.accesskit_node().is_disabled());
     b.click_accesskit();
     h.run_steps(3);
     let app = h.state();
-    assert!(app.settings.nightbot_mode && app.settings.nightbot_pool, "o clique liga Modo Nightbot e pool");
+    assert!(app.sr.active && app.settings.nightbot_pool, "o clique ativa o Song Request e liga o pool");
     let nb = app.nb_fake.clone().unwrap();
-    assert!(nb.mode && nb.pool_on && nb.pool_active, "{nb:?}");
+    assert!(nb.active && nb.pool_on && nb.pool_active, "{nb:?}");
     assert!(has_toast(&h, "Tocando o pool da comunidade"));
     assert!(hint(&h).contains("Pool da comunidade (1 música)"), "{}", hint(&h));
 }
@@ -179,14 +184,14 @@ fn v135_play_pool_button_in_compact_pool_tab() {
 
 #[test]
 fn v135_next_hint_rules() {
-    let nb = NbStatus { user: Some("c".into()), mode: true, pool_on: true, pool: 1, ..Default::default() };
+    let nb = NbStatus { user: Some("c".into()), active: true, pool_on: true, pool: 1, ..Default::default() };
     let mut view = PlayerView::default();
     view.queue.set(vec![track("a0000000000", "atual", Some(("x", RequestSource::Current)))], Some(0));
     // Último pedido tocando, nada depois: o pool (1 música) assume.
     assert_eq!(sr::next_hint(&view, &nb), "Próximo: Pool da comunidade (1 música)");
     assert_eq!(sr::next_hint(&view, &NbStatus { pool: 0, ..nb.clone() }), "Fila vazia  •  Pool vazio");
     assert_eq!(sr::next_hint(&view, &NbStatus { pool_on: false, ..nb.clone() }), "Fila vazia  •  Pool desativado");
-    assert_eq!(sr::next_hint(&view, &NbStatus { mode: false, ..nb.clone() }), "Modo Nightbot desligado");
+    assert_eq!(sr::next_hint(&view, &NbStatus { active: false, ..nb.clone() }), "Song Request inativo");
     // Playlist reserva e pedido sem nome.
     view.queue.set(
         vec![track("a0000000000", "atual", None), track("b0000000000", "reserva", Some(("", RequestSource::Playlist)))],

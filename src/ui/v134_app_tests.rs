@@ -42,11 +42,12 @@ fn track(id: &str, title: &str, req: Option<(&str, RequestSource)>) -> Track {
     }
 }
 
-/// Conta fictícia conectada (`mode` = Modo Nightbot) com `pool` músicas no pool.
-fn connect(h: &mut Harness<'static, YtmApp>, mode: bool, pool: usize) {
+/// Conta fictícia conectada (`active` = Song Request ativo na sessão) com `pool`
+/// músicas no pool.
+fn connect(h: &mut Harness<'static, YtmApp>, active: bool, pool: usize) {
     let app = h.state_mut();
-    app.nb_fake = Some(NbStatus { user: Some("MeuCanal".into()), mode, requests_enabled: true, pool_on: true, pool, ..Default::default() });
-    app.settings.nightbot_mode = mode;
+    app.nb_fake = Some(NbStatus { user: Some("MeuCanal".into()), active, requests_enabled: true, pool_on: true, pool, ..Default::default() });
+    app.sr.active = active;
     app.song_request.pool = (0..pool)
         .map(|i| PoolEntry {
             video_id: format!("pool{i:07}"),
@@ -103,16 +104,16 @@ fn list_items(h: &Harness<'static, YtmApp>) -> Vec<String> {
 #[test]
 fn v134_sidebar_opens_song_request_and_disconnected_redirects_to_integrations() {
     let mut h = harness(1280.0, 720.0, false);
-    // Sem conta: item cinza, sem contador; pílula "Off" sem interruptor.
-    h.get_by_label("Song Request: desligado").click_accesskit();
+    // Sem conta: item cinza, sem contador; nenhuma pílula na barra superior (v1.4).
+    h.get_by_label("Song Request: inativo").click_accesskit();
     h.run_steps(3);
     assert_eq!(route(&h), Route::SongRequest);
     assert_eq!(h.state().nav.current().route.sidebar_index(), Some(3), "item da barra lateral selecionado");
-    assert!(h.query_by_label(sr::PILL_TOGGLE).is_none(), "sem conta, a pílula não liga o modo");
-    h.get_by_label("Nightbot: Off");
+    assert_eq!(h.query_all_by_label_contains("Nightbot: ").count(), 0, "sem pílula do Nightbot");
+    assert!(!h.state().sr.active, "sem conta, entrar na tela não ativa");
     // Estado inicial limpo: explica o recurso e leva às Configurações → Integrações.
     h.get_by_label("Conecte sua conta do Nightbot");
-    assert!(h.query_by_label(sr::MODE_TOGGLE).is_none(), "nada de controles sem conta");
+    assert!(h.query_by_label(sr::RESUME).is_none(), "nada de controles sem conta");
     assert!(h.query_by_label(sr::CHAT_QUEUE).is_none());
     h.get_by_label(sr::CONNECT_CTA).click_accesskit();
     h.run_steps(3);
@@ -124,48 +125,31 @@ fn v134_sidebar_opens_song_request_and_disconnected_redirects_to_integrations() 
     assert!(h.query_all_by_label_contains("Client ID").count() >= 1);
     h.state_mut().handle_dialog(crate::ui::dialogs::DialogAction::Close);
     h.run_steps(2);
-    // A pílula (desconectada) também abre a tela, de qualquer lugar.
-    go(&mut h, Route::Home);
-    h.get_by_label("Nightbot: Off").click_accesskit();
-    h.run_steps(3);
-    assert_eq!(route(&h), Route::SongRequest);
-    // Ligar o modo sem conta (ex.: atalho antigo) também leva às Integrações.
-    h.state_mut().handle_action(super::Action::NightbotMode(true));
+    // "Retomar" sem conta (ex.: depois de desconectar) também leva às Integrações.
+    h.state_mut().handle_action(super::Action::SongRequestResume);
     h.run_steps(2);
     assert!(matches!(&h.state().dialog, Some(Dialog::Settings { tab: SettingsTab::Integrations, .. })));
-    assert!(!h.state().settings.nightbot_mode);
+    assert!(!h.state().sr.active);
 }
 
 #[test]
-fn v134_top_pill_toggles_mode_in_one_click_from_any_screen() {
+fn v134_sidebar_counter_follows_the_session() {
     let mut h = harness(1280.0, 720.0, false);
     connect(&mut h, false, 0);
     seed_queue(&mut h);
     assert_eq!(route(&h), Route::Home);
-    h.get_by_label("Nightbot: Off");
-    h.get_by_label("Song Request: desligado");
-    let toggle = h.get_by_label(sr::PILL_TOGGLE);
-    assert_eq!(toggle.accesskit_node().role(), Role::Switch);
-    toggle.click_accesskit();
+    h.get_by_label("Song Request: inativo");
+    // Abrir a tela ativa (v1.4); o contador mostra os 2 pedidos do chat (o
+    // sorteado do pool não conta).
+    h.get_by_label("Song Request: inativo").click_accesskit();
     h.run_steps(3);
-    assert!(h.state().settings.nightbot_mode, "1 clique liga");
-    assert!(h.state().nb_fake.as_ref().is_some_and(|n| n.mode));
-    assert_eq!(route(&h), Route::Home, "ligar não troca de tela");
-    // Contador: 2 pedidos do chat aguardando (o sorteado do pool não conta).
-    h.get_by_label("Nightbot: Ativo (2)");
+    assert!(h.state().sr.active);
+    assert!(has_toast(&h, "Song Request ativo nesta sessão"));
     h.get_by_label("Song Request: ativo, 2 pedidos");
-    assert!(has_toast(&h, "Modo Nightbot ligado"));
-    // De outra tela, desliga com 1 clique.
+    // Navegar pelas outras abas não interrompe a fila da live.
     go(&mut h, Route::Explore);
-    h.get_by_label(sr::PILL_TOGGLE).click_accesskit();
-    h.run_steps(3);
-    assert!(!h.state().settings.nightbot_mode);
-    h.get_by_label("Nightbot: Off");
-    assert_eq!(route(&h), Route::Explore);
-    // O rótulo da pílula abre a tela dedicada.
-    h.get_by_label("Nightbot: Off").click_accesskit();
-    h.run_steps(3);
-    assert_eq!(route(&h), Route::SongRequest);
+    assert!(h.state().sr.active);
+    h.get_by_label("Song Request: ativo, 2 pedidos");
 }
 
 #[test]
@@ -174,8 +158,9 @@ fn v134_song_request_separates_chat_queue_from_community_pool() {
     connect(&mut h, true, 3);
     seed_queue(&mut h);
     go(&mut h, Route::SongRequest);
-    // Cabeçalho de controle da live.
-    h.get_by_role_and_label(Role::Switch, sr::MODE_TOGGLE);
+    // Cabeçalho de controle da live (v1.4: indicador de estado, sem interruptor).
+    h.get_by_label(sr::STATE_ACTIVE);
+    assert!(h.query_by_label(sr::RESUME).is_none(), "ativo: sem \"Retomar\"");
     h.get_by_role_and_label(Role::Switch, sr::POOL_SWITCH);
     h.get_by_label_contains("(3 músicas salvas)");
     h.get_by_label(sr::OPEN_SETTINGS);
@@ -215,7 +200,7 @@ fn v134_song_request_separates_chat_queue_from_community_pool() {
     }
     h.run_steps(2);
     assert!(!h.state().player.view().queue.items.iter().any(|t| t.title == "Pedido um"));
-    h.get_by_label("Nightbot: Ativo (1)");
+    assert_eq!(h.query_all_by_label_contains("Nightbot: ").count(), 0, "v1.4: sem pílula");
     h.get_by_label("Song Request: ativo, 1 pedido");
     // Busca local do pool (sem acento, por quem pediu também).
     h.state_mut().song_request.filter = "acao".into();
@@ -286,7 +271,7 @@ fn v134_compact_window_switches_chat_and_pool_by_tabs() {
     h.run_steps(2);
     h.get_by_label_contains(sr::EMPTY_CHAT);
     h.get_by_label_contains("Pool da comunidade (4 músicas)");
-    h.get_by_label("Nightbot: Ativo (0)");
+    h.get_by_label("Song Request: ativo");
 }
 
 #[test]
@@ -296,7 +281,7 @@ fn v134_queue_tab_shows_only_compact_card() {
     seed_queue(&mut h);
     h.state_mut().panel.tab = PanelTab::Queue;
     h.run_steps(3);
-    h.get_by_label_contains("Modo Nightbot ativo");
+    h.get_by_label_contains("Song Request ativo");
     h.get_by_label_contains("2 pedidos na fila");
     // Pedidos aguardando ficam fora da lista do YouTube Music.
     let rows: Vec<String> = h.query_all_by_role(Role::Button).filter_map(|n| n.accesskit_node().label()).collect();
@@ -431,7 +416,7 @@ fn v134_song_request_counts_as_settled_for_soak_and_shots() {
 fn v134_summary_and_pool_filter_rules() {
     use crate::audio::controller::PlayerView;
     let mut view = PlayerView::default();
-    let nb = NbStatus { user: Some("c".into()), mode: true, ..Default::default() };
+    let nb = NbStatus { user: Some("c".into()), active: true, ..Default::default() };
     view.queue.set(
         vec![
             track("a0000000000", "atual", None),
@@ -442,15 +427,15 @@ fn v134_summary_and_pool_filter_rules() {
         Some(0),
     );
     let s = sr::Summary::new(&view, &nb);
-    assert_eq!((s.waiting, s.pool_next), (2, false));
-    assert_eq!(s.pill_label(false), "Nightbot: Ativo (2)");
-    assert_eq!(s.pill_label(true), "🎤 Ativo (2)");
+    assert_eq!((s.active, s.waiting, s.pool_next), (true, 2, false));
+    assert_eq!(crate::ui::sidebar::song_request_label(&s), "Song Request: ativo, 2 pedidos");
     assert_eq!(sr::chat_queue(&view), vec![1, 2]);
-    // Modo desligado ou sem conta: nada aguardando, pílula "Off".
-    let off = sr::Summary::new(&view, &NbStatus { mode: false, ..nb.clone() });
-    assert_eq!((off.mode, off.waiting, off.pill_label(false).as_str()), (false, 0, "Nightbot: Off"));
+    // Inativo ou sem conta: nada aguardando.
+    let off = sr::Summary::new(&view, &NbStatus { active: false, ..nb.clone() });
+    assert_eq!((off.active, off.waiting), (false, 0));
+    assert_eq!(crate::ui::sidebar::song_request_label(&off), "Song Request: inativo");
     let gone = sr::Summary::new(&view, &NbStatus { user: None, ..nb.clone() });
-    assert!(!gone.connected && !gone.mode);
+    assert!(!gone.connected && !gone.active);
     assert!(sr::queue_card_text(&off).is_none());
     // Selos de origem.
     assert_eq!(sr::badge_for(&view.queue.items[1]), Some(sr::BADGE_CHAT));

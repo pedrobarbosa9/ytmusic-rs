@@ -24,6 +24,10 @@ Detalhes: `docs/ai/technical-map.md` §2 (`nightbot/`), §3 (`SongRequestProvide
 - Só entra música de pedido do chat que **terminou naturalmente** (`PlayerEvent::Finished`). Pulada (Próxima, tecla de mídia, atalho, bandeja, outra faixa, `Stop`, erro) nunca entra. Não troque isso por heurística de posição.
 - Sorteio sem repetição (`draw_from_pool`); pedido novo do chat fura o sorteado pendente; pool e playlist reserva não chamam a API ao concluir; `NbCmd::Remove` de um sorteado só impede que ele volte.
 
+## Song Request por contexto (v1.4)
+- `NbCmd::Activate(bool)` é o único liga/desliga: estado de sessão (a tarefa começa inativa), nunca preferência salva. Inativa = sem polling, `clear_player` (pendentes saem; a faixa atual termina) e `pool_rescue` zerado — nada de pedido/pool entra num álbum do catálogo.
+- A UI desativa em `YtmApp::sr_leave_for_catalog` **antes** de mandar o `PlayerCmd` do catálogo; `Activate(true)` vai antes de `PoolPlay*` no mesmo canal.
+
 ## OAuth loopback
 - Navegador padrão (`ShellExecuteW`) só com a URL oficial (`authorize_allowed`); listener aberto **antes** do navegador, só durante a conexão (300 s, cancelável).
 - Aceita só `GET` no caminho exato, peer loopback, exatamente um `Host` = `127.0.0.1|localhost|[::1]:<porta>` (sem espaço/controle/`@`), `state` de 128 bits conferido antes de trocar o código; state errado é ignorado e nunca encerra a espera.

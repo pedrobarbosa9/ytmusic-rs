@@ -77,6 +77,46 @@ pub fn is_allowed_update_url(url: &str) -> bool {
     })
 }
 
+/// Caminho dos assets das releases do próprio repositório (atualizador, v1.4).
+pub const UPDATE_ASSET_PREFIX: &str = "/pedrobarbosa9/ytmusic-rs/releases/download/";
+/// CDNs para onde o GitHub redireciona o download de um asset de release (URL
+/// assinada e de vida curta). Desde 2025 é `release-assets…`; `objects…` é o antigo.
+pub const UPDATE_CDN_HOSTS: &[&str] = &["release-assets.githubusercontent.com", "objects.githubusercontent.com"];
+
+/// Segmento de caminho de tag/arquivo de release: `[A-Za-z0-9._-]`, sem `.`/`..`.
+fn is_asset_segment(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 128 && s != "." && s != ".." && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+/// `browser_download_url` de um asset da release (v1.4): HTTPS, host exato
+/// `github.com`, caminho exatamente `/pedrobarbosa9/ytmusic-rs/releases/download/<tag>/<arquivo>`,
+/// sem query, fragmento, credenciais nem porta diferente de 443.
+pub fn is_allowed_update_asset_url(url: &str) -> bool {
+    if https_host(url).as_deref() != Some("github.com") {
+        return false;
+    }
+    let Ok(u) = reqwest::Url::parse(url) else { return false };
+    if u.query().is_some() || u.fragment().is_some() {
+        return false;
+    }
+    let Some(rest) = u.path().strip_prefix(UPDATE_ASSET_PREFIX) else { return false };
+    let mut parts = rest.split('/');
+    matches!((parts.next(), parts.next(), parts.next()), (Some(tag), Some(file), None) if is_asset_segment(tag) && is_asset_segment(file))
+}
+
+/// Cada salto do download de uma atualização (URL inicial e redirecionamentos):
+/// o próprio asset em `github.com` ([`is_allowed_update_asset_url`]) ou um dos
+/// CDNs de release do GitHub ([`UPDATE_CDN_HOSTS`], host exato, HTTPS/443, sem
+/// credenciais; a query assinada é permitida). Nada mais — nem outros
+/// `*.githubusercontent.com`.
+pub fn is_allowed_update_download(url: &str) -> bool {
+    match https_host(url) {
+        Some(h) if h == "github.com" => is_allowed_update_asset_url(url),
+        Some(h) => UPDATE_CDN_HOSTS.contains(&h.as_str()),
+        None => false,
+    }
+}
+
 /// Páginas que o app abre no navegador padrão (v1.3.3): só HTTPS e só estes hosts
 /// exatos (apps do Nightbot, releases do app/yt-dlp no GitHub, download do Node.js,
 /// playlist no YouTube Music). Sem credenciais nem porta diferente de 443.
@@ -137,6 +177,50 @@ mod tests {
         }
         // Redirecionamentos nunca levam ao GitHub (a API não redireciona; um 3xx é erro).
         assert!(!is_allowed_redirect(&reqwest::Url::parse("https://api.github.com/x").unwrap()));
+    }
+
+    /// v1.4: o atualizador só baixa assets do próprio repositório em github.com e
+    /// segue redirecionamentos só para os CDNs de release do GitHub.
+    #[test]
+    fn update_download_allowlist() {
+        let ok = "https://github.com/pedrobarbosa9/ytmusic-rs/releases/download/v1.4.0/ytmusic-rs-v1.4.0-windows-x64.zip";
+        assert!(is_allowed_update_asset_url(ok));
+        assert!(is_allowed_update_download(ok));
+        assert!(is_allowed_update_asset_url(&format!("{ok}.sha256")));
+        for cdn in [
+            "https://release-assets.githubusercontent.com/github-production-release-asset/1476723634/c7fd?sp=r&sv=2018&sig=abc",
+            "https://objects.githubusercontent.com/github-production-release-asset-2e65be/1/2?X-Amz-Signature=x",
+        ] {
+            assert!(is_allowed_update_download(cdn), "{cdn}");
+            assert!(!is_allowed_update_asset_url(cdn), "CDN nunca é a URL inicial: {cdn}");
+        }
+        for bad in [
+            "http://github.com/pedrobarbosa9/ytmusic-rs/releases/download/v1.4.0/a.zip",
+            "https://github.com/outro/ytmusic-rs/releases/download/v1.4.0/a.zip",
+            "https://github.com/pedrobarbosa9/ytmusic-rs/releases/download/v1.4.0/a.zip?x=1",
+            "https://github.com/pedrobarbosa9/ytmusic-rs/releases/download/v1.4.0/a.zip#f",
+            "https://github.com/pedrobarbosa9/ytmusic-rs/releases/download/v1.4.0/sub/a.zip",
+            "https://github.com/pedrobarbosa9/ytmusic-rs/releases/download/a.zip",
+            "https://github.com/pedrobarbosa9/ytmusic-rs/releases/download/v1.4.0/",
+            "https://github.com/pedrobarbosa9/ytmusic-rs/releases/download/v1.4.0/a%2F..%2Fb.zip",
+            "https://github.com/pedrobarbosa9/ytmusic-rs/releases/download/../../../evil/x/y/a.zip",
+            "https://github.com/pedrobarbosa9/ytmusic-rs/archive/refs/tags/v1.4.0.zip",
+            "https://github.com.evil.com/pedrobarbosa9/ytmusic-rs/releases/download/v1.4.0/a.zip",
+            "https://evil.com\\github.com/pedrobarbosa9/ytmusic-rs/releases/download/v1.4.0/a.zip",
+            "https://u:p@github.com/pedrobarbosa9/ytmusic-rs/releases/download/v1.4.0/a.zip",
+            "https://github.com:8443/pedrobarbosa9/ytmusic-rs/releases/download/v1.4.0/a.zip",
+            "https://raw.githubusercontent.com/pedrobarbosa9/ytmusic-rs/main/x.zip",
+            "https://evil.githubusercontent.com/x",
+            "https://release-assets.githubusercontent.com.evil.com/x",
+            "http://release-assets.githubusercontent.com/x",
+            "https://release-assets.githubusercontent.com:444/x",
+            "https://u:p@objects.githubusercontent.com/x",
+            "https://api.github.com/repos/pedrobarbosa9/ytmusic-rs/releases/latest",
+            "file:///C:/x.zip",
+            "",
+        ] {
+            assert!(!is_allowed_update_download(bad), "{bad}");
+        }
     }
 
     #[test]

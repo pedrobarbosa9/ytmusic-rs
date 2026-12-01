@@ -180,9 +180,7 @@ fn v13_settings_system_versions_diagnostics_and_update() {
     }
     h.state_mut().app_update = crate::api::github::parse_release(br#"{"tag_name":"v9.9.9"}"#).unwrap();
     h.run_steps(2);
-    // Atualizações do app ficam em Geral & Janela.
-    h.get_by_role_and_label(egui::accesskit::Role::Tab, dialogs::SettingsTab::General.label()).click_accesskit();
-    h.run_steps(2);
+    // v1.4: Atualizações do app ficam em Sistema & Diagnóstico (com o atualizador assistido).
     h.get_by_label(dialogs::CHECK_UPDATE);
     h.get_by_label(dialogs::UPDATE_TOGGLE);
     h.get_by_label("Versão 9.9.9 disponível");

@@ -6941,7 +6941,7 @@ dependencies = [
 
 [[package]]
 name = "ytmusic-rs"
-version = "1.3.5"
+version = "1.4.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -6952,6 +6952,7 @@ dependencies = [
  "egui",
  "egui-winit",
  "egui_kittest",
+ "flate2",
  "global-hotkey",
  "image",
  "mimalloc",
@@ -6963,6 +6964,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1",
+ "sha2",
  "souvlaki",
  "symphonia",
  "symphonia-adapter-libopus",

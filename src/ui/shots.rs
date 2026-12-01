@@ -2,8 +2,9 @@
 //!
 //! O app percorre sozinho telas × tamanhos de janela × temas (Início, Explorar,
 //! Busca, A seguir com o cartão do Song Request, Letras sincronizadas, a tela
-//! Song Request (com pedidos, aba do pool, fila vazia e desconectada),
-//! Configurações, Estatísticas, Downloads em lote e mini-player) e, a cada tela estável, grava `<pasta>\ready.txt`
+//! Song Request (com pedidos, aba do pool, fila vazia, inativa com o catálogo
+//! tocando e desconectada), Configurações, o atualizador assistido, Estatísticas,
+//! Downloads em lote e mini-player) e, a cada tela estável, grava `<pasta>\ready.txt`
 //! com o nome da captura. Um script externo tira a captura só da janela
 //! (`PrintWindow` com `PW_RENDERFULLCONTENT`), salva `<nome>.png` e apaga o
 //! `ready.txt`; o app então segue. No fim grava `done.txt` e fecha.
@@ -35,6 +36,13 @@ pub enum ShotStep {
     SongRequest,
     /// Aba da tela Song Request em janelas compactas.
     SongRequestTab(super::song_request::SrTab),
+    /// v1.4: Song Request desativado pelo catálogo (a faixa atual deixa de ser
+    /// pedido e os pendentes saem): indicador "Inativo" + "Retomar".
+    SongRequestInactive,
+    /// Liga o Song Request de novo (o `Requests` seguinte repõe os pedidos).
+    SongRequestActive,
+    /// Modal do aviso ⬆ (atualizador assistido) com um download fictício a 44%.
+    AppUpdateModal,
     /// "Gostei" fictício nas 2 primeiras músicas da tela (sem conta não há curtidas).
     SeedLikes,
     /// Painel lateral: `None` fecha; senão abre na aba.
@@ -116,6 +124,9 @@ pub fn script() -> Vec<ShotStep> {
             SongRequestTab(super::song_request::SrTab::Chat),
             ClearRequests,
             Capture(format!("{tag}-song-request-vazia")),
+            SongRequestInactive,
+            Capture(format!("{tag}-song-request-inativo")),
+            SongRequestActive,
             NightbotConnected(false),
             Capture(format!("{tag}-song-request-desconectado")),
             NightbotConnected(true),
@@ -150,6 +161,9 @@ pub fn script() -> Vec<ShotStep> {
             CancelBatch,
             SettingsSystem,
             Capture(format!("{tag}-config-sistema")),
+            CloseDialog,
+            AppUpdateModal,
+            Capture(format!("{tag}-atualizar")),
             CloseDialog,
         ]);
     }
@@ -283,7 +297,7 @@ mod tests {
             .into_iter()
             .filter_map(|s| if let ShotStep::Capture(n) = s { Some(n) } else { None })
             .collect();
-        assert_eq!(caps.len(), 4 * 21 + 3 * 6 + 4);
+        assert_eq!(caps.len(), 4 * 23 + 3 * 6 + 4);
         for (w, h) in RESOLUTIONS {
             for screen in [
                 "inicio",
@@ -306,7 +320,9 @@ mod tests {
                 "song-request-painel",
                 "song-request-pool",
                 "song-request-vazia",
+                "song-request-inativo",
                 "song-request-desconectado",
+                "atualizar",
             ] {
                 let n = format!("{}x{}-{screen}", w as u32, h as u32);
                 assert!(caps.contains(&n), "{n}");

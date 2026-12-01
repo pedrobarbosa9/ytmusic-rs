@@ -1,9 +1,16 @@
-//! Tarefa tokio do Modo Nightbot: consulta a fila de pedidos, entrega ao
+//! Tarefa tokio do Song Request (Nightbot): consulta a fila de pedidos, entrega ao
 //! controlador do player (`PlayerCmd::Requests`) e mantém o Nightbot em dia
 //! quando a faixa pedida termina ou é pulada.
 //!
-//! - Polling a cada `nightbot_poll_secs` (5–30 s, padrão 6 s) só com o modo ligado
-//!   e conta conectada; falha de rede = backoff exponencial até 60 s; 429 =
+//! - **Ativação por contexto (v1.4)**: não há interruptor salvo. A UI manda
+//!   [`NbCmd::Activate`]`(true)` ao entrar na tela Song Request ou tocar algo dela e
+//!   `Activate(false)` ao tocar qualquer coisa do catálogo do YouTube Music (álbum,
+//!   playlist, busca, rádio, A seguir…). Inativa, a tarefa não consulta a fila, tira
+//!   os pedidos/sorteados pendentes da fila do player (a faixa atual termina
+//!   normalmente) e nunca injeta pool nem resgate: o álbum toca até o fim. Cada
+//!   sessão do app começa inativa.
+//! - Polling a cada `nightbot_poll_secs` (5–30 s, padrão 6 s) só com o Song Request
+//!   ativo e conta conectada; falha de rede = backoff exponencial até 60 s; 429 =
 //!   `Retry-After` (nenhuma chamada à API até lá, nem para concluir pedidos);
 //!   401 = renova o token uma vez (senão pede reconexão).
 //! - Pedidos (`_currentSong` + `queue`) vão logo depois da faixa atual, na ordem
@@ -59,6 +66,8 @@ const PENDING_CAP: usize = 20;
 /// Comandos da UI. `A` = credencial do provedor (Nightbot: tokens OAuth).
 pub enum NbCmd<A = NightbotAuth> {
     Settings(Box<Settings>),
+    /// Liga/desliga o Song Request nesta sessão (contexto da UI, não é preferência).
+    Activate(bool),
     Connected(Box<A>),
     Disconnect,
     /// Pedido removido da fila do app: sai do Nightbot também.
@@ -81,7 +90,8 @@ pub enum NbCmd<A = NightbotAuth> {
 pub struct NbStatus {
     /// Conta conectada (nome de exibição).
     pub user: Option<String>,
-    pub mode: bool,
+    /// Song Request ativo nesta sessão (pedidos e pool entram na fila do player).
+    pub active: bool,
     /// Pedidos tocáveis aguardando (inclui o atual do Nightbot).
     pub pending: usize,
     pub requests_enabled: bool,
@@ -125,7 +135,6 @@ impl NightbotHandle {
         let (tx, rx) = unbounded_channel();
         let status = Arc::new(Mutex::new(NbStatus {
             user: auth.as_ref().map(|a| a.user.clone()),
-            mode: settings.nightbot_mode,
             pool: pool.pool_count(),
             pool_on: settings.nightbot_pool,
             ..Default::default()
@@ -137,7 +146,7 @@ impl NightbotHandle {
             provider: NightbotProvider::new(api, save, auth),
             send,
             play,
-            mode: settings.nightbot_mode,
+            active: false,
             poll: poll_interval(settings),
             fallback: settings.nightbot_fallback,
             pool_on: settings.nightbot_pool,
@@ -237,7 +246,8 @@ struct SyncTask<P: SongRequestProvider> {
     provider: P,
     send: RequestSink,
     play: PlaySink,
-    mode: bool,
+    /// Song Request ativo nesta sessão ([`NbCmd::Activate`]).
+    active: bool,
     poll: Duration,
     fallback: NightbotFallback,
     /// "Repetir pedidos concluídos aleatoriamente quando a fila acabar".
@@ -279,7 +289,7 @@ struct SyncTask<P: SongRequestProvider> {
 impl<P: SongRequestProvider> SyncTask<P> {
     async fn run(mut self, mut rx: UnboundedReceiver<NbCmd<P::Auth>>, mut events: broadcast::Receiver<PlayerEvent>) {
         loop {
-            let polling = self.mode && self.provider.ready();
+            let polling = self.active && self.provider.ready();
             let wake = tokio::time::sleep_until(self.next_poll.into());
             tokio::select! {
                 cmd = rx.recv() => match cmd {
@@ -360,8 +370,6 @@ impl<P: SongRequestProvider> SyncTask<P> {
     async fn on_cmd(&mut self, cmd: NbCmd<P::Auth>) {
         match cmd {
             NbCmd::Settings(s) => {
-                let was = self.mode;
-                self.mode = s.nightbot_mode;
                 self.poll = poll_interval(&s);
                 if self.max_len != max_len(&s) {
                     self.max_len = max_len(&s);
@@ -384,18 +392,23 @@ impl<P: SongRequestProvider> SyncTask<P> {
                     }
                     self.poll_soon();
                 }
-                if self.mode && !was {
+                let pool_on = self.pool_on;
+                self.set_status(|st| st.pool_on = pool_on);
+            }
+            NbCmd::Activate(on) => {
+                let was = self.active;
+                self.active = on;
+                if on && !was {
                     self.next_poll = self.rate_until.unwrap_or_else(Instant::now);
                     self.backoff = Duration::ZERO;
-                } else if !self.mode && was {
-                    // Desligado: os pedidos pendentes saem da fila do app (o atual termina normalmente).
+                } else if !on && was {
+                    // Inativo (o usuário foi tocar o catálogo): pedidos e sorteados
+                    // pendentes saem da fila do app; a faixa atual termina normalmente
+                    // e nada mais é injetado (nem o resgate do pool).
+                    self.pool_rescue = None;
                     self.clear_player();
                 }
-                let (mode, pool_on) = (self.mode, self.pool_on);
-                self.set_status(|st| {
-                    st.mode = mode;
-                    st.pool_on = pool_on;
-                });
+                self.set_status(|st| st.active = on);
             }
             NbCmd::Connected(auth) => {
                 let user = self.provider.connect(*auth);
@@ -517,7 +530,7 @@ impl<P: SongRequestProvider> SyncTask<P> {
                     tracing::info!("pedido concluído entrou no pool do Nightbot");
                     // Último pedido e nenhum sorteado na fila (pool estava vazio ou o
                     // ciclo não chegou a rodar): o pool assume já na próxima faixa.
-                    if self.mode && self.pool_on && !self.reserve_is(RequestSource::Pool) && !self.chat_waiting_besides(&r.id) {
+                    if self.active && self.pool_on && !self.reserve_is(RequestSource::Pool) && !self.chat_waiting_besides(&r.id) {
                         self.pool_rescue = Some(t.video_id.clone());
                     }
                 }
@@ -528,7 +541,7 @@ impl<P: SongRequestProvider> SyncTask<P> {
                 if let Some(avoid) = self.pool_rescue.take() {
                     // O player seguiu sozinho para o rádio/fila normal: troca por um
                     // sorteado (um pedido do chat ou repetir a faixa ficam como estão).
-                    if new.is_none() && self.mode && self.pool_on && self.pick_pool(Some(&avoid)) {
+                    if new.is_none() && self.active && self.pool_on && self.pick_pool(Some(&avoid)) {
                         if let Some(prev) = self.playing.take() {
                             self.complete(prev).await;
                         }

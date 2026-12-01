@@ -36,6 +36,9 @@ pub enum Dialog {
     Close { remember: bool },
     /// Músicas que já estão na playlist de destino: adicionar mesmo assim?
     Duplicates { playlist_id: String, playlist: String, video_ids: Vec<String>, dups: Vec<String>, busy: bool, error: Option<String> },
+    /// Aviso ⬆ vX.Y.Z (v1.4): atualizador assistido. `package` = tamanho do `.zip`
+    /// (`None` = a release não trouxe o pacote); `flow` é renovado a cada frame.
+    AppUpdate { version: String, package: Option<u64>, flow: UpdateFlow },
 }
 
 /// Partes das Configurações que vêm do sistema (não do banco).
@@ -71,6 +74,47 @@ pub enum UpdateState {
     Failed(String),
 }
 
+/// O que a UI mostra do atualizador assistido (v1.4; cópia renovada a cada frame
+/// a partir do progresso da tarefa).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum UpdateFlow {
+    #[default]
+    Idle,
+    /// Baixando (`.sha256` + `.zip`), em bytes.
+    Downloading { done: u64, total: u64 },
+    /// Calculando o SHA-256 do `.zip` em disco.
+    Verifying,
+    /// Extraindo para a pasta de staging.
+    Extracting,
+    /// Conferido e extraído ("1.4.0"): falta "Reiniciar e atualizar".
+    Ready(String),
+    /// Trocando os arquivos da instalação (segundos).
+    Applying,
+    Failed(String),
+    /// Não dá para atualizar sozinho (pasta sem escrita, cópia fora do pacote):
+    /// mensagem + botões para abrir a pasta e a página da versão.
+    Manual(String),
+}
+
+impl UpdateFlow {
+    /// Download/conferência/extração/troca em andamento.
+    pub fn busy(&self) -> bool {
+        matches!(self, Self::Downloading { .. } | Self::Verifying | Self::Extracting | Self::Applying)
+    }
+}
+
+pub const UPDATE_TITLE: &str = "Atualizar o ytmusic-rs";
+pub const UPDATE_INSTALL: &str = "Baixar e instalar";
+pub const UPDATE_CANCEL: &str = "Cancelar download";
+pub const UPDATE_RESTART: &str = "Reiniciar e atualizar";
+pub const UPDATE_OPEN_FOLDER: &str = "Abrir pasta de instalação";
+pub const UPDATE_CLOSE: &str = "Fechar";
+
+/// "71,5 MB" (pt-BR).
+pub fn mb_label(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / 1_048_576.0).replace('.', ",")
+}
+
 /// Seção "Sistema e diagnóstico": versões exatas em uso e atualização do app.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AboutPanel {
@@ -81,6 +125,10 @@ pub struct AboutPanel {
     pub js_origin: Option<String>,
     pub libopus: Option<String>,
     pub update: UpdateState,
+    /// Tamanho do pacote Windows x64 da versão disponível (`None` = sem pacote).
+    pub package: Option<u64>,
+    /// Atualizador assistido (renovado a cada frame).
+    pub flow: UpdateFlow,
 }
 
 /// Seção "Nightbot Song Request" das Configurações.
@@ -205,7 +253,7 @@ impl Dialog {
             | Dialog::Delete { busy, .. }
             | Dialog::AddTo { busy, .. }
             | Dialog::Duplicates { busy, .. } => *busy = b,
-            Dialog::Settings { .. } | Dialog::Close { .. } => {}
+            Dialog::Settings { .. } | Dialog::Close { .. } | Dialog::AppUpdate { .. } => {}
         }
     }
 
@@ -217,7 +265,7 @@ impl Dialog {
             | Dialog::Delete { error, .. }
             | Dialog::AddTo { error, .. }
             | Dialog::Duplicates { error, .. } => *error = e,
-            Dialog::Settings { .. } | Dialog::Close { .. } => {}
+            Dialog::Settings { .. } | Dialog::Close { .. } | Dialog::AppUpdate { .. } => {}
         }
     }
 }
@@ -270,6 +318,14 @@ pub enum DialogAction {
     CopyDiagnostics,
     /// Consulta a última release no GitHub agora.
     CheckAppUpdate,
+    /// Atualizador assistido (v1.4): baixar + conferir + extrair.
+    StartAppUpdate,
+    /// Cancela o download/conferência em andamento (apaga o que baixou).
+    CancelAppUpdate,
+    /// Troca os arquivos e reinicia na nova versão.
+    ApplyAppUpdate,
+    /// Pasta da instalação no Explorer (atualização manual).
+    OpenInstallFolder,
     /// Página de releases (URL fixa).
     OpenReleasesPage,
 }
@@ -499,12 +555,12 @@ fn settings_form(
                     ui.label(egui::RichText::new(tab.label()).font(theme::font_bold(18.0)));
                     ui.add_space(4.0);
                     action = match *tab {
-                        SettingsTab::General => general_tab(ui, draft, system, about),
+                        SettingsTab::General => general_tab(ui, draft, system),
                         SettingsTab::Playback => playback_tab(ui, draft, storage),
                         SettingsTab::Audio => audio_section(ui, draft, system),
                         SettingsTab::Appearance => appearance_tab(ui, draft, themes),
                         SettingsTab::Integrations => integrations_tab(ui, draft, nightbot),
-                        SettingsTab::System => system_tab(ui, ytdlp, about),
+                        SettingsTab::System => system_tab(ui, draft, ytdlp, about),
                     };
                     ui.add_space(8.0);
                 });
@@ -549,8 +605,9 @@ fn settings_footer(ui: &mut egui::Ui, error: Option<&str>) -> (bool, bool) {
     (ok, cancel)
 }
 
-/// Geral & Janela: fechar/minimizar, autostart, atalho e atualizações do app.
-fn general_tab(ui: &mut egui::Ui, draft: &mut Settings, system: &mut SystemPanel, about: &AboutPanel) -> Option<DialogAction> {
+/// Geral & Janela: fechar/minimizar, autostart e atalho. (v1.4: as atualizações
+/// do app foram para Sistema & Diagnóstico, junto do atualizador assistido.)
+fn general_tab(ui: &mut egui::Ui, draft: &mut Settings, system: &mut SystemPanel) -> Option<DialogAction> {
     let mut action = None;
     section(ui, "Janela e bandeja do sistema");
     labeled_row(ui, "Ao fechar (X)", |ui| {
@@ -573,7 +630,13 @@ fn general_tab(ui: &mut egui::Ui, draft: &mut Settings, system: &mut SystemPanel
     if ui.button(START_MENU_SHORTCUT).clicked() {
         action = Some(DialogAction::CreateStartMenuShortcut);
     }
+    action
+}
 
+/// "Atualizações do app" (Sistema & Diagnóstico): verificar, aviso automático e o
+/// atualizador assistido quando há versão nova.
+fn update_section(ui: &mut egui::Ui, draft: &mut Settings, about: &AboutPanel) -> Option<DialogAction> {
+    let mut action = None;
     section(ui, "Atualizações do app");
     ui.horizontal(|ui| {
         match &about.update {
@@ -593,9 +656,6 @@ fn general_tab(ui: &mut egui::Ui, draft: &mut Settings, system: &mut SystemPanel
             }
             UpdateState::Available(v) => {
                 ui.label(egui::RichText::new(format!("Versão {v} disponível")).font(theme::font_bold(13.0)).color(theme::accent()));
-                if ui.button(OPEN_RELEASES).clicked() {
-                    action = Some(DialogAction::OpenReleasesPage);
-                }
             }
             UpdateState::Idle | UpdateState::Checking | UpdateState::Failed(_) => {}
         }
@@ -603,8 +663,109 @@ fn general_tab(ui: &mut egui::Ui, draft: &mut Settings, system: &mut SystemPanel
     if let UpdateState::Failed(e) = &about.update {
         ui.add(egui::Label::new(egui::RichText::new(e).font(theme::font(12.0)).color(theme::error())).wrap());
     }
+    if let UpdateState::Available(_) = &about.update {
+        ui.add_space(4.0);
+        if let Some(a) = update_flow(ui, about.package, &about.flow) {
+            action = Some(a);
+        }
+    }
     ui.checkbox(&mut draft.update_check, UPDATE_TOGGLE);
-    hint(ui, "Só consulta api.github.com/repos/pedrobarbosa9/ytmusic-rs/releases/latest (sem dados da conta) e mostra um aviso discreto; nada é baixado sozinho.");
+    hint(
+        ui,
+        "Só consulta api.github.com/repos/pedrobarbosa9/ytmusic-rs/releases/latest (sem dados da conta) e mostra um aviso. Nada é baixado sozinho: \"Baixar e instalar\" baixa o pacote oficial do GitHub e confere o SHA-256 antes de trocar os arquivos.",
+    );
+    action
+}
+
+/// Atualizador assistido (modal do aviso ⬆ e Sistema & Diagnóstico): instalar,
+/// progresso com cancelar, reiniciar, ou o caminho manual.
+pub fn update_flow(ui: &mut egui::Ui, package: Option<u64>, flow: &UpdateFlow) -> Option<DialogAction> {
+    let mut action = None;
+    let primary = |ui: &mut egui::Ui, text: &str| {
+        let btn = egui::Button::new(egui::RichText::new(text).font(theme::font_bold(13.0)).color(theme::on_accent()))
+            .fill(theme::accent())
+            .min_size(vec2(0.0, 30.0));
+        ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+    };
+    let busy_line = |ui: &mut egui::Ui, text: &str, action: &mut Option<DialogAction>, cancel: bool| {
+        ui.horizontal(|ui| {
+            ui.add(egui::Spinner::new().size(16.0));
+            ui.label(egui::RichText::new(text).font(theme::font(13.0)).color(theme::text_dim()));
+            if cancel && ui.button(UPDATE_CANCEL).clicked() {
+                *action = Some(DialogAction::CancelAppUpdate);
+            }
+        });
+    };
+    match flow {
+        UpdateFlow::Idle | UpdateFlow::Failed(_) => {
+            if let UpdateFlow::Failed(e) = flow {
+                ui.add(egui::Label::new(egui::RichText::new(e).font(theme::font(13.0)).color(theme::error())).wrap());
+                ui.add_space(4.0);
+            }
+            ui.horizontal_wrapped(|ui| {
+                match package {
+                    Some(size) => {
+                        if primary(ui, UPDATE_INSTALL) {
+                            action = Some(DialogAction::StartAppUpdate);
+                        }
+                        ui.label(egui::RichText::new(format!("pacote Windows x64, {}", mb_label(size))).font(theme::font(12.0)).color(theme::text_dim()));
+                    }
+                    None => hint(ui, "Esta versão não publicou o pacote Windows x64: baixe pela página da versão."),
+                }
+                if ui.button(OPEN_RELEASES).clicked() {
+                    action = Some(DialogAction::OpenReleasesPage);
+                }
+            });
+        }
+        UpdateFlow::Downloading { done, total } => {
+            let frac = if *total > 0 { (*done as f32 / *total as f32).clamp(0.0, 1.0) } else { 0.0 };
+            // Barra própria: trilho `progress_track` visível em qualquer tema (o
+            // fundo padrão do egui sumia no modal escuro) + texto centralizado.
+            let text = format!("{} de {}  ({:.0}%)", mb_label(*done), mb_label(*total), frac * 100.0);
+            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width().min(420.0), 22.0), egui::Sense::hover());
+            let p = ui.painter();
+            p.rect_filled(rect, 11, theme::progress_track());
+            if frac > 0.0 {
+                let fill = egui::Rect::from_min_size(rect.min, vec2((rect.width() * frac).max(22.0), rect.height()));
+                p.rect_filled(fill, 11, theme::accent());
+            }
+            p.text(rect.center(), egui::Align2::CENTER_CENTER, &text, theme::font(12.0), theme::text());
+            resp.widget_info(|| {
+                let mut info = egui::WidgetInfo::labeled(egui::Role::ProgressIndicator, true, &text);
+                info.value = Some(f64::from((frac * 100.0).floor()));
+                info
+            });
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Baixando do GitHub…").font(theme::font(13.0)).color(theme::text_dim()));
+                if ui.button(UPDATE_CANCEL).clicked() {
+                    action = Some(DialogAction::CancelAppUpdate);
+                }
+            });
+        }
+        UpdateFlow::Verifying => busy_line(ui, "Conferindo o SHA-256 do pacote…", &mut action, true),
+        UpdateFlow::Extracting => busy_line(ui, "Extraindo com segurança (sem caminhos fora da pasta)…", &mut action, true),
+        UpdateFlow::Applying => busy_line(ui, "Trocando os arquivos e reiniciando…", &mut action, false),
+        UpdateFlow::Ready(v) => {
+            ui.label(egui::RichText::new(format!("Versão {v} baixada e conferida (SHA-256 ok)")).font(theme::font_bold(13.0)).color(theme::offline()));
+            hint(ui, "O app fecha e abre de novo na nova versão; configurações, sessão, pool e downloads ficam como estão.");
+            ui.add_space(4.0);
+            if primary(ui, UPDATE_RESTART) {
+                action = Some(DialogAction::ApplyAppUpdate);
+            }
+        }
+        UpdateFlow::Manual(msg) => {
+            ui.add(egui::Label::new(egui::RichText::new(msg).font(theme::font(13.0)).color(theme::error())).wrap());
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button(UPDATE_OPEN_FOLDER).clicked() {
+                    action = Some(DialogAction::OpenInstallFolder);
+                }
+                if ui.button(OPEN_RELEASES).clicked() {
+                    action = Some(DialogAction::OpenReleasesPage);
+                }
+            });
+        }
+    }
     action
 }
 
@@ -933,9 +1094,9 @@ fn storage_section(ui: &mut egui::Ui, draft: &Settings, st: &mut StoragePanel) -
 }
 
 /// Sistema & Diagnóstico: versões e origem dos binários, yt-dlp, logs e resumo.
-fn system_tab(ui: &mut egui::Ui, ytdlp: &YtdlpPanel, about: &AboutPanel) -> Option<DialogAction> {
+fn system_tab(ui: &mut egui::Ui, draft: &mut Settings, ytdlp: &YtdlpPanel, about: &AboutPanel) -> Option<DialogAction> {
+    let mut action = update_section(ui, draft, about);
     section(ui, "Versões em uso");
-    let mut action = None;
     egui::Grid::new("versions").num_columns(2).striped(true).spacing([16.0, 4.0]).show(ui, |ui| {
         let mut row = |k: &str, v: &str| {
             ui.label(egui::RichText::new(k).font(theme::font(13.0)).color(theme::text_dim()));
@@ -979,7 +1140,8 @@ fn system_tab(ui: &mut egui::Ui, ytdlp: &YtdlpPanel, about: &AboutPanel) -> Opti
     action
 }
 
-/// Nightbot Song Request: conexão OAuth, Modo Nightbot e arquivo para overlays.
+/// Nightbot Song Request: conexão OAuth, consulta/limites e arquivo para overlays.
+/// (v1.4: sem "Modo Nightbot" — o Song Request liga pela tela, por contexto.)
 fn nightbot_section(ui: &mut egui::Ui, draft: &mut Settings, nb: &mut NightbotPanel) -> Option<DialogAction> {
     section(ui, "Nightbot Song Request");
     let mut action = None;
@@ -1081,7 +1243,6 @@ fn nightbot_section(ui: &mut egui::Ui, draft: &mut Settings, nb: &mut NightbotPa
         ui.add(egui::Label::new(egui::RichText::new(e).font(theme::font(12.0)).color(theme::error())).wrap());
     }
     ui.add_enabled_ui(nb.user.is_some(), |ui| {
-        ui.checkbox(&mut draft.nightbot_mode, "Modo Nightbot: pedidos do chat tocam antes da fila");
         labeled_row(ui, "Consultar a fila a cada", |ui| {
             widgets::slider(ui, egui::Slider::new(&mut draft.nightbot_poll_secs, 5..=30).show_value(false));
             slider_value(ui, format!("{:>2} s", draft.nightbot_poll_secs));
@@ -1194,7 +1355,7 @@ pub fn show(ctx: &egui::Context, dialog: &mut Dialog, playlists: &[(String, Stri
     let modal = egui::Modal::new(egui::Id::unique("playlist-dialog")).show(ctx, |ui| {
         // Configurações têm geometria própria (fixa, 2 colunas); os demais, 420 px.
         if !matches!(dialog, Dialog::Settings { .. }) {
-            ui.set_width(420.0);
+            ui.set_width(if matches!(dialog, Dialog::AppUpdate { .. }) { 460.0 } else { 420.0 });
         }
         match dialog {
             Dialog::Create { title, description, privacy, video_ids, collaborative, busy, error } => {
@@ -1320,6 +1481,31 @@ pub fn show(ctx: &egui::Context, dialog: &mut Dialog, playlists: &[(String, Stri
                         action = Some(DialogAction::CloseChoice { tray: true, remember: *remember });
                     }
                 });
+            }
+            Dialog::AppUpdate { version, package, flow } => {
+                header(ui, UPDATE_TITLE);
+                ui.label(
+                    egui::RichText::new(format!("Versão {} → {version}", crate::api::github::CURRENT)).font(theme::font_bold(15.0)),
+                );
+                ui.add_space(4.0);
+                hint(
+                    ui,
+                    "Baixa o pacote oficial do GitHub, confere o SHA-256 antes de extrair e troca os arquivos da pasta do app. Configurações, sessão, pool e downloads (%APPDATA%\\ytmusic-rs) não mudam.",
+                );
+                ui.add_space(10.0);
+                if let Some(a) = update_flow(ui, *package, flow) {
+                    action = Some(a);
+                }
+                ui.add_space(10.0);
+                if !matches!(flow, UpdateFlow::Applying) {
+                    let close = ui.add(egui::Button::new(UPDATE_CLOSE).min_size(vec2(90.0, 30.0)));
+                    if flow.busy() {
+                        close.clone().on_hover_text("O download continua; acompanhe em Configurações › Sistema & Diagnóstico");
+                    }
+                    if close.clicked() {
+                        action = Some(DialogAction::Close);
+                    }
+                }
             }
             Dialog::Duplicates { playlist_id, playlist, video_ids, dups, busy, error } => {
                 header(ui, "Música repetida");

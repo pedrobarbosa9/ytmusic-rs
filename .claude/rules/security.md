@@ -11,6 +11,7 @@ paths:
   - "src/audio/resolver.rs"
   - "src/audio/stream.rs"
   - "src/ext/obs.rs"
+  - "src/update/**/*.rs"
 ---
 
 # Regras de segurança
@@ -22,6 +23,11 @@ Detalhes e histórico: `docs/ai/technical-map.md` §8 (segurança) e §7 (VPN/pr
 - Allowlists só com parser real de URL (`util::validate::https_host`, WHATWG): `is_allowed_redirect`, `is_allowed_image_url`, `is_allowed_stream_url`. Nunca `contains`/`starts_with`/corte de string em host.
 - Redirects só para os hosts da allowlist (HTTPS), máx. 5; a API do Nightbot não redireciona. Um 3xx recusado é erro, nunca resposta vazia válida.
 - Novas tentativas só em operações idempotentes (`retry::send(req, idempotent)`; `playlist/create`, `browse/edit_playlist` e `feedback` nunca repetem); nunca repetir por erro de certificado.
+
+## Atualizador (`src/update/`, v1.4)
+- Download só por `update::client()`: HTTPS, cada salto em `validate::is_allowed_update_download` (asset do próprio repositório em `github.com` + CDNs `UPDATE_CDN_HOSTS`, hosts exatos), tamanho exato do anunciado. Nunca ampliar a allowlist por sufixo de domínio.
+- SHA-256 do arquivo **em disco** comparado com `update::ct_eq` (tempo constante) com o `.sha256` oficial — e o `digest` da API quando houver — **antes** de extrair; divergência apaga a pasta da versão.
+- Extração só por `update::zip::extract` (Zip Slip, links/reparse, limites, CRC, `create_new` em pasta nova); instala só `PACKAGE_FILES`; troca com `.new`/`.old` e rollback, sem seguir link/junção; reinício só por caminho absoluto.
 
 ## Logs e mensagens
 - Nunca registrar cookies, `SAPISID`/`SAPISIDHASH`, `Bearer`, access/refresh token, `client_secret`, código OAuth, query de URL, IP ou credencial de proxy — em log, toast, erro, `Debug` ou panic.

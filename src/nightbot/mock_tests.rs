@@ -279,7 +279,7 @@ fn auth(access: &str, refresh: &str) -> NightbotAuth {
 }
 
 fn settings(fallback: NightbotFallback, pool: bool) -> Settings {
-    Settings { nightbot_mode: true, nightbot_fallback: fallback, nightbot_pool: pool, nightbot_poll_secs: 5, ..Default::default() }
+    Settings { nightbot_fallback: fallback, nightbot_pool: pool, nightbot_poll_secs: 5, ..Default::default() }
 }
 
 fn rig(mock: Mock, a: NightbotAuth, settings: Settings) -> Rig {
@@ -305,6 +305,8 @@ fn rig(mock: Mock, a: NightbotAuth, settings: Settings) -> Rig {
         pool.clone(),
         Arc::new(|| {}),
     );
+    // v1.4: cada sessão começa inativa; a UI ativa ao entrar na tela Song Request.
+    handle.send(NbCmd::Activate(true));
     Rig { mock, handle, events, sent, played, saved, pool, _rt: rt }
 }
 
@@ -412,7 +414,7 @@ fn nightbot_queue_plays_in_order_and_skips_when_done() {
     assert_eq!(first[0].request.as_ref().unwrap().source, RequestSource::Current);
     assert_eq!(first[1].request.as_ref().unwrap().label().as_deref(), Some("Pedido por @Ciclano"));
     let st = r.handle.status();
-    assert_eq!((st.pending, st.mode, st.user.as_deref()), (2, true, Some("MeuCanal")));
+    assert_eq!((st.pending, st.active, st.user.as_deref()), (2, true, Some("MeuCanal")));
 
     // Toca o 1º pedido e passa para o 2º ("Próxima" ou fim da faixa).
     r.play(first[0].clone());
@@ -428,8 +430,8 @@ fn nightbot_queue_plays_in_order_and_skips_when_done() {
     assert!(r.pool_ids().is_empty(), "nada terminou sozinho: pool vazio");
 }
 
-/// Pedido removido na fila do app sai do Nightbot (DELETE); desligar o modo
-/// tira os pendentes; 401 renova o token (refresh de uso único salvo em DPAPI).
+/// Pedido removido na fila do app sai do Nightbot (DELETE); desativar o Song
+/// Request tira os pendentes; 401 renova o token (refresh de uso único salvo em DPAPI).
 #[test]
 fn nightbot_remove_refresh_and_mode_off() {
     let mut mock = Mock::new();
@@ -445,11 +447,53 @@ fn nightbot_remove_refresh_and_mode_off() {
     r.wait("DELETE do item", |r| r.log_has("DELETE /1/song_requests/queue/c3"));
     r.wait("só o restante", |r| r.last_sent() == Some(vec!["9bZkp7q19f0".into()]));
 
-    r.handle.send(NbCmd::Settings(Box::new(Settings { nightbot_mode: false, ..Default::default() })));
-    r.wait("modo desligado limpa", |r| r.last_sent() == Some(Vec::new()) && !r.handle.status().mode);
+    r.handle.send(NbCmd::Activate(false));
+    r.wait("inativo limpa", |r| r.last_sent() == Some(Vec::new()) && !r.handle.status().active);
     let polls = r.count("/queue");
     std::thread::sleep(Duration::from_millis(1500));
-    assert_eq!(r.count("/queue"), polls, "sem polling com o modo desligado");
+    assert_eq!(r.count("/queue"), polls, "sem polling com o Song Request inativo");
+}
+
+/// v1.4 (contexto): com o Song Request ativo e o pool assumindo, tocar um álbum do
+/// YouTube Music desativa (`Activate(false)`): o sorteado pendente sai da fila do
+/// player, nenhum pedido/pool volta a ser injetado — nem quando a 1ª faixa do
+/// álbum termina sozinha (`Finished`) e a 2ª começa — e a API não é consultada.
+/// Entrar de novo na tela (`Activate(true)`) retoma o sorteio.
+#[test]
+fn nightbot_v14_catalog_playback_deactivates_and_album_continues() {
+    let mut mock = Mock::new();
+    mock.current = Some(item("a1", "dQw4w9WgXcQ", Some("Fulano")));
+    let r = rig(mock, auth("tok1", "ref1"), settings(NightbotFallback::Radio, true));
+    r.pool.pool_add(&plain("XnQJbp5JpUs"), Some("antigo"));
+    r.wait("pedido do chat entregue", |r| r.last_sent() == Some(vec!["dQw4w9WgXcQ".into()]));
+    let req = r.last_tracks().remove(0);
+    r.play(req.clone());
+    {
+        let mut m = r.mock.lock().unwrap();
+        m.current = None; // o pedido foi o último
+    }
+    r.wait("pool assume como próximo", |r| r.last_sent() == Some(vec!["XnQJbp5JpUs".into()]));
+    assert!(r.handle.status().active);
+
+    // O usuário clica num álbum: a UI desativa antes de mandar o PlayTracks.
+    r.handle.send(NbCmd::Activate(false));
+    r.wait("sorteado tirado da fila", |r| r.last_sent() == Some(Vec::new()) && !r.handle.status().active);
+    let (sends, polls) = (r.sent.lock().unwrap().len(), r.count("/queue"));
+    let (album1, album2) = (plain("jNQXAC9IVRw"), plain("9bZkp7q19f0"));
+    r.play(album1.clone());
+    // O pedido que tocava é concluído (o provedor confere a fila 1× antes).
+    r.wait("pedido concluído", |r| r.count("/queue") == polls + 1);
+    let polls = r.count("/queue");
+    r.finish(&album1); // 1ª faixa do álbum terminou sozinha
+    r.play(album2); // o player seguiu para a 2ª faixa do álbum
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(r.sent.lock().unwrap().len(), sends, "nada injetado na fila do álbum");
+    assert!(r.played.lock().unwrap().is_empty(), "nenhum resgate do pool tocado");
+    assert_eq!(r.count("/queue"), polls, "inativo: sem consultar a fila do chat");
+
+    // Voltar ao Song Request retoma o sorteio.
+    r.handle.send(NbCmd::Activate(true));
+    r.wait("pool de volta", |r| r.last_sent() == Some(vec!["XnQJbp5JpUs".into()]) && r.handle.status().active);
 }
 
 /// Fila vazia + playlist reserva: um item aleatório da playlist vira o próximo.
@@ -888,4 +932,74 @@ fn nightbot_oauth_loopback_end_to_end() {
     // Redirect URI que não é loopback: recusado antes de abrir o navegador.
     let bad = rt.block_on(super::oauth::connect_via(&api, &fake_browser, &authorize, Duration::from_secs(1), "cid", "s", "https://exemplo.com/cb"));
     assert!(bad.unwrap_err().to_string().contains("127.0.0.1"));
+}
+
+/// v1.4 de ponta a ponta com o **controlador real** (sem yt-dlp: a resolução falha
+/// e o player para, mas a fila é a de verdade): o Song Request ativo põe o
+/// sorteado do pool logo depois da atual; o usuário toca um álbum (a UI manda
+/// `Activate(false)` e depois o `PlayTracks`): a fila do player vira exatamente o
+/// álbum, continua assim depois de mais que um ciclo de consulta, e a próxima
+/// faixa é a 2ª do álbum — nunca o pool.
+#[test]
+fn nightbot_v14_real_player_album_runs_without_pool_after_catalog_play() {
+    use crate::audio::controller::{PlayerCmd, PlayerHandle};
+    use crate::audio::resolver::{Resolver, Tools};
+    let mock = Arc::new(Mutex::new(Mock::new()));
+    let base = serve(mock.clone());
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let store = Arc::new(Store::in_memory(1).unwrap());
+    let api = Arc::new(crate::api::innertube::InnerTube::new(crate::api::build_http_client().unwrap(), "pt", "BR"));
+    let resolver = Arc::new(Resolver::with_tools(store.clone(), Tools::default()));
+    let dir = std::env::temp_dir().join(format!("ytm-v14-ctx-{}", std::process::id()));
+    let offline = crate::offline::Offline::new(store.clone(), dir.clone(), api.clone(), resolver.clone(), rt.handle().clone(), Arc::new(|| {}));
+    let player = PlayerHandle::spawn(rt.handle(), api, resolver, offline, Settings { normalize: false, report_history: false, ..Default::default() }, Arc::new(|| {}));
+    let (p1, p2) = (player.clone(), player.clone());
+    store.pool_add(&plain("XnQJbp5JpUs"), Some("antigo"));
+    let nb = NightbotHandle::spawn(
+        rt.handle(),
+        NightbotApi::new(reqwest::Client::new(), base),
+        player.subscribe(),
+        Box::new(move |reqs| p1.send(PlayerCmd::Requests(reqs))),
+        Box::new(move |t| p2.send(PlayerCmd::PlayRequest(Box::new(t)))),
+        Box::new(|_| {}),
+        &settings(NightbotFallback::Radio, true),
+        Some(auth("tok1", "ref1")),
+        store.clone(),
+        Arc::new(|| {}),
+    );
+    let ids = |p: &PlayerHandle| p.view().queue.items.iter().map(|t| t.video_id.clone()).collect::<Vec<_>>();
+    let wait = |what: &str, cond: &dyn Fn() -> bool| {
+        let t0 = Instant::now();
+        while !cond() {
+            assert!(t0.elapsed() < Duration::from_secs(9), "{what}: fila = {:?}", ids(&player));
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+    let t = |id: &str| Track { video_id: id.into(), title: id.into(), ..Default::default() };
+    player.send(PlayerCmd::Restore(Box::new(crate::models::SavedPlayer {
+        tracks: vec![t("pMt0tVdInfc"), t("kJQP7kiw5Fk")],
+        index: Some(0),
+        ..Default::default()
+    })));
+    wait("fila restaurada", &|| ids(&player).len() == 2);
+    // Entrou na tela Song Request: ativa; com o chat vazio o pool assume como próximo.
+    nb.send(NbCmd::Activate(true));
+    wait("sorteado depois da atual", &|| ids(&player) == ["pMt0tVdInfc", "XnQJbp5JpUs", "kJQP7kiw5Fk"]);
+
+    // Clique em "Reproduzir" num álbum: a UI desativa e depois toca.
+    nb.send(NbCmd::Activate(false));
+    let album = ["jNQXAC9IVRw", "9bZkp7q19f0", "fJ9rUzIMcZQ"];
+    player.send(PlayerCmd::PlayTracks { tracks: album.iter().map(|id| t(id)).collect(), start: 0, shuffle: false, playlist_id: None });
+    wait("fila = álbum", &|| ids(&player) == album && player.view().queue.index == Some(0));
+    wait("tarefa inativa", &|| !nb.status().active);
+    let polls = mock.lock().unwrap().log.iter().filter(|l| l.ends_with("/queue")).count();
+    // Mais que um ciclo de consulta (5 s): nada volta para a fila do álbum.
+    std::thread::sleep(Duration::from_millis(5600));
+    assert_eq!(ids(&player), album, "nenhum pedido/pool injetado no álbum");
+    assert_eq!(mock.lock().unwrap().log.iter().filter(|l| l.ends_with("/queue")).count(), polls, "inativo: sem consultar o chat");
+    // A seguir vem a 2ª faixa do álbum.
+    player.send(PlayerCmd::Next);
+    wait("2ª faixa do álbum", &|| player.view().queue.index == Some(1));
+    assert_eq!(player.view().current().map(|t| t.video_id.clone()).as_deref(), Some("9bZkp7q19f0"));
+    let _ = std::fs::remove_dir_all(dir);
 }

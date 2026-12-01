@@ -89,6 +89,10 @@ enum AppMsg {
     JsVersion(Option<String>),
     /// Última release do GitHub (`manual` = botão nas Configurações).
     AppUpdate { manual: bool, result: anyhow::Result<Option<crate::api::github::Release>> },
+    /// Atualizador assistido (v1.4): pacote baixado, conferido e extraído (ou erro).
+    AppUpdatePrepared(anyhow::Result<crate::update::Staged>),
+    /// Troca de arquivos + reinício: `Err((instalada, mensagem))`.
+    AppUpdateApplied(Result<(), (bool, String)>),
 }
 
 /// Tamanho do mini-player (pontos lógicos).
@@ -147,6 +151,9 @@ mod v134_app_tests;
 #[cfg(test)]
 #[path = "v135_app_tests.rs"]
 mod v135_app_tests;
+#[cfg(test)]
+#[path = "v14_app_tests.rs"]
+mod v14_app_tests;
 
 pub struct YtmApp {
     rt: Option<tokio::runtime::Runtime>,
@@ -204,14 +211,20 @@ pub struct YtmApp {
     tray_tooltip: String,
     /// Medição do período oculto na bandeja (`--soak`).
     soak_tray: Arc<std::sync::Mutex<Option<soak::TrayStats>>>,
-    /// Modo Nightbot (tarefa de sincronização dos pedidos do chat).
+    /// Song Request (tarefa de sincronização dos pedidos do chat).
     nightbot: NightbotHandle,
     nightbot_api: nightbot::api::NightbotApi,
     nightbot_task: Option<AbortHandle>,
     /// Tela Song Request (aba compacta, busca e cópia do pool).
     song_request: SongRequestUi,
+    /// Song Request da sessão (v1.4, por contexto): ativo/inativo e se foi o
+    /// catálogo do YouTube Music que o desativou. Nunca salvo: cada sessão começa
+    /// inativa.
+    pub(crate) sr: song_request::SrSession,
+    /// A tela Song Request estava aberta no frame anterior (detecta a entrada nela).
+    sr_on_screen: bool,
     /// Estado do Nightbot fictício (`--shots` e testes de UI): substitui o da
-    /// tarefa de sincronização só para desenhar e alternar o modo.
+    /// tarefa de sincronização só para desenhar.
     nb_fake: Option<nightbot::NbStatus>,
     /// "Gostei" feito nesta sessão (vence o valor das linhas carregadas).
     likes: super::likes::Likes,
@@ -229,6 +242,13 @@ pub struct YtmApp {
     hover: super::widgets::HoverPrewarm,
     /// Versão nova publicada no GitHub (aviso discreto na barra superior).
     app_update: Option<crate::api::github::Release>,
+    /// Atualizador assistido (v1.4): tarefa de download/conferência em curso.
+    update_job: Option<(Arc<crate::update::Progress>, AbortHandle)>,
+    /// Pacote pronto para "Reiniciar e atualizar".
+    update_staged: Option<crate::update::Staged>,
+    /// Estado quando não há tarefa nem pacote pronto (falha, caminho manual,
+    /// trocando os arquivos). Os testes e o `--shots` o põem direto.
+    pub(crate) update_state: dialogs::UpdateFlow,
 }
 
 impl YtmApp {
@@ -388,9 +408,11 @@ impl YtmApp {
             nightbot_api,
             nightbot_task: None,
             song_request: SongRequestUi::default(),
+            sr: song_request::SrSession { active: opts.shots_dir.is_some(), left_for_catalog: false },
+            sr_on_screen: false,
             nb_fake: opts.shots_dir.is_some().then(|| nightbot::NbStatus {
                 user: Some("MeuCanal".into()),
-                mode: true,
+                active: true,
                 requests_enabled: true,
                 pool_on: true,
                 ..Default::default()
@@ -403,6 +425,9 @@ impl YtmApp {
             focus_filter: false,
             hover: Default::default(),
             app_update: None,
+            update_job: None,
+            update_staged: None,
+            update_state: dialogs::UpdateFlow::Idle,
         };
         // Posição/tamanho da última sessão (só se ainda cabe num monitor conectado).
         if !opts.automated() {
@@ -483,6 +508,143 @@ impl YtmApp {
         }
     }
 
+    // ---- atualizador assistido (v1.4) -------------------------------------------
+
+    /// Estado do atualizador para a UI (renovado a cada frame).
+    pub(crate) fn update_flow(&self) -> dialogs::UpdateFlow {
+        use crate::update::Phase;
+        if let Some((p, _)) = &self.update_job {
+            let (done, total) = p.bytes();
+            return match p.phase() {
+                Phase::Download => dialogs::UpdateFlow::Downloading { done, total },
+                Phase::Verify => dialogs::UpdateFlow::Verifying,
+                Phase::Extract => dialogs::UpdateFlow::Extracting,
+            };
+        }
+        if self.update_state == dialogs::UpdateFlow::Applying {
+            return dialogs::UpdateFlow::Applying;
+        }
+        if let Some(s) = &self.update_staged {
+            return dialogs::UpdateFlow::Ready(s.version.clone());
+        }
+        self.update_state.clone()
+    }
+
+    /// Tamanho do pacote Windows x64 da versão disponível.
+    fn update_package_size(&self) -> Option<u64> {
+        self.app_update.as_ref().and_then(|r| r.package.as_ref()).map(|p| p.zip.size)
+    }
+
+    /// Pasta da instalação que aceita a troca, ou o motivo do caminho manual.
+    fn update_install_dir(&self) -> Result<std::path::PathBuf, String> {
+        let dir = crate::update::apply::install_dir().map_err(|reason| {
+            let mut c = reason.chars();
+            c.next().map_or(reason.clone(), |f| f.to_uppercase().collect::<String>() + c.as_str())
+        })?;
+        crate::update::apply::check_writable(&dir).map_err(|e| crate::update::apply::not_writable_message(&dir, &e))?;
+        Ok(dir)
+    }
+
+    /// "Baixar e instalar": baixa o `.sha256` e o `.zip`, confere e extrai numa
+    /// tarefa; a UI lê o progresso a cada frame.
+    fn start_app_update(&mut self) {
+        if self.update_job.is_some() || self.update_staged.is_some() || self.update_state.busy() {
+            return;
+        }
+        let Some(release) = self.app_update.clone().filter(|r| r.is_newer()) else {
+            self.toast("Nenhuma versão nova para instalar");
+            return;
+        };
+        if release.package.is_none() {
+            self.update_state = dialogs::UpdateFlow::Failed("Esta versão não publicou o pacote Windows x64: use a página da versão.".into());
+            return;
+        }
+        if let Err(msg) = self.update_install_dir() {
+            tracing::info!("atualização manual: {msg}");
+            self.update_state = dialogs::UpdateFlow::Manual(msg);
+            return;
+        }
+        let client = match crate::update::client() {
+            Ok(c) => c,
+            Err(e) => {
+                self.update_state = dialogs::UpdateFlow::Failed(format!("Atualização não iniciada: {}", redact::error(&e)));
+                return;
+            }
+        };
+        let progress = Arc::new(crate::update::Progress::default());
+        let work = crate::update::updates_dir().join(format!("v{}", release.version_label()));
+        let p = progress.clone();
+        tracing::info!("atualizador: baixando a versão {}", release.version_label());
+        let task = self.spawn(async move {
+            let hop = crate::util::validate::is_allowed_update_download;
+            AppMsg::AppUpdatePrepared(crate::update::prepare(&client, &release, &work, p, hop).await)
+        });
+        self.update_state = dialogs::UpdateFlow::Idle;
+        self.update_job = Some((progress, task));
+    }
+
+    fn on_app_update_prepared(&mut self, result: anyhow::Result<crate::update::Staged>) {
+        self.update_job = None;
+        match result {
+            Ok(staged) => {
+                tracing::info!("atualizador: versão {} conferida (SHA-256) e extraída", staged.version);
+                self.toast(format!("Versão {} baixada e conferida: reinicie para atualizar", staged.version));
+                self.update_staged = Some(staged);
+            }
+            Err(e) if format!("{e:#}").contains(crate::update::CANCELLED) => {
+                self.update_state = dialogs::UpdateFlow::Idle;
+                self.toast("Download da atualização cancelado (arquivos apagados)");
+            }
+            Err(e) => {
+                let msg = crate::util::net::friendly_err(&e);
+                tracing::warn!("atualizador: {}", redact::error(&e));
+                self.update_state = dialogs::UpdateFlow::Failed(format!("Atualização não concluída: {msg}"));
+            }
+        }
+    }
+
+    /// "Reiniciar e atualizar": troca os arquivos (com rollback), abre a nova
+    /// versão e fecha esta.
+    fn apply_app_update(&mut self) {
+        let Some(staged) = self.update_staged.clone() else { return };
+        let install = match self.update_install_dir() {
+            Ok(d) => d,
+            Err(msg) => {
+                self.update_state = dialogs::UpdateFlow::Manual(msg);
+                return;
+            }
+        };
+        self.update_state = dialogs::UpdateFlow::Applying;
+        self.spawn(async move {
+            let r = tokio::task::spawn_blocking(move || {
+                crate::update::apply::apply(&install, &staged.root, &staged.files).map_err(|e| (false, redact::error(&e)))?;
+                crate::update::apply::restart(&install).map_err(|e| (true, redact::error(&e)))
+            })
+            .await
+            .unwrap_or_else(|e| Err((false, e.to_string())));
+            AppMsg::AppUpdateApplied(r)
+        });
+    }
+
+    fn on_app_update_applied(&mut self, result: Result<(), (bool, String)>) {
+        match result {
+            Ok(()) => {
+                tracing::info!("atualizador: arquivos trocados; abrindo a nova versão");
+                self.exiting = true;
+                self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err((installed, e)) => {
+                tracing::warn!("atualizador: {e}");
+                self.update_staged = None;
+                self.update_state = dialogs::UpdateFlow::Failed(if installed {
+                    format!("A nova versão foi instalada, mas não abriu sozinha ({e}). Feche e abra o app.")
+                } else {
+                    format!("Não foi possível instalar (nada foi alterado): {e}")
+                });
+            }
+        }
+    }
+
     /// Paleta da prévia das Configurações (tema + destaque do rascunho).
     fn preview_palette(&self) {
         if let Some(Dialog::Settings { draft, .. }) = &self.dialog {
@@ -515,6 +677,7 @@ impl YtmApp {
             js_runtime: js.or_else(|| tools.js_runtime.as_deref().and_then(|r| r.split(':').next()).map(str::to_owned)),
             logged_in: self.logged_in,
             nightbot_connected: self.nb_status().user.is_some(),
+            nightbot_active: self.nb_status().active,
             settings: self.settings.clone(),
             offline_bytes: st.used_bytes,
             offline_tracks: self.offline.tracks().len(),
@@ -1037,6 +1200,8 @@ impl YtmApp {
                     }
                 }
                 AppMsg::AppUpdate { manual, result } => self.on_app_update(manual, result),
+                AppMsg::AppUpdatePrepared(result) => self.on_app_update_prepared(result),
+                AppMsg::AppUpdateApplied(result) => self.on_app_update_applied(result),
                 AppMsg::Vote { item_id, prev, result } => {
                     if let Err(e) = result {
                         // Desfaz a linha (placar e seta) e avisa.
@@ -1077,6 +1242,10 @@ impl YtmApp {
                 self.store.save_settings(&self.settings);
                 self.toast(format!("Nightbot conectado: {}", auth.user));
                 self.nightbot.send(NbCmd::Connected(Box::new(auth)));
+                if self.nav.current().route == Route::SongRequest {
+                    // Conectou com a tela aberta: é o mesmo que entrar nela.
+                    self.sr_set_active(true);
+                }
             }
             Err(e) => {
                 let msg = redact::error(&e);
@@ -1108,29 +1277,29 @@ impl YtmApp {
     }
 
     /// "Tocar pool agora" (`None` = sorteio) ou duplo clique numa música do pool
-    /// (tela Song Request): liga o Modo Nightbot e o pool se preciso (é o que
-    /// mantém o sorteio contínuo) e pede à tarefa do Nightbot, que toca já. Pedido
-    /// novo do chat continua furando o pool.
+    /// (tela Song Request): ativa o Song Request na sessão e liga o pool se preciso
+    /// (é o que mantém o sorteio contínuo) e pede à tarefa do Nightbot, que toca já.
+    /// Pedido novo do chat continua furando o pool.
     fn play_pool_now(&mut self, video_id: Option<String>) {
         let nb = self.nb_status();
         if nb.user.is_none() {
-            self.set_nightbot_mode(true); // leva às Integrações
+            self.need_nightbot_connection();
             return;
         }
         if nb.pool == 0 && self.song_request.pool.is_empty() {
             self.toast("O pool da comunidade está vazio");
             return;
         }
-        if !self.settings.nightbot_mode || !self.settings.nightbot_pool {
-            self.settings.nightbot_mode = true;
+        if !self.settings.nightbot_pool {
             self.settings.nightbot_pool = true;
             if let Some(f) = &mut self.nb_fake {
-                f.mode = true;
                 f.pool_on = true;
             }
             self.store.save_settings(&self.settings);
             self.nightbot.send(NbCmd::Settings(Box::new(self.settings.clone())));
         }
+        // Antes do `PoolPlay*` no mesmo canal: a tarefa já está ativa ao sortear.
+        self.sr_set_active(true);
         if let Some(f) = &mut self.nb_fake {
             f.pool_active = true;
         }
@@ -1159,21 +1328,73 @@ impl YtmApp {
         });
     }
 
-    /// Liga/desliga o Modo Nightbot (tela Song Request, pílula da barra superior
-    /// ou Configurações). Sem conta conectada, abre Configurações → Integrações.
-    fn set_nightbot_mode(&mut self, on: bool) {
-        if on && self.nb_status().user.is_none() {
-            self.toast("Conecte o Nightbot em Configurações → Integrações primeiro");
-            self.open_settings(Some(dialogs::SettingsTab::Integrations));
-            return;
+    /// Sem conta do Nightbot: leva a Configurações → Integrações.
+    fn need_nightbot_connection(&mut self) {
+        self.toast("Conecte o Nightbot em Configurações → Integrações primeiro");
+        self.open_settings(Some(dialogs::SettingsTab::Integrations));
+    }
+
+    // ---- Song Request por contexto (v1.4) ------------------------------------------
+
+    /// Liga/desliga o Song Request nesta sessão e avisa a tarefa do Nightbot (só
+    /// quando muda). Ligar limpa a marca "saiu para o catálogo".
+    pub(crate) fn sr_set_active(&mut self, on: bool) {
+        let was = self.sr.active;
+        self.sr.active = on;
+        if on {
+            self.sr.left_for_catalog = false;
         }
         if let Some(f) = &mut self.nb_fake {
-            f.mode = on;
+            f.active = on;
         }
-        self.settings.nightbot_mode = on;
-        self.store.save_settings(&self.settings);
-        self.nightbot.send(NbCmd::Settings(Box::new(self.settings.clone())));
-        self.toast(if on { "Modo Nightbot ligado: pedidos do chat tocam primeiro" } else { "Modo Nightbot desligado" });
+        if was != on {
+            self.nightbot.send(NbCmd::Activate(on));
+        }
+    }
+
+    /// Reprodução iniciada pela tela Song Request ("▶ Tocar fila", duplo clique
+    /// num pedido, "Retomar"): ativa. `false` = sem conta conectada.
+    fn sr_activate(&mut self) -> bool {
+        if self.nb_status().user.is_none() {
+            return false;
+        }
+        self.sr_set_active(true);
+        true
+    }
+
+    /// Qualquer reprodução do catálogo do YouTube Music (Reproduzir, Aleatório,
+    /// Rádio, faixa de álbum/playlist/busca/Início/Biblioteca/Downloads/A seguir):
+    /// desativa já, antes do comando ao player, para nenhum pedido ou sorteado do
+    /// pool entrar no meio do álbum.
+    fn sr_leave_for_catalog(&mut self) {
+        if !self.sr.active {
+            return;
+        }
+        self.sr_set_active(false);
+        self.sr.left_for_catalog = true;
+        self.toast("Song Request pausado: tocando do YouTube Music (retome na tela Song Request)");
+    }
+
+    /// Entrou na tela Song Request (barra lateral, Voltar/Avançar, cartão da aba A
+    /// seguir): com a conta conectada, ativa. Exceção: o usuário saiu para o
+    /// catálogo e o álbum/playlist ainda está tocando (ou pausado) — a tela mostra
+    /// "Inativo — reproduzindo catálogo" com "Retomar", sem sequestrar o álbum.
+    fn sr_enter_screen(&mut self) {
+        let connected = self.nb_status().user.is_some();
+        if !song_request::activates_on_enter(self.sr, connected, self.sr.left_for_catalog && self.catalog_busy()) {
+            return;
+        }
+        self.sr_set_active(true);
+        self.toast("Song Request ativo nesta sessão: pedidos do chat tocam depois da música atual");
+    }
+
+    /// Player ocupado com o catálogo: faixa sem pedido tocando, pausada ou
+    /// carregando (ou uma fila do YouTube Music ainda chegando).
+    fn catalog_busy(&self) -> bool {
+        let state = self.player.engine().status().state;
+        let v = self.player.view();
+        let current_is_catalog = v.current().is_some_and(|t| t.request.is_none());
+        v.loading || (state != PlaybackState::Stopped && current_is_catalog)
     }
 
     fn apply_collection(&mut self, title: String, op: CollectionOp, tracks: Vec<Track>) {
@@ -1503,6 +1724,8 @@ impl YtmApp {
                 Some(r) => dialogs::UpdateState::Available(r.version_label()),
                 None => dialogs::UpdateState::Idle,
             },
+            package: self.update_package_size(),
+            flow: self.update_flow(),
             ..Default::default()
         };
         // `--shots`: abre direto na categoria a fotografar.
@@ -1541,12 +1764,29 @@ impl YtmApp {
             }
             Action::Open(item) => self.open_item(&item),
             Action::Browse(t) => self.navigate(Self::route_for(&t)),
-            Action::PlayItem(item) => self.player.send(PlayerCmd::PlayItem(item)),
-            Action::PlayTarget(t) => self.player.send(PlayerCmd::PlayTarget(t)),
+            Action::PlayItem(item) => {
+                self.sr_leave_for_catalog();
+                self.player.send(PlayerCmd::PlayItem(item))
+            }
+            Action::PlayTarget(t) => {
+                self.sr_leave_for_catalog();
+                self.player.send(PlayerCmd::PlayTarget(t))
+            }
             Action::PlayTracks { tracks, start, shuffle, playlist_id } => {
+                self.sr_leave_for_catalog();
                 self.player.send(PlayerCmd::PlayTracks { tracks, start, shuffle, playlist_id })
             }
-            Action::PlayIndex(i) => self.player.send(PlayerCmd::PlayIndex(i)),
+            Action::PlayIndex(i) => {
+                // Pedido do chat/pool (tela Song Request) ativa; faixa normal da fila
+                // (aba A seguir) é catálogo e desativa.
+                let request = self.player.view().queue.items.get(i).is_some_and(|t| t.request.is_some());
+                if request {
+                    self.sr_activate();
+                } else {
+                    self.sr_leave_for_catalog();
+                }
+                self.player.send(PlayerCmd::PlayIndex(i))
+            }
             Action::QueueRemove(i) => {
                 // Pedido do chat removido aqui sai da fila do Nightbot também.
                 // (Reserva/pool: só não volta a ser entregue.)
@@ -1556,7 +1796,13 @@ impl YtmApp {
                 }
                 self.player.send(PlayerCmd::Remove(i));
             }
-            Action::NightbotMode(on) => self.set_nightbot_mode(on),
+            Action::SongRequestResume => {
+                if self.sr_activate() {
+                    self.toast("Song Request retomado: pedidos do chat tocam depois da música atual");
+                } else {
+                    self.need_nightbot_connection();
+                }
+            }
             Action::NightbotPromote(id) => {
                 self.nightbot.send(NbCmd::Promote(id));
                 self.toast("Pedido levado ao topo da fila do Nightbot");
@@ -1607,7 +1853,11 @@ impl YtmApp {
             }
             Action::NightbotPoolPlayNow => self.play_pool_now(None),
             Action::NightbotPoolPlay(video_id) => self.play_pool_now(Some(video_id)),
-            Action::ResumePlayback => self.player.send(PlayerCmd::Play),
+            Action::ResumePlayback => {
+                // "▶ Tocar fila" com o pedido atual parado/pausado.
+                self.sr_activate();
+                self.player.send(PlayerCmd::Play)
+            }
             Action::NightbotPoolClear => {
                 self.song_request.pool.clear();
                 self.song_request.pool_count = Some(0);
@@ -1625,7 +1875,10 @@ impl YtmApp {
                 }
             }
             Action::QueueMove { from, to } => self.player.send(PlayerCmd::Move { from, to }),
-            Action::QueueChip(i) => self.player.send(PlayerCmd::QueueChip(i)),
+            Action::QueueChip(i) => {
+                self.sr_leave_for_catalog();
+                self.player.send(PlayerCmd::QueueChip(i))
+            }
             Action::SeekTo(pos) => self.player.engine().seek(pos),
             Action::PlayNext(t) => {
                 self.player.send(PlayerCmd::PlayNext(t));
@@ -1712,6 +1965,7 @@ impl YtmApp {
                 if tracks.is_empty() {
                     self.toast("Nenhuma faixa desta playlist foi baixada ainda");
                 } else {
+                    self.sr_leave_for_catalog();
                     self.player.send(PlayerCmd::PlayTracks { tracks, start: 0, shuffle: false, playlist_id: None });
                 }
             }
@@ -1731,7 +1985,16 @@ impl YtmApp {
                 self.refresh_downloads_view();
             }
             Action::OpenAppUpdate => {
-                let _ = self.open_external(crate::api::github::RELEASES_PAGE);
+                // v1.4: o aviso ⬆ abre o atualizador assistido (a página continua a um clique).
+                match self.app_update.as_ref().map(|r| r.version_label()) {
+                    Some(version) => {
+                        let (package, flow) = (self.update_package_size(), self.update_flow());
+                        self.dialog = Some(Dialog::AppUpdate { version, package, flow });
+                    }
+                    None => {
+                        let _ = self.open_external(crate::api::github::RELEASES_PAGE);
+                    }
+                }
             }
             Action::UnpinOffline(playlist_id) => {
                 let n = self.offline.unpin(&playlist_id);
@@ -1839,7 +2102,10 @@ impl YtmApp {
     fn open_item(&mut self, item: &MediaItem) {
         match &item.browse {
             Some(t) => self.navigate(Self::route_for(t)),
-            None if item.is_playable() => self.player.send(PlayerCmd::PlayItem(Box::new(item.clone()))),
+            None if item.is_playable() => {
+                self.sr_leave_for_catalog();
+                self.player.send(PlayerCmd::PlayItem(Box::new(item.clone())))
+            }
             None => {}
         }
     }
@@ -1963,6 +2229,17 @@ impl YtmApp {
                 self.toast("Resumo de diagnóstico copiado (sem conta, tokens, cookies, IPs nem caminhos pessoais)");
             }
             DialogAction::CheckAppUpdate => self.check_app_update(),
+            DialogAction::StartAppUpdate => self.start_app_update(),
+            DialogAction::CancelAppUpdate => {
+                if let Some((p, _)) = &self.update_job {
+                    p.cancel(); // a tarefa para no próximo bloco e apaga o que baixou
+                }
+            }
+            DialogAction::ApplyAppUpdate => self.apply_app_update(),
+            DialogAction::OpenInstallFolder => match std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) {
+                Some(dir) => open_folder(&dir),
+                None => self.toast("Pasta da instalação desconhecida"),
+            },
             DialogAction::OpenReleasesPage => {
                 let _ = self.open_external(crate::api::github::RELEASES_PAGE);
             }
@@ -2011,13 +2288,11 @@ impl YtmApp {
             DialogAction::NightbotDisconnect => {
                 self.nightbot.send(NbCmd::Disconnect);
                 nightbot::token::delete();
-                if let Some(Dialog::Settings { nightbot, draft, .. }) = &mut self.dialog {
+                if let Some(Dialog::Settings { nightbot, .. }) = &mut self.dialog {
                     nightbot.user = None;
-                    draft.nightbot_mode = false;
                 }
-                self.settings.nightbot_mode = false;
-                self.store.save_settings(&self.settings);
-                self.nightbot.send(NbCmd::Settings(Box::new(self.settings.clone())));
+                self.sr_set_active(false);
+                self.sr.left_for_catalog = false;
                 self.toast("Nightbot desconectado (token revogado e apagado)");
             }
             DialogAction::UpdateYtdlp => {
@@ -2158,7 +2433,7 @@ impl YtmApp {
 
     // ---- desenho -------------------------------------------------------------
 
-    fn top_bar(&mut self, root: &mut egui::Ui, sr: &song_request::Summary, out: &mut Vec<Action>) {
+    fn top_bar(&mut self, root: &mut egui::Ui, out: &mut Vec<Action>) {
         egui::Panel::top("top")
             .exact_size(64.0)
             .frame(egui::Frame::new().fill(theme::bg()).inner_margin(egui::Margin::symmetric(16, 0)))
@@ -2184,14 +2459,10 @@ impl YtmApp {
                         out.push(Action::Navigate(Route::Home));
                     }
 
-                    // Aviso de versão nova e pílula do Nightbot à direita: a busca
-                    // encolhe para não ficar por baixo.
-                    let update_w = if self.app_update.is_some() { 96.0 } else { 0.0 };
-                    let full_w = song_request::top_pill_width(ui, sr, false);
-                    // Sem espaço para a busca mínima: pílula compacta ("🎤 Ativo (N)").
-                    let compact_pill = ui.available_width() - 260.0 - update_w - full_w < 200.0;
-                    let pill_w = if compact_pill { song_request::top_pill_width(ui, sr, true) } else { full_w };
-                    let extra = update_w + pill_w;
+                    // Aviso de versão nova à direita: a busca encolhe para não ficar
+                    // por baixo. (v1.4: sem pílula do Nightbot — o Song Request vive
+                    // na barra lateral e liga/desliga pelo contexto.)
+                    let extra = if self.app_update.is_some() { 96.0 } else { 0.0 };
                     let search_w = (ui.available_width() - 260.0 - extra).clamp(200.0, 560.0);
                     ui.add_space(((ui.available_width() - search_w) / 2.0 - 120.0 - extra).max(16.0));
                     let events = self.search.show(ui, search_w, &mut self.thumbs);
@@ -2208,16 +2479,14 @@ impl YtmApp {
                         if mini.clicked() {
                             out.push(Action::ToggleMini);
                         }
-                        // Versão nova no GitHub: aviso discreto (abre a página de releases).
+                        // Versão nova no GitHub: aviso discreto (abre o atualizador assistido).
                         if let Some(r) = &self.app_update {
                             let label = format!("⬆ v{}", r.version_label());
-                            let pill = widgets::pill(ui, &label, false).on_hover_text("Nova versão do ytmusic-rs disponível: abrir a página da versão");
+                            let pill = widgets::pill(ui, &label, false).on_hover_text("Nova versão do ytmusic-rs disponível: baixar, conferir e instalar");
                             if pill.clicked() {
                                 out.push(Action::OpenAppUpdate);
                             }
                         }
-                        ui.add_space(4.0);
-                        song_request::top_pill(ui, sr, compact_pill, out);
                         ui.add_space(4.0);
                         if self.logged_in {
                             let name = self.account.as_ref().map(|a| a.name.as_str()).unwrap_or("Conta Google");
@@ -2519,11 +2788,14 @@ impl YtmApp {
     }
 
     /// Estado do Nightbot para a UI (no `--shots`, uma conta fictícia só para desenhar).
+    /// `active` vem sempre da sessão da UI (`sr`), que muda no mesmo frame do clique.
     fn nb_status(&self) -> nightbot::NbStatus {
-        if let Some(f) = &self.nb_fake {
-            return f.clone();
-        }
-        self.nightbot.status()
+        let mut s = match &self.nb_fake {
+            Some(f) => f.clone(),
+            None => self.nightbot.status(),
+        };
+        s.active = self.sr.active && s.user.is_some();
+        s
     }
 
     // ---- capturas (--shots) -------------------------------------------------------
@@ -2643,6 +2915,27 @@ impl YtmApp {
                 None
             }
             ShotStep::SongRequest => Some(Action::Navigate(Route::SongRequest)),
+            ShotStep::SongRequestInactive => {
+                self.player.send(PlayerCmd::Requests(Vec::new()));
+                {
+                    let mut v = self.player.view();
+                    if let Some(cur) = v.queue.index.and_then(|i| v.queue.items.get_mut(i)) {
+                        cur.request = None; // a faixa estacionada volta a ser do catálogo
+                    }
+                }
+                self.sr_set_active(false);
+                self.sr.left_for_catalog = true;
+                None
+            }
+            ShotStep::SongRequestActive => {
+                self.sr_set_active(true);
+                None
+            }
+            ShotStep::AppUpdateModal => {
+                self.app_update = Some(shots_release());
+                self.update_state = dialogs::UpdateFlow::Downloading { done: 33_029_120, total: 74_935_222 };
+                Some(Action::OpenAppUpdate)
+            }
             ShotStep::SongRequestTab(t) => {
                 self.song_request.tab = t;
                 None
@@ -2702,7 +2995,7 @@ impl YtmApp {
             }
             ShotStep::SettingsSystem => {
                 ctx.data_mut(|d| d.insert_temp(egui::Id::unique(SHOTS_SETTINGS_SYSTEM), true));
-                self.app_update = crate::api::github::parse_release(br#"{"tag_name":"v9.9.9"}"#).ok().flatten();
+                self.app_update = Some(shots_release());
                 Some(Action::OpenSettings)
             }
             ShotStep::SettingsTab(t) => {
@@ -2738,6 +3031,7 @@ impl YtmApp {
                     theme::apply(ctx, theme::presets()[0].2);
                 }
                 self.app_update = None;
+                self.update_state = dialogs::UpdateFlow::Idle;
                 self.dialog = None;
                 None
             }
@@ -2981,6 +3275,19 @@ fn open_folder(path: &std::path::Path) {
     if let Err(e) = std::process::Command::new(windir.join("explorer.exe")).arg(path).spawn() {
         tracing::warn!("abrir pasta: {e}");
     }
+}
+
+/// Release fictícia do `--shots` (v9.9.9 com o pacote Windows x64 de ~71 MB).
+fn shots_release() -> crate::api::github::Release {
+    let base = "https://github.com/pedrobarbosa9/ytmusic-rs/releases/download/v9.9.9";
+    let json = serde_json::json!({
+        "tag_name": "v9.9.9",
+        "assets": [
+            {"name": "ytmusic-rs-v9.9.9-windows-x64.zip", "browser_download_url": format!("{base}/ytmusic-rs-v9.9.9-windows-x64.zip"), "size": 74_935_222u64},
+            {"name": "ytmusic-rs-v9.9.9-windows-x64.zip.sha256", "browser_download_url": format!("{base}/ytmusic-rs-v9.9.9-windows-x64.zip.sha256"), "size": 99}
+        ]
+    });
+    crate::api::github::parse_release(json.to_string().as_bytes()).ok().flatten().expect("release fictícia válida")
 }
 
 /// videoIds da fila para "Salvar fila como playlist": sem repetidas, na ordem,
@@ -3287,9 +3594,15 @@ impl eframe::App for YtmApp {
 
         self.deps_banner(root, &mut actions);
         self.expired_banner(root, &mut actions);
+        // Entrou na tela Song Request (por qualquer caminho): ativa por contexto.
+        let on_sr = self.nav.current().route == Route::SongRequest;
+        if on_sr && !self.sr_on_screen {
+            self.sr_enter_screen();
+        }
+        self.sr_on_screen = on_sr;
         let nb = self.nb_status();
         let sr = song_request::Summary::new(&self.player.view(), &nb);
-        self.top_bar(root, &sr, &mut actions);
+        self.top_bar(root, &mut actions);
 
         let mut player_action = None;
         egui::Panel::bottom("player")
@@ -3351,11 +3664,11 @@ impl eframe::App for YtmApp {
                     let store = self.store.clone();
                     self.song_request.sync_pool(nb.pool, || store.pool_list());
                     let view = self.player.view().clone();
-                    let playing = matches!(
-                        self.player.engine().status().state,
-                        PlaybackState::Playing | PlaybackState::Buffering | PlaybackState::Loading
-                    ) || view.loading;
-                    song_request::show(ui, &mut self.song_request, &view, &nb, playing, cx.thumbs, &mut actions);
+                    let state = self.player.engine().status().state;
+                    let playing =
+                        matches!(state, PlaybackState::Playing | PlaybackState::Buffering | PlaybackState::Loading) || view.loading;
+                    let pb = song_request::Playback::new(&view, playing, state != PlaybackState::Stopped);
+                    song_request::show(ui, &mut self.song_request, &view, &nb, pb, cx.thumbs, &mut actions);
                 } else {
                     pages::show(ui, self.nav.current_mut(), &mut cx, &mut actions);
                 }
@@ -3373,8 +3686,18 @@ impl eframe::App for YtmApp {
 
         let login_action = login::show(ctx, &mut self.login, self.tools.ytdlp.is_some());
         let pool = self.nb_status().pool;
-        if let Some(Dialog::Settings { nightbot, .. }) = &mut self.dialog {
-            nightbot.pool = pool;
+        let (flow, package) = (self.update_flow(), self.update_package_size());
+        match &mut self.dialog {
+            Some(Dialog::Settings { nightbot, about, .. }) => {
+                nightbot.pool = pool;
+                about.flow = flow;
+                about.package = package;
+            }
+            Some(Dialog::AppUpdate { flow: f, package: p, .. }) => {
+                *f = flow;
+                *p = package;
+            }
+            _ => {}
         }
         let dialog_action = match &mut self.dialog {
             Some(d) => dialogs::show(ctx, d, &self.playlists, self.playlists_loading),
@@ -3447,6 +3770,10 @@ impl YtmApp {
         }
         if self.offline.status().active.is_some() {
             ctx.request_repaint_after(Duration::from_millis(1000));
+        }
+        // Atualizador assistido: barra de progresso viva enquanto baixa/confere.
+        if self.update_job.is_some() || self.update_state == dialogs::UpdateFlow::Applying {
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
     }
 }

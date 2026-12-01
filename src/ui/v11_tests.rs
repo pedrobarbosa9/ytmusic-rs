@@ -155,15 +155,16 @@ fn settings_nightbot_connect_requires_credentials() {
 fn settings_nightbot_connected_mode_and_disconnect() {
     let mut h = settings(Some("MeuCanal"));
     h.run();
-    scroll_down(&mut h, "Modo Nightbot: pedidos do chat tocam antes da fila");
+    scroll_down(&mut h, "Gravar a faixa atual em now_playing.txt (overlays do OBS)");
     h.get_by_label_contains("Conectado como MeuCanal");
     assert!(h.query_by_label(dialogs::NIGHTBOT_CONNECT).is_none());
-    h.get_by_label("Modo Nightbot: pedidos do chat tocam antes da fila").click_accesskit();
+    // v1.4: o Song Request liga pelo contexto (tela própria); nada de "Modo Nightbot" aqui.
+    assert_eq!(h.query_all_by_label_contains("Modo Nightbot").count(), 0);
     h.get_by_label("Gravar a faixa atual em now_playing.txt (overlays do OBS)").click_accesskit();
     h.run();
     h.get_by_label(dialogs::SETTINGS_SAVE).click_accesskit();
     h.run();
-    assert!(matches!(&h.state().action, Some(DialogAction::SaveSettings(s)) if s.nightbot_mode && s.now_playing_file));
+    assert!(matches!(&h.state().action, Some(DialogAction::SaveSettings(s)) if s.now_playing_file));
     h.state_mut().action = None;
     h.get_by_label(dialogs::NIGHTBOT_DISCONNECT).click_accesskit();
     h.run();
@@ -236,7 +237,7 @@ fn queue_nightbot_card_hides_requests_and_opens_song_request() {
         vec![normal, request("dQw4w9WgXcQ", "Pedido um", "fulano"), request("fJ9rUzIMcZQ", "Pedido dois", "ciclano"), radio],
         Some(0),
     );
-    let nb = NbStatus { user: Some("MeuCanal".into()), mode: true, pending: 2, requests_enabled: true, pool: 3, ..Default::default() };
+    let nb = NbStatus { user: Some("MeuCanal".into()), active: true, pending: 2, requests_enabled: true, pool: 3, ..Default::default() };
     let rt = Box::leak(Box::new(tokio::runtime::Builder::new_current_thread().build().unwrap()));
     let store = std::sync::Arc::new(crate::cache::store::Store::in_memory(1).unwrap());
     let thumbs = ThumbCache::new(reqwest::Client::new(), rt.handle().clone(), store);
@@ -257,7 +258,7 @@ fn queue_nightbot_card_hides_requests_and_opens_song_request() {
     );
     h.run_steps(2);
     // Cartão compacto no topo; os pedidos não aparecem misturados na lista.
-    h.get_by_label_contains("Modo Nightbot ativo");
+    h.get_by_label_contains("Song Request ativo");
     h.get_by_label_contains("2 pedidos na fila");
     let texts = painted_texts(&h);
     assert!(texts.iter().any(|t| t == "Faixa do rádio"), "fila normal continua: {texts:?}");
@@ -274,8 +275,8 @@ fn queue_nightbot_card_hides_requests_and_opens_song_request() {
     h.state_mut().view.queue.set(vec![cur.clone(), pooled.clone(), radio.clone()], Some(0));
     h.run_steps(2);
     h.get_by_label_contains("a seguir: pool da comunidade");
-    // Modo desligado: sem cartão.
-    h.state_mut().nb.mode = false;
+    // Song Request inativo: sem cartão.
+    h.state_mut().nb.active = false;
     h.run_steps(2);
     assert!(h.query_by_label(song_request::OPEN_SCREEN).is_none());
     // v1.3.5: pedido nunca entra na lista, nem sendo a atual (a capa/título no

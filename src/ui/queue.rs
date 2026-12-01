@@ -3,7 +3,7 @@
 //!
 //! v1.3.4: a fila mostrada aqui é só a do YouTube Music. Pedidos do chat e faixas
 //! do pool (que continuam na fila do player, logo depois da atual) ficam fora da
-//! lista e são geridos na tela Song Request; com o Modo Nightbot ativo e pedidos
+//! lista e são geridos na tela Song Request; com o Song Request ativo e pedidos
 //! aguardando, um cartão compacto no topo leva até ela.
 //!
 //! v1.3.5: só a atual e as próximas (sem o histórico do que já tocou) e nenhum

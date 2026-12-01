@@ -634,8 +634,6 @@ pub struct Settings {
     pub discord_app_id: String,
     /// Tema da interface (`ui::theme`: preset ou `file:<nome>`).
     pub theme: String,
-    /// Modo Nightbot: pedidos do chat têm prioridade na fila.
-    pub nightbot_mode: bool,
     /// Intervalo da consulta à fila do Nightbot (5–30 s).
     pub nightbot_poll_secs: u64,
     /// Sem pedidos: continua a fila/rádio do YouTube Music ou toca a playlist reserva do Nightbot.
@@ -925,7 +923,6 @@ impl Default for Settings {
             discord_rpc: false,
             discord_app_id: String::new(),
             theme: "ytm-dark".into(),
-            nightbot_mode: false,
             nightbot_poll_secs: 6,
             nightbot_fallback: NightbotFallback::Radio,
             nightbot_pool: false,

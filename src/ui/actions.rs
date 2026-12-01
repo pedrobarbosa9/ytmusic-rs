@@ -81,8 +81,9 @@ pub enum Action {
     RescanTools,
     /// Abre uma página no navegador padrão (só URLs fixas do app).
     OpenUrl(&'static str),
-    /// Liga/desliga o Modo Nightbot (aba A seguir).
-    NightbotMode(bool),
+    /// "Retomar Song Request" (indicador inativo da tela): liga o Song Request de
+    /// novo nesta sessão; os pedidos tocam depois da música atual.
+    SongRequestResume,
     /// "Repetir pedidos concluídos aleatoriamente quando a fila acabar" (aba A seguir).
     NightbotPool(bool),
     /// Interruptor "Reprodução automática" (aba A seguir).

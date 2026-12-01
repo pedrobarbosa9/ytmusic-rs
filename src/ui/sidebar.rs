@@ -85,8 +85,8 @@ pub fn show(
 
 /// Rótulo acessível do item do Song Request: estado e pedidos aguardando.
 pub fn song_request_label(nb: &Summary) -> String {
-    match (nb.mode, nb.waiting) {
-        (false, _) => format!("{}: desligado", song_request::TITLE),
+    match (nb.active, nb.waiting) {
+        (false, _) => format!("{}: inativo", song_request::TITLE),
         (true, 0) => format!("{}: ativo", song_request::TITLE),
         (true, 1) => format!("{}: ativo, 1 pedido", song_request::TITLE),
         (true, n) => format!("{}: ativo, {n} pedidos", song_request::TITLE),
@@ -123,11 +123,11 @@ fn nav_item(ui: &mut Ui, icon: &str, label: &str, open: bool, selected: bool, nb
         p.text(rect.center() + vec2(0.0, 16.0), Align2::CENTER_CENTER, short, theme::font(10.5), theme::text());
     }
     if let Some(nb) = nb {
-        // Ponto de estado (verde = modo ligado) junto do ícone; contador à direita
+        // Ponto de estado (verde = Song Request ativo) junto do ícone; contador à direita
         // (aberta) ou no canto do ícone (recolhida).
         let dot = icon_c + vec2(11.0, 9.0);
         p.circle_filled(dot, 5.0, theme::sidebar());
-        p.circle_filled(dot, 3.5, if nb.mode { theme::offline() } else { theme::disabled() });
+        p.circle_filled(dot, 3.5, if nb.active { theme::offline() } else { theme::disabled() });
         if nb.waiting > 0 {
             let text = badge_text(nb.waiting);
             let galley = p.layout_no_wrap(text, theme::font_bold(12.0), theme::on_accent());

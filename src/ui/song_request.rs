@@ -1,7 +1,14 @@
 //! Song Request (Nightbot) fora das Configurações: tela dedicada
-//! ([`Route::SongRequest`](super::router::Route::SongRequest)), pílula de controle
-//! rápido na barra superior e o resumo usado pela barra lateral (ponto de estado +
-//! contador) e pelo cartão compacto da aba A seguir.
+//! ([`Route::SongRequest`](super::router::Route::SongRequest)) e o resumo usado
+//! pela barra lateral (ponto de estado + contador) e pelo cartão compacto da aba
+//! A seguir.
+//!
+//! **Orientado ao contexto (v1.4)**: não há interruptor nem pílula na barra
+//! superior. Entrar nesta tela (conta conectada) ou tocar algo dela ("▶ Tocar
+//! fila", "▶ Tocar pool agora", duplo clique) ativa o Song Request na sessão;
+//! tocar qualquer coisa do catálogo do YouTube Music desativa (ver
+//! `YtmApp::sr_activate`/`sr_leave_for_catalog`). O estado aparece no cartão de
+//! controles ([`STATE_ACTIVE`] / [`STATE_INACTIVE_CATALOG`] + [`RESUME`]).
 //!
 //! Os pedidos continuam na fila do player (é ela que garante a prioridade real
 //! na reprodução: `PlayerCmd::Requests` os põe logo depois da faixa atual); esta
@@ -24,13 +31,17 @@ use crate::nightbot::NbStatus;
 pub const TITLE: &str = "Song Request";
 /// Rótulo curto do item da barra lateral recolhida.
 pub const TITLE_SHORT: &str = "Pedidos";
-pub const MODE_TOGGLE: &str = "Modo Nightbot";
+/// Indicador do cartão de controles (v1.4: o Song Request liga e desliga sozinho
+/// pelo contexto; nenhum interruptor).
+pub const STATE_ACTIVE: &str = "Ativo na sessão atual";
+pub const STATE_INACTIVE_CATALOG: &str = "Inativo — reproduzindo catálogo do YouTube Music";
+pub const STATE_INACTIVE: &str = "Inativo — o chat não interfere na reprodução";
+/// Botão do indicador inativo: liga de novo (os pedidos tocam depois da música atual).
+pub const RESUME: &str = "Retomar Song Request";
 pub const POOL_SWITCH: &str = "Tocar pool da comunidade quando a fila acabar";
 pub const OPEN_SETTINGS: &str = "⚙  Ajustes do Nightbot / OBS";
 pub const CONNECT_CTA: &str = "Configurar conexão nas Configurações";
 pub const OPEN_SCREEN: &str = "Abrir Song Request";
-/// Nome acessível do interruptor dentro da pílula da barra superior.
-pub const PILL_TOGGLE: &str = "Ligar ou desligar o Modo Nightbot";
 pub const SKIP: &str = "⏭  Pular";
 pub const SKIP_UNPOOL: &str = "Pular e remover do pool";
 pub const LYRICS: &str = "Abrir letras";
@@ -52,8 +63,8 @@ pub const EMPTY_CHAT: &str = "Nenhum pedido na fila";
 /// (colunas de ~340 px). 1280 px com a barra lateral aberta deixa ~990 px (lado a
 /// lado); 900 px deixa ~610 px e 1280 px com o painel A seguir aberto também: abas.
 pub const SPLIT_MIN_W: f32 = 700.0;
-/// A partir daqui o atalho "Ajustes" divide a linha do Modo Nightbot (economiza
-/// uma linha em 900 px e em 1280 px com o painel aberto).
+/// A partir daqui o atalho "Ajustes" divide a linha do indicador de estado
+/// (economiza uma linha em 900 px e em 1280 px com o painel aberto).
 const CONTROLS_INLINE_W: f32 = 560.0;
 const CHAT_ROW_H: f32 = 56.0;
 const POOL_ROW_H: f32 = 52.0;
@@ -93,12 +104,29 @@ impl SongRequestUi {
     }
 }
 
-/// Resumo por frame: barra lateral, pílula da barra superior e cartão da aba A seguir.
+/// Song Request da sessão (v1.4): liga ao entrar na tela ou tocar algo dela,
+/// desliga ao tocar qualquer coisa do catálogo do YouTube Music. Nunca salvo.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SrSession {
+    pub active: bool,
+    /// Desativado por uma reprodução do catálogo: enquanto ela toca (ou está
+    /// pausada), entrar na tela não religa sozinho (mostra "Retomar").
+    pub left_for_catalog: bool,
+}
+
+/// Entrar na tela ativa o Song Request? Só com a conta conectada e nunca enquanto
+/// o catálogo que o desativou ainda toca (ou está pausado): aí a tela mostra
+/// [`STATE_INACTIVE_CATALOG`] com [`RESUME`] em vez de sequestrar o álbum.
+pub fn activates_on_enter(s: SrSession, connected: bool, catalog_busy: bool) -> bool {
+    connected && !s.active && !(s.left_for_catalog && catalog_busy)
+}
+
+/// Resumo por frame: barra lateral e cartão da aba A seguir.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Summary {
     pub connected: bool,
-    /// Modo Nightbot ligado (e conta conectada).
-    pub mode: bool,
+    /// Song Request ativo nesta sessão (e conta conectada).
+    pub active: bool,
     /// Pedidos do chat aguardando na fila (sem contar o que já está tocando).
     pub waiting: usize,
     /// A próxima faixa sai do pool da comunidade (fila do chat vazia).
@@ -108,21 +136,37 @@ pub struct Summary {
 impl Summary {
     pub fn new(view: &PlayerView, nb: &NbStatus) -> Self {
         let connected = nb.user.is_some();
-        let mode = connected && nb.mode;
-        let waiting = if mode { chat_queue(view).len() } else { 0 };
-        let pool_next = mode && waiting == 0 && next_source(view) == Some(RequestSource::Pool);
-        Self { connected, mode, waiting, pool_next }
+        let active = connected && nb.active;
+        let waiting = if active { chat_queue(view).len() } else { 0 };
+        let pool_next = active && waiting == 0 && next_source(view) == Some(RequestSource::Pool);
+        Self { connected, active, waiting, pool_next }
     }
+}
 
-    /// Texto da pílula: "Nightbot: Ativo (N)" / "Nightbot: Off" (também o nome
-    /// acessível). `compact` (barra superior sem espaço): "🎤 Ativo (N)" / "🎤 Off".
-    pub fn pill_label(&self, compact: bool) -> String {
-        let prefix = if compact { "🎤 " } else { "Nightbot: " };
-        if self.mode {
-            format!("{prefix}Ativo ({})", self.waiting)
-        } else {
-            format!("{prefix}Off")
-        }
+/// Estado do player visto pela tela Song Request.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Playback {
+    /// Tocando/carregando (o "▶ Tocar fila" só aparece com o Song Request parado:
+    /// player parado/pausado ou tocando outra coisa).
+    pub playing: bool,
+    /// Tocando ou pausado numa faixa do catálogo (sem pedido do chat/pool).
+    pub catalog: bool,
+}
+
+impl Playback {
+    /// `busy` = player tocando, carregando ou pausado (não parado).
+    pub fn new(view: &PlayerView, playing: bool, busy: bool) -> Self {
+        let catalog = (playing || busy) && view.current().is_some_and(|t| t.request.is_none());
+        Self { playing, catalog }
+    }
+}
+
+/// Texto do indicador de estado (cartão de controles).
+pub fn state_label(active: bool, catalog: bool) -> &'static str {
+    match (active, catalog) {
+        (true, _) => STATE_ACTIVE,
+        (false, true) => STATE_INACTIVE_CATALOG,
+        (false, false) => STATE_INACTIVE,
     }
 }
 
@@ -144,11 +188,11 @@ pub fn chat_queue(view: &PlayerView) -> Vec<usize> {
 pub fn next_hint(view: &PlayerView, nb: &NbStatus) -> String {
     let q = &view.queue;
     let has_next = q.items.get(q.index.map_or(0, |i| i + 1)).is_some();
-    if !nb.mode {
+    if !nb.active {
         return if has_next {
-            "Continuando a fila do YouTube Music  •  Modo Nightbot desligado".into()
+            "Continuando a fila do YouTube Music  •  Song Request inativo".into()
         } else {
-            "Modo Nightbot desligado".into()
+            "Song Request inativo".into()
         };
     }
     if let Some(&i) = chat_queue(view).first() {
@@ -191,13 +235,13 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 
 /// Texto do cartão compacto da aba A seguir (`None` = sem cartão).
 pub fn queue_card_text(s: &Summary) -> Option<String> {
-    if !s.mode {
+    if !s.active {
         return None;
     }
     if s.waiting > 0 {
-        Some(format!("Modo Nightbot ativo  •  {} na fila", plural(s.waiting, "pedido", "pedidos")))
+        Some(format!("Song Request ativo  •  {} na fila", plural(s.waiting, "pedido", "pedidos")))
     } else if s.pool_next {
-        Some("Modo Nightbot ativo  •  a seguir: pool da comunidade".into())
+        Some("Song Request ativo  •  a seguir: pool da comunidade".into())
     } else {
         None
     }
@@ -225,68 +269,16 @@ pub fn queue_card(ui: &mut Ui, s: &Summary, out: &mut Vec<Action>) {
     ui.add_space(10.0);
 }
 
-/// Ponto de estado: verde = modo ligado, cinza = desligado.
+/// Ponto de estado: verde = Song Request ativo, cinza = inativo.
 fn status_dot(ui: &mut Ui, on: bool) {
     let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
     ui.painter().circle_filled(r.center(), 4.5, if on { theme::offline() } else { theme::disabled() });
 }
 
-/// Pílula da barra superior (layout da direita para a esquerda): rótulo abre a
-/// tela; o interruptor (só com a conta conectada) liga/desliga o modo em 1 clique.
-pub fn top_pill(ui: &mut Ui, s: &Summary, compact: bool, out: &mut Vec<Action>) {
-    let label = s.pill_label(false);
-    let galley = ui.painter().layout_no_wrap(s.pill_label(compact), theme::font(13.0), theme::text());
-    let switch_w = if s.connected { 42.0 } else { 0.0 };
-    let w = 12.0 + 9.0 + 8.0 + galley.size().x + 12.0 + switch_w;
-    let (rect, _) = ui.allocate_exact_size(vec2(w, 30.0), Sense::hover());
-    let id = egui::Id::unique("nightbot-pill");
-    let label_rect = Rect::from_min_max(rect.min, pos2(rect.right() - switch_w, rect.bottom()));
-    let open = ui.interact(label_rect, id.with("open"), Sense::click());
-    let p = ui.painter();
-    p.rect_filled(rect, 15, if open.hovered() { theme::hover() } else { theme::surface() });
-    if s.mode {
-        p.rect_stroke(rect, 15, egui::Stroke::new(1.0_f32, theme::offline()), egui::StrokeKind::Inside);
-    }
-    let dot = pos2(rect.left() + 12.0 + 4.5, rect.center().y);
-    p.circle_filled(dot, 4.5, if s.mode { theme::offline() } else { theme::disabled() });
-    p.galley(pos2(dot.x + 4.5 + 8.0, rect.center().y - galley.size().y / 2.0), galley, theme::text());
-    let open_label = label.clone();
-    open.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &open_label));
-    let open = open.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(OPEN_SCREEN);
-    if open.clicked() {
-        out.push(Action::Navigate(super::router::Route::SongRequest));
-    }
-    if s.connected {
-        let sw = Rect::from_center_size(pos2(rect.right() - 6.0 - 15.0, rect.center().y), vec2(30.0, 16.0));
-        let resp = ui.interact(sw.expand(4.0), id.with("toggle"), Sense::click());
-        let p = ui.painter();
-        p.rect_filled(sw, 8, if s.mode { theme::accent() } else { theme::progress_track() });
-        let x = if s.mode { sw.right() - 8.0 } else { sw.left() + 8.0 };
-        p.circle_filled(pos2(x, sw.center().y), 6.0, if s.mode { theme::on_accent() } else { theme::text() });
-        let on = s.mode;
-        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, true, on, PILL_TOGGLE));
-        let resp = resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(if on {
-            "Desligar o Modo Nightbot"
-        } else {
-            "Ligar o Modo Nightbot: pedidos do chat tocam primeiro"
-        });
-        if resp.clicked() {
-            out.push(Action::NightbotMode(!on));
-        }
-    }
-}
-
-/// Largura que a pílula ocupa (a busca encolhe para dar espaço).
-pub fn top_pill_width(ui: &Ui, s: &Summary, compact: bool) -> f32 {
-    let w = ui.ctx().fonts_mut(|f| f.layout_no_wrap(s.pill_label(compact), theme::font(13.0), theme::text()).size().x);
-    12.0 + 9.0 + 8.0 + w + 12.0 + if s.connected { 42.0 } else { 0.0 } + ui.spacing().item_spacing.x
-}
-
 /// Tela dedicada. Ordem pensada para a live: controles e o que toca agora em
 /// faixas baixas no topo, para a fila do chat aparecer sem rolar já em 1280×720.
-/// `playing` = o player está tocando/carregando (o "▶ Tocar fila" só aparece com
-/// o Song Request parado: player parado/pausado ou tocando outra coisa).
-pub fn show(ui: &mut Ui, st: &mut SongRequestUi, view: &PlayerView, nb: &NbStatus, playing: bool, thumbs: &mut ThumbCache, out: &mut Vec<Action>) {
+/// `pb` = estado do player (tocando; faixa do catálogo na vez).
+pub fn show(ui: &mut Ui, st: &mut SongRequestUi, view: &PlayerView, nb: &NbStatus, pb: Playback, thumbs: &mut ThumbCache, out: &mut Vec<Action>) {
     egui::ScrollArea::vertical().id_salt("song-request").auto_shrink([false, false]).show(ui, |ui| {
         ui.add_space(14.0);
         if nb.user.is_none() {
@@ -297,10 +289,10 @@ pub fn show(ui: &mut Ui, st: &mut SongRequestUi, view: &PlayerView, nb: &NbStatu
         }
         header(ui, nb);
         ui.add_space(10.0);
-        controls(ui, view, nb, out);
+        controls(ui, view, nb, pb.catalog, out);
         ui.add_space(10.0);
         now_playing(ui, view, thumbs, out);
-        lists(ui, st, view, nb, sr_playing(view, playing), thumbs, out);
+        lists(ui, st, view, nb, sr_playing(view, pb.playing), thumbs, out);
         ui.add_space(24.0);
     });
 }
@@ -350,13 +342,13 @@ fn disconnected(ui: &mut Ui, out: &mut Vec<Action>) {
 fn header(ui: &mut Ui, nb: &NbStatus) {
     let user = nb.user.as_deref().unwrap_or_default();
     let mut text = format!("Conectado como {user}");
-    if nb.mode {
+    if nb.active {
         text.push_str(if nb.requests_enabled { "  •  pedidos abertos" } else { "  •  pedidos fechados no Nightbot" });
     }
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(TITLE).font(theme::font_bold(24.0)));
         ui.add_space(8.0);
-        status_dot(ui, nb.mode);
+        status_dot(ui, nb.active);
         ui.add(egui::Label::new(egui::RichText::new(text).font(theme::font(13.0)).color(theme::text_dim())).truncate());
     });
     if let Some(e) = &nb.error {
@@ -365,12 +357,13 @@ fn header(ui: &mut Ui, nb: &NbStatus) {
     }
 }
 
-/// Cabeçalho de controle da live: modo (destacado), pool, o que toca em seguida
-/// e atalho para as Configurações. ≥ 560 px: 3 linhas com o atalho à direita;
-/// abaixo, 4 linhas.
-fn controls(ui: &mut Ui, view: &PlayerView, nb: &NbStatus, out: &mut Vec<Action>) {
-    let stroke = if nb.mode { theme::offline() } else { theme::window_stroke() };
-    let wide = ui.available_width() >= CONTROLS_INLINE_W;
+/// Cabeçalho de controle da live: estado da sessão (destacado, com "Retomar"
+/// quando inativo), pool, o que toca em seguida e atalho para as Configurações.
+/// Ativo e ≥ 560 px: 3 linhas com o atalho à direita; senão, 4 linhas.
+fn controls(ui: &mut Ui, view: &PlayerView, nb: &NbStatus, catalog: bool, out: &mut Vec<Action>) {
+    let stroke = if nb.active { theme::offline() } else { theme::window_stroke() };
+    // Inativo, a 1ª linha já tem o "Retomar": o atalho das Configurações desce.
+    let wide = ui.available_width() >= CONTROLS_INLINE_W && nb.active;
     egui::Frame::new()
         .fill(theme::surface())
         .corner_radius(12)
@@ -379,19 +372,46 @@ fn controls(ui: &mut Ui, view: &PlayerView, nb: &NbStatus, out: &mut Vec<Action>
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                let mut on = nb.mode;
-                let r = toggle_switch(ui, &mut on, MODE_TOGGLE).on_hover_text(if nb.mode {
-                    "Ligado: pedidos do chat tocam logo depois da música atual, antes da fila do YouTube Music"
+                status_dot(ui, nb.active);
+                let state = state_label(nb.active, catalog);
+                let (font, color) = if nb.active {
+                    (theme::font_bold(18.0), theme::offline())
                 } else {
-                    "Desligado: o chat não interfere na reprodução"
+                    (theme::font_bold(15.0), theme::text_dim())
+                };
+                let tip = if nb.active {
+                    "Pedidos do chat tocam logo depois da música atual. Tocar um álbum, playlist ou música do YouTube Music desativa sozinho."
+                } else {
+                    "Nada do chat entra na reprodução. Retome aqui, toque a fila/o pool ou volte a esta tela depois de ouvir o catálogo."
+                };
+                // Largura dos botões à direita reservada antes: o rótulo longo
+                // ("Inativo — reproduzindo catálogo…") reticencia em vez de empurrar
+                // o "Retomar" para fora do cartão em 900 px.
+                let pad = 2.0 * ui.spacing().button_padding.x + ui.spacing().item_spacing.x;
+                let measure = |ui: &Ui, text: &str, font: egui::FontId| {
+                    ui.ctx().fonts_mut(|f| f.layout_no_wrap(text.to_owned(), font, theme::text()).size().x)
+                };
+                let resume_w = if nb.active { 0.0 } else { measure(ui, RESUME, theme::font_bold(13.0)) + pad + 6.0 };
+                let link_w = if wide { measure(ui, OPEN_SETTINGS, theme::font(13.0)) + pad } else { 0.0 };
+                let label_w = (ui.available_width() - resume_w - link_w).max(60.0);
+                ui.scope(|ui| {
+                    ui.set_max_width(label_w);
+                    ui.add(egui::Label::new(egui::RichText::new(state).font(font).color(color)).truncate()).on_hover_text(tip);
                 });
-                if r.changed() {
-                    out.push(Action::NightbotMode(on));
+                if !nb.active {
+                    ui.add_space(6.0);
+                    let btn = egui::Button::new(egui::RichText::new(RESUME).font(theme::font_bold(13.0)).color(theme::on_accent()))
+                        .fill(theme::accent())
+                        .corner_radius(14)
+                        .min_size(vec2(0.0, 28.0));
+                    let r = ui
+                        .add(btn)
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text("Liga o Song Request de novo: os pedidos do chat tocam depois da música atual");
+                    if r.clicked() {
+                        out.push(Action::SongRequestResume);
+                    }
                 }
-                ui.add_space(4.0);
-                ui.label(egui::RichText::new(MODE_TOGGLE).font(theme::font_bold(18.0)));
-                let (state, color) = if nb.mode { ("Ativo", theme::offline()) } else { ("Desligado", theme::text_dim()) };
-                ui.label(egui::RichText::new(state).font(theme::font_bold(13.0)).color(color));
                 if wide {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| settings_link(ui, out));
                 }
@@ -704,8 +724,8 @@ fn chat_empty(ui: &mut Ui, view: &PlayerView, nb: &NbStatus) {
         ui.set_width(ui.available_width());
         ui.label(egui::RichText::new(format!("💬  {EMPTY_CHAT}")).font(theme::font_bold(15.0)));
         ui.add_space(4.0);
-        let hint = if !nb.mode {
-            "Ligue o Modo Nightbot para os pedidos do chat (!sr) tocarem antes da fila.".to_owned()
+        let hint = if !nb.active {
+            format!("Song Request inativo: clique em \"{RESUME}\" para buscar os pedidos do chat (!sr) e tocá-los antes da fila.")
         } else if nb.pool_on && nb.pool > 0 {
             "Quando a música atual acabar, o pool da comunidade assume e segue sorteando até chegar um pedido.".to_owned()
         } else if !nb.requests_enabled {

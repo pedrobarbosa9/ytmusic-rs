@@ -555,7 +555,6 @@ impl Store {
             discord_rpc: flag("discord_rpc", d.discord_rpc),
             discord_app_id: text("discord_app_id", &d.discord_app_id),
             theme: text("theme", &d.theme),
-            nightbot_mode: flag("nightbot_mode", d.nightbot_mode),
             nightbot_poll_secs: get("nightbot_poll_secs")
                 .and_then(|v| v.parse().ok())
                 .map_or(d.nightbot_poll_secs, |v: u64| v.clamp(5, 30)),
@@ -613,7 +612,6 @@ impl Store {
             ("discord_rpc", b(s.discord_rpc)),
             ("discord_app_id", s.discord_app_id.as_str()),
             ("theme", s.theme.as_str()),
-            ("nightbot_mode", b(s.nightbot_mode)),
             ("nightbot_poll_secs", poll.as_str()),
             ("nightbot_fallback", s.nightbot_fallback.key()),
             ("nightbot_pool", b(s.nightbot_pool)),
@@ -923,7 +921,6 @@ mod tests {
             discord_rpc: true,
             discord_app_id: "1234567890123456789".into(),
             theme: "file:meu-tema".into(),
-            nightbot_mode: true,
             nightbot_poll_secs: 12,
             nightbot_fallback: crate::models::NightbotFallback::Playlist,
             nightbot_pool: true,

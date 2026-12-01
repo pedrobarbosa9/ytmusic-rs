@@ -10,7 +10,7 @@ Fala direto com a API do YouTube Music, sem navegador embutido nem Electron.
 - **Leve de verdade**: ~100 MB de RAM com a janela aberta e CPU perto de zero tocando.
 - **0% de GPU na bandeja**: escondido, a interface não desenha nada e a música continua.
 - **Início rápido**: as faixas são preparadas em segundo plano (ao abrir um álbum, ao parar o cursor sobre uma música, a próxima da fila), e o som começa quase na hora do clique.
-- **Portátil e autossuficiente**: um `.zip` com tudo dentro; nada para instalar.
+- **Portátil e autossuficiente**: um `.zip` com tudo dentro; nada para instalar — e o próprio app se atualiza quando você pede.
 
 ## Recursos
 
@@ -22,7 +22,8 @@ Fala direto com a API do YouTube Music, sem navegador embutido nem Electron.
 - Estatísticas locais: mais tocadas, artistas mais ouvidos e histórico pesquisável, 100% no seu PC.
 - Integração com o Windows: controles de mídia do sistema, bandeja, atalhos globais, iniciar com o Windows, mini-player e instância única.
 - Temas (Dark, OLED, Meia-Noite, Alto Contraste e temas próprios em JSON) com cor de destaque.
-- Integrações: **Nightbot Song Request** (tela própria na barra lateral, com a fila do chat e o pool da comunidade separados), arquivos para o **OBS** e **Discord Rich Presence**.
+- Integrações: **Nightbot Song Request** (tela própria na barra lateral, com a fila do chat e o pool da comunidade separados; liga e desliga sozinho pelo contexto), arquivos para o **OBS** e **Discord Rich Presence**.
+- **Atualizador assistido**: o aviso **⬆ vX.Y.Z** baixa a versão nova do GitHub, confere o SHA-256 oficial, troca os arquivos e reabre o app — com progresso e cancelar.
 
 ## Instalação e uso rápido
 
@@ -44,7 +45,7 @@ ytmusic-rs\
 
 - **Login**: "Entrar com o Google" (janela própria), importar a sessão do navegador (Firefox mesmo aberto) ou um `cookies.txt`. Sem login, a busca e a reprodução funcionam do mesmo jeito.
 - **Se as músicas pararem de tocar**: o YouTube mudou o player. Abra **Configurações › Sistema & Diagnóstico › Atualizar yt-dlp**.
-- **Versões novas**: **Configurações › Geral & Janela › Verificar atualizações do app** (opcionalmente 1× por dia; nada é baixado sozinho).
+- **Versões novas**: o aviso **⬆ vX.Y.Z** na barra superior (ou **Configurações › Sistema & Diagnóstico › Atualizações do app**) abre o atualizador: **Baixar e instalar** baixa o `.zip` oficial da release com barra de progresso e **Cancelar download**, confere o SHA-256 com o `.sha256` publicado antes de extrair qualquer coisa e mostra **Reiniciar e atualizar** — o `ytmusic-rs.exe` e o `bin\` são trocados, o app reabre na versão nova e os `.old` somem na abertura seguinte. Configurações, sessão, pool e downloads (`%APPDATA%\ytmusic-rs`) não mudam. Se a pasta do app não aceitar escrita (ex.: `C:\Program Files`), o app avisa e oferece abrir a pasta e a página da versão para atualizar à mão. Nada é baixado sem o seu clique; a checagem automática (1× por dia) é opcional.
 - **Portátil com os dados junto**: `$env:YTMUSIC_DATA_DIR = "D:\ytmusic-dados"; .\ytmusic-rs.exe`
 
 ## Configurações
@@ -53,12 +54,12 @@ O menu lateral organiza tudo em seis categorias:
 
 | Categoria | O que tem |
 |---|---|
-| Geral & Janela | O que o X faz, minimizar na bandeja, iniciar com o Windows, atalho no Menu Iniciar, atualizações |
+| Geral & Janela | O que o X faz, minimizar na bandeja, iniciar com o Windows, atalho no Menu Iniciar |
 | Reprodução & Offline | Reprodução automática, qualidade, normalização, crossfade, reconexão, formato e espaço dos downloads |
 | Áudio & Equalizador | Dispositivo de saída, equalizador de 10 bandas, pré-amp e presets (aplicados na hora) |
 | Aparência & Atalhos | Tema, cor de destaque, exportar tema em JSON, atalhos globais e tabela de atalhos |
 | Integrações | Conexão do Nightbot (Client ID/Secret, Redirect), limite de duração, pool comunitário, arquivos do OBS e Discord |
-| Sistema & Diagnóstico | Versões e origem de yt-dlp/deno/libopus, atualizar yt-dlp, logs e resumo de diagnóstico |
+| Sistema & Diagnóstico | Atualizações do app (verificar, baixar e instalar), versões e origem de yt-dlp/deno/libopus, atualizar yt-dlp, logs e resumo de diagnóstico |
 
 ## Atalhos
 
@@ -83,9 +84,11 @@ Atalhos globais (opcionais, configuráveis): Ctrl+Alt+P tocar/pausar, Ctrl+Alt+N
 
 1. Em [nightbot.tv/settings/connections](https://nightbot.tv/settings/connections) (o botão **Criar app no Nightbot** abre essa página), clique em **New App** e cole como Redirect URI exatamente `http://127.0.0.1:48912/callback` (o botão **Copiar URL de redirecionamento** copia).
 2. Abra o app criado, clique em **New Secret** e cole o **Client ID** e o **Client Secret** em **Configurações › Integrações** (Ctrl+V ou o botão **Colar** ao lado de cada campo).
-3. **Conectar Nightbot** abre a autorização no seu navegador padrão. Depois, ligue o **Modo Nightbot** na tela **Song Request** (barra lateral) ou pela pílula **Nightbot** na barra superior, de qualquer tela.
+3. **Conectar Nightbot** abre a autorização no seu navegador padrão. Depois, abra **Song Request** na barra lateral.
 
-Na tela **Song Request** ficam o interruptor do modo e o do pool, uma linha **"⏭ Próximo: …"** que diz o que toca em seguida (pedido do chat com quem pediu, pool da comunidade, playlist reserva ou o rádio do YouTube Music), o que está tocando agora (com o selo **PEDIDO DO CHAT** ou **POOL DA COMUNIDADE** e quem pediu, com **Pular**, **Pular e remover do pool** e **Abrir letras**), a **fila de pedidos do chat** (promover para o topo, remover, **duplo clique para tocar já**; com o player parado, o botão **▶ Tocar fila** começa pelo 1º pedido) e o **pool da comunidade** (busca, remover, limpar, **duplo clique para tocar já** e o botão **▶ Tocar pool agora**) — lado a lado em janelas largas, em abas nas estreitas. A aba **A seguir** fica só com a faixa atual e as próximas do YouTube Music (sem o que já tocou e sem pedidos/pool) e um cartão "Modo Nightbot ativo • N pedidos na fila". O item da barra lateral mostra um ponto verde com o modo ligado e quantos pedidos aguardam.
+**Sem interruptor: o Song Request segue o que você está fazendo.** Abrir a tela **Song Request** (com o Nightbot conectado) ou tocar algo dela (**▶ Tocar fila**, **▶ Tocar pool agora**, duplo clique num pedido ou no pool) ativa o modo na sessão: o app busca a fila do chat e os pedidos tocam antes do resto. Com ele ativo, dá para navegar à vontade por Início, Explorar, Biblioteca e busca sem atrapalhar a live. Assim que você toca **qualquer coisa do YouTube Music** — Reproduzir, Aleatório ou Rádio de um álbum/playlist, uma música da busca, do Início, da Biblioteca, de Downloads ou da aba A seguir —, o Song Request é desativado na hora: o álbum toca até o fim sem voltar para o pool. Para voltar, abra a tela Song Request: o cartão do topo mostra **"Ativo na sessão atual"** ou **"Inativo — reproduzindo catálogo do YouTube Music"** com o botão **Retomar Song Request** (os pedidos voltam a tocar depois da música atual). Cada vez que o app abre, o Song Request começa inativo.
+
+Na tela **Song Request** ficam o estado da sessão e o interruptor do pool, uma linha **"⏭ Próximo: …"** que diz o que toca em seguida (pedido do chat com quem pediu, pool da comunidade, playlist reserva ou o rádio do YouTube Music), o que está tocando agora (com o selo **PEDIDO DO CHAT** ou **POOL DA COMUNIDADE** e quem pediu, com **Pular**, **Pular e remover do pool** e **Abrir letras**), a **fila de pedidos do chat** (promover para o topo, remover, **duplo clique para tocar já**; com o player parado, o botão **▶ Tocar fila** começa pelo 1º pedido) e o **pool da comunidade** (busca, remover, limpar, **duplo clique para tocar já** e o botão **▶ Tocar pool agora**) — lado a lado em janelas largas, em abas nas estreitas. A aba **A seguir** fica só com a faixa atual e as próximas do YouTube Music (sem o que já tocou e sem pedidos/pool) e um cartão "Song Request ativo • N pedidos na fila". O item da barra lateral mostra um ponto verde com o Song Request ativo e quantos pedidos aguardam.
 
 Com a fila do chat vazia, o app sorteia pedidos antigos que tocaram até o fim (**pool comunitário**, a partir de 1 música salva): o sorteado já entra como próximo enquanto o último pedido toca, sem silêncio, e o sorteio continua até chegar um pedido novo, que passa na frente. Sem pool, segue com o rádio ou a playlist reserva — e com a **Reprodução automática** desligada nenhuma faixa nova entra sozinha. Feche o player do Nightbot no navegador para não tocar em dobro.
 
@@ -97,6 +100,7 @@ Com a fila do chat vazia, o app sorteia pedidos antigos que tocaram até o fim (
 
 - Sessão do Google e token do Nightbot criptografados com DPAPI, acessíveis só pelo seu usuário do Windows; nada de cookies ou tokens em logs.
 - Apenas HTTPS, com certificados verificados, e só para os domínios do YouTube/Google, do LRCLIB, da API do Nightbot (se conectado) e da API de releases do GitHub (se pedido).
+- O atualizador só baixa os arquivos da release deste repositório em `github.com` (e do CDN de releases do GitHub para onde ele redireciona), confere o SHA-256 antes de extrair, recusa caminhos fora da pasta e links no `.zip` e guarda o download numa pasta só do seu usuário.
 - O histórico local e as estatísticas nunca saem do computador.
 
 ## Solução de problemas

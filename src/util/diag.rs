@@ -142,6 +142,8 @@ pub struct DiagInputs {
     pub js_runtime: Option<String>,
     pub logged_in: bool,
     pub nightbot_connected: bool,
+    /// Song Request ativo na sessão (v1.4: por contexto, não é preferência salva).
+    pub nightbot_active: bool,
     pub settings: crate::models::Settings,
     pub offline_bytes: u64,
     pub offline_tracks: usize,
@@ -182,7 +184,12 @@ pub fn summary(i: &DiagInputs) -> String {
         i.js_location.unwrap_or("-")
     ));
     line(format!("libopus: {}", libopus_version().unwrap_or_else(|| "não incluído neste build".into())));
-    line(format!("conta Google conectada: {}; Nightbot conectado: {}, modo {}", yes(i.logged_in), yes(i.nightbot_connected), if s.nightbot_mode { "ligado" } else { "desligado" }));
+    line(format!(
+        "conta Google conectada: {}; Nightbot conectado: {}, Song Request {}",
+        yes(i.logged_in),
+        yes(i.nightbot_connected),
+        if i.nightbot_active { "ativo nesta sessão" } else { "inativo" }
+    ));
     line(format!(
         "áudio: qualidade {}, normalização {}, EQ {}, crossfade {} s, reconexão {} s, saída {}",
         s.quality.label(),
