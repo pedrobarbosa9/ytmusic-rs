@@ -187,8 +187,7 @@ async fn prepare_inner(client: &reqwest::Client, release: &Release, work: &Path,
     let pkg = release.package.as_ref().context("esta versão não publicou o pacote Windows x64 (.zip + .sha256)")?;
     // Pasta de trabalho limpa, dentro de `updates\` com ACL só do usuário.
     if let Some(parent) = work.parent() {
-        fs::create_dir_all(parent)?;
-        crate::auth::secure_store::restrict_permissions(parent);
+        crate::auth::secure_store::create_private_dir(parent)?;
     }
     match fs::symlink_metadata(work) {
         Ok(m) if m.file_type().is_symlink() => bail!("a pasta de atualização é um link: recusado"),

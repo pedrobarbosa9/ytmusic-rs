@@ -355,6 +355,11 @@ fn header(ui: &mut Ui, nb: &NbStatus) {
         ui.add_space(4.0);
         ui.add(egui::Label::new(egui::RichText::new(e).font(theme::font(13.0)).color(theme::error())).wrap());
     }
+    // v1.5: pedido/sorteado indisponível pulado (some sozinho em ~30 s).
+    if let Some(n) = nb.notice_text(std::time::Instant::now()) {
+        ui.add_space(4.0);
+        ui.add(egui::Label::new(egui::RichText::new(format!("⚠  {n}")).font(theme::font(13.0)).color(theme::warning())).wrap());
+    }
 }
 
 /// Cabeçalho de controle da live: estado da sessão (destacado, com "Retomar"

@@ -15,12 +15,13 @@ Fala direto com a API do YouTube Music, sem navegador embutido nem Electron.
 ## Recursos
 
 - Início, Explorar, busca com autocomplete, artistas, álbuns, playlists e a biblioteca da sua conta (curtidas, playlists, histórico), com edição de playlists e playlists colaborativas.
-- Player completo: rádio e automix como no site, **Reprodução automática** (liga/desliga na aba **A seguir**; controla só as recomendações — álbuns, playlists e a fila que você escolheu tocam sempre até o fim), fila arrastável, aleatório, repetir, Gostei, Música ↔ Vídeo.
+- Player completo: rádio e automix como no site, **Reprodução automática** (liga/desliga na aba **A seguir**; controla só as recomendações — álbuns, playlists e a fila que você escolheu tocam sempre até o fim), fila arrastável com as **faixas anteriores** a um clique ("Mostrar N faixas anteriores") e a avaliação de cada faixa, aleatório, repetir, Gostei/**Não gostei** (também no menu ⋮ de qualquer música, inclusive na busca e na fila), Música ↔ Vídeo.
+- **Cole um link** do YouTube Music ou `youtu.be` na busca (música, álbum, playlist ou artista) e ele abre/toca na hora.
 - Letras sincronizadas (YouTube Music ou LRCLIB), guardadas para funcionar offline.
 - **Modo offline**: baixe faixas ou fixe álbuns e playlists em AAC/M4A ou Opus/WebM (metade do espaço).
-- Áudio: escolha do dispositivo de saída, **equalizador de 10 bandas** com presets, normalização de volume, crossfade (aleatório e rádio) e reprodução sem lacuna (gapless) em álbuns.
+- Áudio: escolha do dispositivo de saída (com a opção de **pausar se o fone desconectar** em vez de passar o som para os alto-falantes), **equalizador de 10 bandas** com presets, normalização de volume, reamostragem cúbica 44,1 ↔ 48 kHz, crossfade de até **12 s** (aleatório, rádio e, se quiser, playlists em ordem) e reprodução sem lacuna (gapless) em álbuns.
 - Estatísticas locais: mais tocadas, artistas mais ouvidos e histórico pesquisável, 100% no seu PC.
-- Integração com o Windows: controles de mídia do sistema, bandeja, atalhos globais, iniciar com o Windows, mini-player e instância única.
+- Integração com o Windows: controles de mídia do sistema, **Anterior / Reproduzir-Pausar / Próxima na miniatura da barra de tarefas** e progresso no ícone (verde tocando, amarelo pausado), opção de **impedir a suspensão** enquanto toca, bandeja, atalhos globais, iniciar com o Windows, mini-player e instância única.
 - Temas (Dark, OLED, Meia-Noite, Alto Contraste e temas próprios em JSON) com cor de destaque.
 - Integrações: **Nightbot Song Request** (tela própria na barra lateral, com a fila do chat e o pool da comunidade separados; liga e desliga sozinho pelo contexto), arquivos para o **OBS** e **Discord Rich Presence**.
 - **Atualizador assistido**: o aviso **⬆ vX.Y.Z** baixa a versão nova do GitHub, confere o SHA-256 oficial, troca os arquivos e reabre o app — com progresso e cancelar.
@@ -54,9 +55,9 @@ O menu lateral organiza tudo em seis categorias:
 
 | Categoria | O que tem |
 |---|---|
-| Geral & Janela | O que o X faz, minimizar na bandeja, iniciar com o Windows, atalho no Menu Iniciar |
-| Reprodução & Offline | Reprodução automática, qualidade, normalização, crossfade, reconexão, formato e espaço dos downloads |
-| Áudio & Equalizador | Dispositivo de saída, equalizador de 10 bandas, pré-amp e presets (aplicados na hora) |
+| Geral & Janela | O que o X faz, minimizar na bandeja, impedir a suspensão do Windows enquanto toca, iniciar com o Windows, atalho no Menu Iniciar |
+| Reprodução & Offline | Reprodução automática, qualidade, normalização, crossfade (0–12 s; "também em playlists ordenadas"), reconexão, formato e espaço dos downloads |
+| Áudio & Equalizador | Dispositivo de saída, "pausar se o dispositivo de saída escolhido desconectar", equalizador de 10 bandas, pré-amp e presets (aplicados na hora) |
 | Aparência & Atalhos | Tema, cor de destaque, exportar tema em JSON, atalhos globais e tabela de atalhos |
 | Integrações | Conexão do Nightbot (Client ID/Secret, Redirect), limite de duração, pool comunitário, arquivos do OBS e Discord |
 | Sistema & Diagnóstico | Atualizações do app (verificar, baixar e instalar), versões e origem de yt-dlp/deno/libopus, atualizar yt-dlp, logs e resumo de diagnóstico |
@@ -88,9 +89,9 @@ Atalhos globais (opcionais, configuráveis): Ctrl+Alt+P tocar/pausar, Ctrl+Alt+N
 
 **Sem interruptor: o Song Request segue o que você está fazendo.** Abrir a tela **Song Request** (com o Nightbot conectado) ou tocar algo dela (**▶ Tocar fila**, **▶ Tocar pool agora**, duplo clique num pedido ou no pool) ativa o modo na sessão: o app busca a fila do chat e os pedidos tocam antes do resto. Com ele ativo, dá para navegar à vontade por Início, Explorar, Biblioteca e busca sem atrapalhar a live. Assim que você toca **qualquer coisa do YouTube Music** — Reproduzir, Aleatório ou Rádio de um álbum/playlist, uma música da busca, do Início, da Biblioteca, de Downloads ou da aba A seguir —, o Song Request é desativado na hora: o álbum toca até o fim sem voltar para o pool. Para voltar, abra a tela Song Request: o cartão do topo mostra **"Ativo na sessão atual"** ou **"Inativo — reproduzindo catálogo do YouTube Music"** com o botão **Retomar Song Request** (os pedidos voltam a tocar depois da música atual). Cada vez que o app abre, o Song Request começa inativo.
 
-Na tela **Song Request** ficam o estado da sessão e o interruptor do pool, uma linha **"⏭ Próximo: …"** que diz o que toca em seguida (pedido do chat com quem pediu, pool da comunidade, playlist reserva ou o rádio do YouTube Music), o que está tocando agora (com o selo **PEDIDO DO CHAT** ou **POOL DA COMUNIDADE** e quem pediu, com **Pular**, **Pular e remover do pool** e **Abrir letras**), a **fila de pedidos do chat** (promover para o topo, remover, **duplo clique para tocar já**; com o player parado, o botão **▶ Tocar fila** começa pelo 1º pedido) e o **pool da comunidade** (busca, remover, limpar, **duplo clique para tocar já** e o botão **▶ Tocar pool agora**) — lado a lado em janelas largas, em abas nas estreitas. A aba **A seguir** fica só com a faixa atual e as próximas do YouTube Music (sem o que já tocou e sem pedidos/pool) e um cartão "Song Request ativo • N pedidos na fila". O item da barra lateral mostra um ponto verde com o Song Request ativo e quantos pedidos aguardam.
+Na tela **Song Request** ficam o estado da sessão e o interruptor do pool, uma linha **"⏭ Próximo: …"** que diz o que toca em seguida (pedido do chat com quem pediu, pool da comunidade, playlist reserva ou o rádio do YouTube Music), o que está tocando agora (com o selo **PEDIDO DO CHAT** ou **POOL DA COMUNIDADE** e quem pediu, com **Pular**, **Pular e remover do pool** e **Abrir letras**), a **fila de pedidos do chat** (promover para o topo, remover, **duplo clique para tocar já**; com o player parado, o botão **▶ Tocar fila** começa pelo 1º pedido) e o **pool da comunidade** (busca, remover, limpar, **duplo clique para tocar já** e o botão **▶ Tocar pool agora**) — lado a lado em janelas largas, em abas nas estreitas. A aba **A seguir** fica com a faixa atual e as próximas do YouTube Music (o que já tocou fica recolhido em **Mostrar N faixas anteriores**; pedidos/pool nunca aparecem ali) e um cartão "Song Request ativo • N pedidos na fila". O item da barra lateral mostra um ponto verde com o Song Request ativo e quantos pedidos aguardam.
 
-Com a fila do chat vazia, o app sorteia pedidos antigos que tocaram até o fim (**pool comunitário**, a partir de 1 música salva): o sorteado já entra como próximo enquanto o último pedido toca, sem silêncio, e o sorteio continua até chegar um pedido novo, que passa na frente. Sem pool, segue com o rádio ou a playlist reserva — e com a **Reprodução automática** desligada nenhuma faixa nova entra sozinha. Feche o player do Nightbot no navegador para não tocar em dobro.
+Com a fila do chat vazia, o app sorteia pedidos antigos que tocaram até o fim (**pool comunitário**, a partir de 1 música salva): o sorteado já entra como próximo enquanto o último pedido toca, sem silêncio, e o sorteio continua até chegar um pedido novo, que passa na frente. Sem pool, segue com o rádio ou a playlist reserva — e com a **Reprodução automática** desligada nenhuma faixa nova entra sozinha. Feche o player do Nightbot no navegador para não tocar em dobro. Se um pedido ou sorteado não puder tocar (vídeo removido, privado ou bloqueado na região), o app o pula na hora, tira o pedido da fila do Nightbot (sem levá-lo ao pool) e mostra um aviso curto na tela Song Request — nada fica tentando a mesma música; três falhas seguidas param a reprodução com um aviso.
 
 **OBS** — `%APPDATA%\ytmusic-rs\now_playing.txt` (e, opcionalmente, `now_playing.json` + `now_playing_cover.jpg`) com a música atual e quem pediu, sem abrir porta de rede.
 
@@ -98,7 +99,7 @@ Com a fila do chat vazia, o app sorteia pedidos antigos que tocaram até o fim (
 
 ## Privacidade e segurança
 
-- Sessão do Google e token do Nightbot criptografados com DPAPI, acessíveis só pelo seu usuário do Windows; nada de cookies ou tokens em logs.
+- Sessão do Google e token do Nightbot criptografados com DPAPI, numa pasta e em arquivos que já nascem acessíveis só pelo seu usuário do Windows (inclusive no `--login` e na importação de cookies); nada de cookies ou tokens em logs.
 - Apenas HTTPS, com certificados verificados, e só para os domínios do YouTube/Google, do LRCLIB, da API do Nightbot (se conectado) e da API de releases do GitHub (se pedido).
 - O atualizador só baixa os arquivos da release deste repositório em `github.com` (e do CDN de releases do GitHub para onde ele redireciona), confere o SHA-256 antes de extrair, recusa caminhos fora da pasta e links no `.zip` e guarda o download numa pasta só do seu usuário.
 - O histórico local e as estatísticas nunca saem do computador.
@@ -113,6 +114,8 @@ Com a fila do chat vazia, o app sorteia pedidos antigos que tocaram até o fim (
 | Erro de gateway / conexão segura recusada | VPN, proxy ou antivírus interceptando: troque de servidor ou de rede |
 | "A porta 48912 já está em uso" (Nightbot) | Troque a porta no Redirect URI das Configurações **e** no app do Nightbot |
 | "Não foi possível abrir o navegador" | Defina um navegador padrão no Windows ou acesse o endereço mostrado na mensagem |
+| A música pausou sozinha ao desligar o fone | É a opção **Pausar reprodução se o dispositivo de saída escolhido desconectar** (Áudio & Equalizador): reconecte o fone ou escolha outra saída e dê play. Desligada, o som passa para o padrão do Windows |
+| O PC suspende no meio da playlist | Ligue **Impedir a suspensão do Windows enquanto a música toca** (Geral & Janela); pausado, a suspensão volta a valer |
 | Relatar um problema | **Abrir pasta de logs** e **Copiar resumo de diagnóstico** (sem dados pessoais) |
 
 ## Compilar a partir do código-fonte

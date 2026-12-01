@@ -8,7 +8,7 @@ use super::likes::{self, RowLikes};
 use super::theme;
 use super::thumbs::{Shape, ThumbCache};
 use super::actions::CollectionOp;
-use crate::models::{browse_url, fmt_duration, BrowseTarget, Chip, ItemKind, MediaItem, PlayTarget, Section, SectionLayout, Track};
+use crate::models::{browse_url, fmt_duration, BrowseTarget, Chip, ItemKind, LikeStatus, MediaItem, PlayTarget, Section, SectionLayout, Track};
 
 pub const CARD: f32 = 176.0;
 const CARD_TEXT_H: f32 = 48.0;
@@ -130,6 +130,9 @@ pub mod labels {
     pub const GO_ARTIST: &str = "👤  Ir para o artista";
     pub const DOWNLOAD: &str = "⬇  Baixar offline";
     pub const COPY_LINK: &str = "🔗  Copiar link";
+    /// v1.5: avaliação negativa no menu de qualquer música (listas, busca, fila).
+    pub const DISLIKE: &str = "👎  Não gostei";
+    pub const UNDISLIKE: &str = "👎  Remover Não gostei";
     pub const PLAY: &str = "▶  Reproduzir";
     pub const MORE: &str = "Mais opções";
 }
@@ -157,13 +160,28 @@ fn artist_items(ui: &mut Ui, artists: &[crate::models::ArtistRef], out: &mut Vec
     }
 }
 
+/// "Não gostei"/"Remover Não gostei" conforme a avaliação efetiva (sessão > linha).
+pub fn dislike_item(rows: RowLikes<'_>, track: &Track) -> (&'static str, LikeStatus) {
+    if rows.status(&track.video_id, track.like) == Some(LikeStatus::Dislike) {
+        (labels::UNDISLIKE, LikeStatus::Indifferent)
+    } else {
+        (labels::DISLIKE, LikeStatus::Dislike)
+    }
+}
+
 /// Menu único de música (clique direito e "⋮" em linhas, cards, fila e player).
-pub fn song_menu_items(ui: &mut Ui, track: &Track, extra: RowExtra<'_>, out: &mut Vec<Action>) {
+/// `rows`: avaliações da sessão; logado, o menu ganha "Não gostei" (v1.5). A barra
+/// do player passa [`RowLikes::NONE`] porque já tem os dois polegares.
+pub fn song_menu_items(ui: &mut Ui, track: &Track, extra: RowExtra<'_>, rows: RowLikes<'_>, out: &mut Vec<Action>) {
     let vid = track.video_id.clone();
     menu_item(ui, labels::RADIO, || Action::PlayTarget(song_radio(&track.video_id)), out);
     menu_item(ui, labels::PLAY_NEXT, || Action::PlayNext(Box::new(track.clone())), out);
     menu_item(ui, labels::ENQUEUE, || Action::Enqueue(Box::new(track.clone())), out);
     menu_item(ui, labels::ADD_TO_PLAYLIST, || Action::add_to_playlist(track), out);
+    if rows.logged_in {
+        let (label, status) = dislike_item(rows, track);
+        menu_item(ui, label, || Action::SetLike { video_id: vid.clone(), status }, out);
+    }
     ui.separator();
     match (&track.album_id, &track.album) {
         (Some(id), _) => menu_item(ui, labels::GO_ALBUM, || Action::Browse(BrowseTarget::new(id.clone())), out),
@@ -244,9 +262,9 @@ fn has_menu(item: &MediaItem) -> bool {
 }
 
 /// Menu do item (música ou coleção).
-fn item_menu_items(ui: &mut Ui, item: &MediaItem, out: &mut Vec<Action>) {
+fn item_menu_items(ui: &mut Ui, item: &MediaItem, rows: RowLikes<'_>, out: &mut Vec<Action>) {
     match (item.kind, Track::from_item(item)) {
-        (ItemKind::Song | ItemKind::Video, Some(t)) => song_menu_items(ui, &t, RowExtra::None, out),
+        (ItemKind::Song | ItemKind::Video, Some(t)) => song_menu_items(ui, &t, RowExtra::None, rows, out),
         _ => collection_menu_items(ui, item, out),
     }
 }
@@ -281,7 +299,7 @@ pub fn kebab(ui: &mut Ui, rect: Rect, id: egui::Id, show: bool, add: impl FnOnce
     hover_cursor(resp)
 }
 
-pub fn card(ui: &mut Ui, item: &MediaItem, thumbs: &mut ThumbCache, playing: Option<&str>, out: &mut Vec<Action>) {
+pub fn card(ui: &mut Ui, item: &MediaItem, thumbs: &mut ThumbCache, playing: Option<&str>, rows: RowLikes<'_>, out: &mut Vec<Action>) {
     if item.kind == ItemKind::Category {
         category_button(ui, item, out);
         return;
@@ -320,10 +338,10 @@ pub fn card(ui: &mut Ui, item: &MediaItem, thumbs: &mut ThumbCache, playing: Opt
         out.push(if on_play && item.is_playable() { Action::PlayItem(Box::new(item.clone())) } else { item_action(item) });
     }
     if has_menu(item) {
-        resp.context_menu(|ui| item_menu_items(ui, item, out));
+        resp.context_menu(|ui| item_menu_items(ui, item, rows, out));
         let k = Rect::from_center_size(img.right_top() + vec2(-20.0, 20.0), vec2(30.0, 30.0));
         kebab(ui, k, ui.scope_id().with(("card-menu", &item.title, &item.video_id, &item.browse)), hovered, |ui| {
-            item_menu_items(ui, item, out)
+            item_menu_items(ui, item, rows, out)
         });
     }
 }
@@ -399,10 +417,10 @@ pub fn list_row(
         out.push(item_action(item));
     }
     if has_menu(item) {
-        resp.context_menu(|ui| item_menu_items(ui, item, out));
+        resp.context_menu(|ui| item_menu_items(ui, item, rows, out));
         let k = Rect::from_center_size(pos2(rect.right() - 20.0, rect.center().y), vec2(30.0, 30.0));
         kebab(ui, k, ui.scope_id().with(("row-menu", &item.title, &item.video_id, &item.browse)), hovered, |ui| {
-            item_menu_items(ui, item, out)
+            item_menu_items(ui, item, rows, out)
         });
     }
 }
@@ -529,8 +547,8 @@ pub fn track_row(
 
     // Botão "⋮" com o mesmo menu do clique direito.
     let menu_rect = Rect::from_center_size(pos2(rect.right() - menu_w / 2.0, cy), vec2(32.0, 32.0));
-    kebab(ui, menu_rect, ui.scope_id().with(("track-menu", idx)), hovered, |ui| song_menu_items(ui, t, extra, &mut out));
-    resp.context_menu(|ui| song_menu_items(ui, t, extra, &mut out));
+    kebab(ui, menu_rect, ui.scope_id().with(("track-menu", idx)), hovered, |ui| song_menu_items(ui, t, extra, rows, &mut out));
+    resp.context_menu(|ui| song_menu_items(ui, t, extra, rows, &mut out));
     (hover_cursor(resp), out)
 }
 
@@ -615,9 +633,9 @@ pub fn sections(
         }
         section_header(ui, sec, out);
         match sec.layout {
-            SectionLayout::Carousel => carousel(ui, (salt, si), sec, thumbs, playing, out),
+            SectionLayout::Carousel => carousel(ui, (salt, si), sec, thumbs, playing, rows, out),
             SectionLayout::List => list_grid(ui, (salt, si), sec, thumbs, playing, rows, out),
-            SectionLayout::Grid => grid(ui, sec, thumbs, playing, out),
+            SectionLayout::Grid => grid(ui, sec, thumbs, playing, rows, out),
         }
         ui.add_space(SECTION_GAP);
     }
@@ -649,6 +667,7 @@ fn carousel(
     sec: &Section,
     thumbs: &mut ThumbCache,
     playing: Option<&str>,
+    rows: RowLikes<'_>,
     out: &mut Vec<Action>,
 ) {
     egui::ScrollArea::horizontal()
@@ -659,7 +678,7 @@ fn carousel(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 16.0;
                 for item in &sec.items {
-                    card(ui, item, thumbs, playing, out);
+                    card(ui, item, thumbs, playing, rows, out);
                 }
             });
             ui.add_space(12.0);
@@ -695,11 +714,11 @@ fn list_grid(
         });
 }
 
-fn grid(ui: &mut Ui, sec: &Section, thumbs: &mut ThumbCache, playing: Option<&str>, out: &mut Vec<Action>) {
+fn grid(ui: &mut Ui, sec: &Section, thumbs: &mut ThumbCache, playing: Option<&str>, rows: RowLikes<'_>, out: &mut Vec<Action>) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(16.0, 16.0);
         for item in &sec.items {
-            card(ui, item, thumbs, playing, out);
+            card(ui, item, thumbs, playing, rows, out);
         }
     });
 }

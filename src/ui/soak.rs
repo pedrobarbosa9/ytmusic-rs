@@ -70,6 +70,10 @@ pub struct TrayStats {
     pub played_secs: f32,
     pub ws_hidden: u64,
     pub private_hidden: u64,
+    /// `IsWindowVisible` com a janela oculta (cloak = verdadeiro; `SW_HIDE` = falso).
+    pub visible_hidden: bool,
+    /// Posição normal (`GetWindowPlacement`) igual antes de ocultar e depois de reabrir.
+    pub rect_kept: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -132,9 +136,11 @@ const CYCLE: &[Step] = &[
 const SETTLE: Duration = Duration::from_millis(1500);
 const STEP_TIMEOUT: Duration = Duration::from_secs(25);
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Sample {
     pub mem: ProcessMemory,
+    /// v1.5: heaps × regiões fora dos heaps × pilhas × SQLite (origem do privado).
+    pub detail: crate::util::sysinfo::MemoryBreakdown,
     /// Heap vivo do Rust (alocador contador).
     pub rust_heap: usize,
     /// Heap padrão do processo: (alocado, comprometido).
@@ -272,15 +278,62 @@ impl Soak {
         ));
         if let Some(t) = v.tray {
             self.lines.push(format!(
-                "          bandeja: {:.1} s oculta | frames {} | CPU {:.2}% | música andou {:.1} s | WS oculto {:.1} MB | privado {:.1} MB | mini-player {}",
+                "          bandeja: {:.1} s oculta | frames {} | CPU {:.2}% | música andou {:.1} s | WS oculto {:.1} MB | privado {:.1} MB | visível p/ o SO {} | posição mantida {} | mini-player {}",
                 t.hidden_secs,
                 t.frames,
                 t.cpu_pct,
                 t.played_secs,
                 t.ws_hidden as f64 / 1048576.0,
                 t.private_hidden as f64 / 1048576.0,
+                t.visible_hidden,
+                t.rect_kept,
                 v.mini
             ));
+        }
+        let mb = |b: usize| b as f64 / 1048576.0;
+        let d = &s.detail;
+        self.lines.push(format!(
+            "          memória: heaps {} = {:.1} MB | fora dos heaps {:.1} MB | pilhas {:.1} MB ({} threads) | DLLs graváveis {:.1} MB | SQLite {:.1} MB | handles {}",
+            d.heap_count,
+            mb(d.heaps_committed),
+            mb(d.outside_heaps()),
+            mb(d.stacks),
+            d.threads,
+            mb(d.image_private),
+            d.sqlite as f64 / 1048576.0,
+            d.handles
+        ));
+        if self.samples.is_empty() {
+            // Reservas grandes: quem existia antes da janela × quem veio com ela (driver).
+            let big: Vec<String> = d
+                .blocks
+                .iter()
+                .filter(|b| b.reserved >= crate::util::sysinfo::BIG_RESERVATION)
+                .map(|b| {
+                    let when = match crate::util::sysinfo::existed_at_startup(b.base) {
+                        Some(true) => "antes da janela",
+                        Some(false) => "criada depois da janela/OpenGL",
+                        None => "origem não anotada",
+                    };
+                    format!("{} MB reservados ({} MB comprometidos), {when}", b.reserved >> 20, b.committed >> 20)
+                })
+                .collect();
+            self.lines.push(format!(
+                "          reservas grandes: {} | driver OpenGL carregado: {}",
+                if big.is_empty() { "nenhuma".to_owned() } else { big.join("; ") },
+                crate::util::sysinfo::gl_driver().unwrap_or("não identificado")
+            ));
+        }
+        if let Some(prev) = self.samples.last() {
+            let grown = crate::util::sysinfo::grown_blocks(&prev.detail.blocks, &d.blocks, 6);
+            let list: Vec<String> = grown
+                .iter()
+                .map(|(b, g)| {
+                    let kind = if b.heap { "heap" } else if b.stack { "pilha" } else { "virtual" };
+                    format!("+{} KB {kind} (comprometido {} KB de {} KB)", g / 1024, b.committed / 1024, b.reserved / 1024)
+                })
+                .collect();
+            self.lines.push(format!("          cresceu desde o ciclo anterior: {}", if list.is_empty() { "nada".to_owned() } else { list.join(" | ") }));
         }
         tracing::info!("{}", self.lines.last().expect("linha"));
         self.samples.push(s);
@@ -304,6 +357,18 @@ impl Soak {
                 pv / n,
                 hp / n
             ));
+            let mb = |a: usize, b: usize| (b as f64 - a as f64) / 1048576.0 / n;
+            let (a, b) = (&first.detail, &last.detail);
+            self.lines.push(format!(
+                "por ciclo (MB): heaps {:+.2} | fora dos heaps {:+.2} | pilhas {:+.2} | DLLs graváveis {:+.2} | SQLite {:+.2} | threads {:+} | handles {:+}",
+                mb(a.heaps_committed, b.heaps_committed),
+                mb(a.outside_heaps(), b.outside_heaps()),
+                mb(a.stacks, b.stacks),
+                mb(a.image_private, b.image_private),
+                (b.sqlite - a.sqlite) as f64 / 1048576.0 / n,
+                b.threads as i64 - a.threads as i64,
+                b.handles as i64 - a.handles as i64
+            ));
         }
         let report = self.lines.join("\n");
         let path = crate::cache::paths::cache_dir().join("soak-report.txt");
@@ -324,6 +389,7 @@ pub fn sample_now(
     crate::util::sysinfo::compact_heap();
     let compacted = crate::util::sysinfo::process_heap().1;
     Sample {
+        detail: crate::util::sysinfo::memory_breakdown(),
         seen,
         rust_heap: crate::util::sysinfo::rust_heap_bytes(),
         process_heap,

@@ -35,6 +35,15 @@
 //!
 //! - **Limite de duração** (`nightbot_max_minutes`): pedido mais longo é pulado
 //!   (sai do Nightbot como concluído) e o pool não sorteia músicas acima dele.
+//! - **Faixa indisponível (v1.5)**: o player avisa com [`PlayerEvent::Unavailable`]
+//!   (removida, privada, bloqueada na região, extração impossível — nunca falha de
+//!   rede). Pedido do chat: concluído no Nightbot (`skip`/`DELETE`) para não voltar
+//!   no próximo ciclo e **nunca** entra no pool. Sorteado do pool/playlist reserva:
+//!   consumido e fora do sorteio pelo resto da sessão. O videoId fica marcado na
+//!   sessão (outro pedido da mesma música é pulado e concluído sem tocar) e a tela
+//!   mostra um aviso curto (`NbStatus.notice`). Antes da v1.5 nada disso existia: o
+//!   pedido nunca virava `TrackChanged`, nunca era concluído e cada ciclo o
+//!   devolvia ao player — loop infinito de tentativas na mesma faixa.
 //!
 //! Tudo que é específico do serviço passa pelo [`SongRequestProvider`]
 //! (`NightbotProvider` hoje). Renovação de token: o refresh do Nightbot é de uso
@@ -62,6 +71,10 @@ const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const DONE_CAP: usize = 500;
 /// Conclusões guardadas para refazer (rede fora/429).
 const PENDING_CAP: usize = 20;
+/// videoIds indisponíveis lembrados na sessão.
+const FAILED_CAP: usize = 200;
+/// Quanto tempo o aviso de faixa indisponível fica na tela Song Request.
+pub const NOTICE_TTL: Duration = Duration::from_secs(30);
 
 /// Comandos da UI. `A` = credencial do provedor (Nightbot: tokens OAuth).
 pub enum NbCmd<A = NightbotAuth> {
@@ -70,8 +83,10 @@ pub enum NbCmd<A = NightbotAuth> {
     Activate(bool),
     Connected(Box<A>),
     Disconnect,
-    /// Pedido removido da fila do app: sai do Nightbot também.
-    Remove(String),
+    /// Pedido removido da fila do app: sai do Nightbot também. Leva a faixa (v1.5):
+    /// sorteado do pool, item da playlist reserva e AutoDJ (sem quem pediu) ficam
+    /// bloqueados por vídeo na sessão — o mesmo vídeo não volta sozinho com outro id.
+    Remove(Box<Track>),
     /// Pedido levado ao topo da fila do Nightbot ("Promover").
     Promote(String),
     /// Esvazia o pool comunitário.
@@ -102,6 +117,31 @@ pub struct NbStatus {
     pub pool_on: bool,
     /// A próxima faixa entregue ao player saiu do pool (fila do chat vazia).
     pub pool_active: bool,
+    /// v1.5: aviso curto (faixa indisponível pulada) e até quando mostrar.
+    pub notice: Option<(String, Instant)>,
+}
+
+impl NbStatus {
+    /// Aviso ainda válido para a tela.
+    pub fn notice_text(&self, now: Instant) -> Option<&str> {
+        self.notice.as_ref().filter(|(_, until)| now < *until).map(|(t, _)| t.as_str())
+    }
+}
+
+/// Texto do aviso de faixa indisponível (título cortado; quem pediu, se houver).
+pub fn unavailable_notice(t: &Track, source: RequestSource) -> String {
+    let mut title: String = t.title.chars().filter(|c| !c.is_control()).take(80).collect();
+    if title.is_empty() {
+        title = t.video_id.clone();
+    }
+    match source {
+        RequestSource::Current | RequestSource::Queue => match t.request.as_ref().and_then(|r| r.user.as_deref()).filter(|u| !u.is_empty()) {
+            Some(u) => format!("Pedido indisponível pulado: \"{title}\" (de @{u})"),
+            None => format!("Pedido indisponível pulado: \"{title}\""),
+        },
+        RequestSource::Pool => format!("Música do pool indisponível pulada: \"{title}\""),
+        RequestSource::Playlist => format!("Música da playlist reserva indisponível pulada: \"{title}\""),
+    }
 }
 
 #[derive(Clone)]
@@ -168,6 +208,8 @@ impl NightbotHandle {
             next_poll: Instant::now(),
             rate_until: None,
             pending_done: Vec::new(),
+            blocked_videos: VecDeque::new(),
+            unavailable: VecDeque::new(),
             cleared: true,
         };
         rt.spawn(task.run(rx, events));
@@ -282,6 +324,12 @@ struct SyncTask<P: SongRequestProvider> {
     rate_until: Option<Instant>,
     /// Conclusões que falharam por rede/429 (refeitas no próximo ciclo).
     pending_done: Vec<SongRequest>,
+    /// videoIds que não voltam sozinhos ao player nesta sessão: os que o player não
+    /// conseguiu tocar (indisponíveis; nem por outro pedido) e os que vinham de uma
+    /// fonte automática (pool, playlist reserva, AutoDJ) e foram removidos à mão.
+    blocked_videos: VecDeque<String>,
+    /// Subconjunto de `blocked_videos`: indisponíveis (vale contra qualquer pedido).
+    unavailable: VecDeque<String>,
     /// O player está sem pedidos pendentes (nada a limpar ao desligar).
     cleared: bool,
 }
@@ -329,6 +377,66 @@ impl<P: SongRequestProvider> SyncTask<P> {
                 self.done.pop_front();
             }
         }
+    }
+
+    fn is_blocked_video(&self, video_id: &str) -> bool {
+        self.blocked_videos.iter().any(|v| v == video_id)
+    }
+
+    fn block_video(&mut self, video_id: &str) {
+        if !self.is_blocked_video(video_id) {
+            self.blocked_videos.push_back(video_id.to_owned());
+            if self.blocked_videos.len() > FAILED_CAP {
+                self.blocked_videos.pop_front();
+            }
+        }
+    }
+
+    /// O player não conseguiu tocar `t` (v1.5): conclui/descarta sem reenviar.
+    async fn on_unavailable(&mut self, t: Track) {
+        let Some(r) = t.request.clone() else { return };
+        self.block_video(&t.video_id);
+        if !self.failed_here(&t.video_id) {
+            self.unavailable.push_back(t.video_id.clone());
+            if self.unavailable.len() > FAILED_CAP {
+                self.unavailable.pop_front();
+            }
+        }
+        self.drawn.insert(t.video_id.clone());
+        if self.pool_rescue.as_deref() == Some(t.video_id.as_str()) {
+            self.pool_rescue = None;
+        }
+        if self.playing.as_ref().is_some_and(|p| p.id == r.id) {
+            self.playing = None;
+        }
+        if self.reserve.as_ref().and_then(|x| x.request.as_ref()).is_some_and(|x| x.id == r.id) {
+            self.reserve = None;
+        }
+        let text = unavailable_notice(&t, r.source);
+        tracing::info!("{} (o player não conseguiu tocar)", match r.source {
+            RequestSource::Current | RequestSource::Queue => "pedido indisponível concluído no Nightbot",
+            RequestSource::Pool => "sorteado do pool indisponível descartado",
+            RequestSource::Playlist => "item da playlist reserva indisponível descartado",
+        });
+        self.set_status(|s| s.notice = Some((text, Instant::now() + NOTICE_TTL)));
+        // Pedido do chat: sai do Nightbot (skip se é o atual, DELETE se está na fila)
+        // e nunca entra no pool; pool/reserva: só fica marcado como concluído.
+        self.complete(r).await;
+        self.poll_soon();
+    }
+
+    /// Pedido que não deve voltar ao player: música indisponível nesta sessão (de
+    /// qualquer pedido) ou AutoDJ (sem quem pediu) de um vídeo bloqueado. Um pedido
+    /// do chat de uma música só removida à mão (não indisponível) continua valendo:
+    /// é um pedido novo de alguém.
+    fn unavailable_video(&self, t: &Track) -> bool {
+        let auto = t.request.as_ref().is_some_and(|r| r.user.is_none() || is_local_reserve(r));
+        self.is_blocked_video(&t.video_id) && (auto || self.failed_here(&t.video_id))
+    }
+
+    /// O player falhou com este vídeo nesta sessão (indisponível).
+    fn failed_here(&self, video_id: &str) -> bool {
+        self.unavailable.iter().any(|v| v == video_id)
     }
 
     fn rand(&mut self) -> u64 {
@@ -427,19 +535,23 @@ impl<P: SongRequestProvider> SyncTask<P> {
                     st.error = None;
                 });
             }
-            NbCmd::Remove(id) => {
-                if self.reserve.as_ref().and_then(|t| t.request.as_ref()).is_some_and(|r| r.id == id) {
+            NbCmd::Remove(t) => {
+                let Some(r) = t.request.clone() else { return };
+                if self.reserve.as_ref().and_then(|x| x.request.as_ref()).is_some_and(|x| x.id == r.id) {
                     self.reserve = None;
                 }
-                let source = if id.starts_with("pool.") {
-                    RequestSource::Pool
-                } else if id.starts_with("pl.") {
-                    RequestSource::Playlist
-                } else {
-                    RequestSource::Queue
-                };
-                self.mark_done(&id);
-                self.complete(SongRequest { id, user: None, source }).await;
+                // Fonte automática (pool, playlist reserva, AutoDJ sem quem pediu): o
+                // mesmo vídeo voltaria com outro id no próximo sorteio/ciclo.
+                if is_local_reserve(&r) || r.user.is_none() {
+                    self.block_video(&t.video_id);
+                    self.drawn.insert(t.video_id.clone());
+                }
+                if self.playing.as_ref().is_some_and(|p| p.id == r.id) {
+                    self.playing = None;
+                }
+                self.mark_done(&r.id);
+                self.complete(r).await;
+                self.poll_soon();
             }
             NbCmd::Promote(id) => {
                 if self.rate_limited() || !self.provider.ready() {
@@ -470,7 +582,8 @@ impl<P: SongRequestProvider> SyncTask<P> {
             }
             NbCmd::PoolRemove(video_id) => {
                 self.pool.pool_remove(&video_id);
-                self.drawn.remove(&video_id);
+                // Fora do pool e da sessão (um ciclo em voo ou o resgate não a trazem de volta).
+                self.block_video(&video_id);
                 if self.reserve.as_ref().is_some_and(|t| t.video_id == video_id && self.reserve_is(RequestSource::Pool)) {
                     self.reserve = None;
                     self.poll_soon();
@@ -492,6 +605,11 @@ impl<P: SongRequestProvider> SyncTask<P> {
                     self.set_status(|s| s.error = Some("Essa música não está mais no pool".into()));
                     return;
                 };
+                if self.failed_here(&video_id) {
+                    let text = "Essa música está indisponível (já falhou nesta sessão)".to_owned();
+                    self.set_status(|s| s.notice = Some((text, Instant::now() + NOTICE_TTL)));
+                    return;
+                }
                 self.reserve_seq += 1;
                 self.drawn.insert(e.video_id.clone());
                 self.last_drawn = Some(e.video_id.clone());
@@ -568,6 +686,7 @@ impl<P: SongRequestProvider> SyncTask<P> {
                 }
                 self.playing = new;
             }
+            PlayerEvent::Unavailable(t) => self.on_unavailable(*t).await,
             PlayerEvent::Stopped => {
                 // Fim da fila (o próximo ciclo entrega o sorteado e o player ocioso
                 // começa) ou timer "fim da faixa" (parar é o que o usuário quer).
@@ -618,6 +737,18 @@ impl<P: SongRequestProvider> SyncTask<P> {
                     .collect();
                 for r in long {
                     tracing::info!("pedido acima do limite de duração pulado");
+                    self.mark_done(&r.id);
+                    self.complete(r).await;
+                }
+                // Música que já falhou nesta sessão (outro pedido dela): pulada e
+                // concluída sem voltar ao player (v1.5, trava contra loop).
+                let failed: Vec<SongRequest> = plan(&state, self.fallback, &|id| self.is_done(id))
+                    .into_iter()
+                    .filter(|t| self.unavailable_video(t))
+                    .filter_map(|t| t.request)
+                    .collect();
+                for r in failed {
+                    tracing::info!("pedido de uma música indisponível pulado");
                     self.mark_done(&r.id);
                     self.complete(r).await;
                 }
@@ -680,7 +811,8 @@ impl<P: SongRequestProvider> SyncTask<P> {
             return true;
         }
         let max = self.max_len;
-        let mut entries: Vec<PoolEntry> = self.pool.pool_list().into_iter().filter(|e| !too_long(e.duration, max)).collect();
+        let mut entries: Vec<PoolEntry> =
+            self.pool.pool_list().into_iter().filter(|e| !too_long(e.duration, max) && !self.is_blocked_video(&e.video_id)).collect();
         if entries.len() > 1 {
             if let Some(a) = avoid {
                 entries.retain(|e| e.video_id != a);
@@ -703,8 +835,12 @@ impl<P: SongRequestProvider> SyncTask<P> {
         match self.provider.reserve_random().await {
             Ok(items) => {
                 let max = self.max_len;
-                if let Some(mut t) =
-                    items.into_iter().filter(|i| !too_long(i.duration, max)).find_map(|i| i.to_track(RequestSource::Playlist))
+                let failed = &self.blocked_videos;
+                if let Some(mut t) = items
+                    .into_iter()
+                    .filter(|i| !too_long(i.duration, max))
+                    .find_map(|i| i.to_track(RequestSource::Playlist))
+                    .filter(|t| !failed.iter().any(|v| *v == t.video_id))
                 {
                     // Id único por vez que a reserva toca (a mesma música pode voltar depois).
                     self.reserve_seq += 1;
@@ -720,38 +856,55 @@ impl<P: SongRequestProvider> SyncTask<P> {
         }
     }
 
-    /// Pedido tocado/pulado: avança o Nightbot sem mexer na música de outra pessoa.
+    /// Aviso curto na tela Song Request (some sozinho em [`NOTICE_TTL`]).
+    fn notice(&self, text: String) {
+        self.set_status(|s| s.notice = Some((text, Instant::now() + NOTICE_TTL)));
+    }
+
+    /// Pedido tocado/pulado/removido/indisponível: avança o Nightbot **no servidor**
+    /// (`skip` se é o atual, `DELETE` se está na fila) sem mexer na música de outra
+    /// pessoa. O id já entra em `done` antes da chamada, então o próximo ciclo nunca
+    /// o devolve ao player, mesmo que o servidor ainda o liste. v1.5: nada fica em
+    /// silêncio — sem conta pronta, sem conexão, 429 ou 5xx = conclusão adiada (refeita
+    /// no início de cada ciclo, com aviso); recusa definitiva = aviso para remover no
+    /// painel do Nightbot.
     async fn complete(&mut self, r: SongRequest) {
         self.mark_done(&r.id);
         if is_local_reserve(&r) {
             return;
         }
-        if self.rate_limited() {
+        if self.rate_limited() || !self.provider.ready() {
             self.defer(r);
-            return;
-        }
-        if !self.provider.ready() {
             return;
         }
         // Token recusado no meio do caminho: o provedor renova uma vez e refaz.
         let result = self.provider.finish(&r.id).await;
+        let name = self.provider.name();
         match result {
-            Ok(()) => tracing::info!("pedido do {} concluído", self.provider.name()),
-            Err(NbError::Unauthorized) => self.mark_broken(),
-            Err(NbError::Network(e)) => {
-                tracing::warn!("Nightbot sem conexão ao concluir o pedido ({e}); tento de novo");
+            Ok(()) => tracing::info!("pedido do {name} concluído"),
+            Err(NbError::Unauthorized) => {
+                self.mark_broken();
                 self.defer(r);
             }
+            Err(NbError::Network(e)) => {
+                tracing::warn!("{name} sem conexão ao concluir o pedido ({e}); tento de novo");
+                self.defer(r);
+                self.notice(format!("Sem conexão com o {name}: o pedido sai da fila de lá quando a conexão voltar"));
+            }
             Err(NbError::RateLimited(d)) => {
-                tracing::warn!("Nightbot pediu para esperar {} s; concluo o pedido depois", d.as_secs());
+                tracing::warn!("{name} pediu para esperar {} s; concluo o pedido depois", d.as_secs());
                 self.rate_until = Some(Instant::now() + d);
                 self.defer(r);
             }
             Err(e @ NbError::Status(500..=599, _)) => {
-                tracing::warn!("concluir pedido no Nightbot: {e}; tento de novo");
+                tracing::warn!("concluir pedido no {name}: {e}; tento de novo");
                 self.defer(r);
+                self.notice(format!("O {name} está instável: o pedido sai da fila de lá na próxima tentativa"));
             }
-            Err(e) => tracing::warn!("concluir pedido no Nightbot: {e}"),
+            Err(e) => {
+                tracing::warn!("concluir pedido no {name}: {e}");
+                self.notice(format!("O {name} recusou tirar o pedido da fila ({e}): remova-o no painel do {name}. Aqui ele não volta."));
+            }
         }
         // A fila mudou: atualiza logo (respeitando um 429).
         let soon = Instant::now() + Duration::from_secs(1);

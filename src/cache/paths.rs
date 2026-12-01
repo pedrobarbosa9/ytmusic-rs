@@ -12,9 +12,20 @@ fn data_override(sub: &str) -> Option<PathBuf> {
     std::env::var_os("YTMUSIC_DATA_DIR").filter(|v| !v.is_empty()).map(|v| PathBuf::from(v).join(sub))
 }
 
-/// Configuração persistente (sessão criptografada, preferências).
+/// Configuração persistente (sessão e token do Nightbot criptografados, temas,
+/// arquivos do OBS). v1.5: criada **já** com a ACL só do usuário
+/// (`secure_store::create_private_dir`) por qualquer processo que chegue
+/// primeiro — app, `--login`, importação de cookies, testes —, nunca com a
+/// herdada de `%APPDATA%`.
 pub fn config_dir() -> PathBuf {
-    ensure(data_override("config").unwrap_or_else(|| dirs::config_dir().unwrap_or_else(std::env::temp_dir).join(APP_DIR)))
+    let dir = data_override("config").unwrap_or_else(|| dirs::config_dir().unwrap_or_else(std::env::temp_dir).join(APP_DIR));
+    if !dir.is_dir() {
+        if let Err(e) = crate::auth::secure_store::create_private_dir(&dir) {
+            tracing::warn!("pasta de configuração privada: {}", crate::util::redact::error(&e));
+            let _ = std::fs::create_dir_all(&dir);
+        }
+    }
+    dir
 }
 
 /// Cache descartável (URLs resolvidas, log).

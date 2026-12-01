@@ -97,14 +97,8 @@ pub(crate) fn save_to(path: &std::path::Path, auth: &NightbotAuth) -> Result<()>
     let blob = secure_store::protect_with(&json, secure_store::NIGHTBOT_ENTROPY);
     json.zeroize();
     let blob = blob?;
-    if let Some(dir) = path.parent() {
-        secure_store::restrict_permissions(dir);
-    }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, blob).context("falha ao gravar o token do Nightbot")?;
-    secure_store::restrict_permissions(&tmp);
-    std::fs::rename(&tmp, path).context("falha ao gravar o token do Nightbot")?;
-    Ok(())
+    // v1.5: pasta e temporário já nascem com a ACL só do usuário.
+    secure_store::write_private(path, &blob).context("falha ao gravar o token do Nightbot")
 }
 
 pub(crate) fn load_from(path: &std::path::Path) -> Option<NightbotAuth> {

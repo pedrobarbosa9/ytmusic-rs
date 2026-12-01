@@ -1,5 +1,6 @@
 //! Integração nativa com o Windows: SMTC (overlay de mídia + teclas físicas),
-//! bandeja do sistema, atalhos globais, Discord Rich Presence e o desligamento
+//! bandeja do sistema, atalhos globais, Discord Rich Presence, botões e
+//! progresso na barra de tarefas e "impedir a suspensão" (v1.5) e o desligamento
 //! ordenado (estado do player salvo no SQLite).
 //!
 //! Tudo que precisa funcionar com a janela oculta roda fora da thread da UI:
@@ -14,7 +15,9 @@ pub mod discord;
 pub mod instance;
 #[cfg(windows)]
 mod media;
+pub mod power;
 pub mod shell;
+pub mod taskbar;
 #[cfg(windows)]
 pub mod tray;
 pub mod window;
@@ -115,6 +118,8 @@ struct Bridge {
     smtc: Option<media::Smtc>,
     discord: discord::Presence,
     published: Published,
+    /// "Impedir a suspensão" (pedido da thread `ytm-os`, que vive o processo todo).
+    power: power::KeepAwake,
 }
 
 impl Bridge {
@@ -141,6 +146,7 @@ impl Bridge {
             smtc,
             discord,
             published: Published::default(),
+            power: power::KeepAwake::new(),
         }
     }
 
@@ -268,6 +274,8 @@ impl Bridge {
             self.published.position = status.position;
             self.published.at = Some(Instant::now());
         }
+        self.power.update(self.ctx.settings.keep_awake, state);
+        taskbar::publish(taskbar::state_for(state, track.is_some(), status.position, duration));
     }
 }
 

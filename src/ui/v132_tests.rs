@@ -232,7 +232,7 @@ fn queue_harness(autoplay: bool, tracks: Vec<Track>) -> Harness<'static, QueueSt
             }
             egui::CentralPanel::default().show(ui, |ui| {
                 let thumbs = s.thumbs.as_mut().unwrap();
-                queue::show(ui, &s.view, &mut s.st, thumbs, None, &mut s.out);
+                queue::show(ui, &s.view, &mut s.st, thumbs, None, queue::QueueLikes::NONE, &mut s.out);
             });
         },
         QueueState { view, st, thumbs: Some(thumbs), out: Vec::new() },

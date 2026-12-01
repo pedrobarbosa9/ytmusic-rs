@@ -8,16 +8,22 @@
 //!
 //! v1.3.5: só a atual e as próximas (sem o histórico do que já tocou) e nenhum
 //! pedido/sorteado na lista, nem como faixa atual.
+//!
+//! v1.5: o que já tocou volta atrás de um cabeçalho discreto e recolhível no
+//! topo ("Mostrar N faixas anteriores", fechado por padrão), para voltar a uma
+//! faixa recém-tocada sem sair da tela; cada linha mostra a avaliação (polegar
+//! cheio = Gostei, 👎 apagado = Não gostei) quando ela é conhecida.
 
 use eframe::egui::{self, pos2, vec2, CursorIcon, Rect, Sense, Ui};
 
 use super::actions::Action;
+use super::likes::{self, RowLikes};
 use super::song_request::{self, Summary};
 use super::theme;
 use super::thumbs::ThumbCache;
 use super::widgets::{song_menu_items, text_line, thumb, RowExtra};
 use crate::audio::controller::PlayerView;
-use crate::models::{fmt_duration, RequestSource, Track};
+use crate::models::{fmt_duration, LikeStatus, RequestSource, Track};
 
 const ROW_H: f32 = 56.0;
 /// Título + artista + espaços abaixo da capa.
@@ -32,6 +38,45 @@ pub struct QueueUi {
     pub scroll_to_current: bool,
     /// Espelho de `Settings::autoplay` (o app atualiza a cada frame).
     pub autoplay: bool,
+    /// v1.5: faixas anteriores à vista (cabeçalho recolhível; fechado por padrão).
+    pub show_previous: bool,
+}
+
+/// Avaliações das linhas da fila (v1.5): a da sessão ([`likes::Likes`]) vence a
+/// da linha (`Track::like`, vinda da página de onde a fila saiu), que vence a da
+/// faixa atual lida no `next` (`WatchInfo::like_status`; o `next` não traz a
+/// avaliação das outras faixas da fila).
+#[derive(Clone, Copy)]
+pub struct QueueLikes<'a> {
+    pub rows: RowLikes<'a>,
+    /// (videoId da faixa atual, avaliação dela no `next`).
+    pub current: Option<(&'a str, LikeStatus)>,
+}
+
+impl QueueLikes<'_> {
+    #[cfg(test)]
+    pub const NONE: QueueLikes<'static> = QueueLikes { rows: RowLikes::NONE, current: None };
+
+    pub fn status(&self, t: &Track) -> Option<LikeStatus> {
+        let row = t.like.or_else(|| self.current.filter(|(id, _)| *id == t.video_id).map(|(_, s)| s));
+        self.rows.status(&t.video_id, row)
+    }
+}
+
+/// Texto do cabeçalho das faixas anteriores.
+pub fn previous_label(n: usize, open: bool) -> String {
+    match (open, n) {
+        (true, _) => "⏮  Ocultar faixas anteriores".to_owned(),
+        (false, 1) => "⏮  Mostrar 1 faixa anterior".to_owned(),
+        (false, n) => format!("⏮  Mostrar {n} faixas anteriores"),
+    }
+}
+
+/// O que já tocou (antes da atual), sem pedidos do chat/pool, na ordem da fila.
+pub fn previous_rows(view: &PlayerView) -> Vec<usize> {
+    let q = &view.queue;
+    let upto = q.index.unwrap_or(0).min(q.items.len());
+    (0..upto).filter(|&i| q.items[i].request.is_none()).collect()
 }
 
 pub const AUTOPLAY: &str = "Reprodução automática";
@@ -60,7 +105,15 @@ pub fn visible_rows(view: &PlayerView) -> Vec<usize> {
     (from..q.items.len()).filter(|&i| q.items[i].request.is_none()).collect()
 }
 
-pub fn show(ui: &mut Ui, view: &PlayerView, st: &mut QueueUi, thumbs: &mut ThumbCache, nb: Option<&Summary>, out: &mut Vec<Action>) {
+pub fn show(
+    ui: &mut Ui,
+    view: &PlayerView,
+    st: &mut QueueUi,
+    thumbs: &mut ThumbCache,
+    nb: Option<&Summary>,
+    likes: QueueLikes<'_>,
+    out: &mut Vec<Action>,
+) {
     let q = &view.queue;
     if let Some(nb) = nb {
         song_request::queue_card(ui, nb, out);
@@ -102,16 +155,31 @@ pub fn show(ui: &mut Ui, view: &PlayerView, st: &mut QueueUi, thumbs: &mut Thumb
         });
     });
     ui.add_space(6.0);
-    let rows = visible_rows(view);
-    if rows.is_empty() {
+    let upcoming = visible_rows(view);
+    if upcoming.is_empty() {
         ui.label(egui::RichText::new(if view.loading { "Carregando fila…" } else { "A fila está vazia" }).color(theme::text_dim()));
         return;
     }
-    let save = egui::Button::new(egui::RichText::new(SAVE_QUEUE).font(theme::font(12.0)).color(theme::text_dim())).frame(false);
-    if ui.add(save).on_hover_text("Cria uma playlist na sua conta com as músicas da fila (sem repetidas)").on_hover_cursor(CursorIcon::PointingHand).clicked() {
-        out.push(Action::SaveQueueAsPlaylist);
-    }
+    let previous = previous_rows(view);
+    ui.horizontal(|ui| {
+        let save = egui::Button::new(egui::RichText::new(SAVE_QUEUE).font(theme::font(12.0)).color(theme::text_dim())).frame(false);
+        if ui.add(save).on_hover_text("Cria uma playlist na sua conta com as músicas da fila (sem repetidas)").on_hover_cursor(CursorIcon::PointingHand).clicked() {
+            out.push(Action::SaveQueueAsPlaylist);
+        }
+        if !previous.is_empty() {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let text = previous_label(previous.len(), st.show_previous);
+                let b = egui::Button::new(egui::RichText::new(text).font(theme::font(12.0)).color(theme::text_dim())).frame(false);
+                if ui.add(b).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                    st.show_previous = !st.show_previous;
+                    // Abrindo: a atual continua à vista, com as anteriores logo acima.
+                    st.scroll_to_current = true;
+                }
+            });
+        }
+    });
     ui.add_space(4.0);
+    let rows: Vec<usize> = if st.show_previous { previous.iter().chain(&upcoming).copied().collect() } else { upcoming };
 
     let (pointer, released) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_released()));
     st.drop_at = None;
@@ -148,10 +216,21 @@ pub fn show(ui: &mut Ui, view: &PlayerView, st: &mut QueueUi, thumbs: &mut Thumb
             }
             let img = Rect::from_min_size(rect.min + vec2(6.0, 8.0), vec2(40.0, 40.0));
             thumb(ui, thumbs, t.thumbnail.as_deref(), img, 3);
+            let played = q.index.is_some_and(|c| i < c);
+            if played {
+                // Já tocou: capa apagada, como no site.
+                ui.painter().rect_filled(img, 3, theme::scrim());
+            }
             let x = img.right() + 10.0;
             let dur = t.duration.map(fmt_duration).unwrap_or_default();
-            let w = rect.right() - x - 52.0;
-            let color = if current { theme::accent() } else { theme::text() };
+            let w = rect.right() - x - 52.0 - likes::BUTTON_W;
+            let color = if current {
+                theme::accent()
+            } else if played {
+                theme::text_dim()
+            } else {
+                theme::text()
+            };
             text_line(ui, pos2(x, rect.top() + 10.0), &t.title, theme::font_bold(14.0), color, w);
             let sub = if t.is_video && t.request.is_none() { format!("▶ {}", t.artist) } else { subtitle(t) };
             text_line(ui, pos2(x, rect.top() + 30.0), &sub, theme::font(12.0), theme::text_dim(), w);
@@ -162,9 +241,20 @@ pub fn show(ui: &mut Ui, view: &PlayerView, st: &mut QueueUi, thumbs: &mut Thumb
                 theme::font(12.0),
                 theme::text_dim(),
             );
+            // Avaliação: polegar cheio se curtida; vazado ao passar o mouse (logado);
+            // "Não gostei" aparece apagado.
+            let status = likes.status(t);
+            let like_center = pos2(rect.right() - 48.0 - likes::BUTTON_W / 2.0, rect.center().y);
+            let hovered = resp.hovered();
+            let bid = ui.scope_id().with(("queue-like", i, &t.video_id));
+            if let Some(s) = likes::row_button(ui, like_center, bid, status, hovered, likes.rows.logged_in) {
+                out.push(Action::SetLike { video_id: t.video_id.clone(), status: s });
+            } else if status == Some(LikeStatus::Dislike) && !hovered {
+                ui.painter().text(like_center, egui::Align2::CENTER_CENTER, "👎", theme::font(12.0), theme::text_dim());
+            }
             let resp = resp.on_hover_cursor(if st.dragging.is_some() { CursorIcon::Grabbing } else { CursorIcon::PointingHand });
             resp.context_menu(|ui| {
-                song_menu_items(ui, t, RowExtra::None, out);
+                song_menu_items(ui, t, RowExtra::None, likes.rows, out);
                 if let Some(r) = &t.request {
                     ui.separator();
                     // Promover só faz sentido para quem ainda espera na fila do Nightbot.

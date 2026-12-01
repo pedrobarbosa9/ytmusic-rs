@@ -61,6 +61,8 @@ fn main() -> anyhow::Result<()> {
         }
         // Teste de estresse de navegação/memória: `--soak 5`.
         Some("--soak") => {
+            // Reservas de memória que já existem antes da janela/OpenGL (relatório).
+            util::sysinfo::mark_startup();
             let cycles = args.next().and_then(|n| n.parse().ok()).unwrap_or(5);
             run_app(ui::StartOptions { soak_cycles: Some(cycles), ..Default::default() })
         }
@@ -105,7 +107,8 @@ fn login_and_save() -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     println!("Janela de login aberta: entre com a conta Google e aguarde o YouTube Music carregar.");
     let session = rt.block_on(auth::webview::login_via_webview())?;
-    auth::session::save(&session)?;
+    // v1.5: endurece a pasta/arquivos antigos e grava já com a ACL restrita.
+    auth::session::save_login(&session)?;
     // Só metadados: quantidade de cookies e origem (nunca nomes de valor nem valores).
     println!(
         "Sessão salva com DPAPI em {} ({} cookies, origem {:?}).",

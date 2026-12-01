@@ -1,13 +1,22 @@
 //! Saída de áudio (rodio/cpal) com desligamento automático quando ocioso.
 //!
 //! A fonte `Consumer` roda no callback do dispositivo e nunca bloqueia: puxa
-//! blocos PCM do canal, reamostra linearmente com estado contínuo para a taxa do
-//! dispositivo (sem cliques entre blocos/faixas), passa pelo equalizador,
-//! aplica volume logarítmico e um fade curto em pausa/retomada.
+//! blocos PCM do canal, reamostra com interpolação cúbica de Hermite e estado
+//! contínuo para a taxa do dispositivo (v1.5; sem cliques entre blocos/faixas,
+//! ver `resample.rs`), passa pelo equalizador, aplica volume logarítmico e um
+//! fade curto em pausa/retomada.
 //!
 //! Dispositivo: o escolhido nas Configurações (por nome) ou o padrão do
 //! sistema. Trocar reabre o stream na hora (o bloco em reprodução, ~90 ms, se
-//! perde); um dispositivo que sumiu (fone USB desconectado) cai no padrão.
+//! perde).
+//!
+//! Dispositivo que some no meio da música (v1.5): o WASAPI invalida o stream e o
+//! cpal para de chamar o callback (o rodio 0.20 só imprime o erro). O callback
+//! conta batidas em `Shared::out_beat`; sem batida por [`STALL`] com o stream
+//! aberto, o stream está morto. Se o escolhido sumiu e a opção "pausar se o
+//! dispositivo desconectar" está ligada, o player pausa e avisa
+//! ([`AudioEvent::DeviceLost`]) em vez de tocar nos alto-falantes; senão o
+//! stream reabre no padrão do sistema (antes ficava mudo até a próxima faixa).
 
 use std::sync::atomic::Ordering::*;
 use std::sync::Arc;
@@ -19,9 +28,82 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use super::engine::{AudioEvent, Chunk, PlaybackState, Shared};
 use super::eq::Equalizer;
+use super::resample::Hermite;
 
 /// Tempo pausado/parado antes de fechar o dispositivo (CPU ~0%).
 const IDLE_RELEASE: Duration = Duration::from_secs(5);
+/// Callback sem batida por este tempo com o stream aberto = stream morto
+/// (dispositivo removido/invalidado). O callback do WASAPI roda a cada ~10 ms.
+pub(crate) const STALL: Duration = Duration::from_millis(1500);
+/// Frames entre batidas do callback (~5 ms a 48 kHz).
+const BEAT_FRAMES: u32 = 256;
+
+/// Batidas do callback paradas por mais de [`STALL`]?
+pub(crate) struct Watchdog {
+    beat: u64,
+    since: Instant,
+}
+
+impl Watchdog {
+    pub(crate) fn new(beat: u64, now: Instant) -> Self {
+        Self { beat, since: now }
+    }
+
+    pub(crate) fn stalled(&mut self, beat: u64, now: Instant) -> bool {
+        if beat != self.beat {
+            self.beat = beat;
+            self.since = now;
+            return false;
+        }
+        now.duration_since(self.since) >= STALL
+    }
+}
+
+/// O que fazer quando o stream morre ou o dispositivo escolhido não está lá.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeviceAction {
+    /// Reabre (no escolhido, se voltou, ou no padrão do sistema).
+    Reopen,
+    /// Pausa e avisa (escolhido sumiu com "pausar se desconectar" ligado).
+    PauseLost,
+}
+
+/// Decisão pura (testada sem dispositivo): `wanted` vazio = "padrão do sistema",
+/// que nunca "some" (o Windows elege outro).
+pub(crate) fn device_action(wanted: &str, wanted_present: bool, pause_on_loss: bool) -> DeviceAction {
+    if !wanted.is_empty() && !wanted_present && pause_on_loss {
+        DeviceAction::PauseLost
+    } else {
+        DeviceAction::Reopen
+    }
+}
+
+/// Pausa o player porque a saída escolhida sumiu (como `AudioEngine::pause`) e
+/// avisa o controlador. Só avisa se havia algo tocando.
+pub(crate) fn pause_for_lost_device(shared: &Shared, events: &UnboundedSender<AudioEvent>) {
+    if matches!(shared.state(), PlaybackState::Playing | PlaybackState::Buffering | PlaybackState::Loading) {
+        shared.paused.store(true, Release);
+        shared.set_state(PlaybackState::Paused);
+        let name = shared.device.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        tracing::info!("saída de áudio escolhida desconectada: reprodução pausada");
+        let _ = events.send(AudioEvent::DeviceLost(name));
+    }
+}
+
+/// O callback parou (stream morto): pausa e avisa se o escolhido sumiu com a
+/// opção ligada; senão só registra (o laço reabre no escolhido ou no padrão).
+/// `present`: o dispositivo com esse nome está conectado? (no app, a lista do
+/// WASAPI; nos testes, um dispositivo simulado).
+pub(crate) fn handle_stall(shared: &Shared, events: &UnboundedSender<AudioEvent>, present: impl Fn(&str) -> bool) -> DeviceAction {
+    let wanted = shared.device.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let is_present = wanted.is_empty() || present(&wanted);
+    let action = device_action(&wanted, is_present, shared.pause_on_loss.load(Acquire));
+    match action {
+        DeviceAction::PauseLost => pause_for_lost_device(shared, events),
+        DeviceAction::Reopen => tracing::warn!("saída de áudio parou de responder; reabrindo"),
+    }
+    action
+}
 
 pub(crate) fn spawn(
     shared: Arc<Shared>,
@@ -41,9 +123,15 @@ fn output_loop(shared: Arc<Shared>, chunk_rx: Receiver<Chunk>, events: Unbounded
     let mut idle_since: Option<Instant> = None;
     let mut last_error_track = u64::MAX;
     let mut opened_gen = shared.device_gen.load(Acquire);
+    let mut watchdog = Watchdog::new(shared.out_beat.load(Acquire), Instant::now());
 
-    // Acorda a cada comando do motor ou, no máximo, a cada 1 s.
-    while !matches!(wake_rx.recv_timeout(Duration::from_millis(1000)), Err(RecvTimeoutError::Disconnected)) {
+    // Acorda a cada comando do motor ou, no máximo, a cada 1 s (0,5 s com o
+    // stream aberto, para notar o dispositivo removido em ~2 s).
+    loop {
+        let wait = if stream.is_some() { Duration::from_millis(500) } else { Duration::from_millis(1000) };
+        if matches!(wake_rx.recv_timeout(wait), Err(RecvTimeoutError::Disconnected)) {
+            break;
+        }
         let gen = shared.device_gen.load(Acquire);
         if gen != opened_gen {
             // Outro dispositivo escolhido: fecha já; reabre abaixo se estiver tocando.
@@ -52,14 +140,21 @@ fn output_loop(shared: Arc<Shared>, chunk_rx: Receiver<Chunk>, events: Unbounded
                 tracing::info!("saída de áudio: trocando de dispositivo");
             }
         }
+        if stream.is_some() && watchdog.stalled(shared.out_beat.load(Acquire), Instant::now()) {
+            // O callback parou: dispositivo removido/invalidado.
+            stream = None;
+            handle_stall(&shared, &events, |name| find_device(name).is_some());
+        }
         if shared.wants_output() {
             idle_since = None;
             if stream.is_none() {
                 match open_stream(&shared, &chunk_rx, &events) {
-                    Ok(s) => {
+                    Ok(Some(s)) => {
                         tracing::debug!("saída de áudio aberta");
+                        watchdog = Watchdog::new(shared.out_beat.load(Acquire), Instant::now());
                         stream = Some(s);
                     }
+                    Ok(None) => pause_for_lost_device(&shared, &events),
                     Err(e) => {
                         let track = shared.track.load(Acquire);
                         if track != last_error_track {
@@ -99,11 +194,13 @@ fn find_device(name: &str) -> Option<rodio::cpal::Device> {
     rodio::cpal::default_host().output_devices().ok()?.find(|d| d.name().is_ok_and(|n| n == name))
 }
 
+/// `Ok(None)`: o dispositivo escolhido não está conectado e a opção "pausar se
+/// desconectar" pede para não cair nos alto-falantes.
 fn open_stream(
     shared: &Arc<Shared>,
     chunk_rx: &Receiver<Chunk>,
     events: &UnboundedSender<AudioEvent>,
-) -> anyhow::Result<(OutputStream, OutputStreamHandle)> {
+) -> anyhow::Result<Option<(OutputStream, OutputStreamHandle)>> {
     use rodio::cpal::traits::{DeviceTrait, HostTrait};
     let wanted = shared.device.lock().unwrap_or_else(|p| p.into_inner()).clone();
     let device = match wanted.as_str() {
@@ -111,6 +208,9 @@ fn open_stream(
         name => {
             let d = find_device(name);
             if d.is_none() {
+                if device_action(name, false, shared.pause_on_loss.load(Acquire)) == DeviceAction::PauseLost {
+                    return Ok(None);
+                }
                 tracing::warn!("dispositivo de áudio escolhido não encontrado; usando o padrão do sistema");
             }
             d
@@ -124,7 +224,7 @@ fn open_stream(
     let (stream, handle) = OutputStream::try_from_device(&device)?;
     handle.play_raw(Consumer::new(chunk_rx.clone(), shared.clone(), events.clone(), device_rate))?;
     tracing::debug!("saída de áudio a {device_rate} Hz");
-    Ok((stream, handle))
+    Ok(Some((stream, handle)))
 }
 
 struct Consumer {
@@ -140,10 +240,10 @@ struct Consumer {
     in_rate: u32,
     cur_track: u64,
 
-    // Reamostrador linear com estado entre blocos.
-    prev: [f32; 2],
-    next: [f32; 2],
-    frac: f64,
+    /// Reamostrador cúbico com estado entre blocos e faixas.
+    resampler: Hermite,
+    /// Frames desde a última batida em `Shared::out_beat`.
+    beat_frames: u32,
 
     gain: f32,
     gain_step: f32,
@@ -172,9 +272,8 @@ impl Consumer {
             in_rate: out_rate,
             // IDs de faixa começam em 1: força o evento Started na primeira faixa.
             cur_track: u64::MAX,
-            prev: [0.0; 2],
-            next: [0.0; 2],
-            frac: 1.0,
+            resampler: Hermite::new(),
+            beat_frames: 0,
             gain: 0.0,
             gain_step: 1.0 / (out_rate as f32 * 0.012), // fade de ~12 ms
             track_gain: 1.0,
@@ -271,22 +370,21 @@ impl Consumer {
 
     fn resampled_frame(&mut self) -> Option<[f32; 2]> {
         let step = self.in_rate as f64 / self.out_rate as f64;
-        while self.frac >= 1.0 {
+        while self.resampler.needs_input() {
             let f = self.pull_input()?; // underrun: estado preservado
-            self.prev = self.next;
-            self.next = f;
-            self.frac -= 1.0;
+            self.resampler.push(f);
         }
-        let t = self.frac as f32;
-        let out = [
-            self.prev[0] + (self.next[0] - self.prev[0]) * t,
-            self.prev[1] + (self.next[1] - self.prev[1]) * t,
-        ];
-        self.frac += step;
-        Some(out)
+        Some(self.resampler.output(step))
     }
 
     fn next_frame(&mut self) -> [f32; 2] {
+        // Batida do callback (mesmo pausado ou sem áudio): o supervisor da saída
+        // sabe que o dispositivo continua vivo.
+        self.beat_frames += 1;
+        if self.beat_frames >= BEAT_FRAMES {
+            self.beat_frames = 0;
+            self.shared.out_beat.fetch_add(1, Relaxed);
+        }
         let paused = self.shared.paused.load(Relaxed);
         // A rampa de ganho também suaviza a troca de normalização entre faixas.
         let target = if paused { 0.0 } else { self.shared.volume() * self.track_gain };
@@ -379,6 +477,65 @@ mod tests {
         let out: Vec<f32> = (&mut c).take(6000).collect();
         assert!(c.eq.is_active(), "configuração lida pelo callback");
         assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.0), "limitador segura o reforço do EQ");
+    }
+
+    /// v1.5: dispositivo simulado. O callback bate enquanto o "fone" está ligado;
+    /// desligado, o callback para (como o WASAPI invalidado), o supervisor percebe
+    /// em [`STALL`] e: com a opção ligada pausa e avisa uma vez; desligada (ou
+    /// "padrão do sistema"), reabre em vez de pausar.
+    #[test]
+    fn simulated_device_loss_pauses_or_reopens() {
+        use super::super::engine::Shared;
+        use super::{handle_stall, Consumer, DeviceAction, Watchdog, STALL};
+        use crate::audio::engine::AudioEvent;
+        use std::sync::atomic::Ordering::*;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let shared = Arc::new(Shared::for_tests());
+        *shared.device.lock().unwrap() = "Fone de ouvido (Bluetooth)".into();
+        shared.pause_on_loss.store(true, Release);
+        shared.set_state(super::PlaybackState::Playing);
+        let (_tx, rx) = crossbeam_channel::bounded(4);
+        let (ev, mut evr) = tokio::sync::mpsc::unbounded_channel();
+        let mut c = Consumer::new(rx, shared.clone(), ev.clone(), 48_000);
+
+        // Fone ligado: o callback roda e as batidas andam.
+        let t0 = Instant::now();
+        let mut dog = Watchdog::new(shared.out_beat.load(Acquire), t0);
+        for k in 1..=4u32 {
+            let _: Vec<f32> = (&mut c).take(2 * 480).collect(); // ~10 ms de callback
+            assert!(!dog.stalled(shared.out_beat.load(Acquire), t0 + Duration::from_millis(500 * k as u64)), "vivo");
+        }
+        assert!(shared.out_beat.load(Acquire) >= 3, "o callback bate mesmo sem áudio na fila");
+
+        // Fone desligado: o callback para de ser chamado.
+        let last = t0 + Duration::from_millis(2000);
+        assert!(!dog.stalled(shared.out_beat.load(Acquire), last + STALL / 2));
+        assert!(dog.stalled(shared.out_beat.load(Acquire), last + STALL + Duration::from_millis(10)), "morto após STALL");
+
+        let gone = |_: &str| false;
+        assert_eq!(handle_stall(&shared, &ev, gone), DeviceAction::PauseLost);
+        assert_eq!(shared.state(), super::PlaybackState::Paused);
+        assert!(shared.paused.load(Acquire));
+        assert!(matches!(evr.try_recv(), Ok(AudioEvent::DeviceLost(n)) if n == "Fone de ouvido (Bluetooth)"));
+        // Já pausado: nada de aviso repetido.
+        assert_eq!(handle_stall(&shared, &ev, gone), DeviceAction::PauseLost);
+        assert!(evr.try_recv().is_err());
+
+        // Opção desligada: reabre (som vai para o padrão do sistema), sem pausar.
+        shared.set_state(super::PlaybackState::Playing);
+        shared.paused.store(false, Release);
+        shared.pause_on_loss.store(false, Release);
+        assert_eq!(handle_stall(&shared, &ev, gone), DeviceAction::Reopen);
+        assert_eq!(shared.state(), super::PlaybackState::Playing);
+        // Opção ligada, mas o fone ainda está lá (stream travou por outro motivo): reabre.
+        shared.pause_on_loss.store(true, Release);
+        assert_eq!(handle_stall(&shared, &ev, |_| true), DeviceAction::Reopen);
+        // "Padrão do sistema" nunca pausa: o Windows elege outro dispositivo.
+        shared.device.lock().unwrap().clear();
+        assert_eq!(handle_stall(&shared, &ev, gone), DeviceAction::Reopen);
+        assert!(evr.try_recv().is_err());
     }
 
     #[test]

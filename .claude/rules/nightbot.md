@@ -22,7 +22,9 @@ Detalhes: `docs/ai/technical-map.md` §2 (`nightbot/`), §3 (`SongRequestProvide
 
 ## Pool comunitário (`nightbot_request_pool`)
 - Só entra música de pedido do chat que **terminou naturalmente** (`PlayerEvent::Finished`). Pulada (Próxima, tecla de mídia, atalho, bandeja, outra faixa, `Stop`, erro) nunca entra. Não troque isso por heurística de posição.
-- Sorteio sem repetição (`draw_from_pool`); pedido novo do chat fura o sorteado pendente; pool e playlist reserva não chamam a API ao concluir; `NbCmd::Remove` de um sorteado só impede que ele volte.
+- Faixa que não toca (v1.5): só por `PlayerEvent::Unavailable` → `SyncTask::on_unavailable`. Pedido do chat = `complete` (skip/DELETE) e **nunca** pool; pool/reserva = consumido e fora do sorteio na sessão (`blocked_videos`). Nunca reenvie ao player um videoId que falhou, nem crie nova tentativa por timer: o próximo ciclo só entrega o que ainda é tocável.
+- Sorteio sem repetição (`draw_from_pool`); pedido novo do chat fura o sorteado pendente; pool e playlist reserva não chamam a API ao concluir; `NbCmd::Remove(Box<Track>)` de um sorteado/reserva/AutoDJ bloqueia o **vídeo** na sessão (`blocked_videos`; com id novo ele voltaria) — de um pedido do chat, conclui no servidor (o mesmo vídeo pedido de novo por alguém é pedido novo).
+- Conclusão (`complete`) sempre chega ao servidor ou fica visível: id em `done` antes da chamada; sem conta pronta/rede/429/5xx = `defer` (refeito no início do ciclo); recusa definitiva = `NbStatus.notice`. Nunca deixe um `Err` só no log.
 
 ## Song Request por contexto (v1.4)
 - `NbCmd::Activate(bool)` é o único liga/desliga: estado de sessão (a tarefa começa inativa), nunca preferência salva. Inativa = sem polling, `clear_player` (pendentes saem; a faixa atual termina) e `pool_rescue` zerado — nada de pedido/pool entra num álbum do catálogo.

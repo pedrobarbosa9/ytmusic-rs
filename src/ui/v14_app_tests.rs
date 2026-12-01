@@ -445,3 +445,23 @@ fn v14_layout_updater_modal_and_inactive_song_request() {
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
+
+/// v1.5: pedido/sorteado indisponível pulado aparece como aviso curto no
+/// cabeçalho da tela Song Request e some sozinho quando vence.
+#[test]
+fn v15_song_request_shows_unavailable_notice() {
+    let mut h = harness(1280.0, 720.0);
+    connect(&mut h);
+    go(&mut h, Route::SongRequest);
+    let text = "Pedido indisponível pulado: \"Faixa X\" (de @Fulano)";
+    if let Some(nb) = h.state_mut().nb_fake.as_mut() {
+        nb.notice = Some((text.to_owned(), std::time::Instant::now() + crate::nightbot::sync::NOTICE_TTL));
+    }
+    h.run_steps(2);
+    assert!(h.query_by_label_contains("Pedido indisponível pulado").is_some(), "aviso na tela");
+    if let Some(nb) = h.state_mut().nb_fake.as_mut() {
+        nb.notice = Some((text.to_owned(), std::time::Instant::now() - Duration::from_secs(1)));
+    }
+    h.run_steps(2);
+    assert!(h.query_by_label_contains("Pedido indisponível pulado").is_none(), "aviso vencido some");
+}

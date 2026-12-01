@@ -1,6 +1,6 @@
 # ytmusic-rs — guia rápido
 
-Cliente desktop nativo do YouTube Music em Rust, só para **Windows** (x64, CRT estático). InnerTube `WEB_REMIX` + egui 0.37/glow + symphonia/libopus + cpal (saída escolhida, EQ de 10 bandas, crossfade) + yt-dlp/deno + integração do Windows (SMTC, bandeja, atalhos globais, autostart; auxiliares do pacote em `bin/`) + Nightbot Song Request (atrás do trait `SongRequestProvider`; ativo por contexto, sem interruptor) + arquivos para o OBS + estatísticas locais, offline AAC/Opus, diagnóstico e atualizador assistido (`update/`: `.zip` + `.sha256` da release, troca `.exe`→`.old`). **v1.4.1** em `github.com/pedrobarbosa9/ytmusic-rs`, branch `main`. **UI, mensagens, comentários e commits em pt-BR.**
+Cliente desktop nativo do YouTube Music em Rust, só para **Windows** (x64, CRT estático). InnerTube `WEB_REMIX` + egui 0.37/glow + symphonia/libopus + cpal (saída escolhida com pausa se desconectar, reamostragem Hermite, EQ de 10 bandas, crossfade até 12 s) + yt-dlp/deno + integração do Windows (SMTC, botões/progresso na barra de tarefas, impedir suspensão, bandeja, atalhos globais, autostart; auxiliares do pacote em `bin/`) + Nightbot Song Request (atrás do trait `SongRequestProvider`; ativo por contexto, sem interruptor) + arquivos para o OBS + estatísticas locais, offline AAC/Opus, diagnóstico e atualizador assistido (`update/`: `.zip` + `.sha256` da release, troca `.exe`→`.old`). **v1.5.0** em `github.com/pedrobarbosa9/ytmusic-rs`, branch `main`. **UI, mensagens, comentários e commits em pt-BR.**
 
 ## Contexto sob demanda
 
@@ -32,7 +32,7 @@ O mapa técnico completo está em `docs/ai/technical-map.md` (~380 linhas longas
 | `nightbot/` | API, OAuth loopback, token, `provider.rs`, `sync.rs` (pedidos/pool) |
 | `cache/`, `offline/`, `ext/` | SQLite, downloads offline, histórico, `now_playing.*`, OBS |
 | `update/` | atualizador assistido: download com allowlist por salto, SHA-256, zip seguro (`zip.rs`), troca de binários/reinício (`apply.rs`) |
-| `os/` | SMTC, bandeja, janela/cloak, atalhos, Discord, autostart, instância única |
+| `os/` | SMTC, bandeja, janela (`SW_HIDE`), barra de tarefas (`taskbar.rs`), impedir suspensão (`power.rs`), atalhos, Discord, autostart, instância única |
 | `ui/` | `app.rs` (estado e despacho), telas em `pages/`, `song_request.rs` (tela/pílula/cartão do Nightbot), `dialogs.rs`, `theme.rs`, `widgets.rs` |
 | `util/` | `redact`, `validate`, `net`, `fsx`, `sysinfo` |
 
@@ -50,14 +50,14 @@ Regras por caminho (carregadas sozinhas ao tocar nos arquivos): `.claude/rules/{
 ## Comandos principais
 
 ```powershell
-cargo test                                           # 321 offline; os 48 #[ignore] exigem rede, yt-dlp, dispositivo de áudio, a área de transferência real ou CONTA REAL
+cargo test                                           # 357 offline; os 49 #[ignore] exigem rede, yt-dlp, dispositivo de áudio, a área de transferência real ou CONTA REAL
 cargo clippy --all-targets -- -D warnings            # obrigatório limpo
 cargo build --release                                # com Opus (precisa do cmake do VS Build Tools 2022)
 cargo build --release --no-default-features          # sem libopus/cmake (Economia volta ao AAC-LC)
 ```
 
 - Testes ao vivo: `cargo test <nome> -- --ignored --nocapture` (lista completa no §1). Os `live_auth*` mexem na conta real do usuário (desfazem as mutações): só rode quando pedido.
-- Filtros úteis: `qa_`, `nightbot`, `layout_`, `v12_`, `v13_`, `v131_`, `v132_`, `v133_`, `v134_`, `v135_`, `v14_`, `v141_`, `update`, `chaos`, `retry`, `local_stats`, `offline`.
+- Filtros úteis: `qa_`, `nightbot`, `layout_`, `v12_`, `v13_`, `v131_`, `v132_`, `v133_`, `v134_`, `v135_`, `v14_`, `v141_`, `v15_`, `update`, `chaos`, `retry`, `local_stats`, `offline`.
 - Release: skill `release-windows` (sempre com `YTMUSIC_DISCORD_APP_ID=1576937265693855836` no ambiente).
 - Shell desta máquina: heredoc com crases quebra o wrapper do Bash — para edições por script, grave um `.py` com Write; `.ps1` com acentos precisa de BOM UTF-8; nunca compile dentro do scratchpad (caminho > 260 quebra o cmake).
 
@@ -65,10 +65,10 @@ cargo build --release --no-default-features          # sem libopus/cmake (Econom
 
 - **TLS e allowlists**: `rustls` + raízes Mozilla (`webpki-roots`), `https_only`, nenhum `danger_accept_invalid_*`, nunca `--no-check-certificates` no yt-dlp. URLs (redirect, capas, stream) só pelas funções de `util::validate` (parser real, `https_host`), nunca por corte de string.
 - **Zero credencial em logs, toasts ou erros**: cookies, `SAPISIDHASH`, `Bearer`, tokens, `client_secret`, código OAuth, query de URL, IPs e credencial de proxy passam por `util::redact::error`/`util::net`; reqwest com `.without_url()`; headers `Cookie`/`Authorization` sensíveis.
-- **Segredos em disco**: só DPAPI (entropias separadas para sessão e Nightbot) + ACL `D:P(A;;FA;;;<SID>)(A;;FA;;;SY)`; structs com segredo zeram no `Drop` (`zeroize`); histórico de desfazer do egui zerado em campos secretos.
+- **Segredos em disco**: só DPAPI (entropias separadas para sessão e Nightbot) + ACL `D:P(A;;FA;;;<SID>)(A;;FA;;;SY)` aplicada **na criação** (`secure_store::{create_private_dir, create_private_file, write_private}`, v1.5); structs com segredo zeram no `Drop` (`zeroize`); histórico de desfazer do egui zerado em campos secretos.
 - **Subprocessos**: `Command::new(<caminho absoluto>)` com argumentos em array; nunca `cmd /C`. yt-dlp sempre `--ignore-config` e `--`; cookies só por stdin (`--config-locations -`), nunca `--cookies`.
 - **Reprodução automática só decide recomendação** (v1.4.1): álbum/playlist/fila escolhidos tocam inteiros com ela desligada (`item_loads_queue`, `extend_kind`: resto da coleção antes e independente da opção; `is_collection` trata `RDCLAK…` como playlist). Desligada, só não entram rádio da avulsa, continuação de rádio/mix, automix e rádio do último pedido.
-- **Semântica de eventos do controlador**: `PlayerEvent::Finished` = só fim natural (gapless, crossfade, fim da fila, timer "fim da faixa"), sempre antes do `TrackChanged`/`Stopped` seguinte; nunca em Próxima/Anterior/troca manual/erro/`Stop`. O pool do Nightbot depende disso.
+- **Semântica de eventos do controlador**: `PlayerEvent::Finished` = só fim natural (gapless, crossfade, fim da fila, timer "fim da faixa"), sempre antes do `TrackChanged`/`Stopped` seguinte; nunca em Próxima/Anterior/troca manual/erro/`Stop`. O pool do Nightbot depende disso. v1.5: `PlayerEvent::Unavailable` = faixa que não tocou por erro dela (nunca `Finished`, nunca rede); o Song Request conclui o pedido no Nightbot / descarta o sorteado e nada volta em loop.
 - **Song Request por contexto**: toda reprodução iniciada fora da tela Song Request passa por `YtmApp::sr_leave_for_catalog` **antes** do `PlayerCmd` (caminho novo de reprodução = chamar também). Nada de interruptor salvo: `NbCmd::Activate` é estado de sessão.
 - **Atualizador**: só baixa por `update::client()` (allowlist `validate::is_allowed_update_download` em cada salto), confere SHA-256 em tempo constante antes de extrair e só instala `update::PACKAGE_FILES`; o GitHub hoje redireciona para `release-assets.githubusercontent.com`.
 - **Git**: commits no `main` com a identidade noreply do repositório e a linha `Co-Authored-By` da sessão; nunca versione `*.dat`, `*.db`, cookies, logs, dumps de `YTM_DUMP_DIR` ou `.claude/settings.local.json`.

@@ -578,6 +578,9 @@ impl Store {
             crossfade_secs: get("crossfade_secs")
                 .and_then(|v| v.parse().ok())
                 .map_or(d.crossfade_secs, |v: u8| v.min(MAX_CROSSFADE_SECS)),
+            crossfade_playlists: flag("crossfade_playlists", d.crossfade_playlists),
+            pause_on_device_loss: flag("pause_on_device_loss", d.pause_on_device_loss),
+            keep_awake: flag("keep_awake", d.keep_awake),
             mini_dim: flag("mini_dim", d.mini_dim),
             offline_format: get("offline_format").map_or(d.offline_format, |v| OfflineFormat::from_key(&v)),
             reconnect_secs: get("reconnect_secs")
@@ -626,6 +629,9 @@ impl Store {
             ("eq_bands", bands.as_str()),
             ("eq_preset", s.eq_preset.key()),
             ("crossfade_secs", crossfade.as_str()),
+            ("crossfade_playlists", b(s.crossfade_playlists)),
+            ("pause_on_device_loss", b(s.pause_on_device_loss)),
+            ("keep_awake", b(s.keep_awake)),
             ("mini_dim", b(s.mini_dim)),
             ("offline_format", s.offline_format.key()),
             ("reconnect_secs", reconnect.as_str()),
@@ -932,7 +938,10 @@ mod tests {
             audio_device: "Alto-falantes (Realtek(R) Audio)".into(),
             eq: EqSettings { enabled: true, preamp: -35, bands: [60, 50, 40, 20, 0, 0, -5, -10, 0, 120] },
             eq_preset: EqPreset::Custom,
-            crossfade_secs: 4,
+            crossfade_secs: 11,
+            crossfade_playlists: true,
+            pause_on_device_loss: true,
+            keep_awake: true,
             mini_dim: true,
             offline_format: OfflineFormat::Opus,
             reconnect_secs: 45,

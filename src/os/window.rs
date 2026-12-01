@@ -5,7 +5,7 @@
 //! Mostrar é feito direto pelo Win32 (de qualquer thread), porque com a janela
 //! oculta o `update` do eframe não roda — não dá para depender de um
 //! `ViewportCommand`. Ocultar acontece na thread da UI (libera as texturas antes).
-//! "Oculta" = minimizada + cloaked (DWM) + tool window; ver [`hide`].
+//! "Oculta" = `SW_HIDE` (v1.5; antes minimizada + cloak + tool window); ver [`hide`].
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 
@@ -49,37 +49,52 @@ pub fn request_repaint(ctx: &egui::Context) {
 
 /// Oculta a janela (chamar na thread da UI, depois de liberar texturas).
 ///
-/// Não usa `SW_HIDE`: janela oculta não recebe `WM_PAINT`, e o eframe 0.31
-/// fica preso em `ControlFlow::Poll` (100% de um núcleo) no primeiro redraw
-/// pedido depois disso. Em vez disso a janela fica minimizada (devolve o foco e
-/// o eframe não desenha), "cloaked" pelo DWM (invisível, sem animação) e como
-/// tool window (sem botão na barra de tarefas nem no Alt+Tab).
+/// v1.5: só `SW_HIDE`. Janela invisível não tem botão na barra de tarefas nem
+/// entra no Alt+Tab, e a posição (inclusive o Snap do Windows 11) fica intacta
+/// porque nada muda além da visibilidade. Até a v1.4 a janela era minimizada +
+/// "cloaked" pelo DWM + tool window: no eframe 0.31/winit 0.30 o `SW_HIDE`
+/// deixava o laço em `ControlFlow::Poll` (100% de um núcleo). O eframe 0.37
+/// corrigiu isso (egui#7776) e o `--soak` da v1.5 mediu as duas formas lado a
+/// lado: `SW_HIDE` com CPU 0,4% em 15 s oculta, janela invisível para o SO e
+/// posição normal igual antes/depois — o cloak e o estilo tool window deixaram
+/// de ser necessários (e trocar estilos/minimizar mexia no arranjo do Snap).
 pub fn hide() {
     HIDDEN.store(true, Ordering::Release);
     #[cfg(windows)]
     if let Some(h) = hwnd() {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GetWindowLongPtrW, SetWindowLongPtrW, ShowWindow, GWL_EXSTYLE, SW_HIDE, SW_SHOWMINNOACTIVE, WS_EX_APPWINDOW,
-            WS_EX_TOOLWINDOW,
-        };
-        // SAFETY: HWND da nossa janela (viva enquanto o processo roda); o
-        // atributo do DWM é um BOOL de 4 bytes lido durante a chamada.
-        unsafe {
-            set_cloak(h, true);
-            ShowWindow(h as _, SW_HIDE);
-            let ex = GetWindowLongPtrW(h as _, GWL_EXSTYLE);
-            SetWindowLongPtrW(h as _, GWL_EXSTYLE, (ex | WS_EX_TOOLWINDOW as isize) & !(WS_EX_APPWINDOW as isize));
-            ShowWindow(h as _, SW_SHOWMINNOACTIVE);
-        }
+        use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+        // SAFETY: HWND da nossa janela (viva enquanto o processo roda); sem ponteiros.
+        unsafe { ShowWindow(h as _, SW_HIDE) };
     }
 }
 
-#[cfg(windows)]
-fn set_cloak(h: isize, on: bool) {
-    use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
-    let v: i32 = on.into();
-    // SAFETY: ponteiro para um i32 local válido durante a chamada; tamanho correto.
-    unsafe { DwmSetWindowAttribute(h as _, DWMWA_CLOAK as _, (&v as *const i32).cast(), 4) };
+/// Janela visível para o SO e estilo estendido (diagnóstico do soak).
+pub fn debug_state() -> (bool, isize) {
+    #[cfg(windows)]
+    if let Some(h) = hwnd() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, IsWindowVisible, GWL_EXSTYLE};
+        // SAFETY: HWND da nossa janela; chamadas sem ponteiros.
+        return unsafe { (IsWindowVisible(h as _) != 0, GetWindowLongPtrW(h as _, GWL_EXSTYLE)) };
+    }
+    (false, 0)
+}
+
+/// Posição "normal" da janela (pixels físicos, `GetWindowPlacement`), mesmo
+/// oculta ou minimizada (diagnóstico do soak: o Snap/posição sobrevive à bandeja).
+pub fn raw_rect() -> Option<[i32; 4]> {
+    #[cfg(windows)]
+    if let Some(h) = hwnd() {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, WINDOWPLACEMENT};
+        // SAFETY: estrutura local com `length` correto.
+        let mut wp: WINDOWPLACEMENT = unsafe { std::mem::zeroed() };
+        wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+        if unsafe { GetWindowPlacement(h as _, &mut wp) } != 0 {
+            let r: RECT = wp.rcNormalPosition;
+            return Some([r.left, r.top, r.right - r.left, r.bottom - r.top]);
+        }
+    }
+    None
 }
 
 /// Mostra e traz para frente (de qualquer thread). Minimizada = restaura.
@@ -89,22 +104,12 @@ pub fn show(ctx: &egui::Context) {
 
 /// `activate = false`: reaparece sem tirar o foco de outro programa (`--soak`).
 pub fn show_window(ctx: &egui::Context, activate: bool) {
-    let was_hidden = HIDDEN.swap(false, Ordering::AcqRel);
+    HIDDEN.store(false, Ordering::Release);
     #[cfg(windows)]
     if let Some(h) = hwnd() {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GetWindowLongPtrW, IsIconic, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, GWL_EXSTYLE, SW_HIDE,
-            SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WS_EX_TOOLWINDOW,
-        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE};
         // SAFETY: HWND da nossa janela; chamadas sem ponteiros.
         unsafe {
-            if was_hidden {
-                // Volta a ser janela normal (botão na barra de tarefas) e visível.
-                ShowWindow(h as _, SW_HIDE);
-                let ex = GetWindowLongPtrW(h as _, GWL_EXSTYLE);
-                SetWindowLongPtrW(h as _, GWL_EXSTYLE, ex & !(WS_EX_TOOLWINDOW as isize));
-                set_cloak(h, false);
-            }
             let cmd = match (IsIconic(h as _) != 0, activate) {
                 (true, true) => SW_RESTORE,
                 (_, false) => SW_SHOWNOACTIVATE,

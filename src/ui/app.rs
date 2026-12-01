@@ -93,6 +93,55 @@ enum AppMsg {
     AppUpdatePrepared(anyhow::Result<crate::update::Staged>),
     /// Troca de arquivos + reinício: `Err((instalada, mensagem))`.
     AppUpdateApplied(Result<(), (bool, String)>),
+    /// v1.5: metadados da música de um link colado (título/artista/capa pelo `next`).
+    LinkTrack(anyhow::Result<MediaItem>),
+}
+
+/// Item tocável da música `video_id` de um link colado, montado com a faixa
+/// que o `next` devolveu para ela (o "play" leva a playlist do rádio, então a
+/// reprodução automática decide se o rádio entra, como num clique numa música).
+pub(crate) fn link_item(video_id: &str, wq: crate::models::WatchQueue) -> anyhow::Result<MediaItem> {
+    let t = wq
+        .tracks
+        .into_iter()
+        .find(|t| t.video_id == video_id)
+        .ok_or_else(|| anyhow::anyhow!("a música do link não está disponível"))?;
+    Ok(MediaItem {
+        subtitle: t.artist.clone(),
+        artists: t.artist,
+        title: t.title,
+        thumbnail: t.thumbnail,
+        kind: if t.is_video { ItemKind::Video } else { ItemKind::Song },
+        video_id: Some(video_id.to_owned()),
+        browse: None,
+        play: Some(crate::models::PlayTarget { video_id: Some(video_id.to_owned()), playlist_id: wq.playlist_id, params: None }),
+        explicit: false,
+        color: None,
+        artist_refs: t.artists,
+        album_id: t.album_id,
+        like: t.like,
+    })
+}
+
+/// O que um link colado vira (pura; testada sem rede). `None` = precisa buscar
+/// os metadados da música primeiro ([`link_item`]).
+pub(crate) fn link_action(link: &crate::util::validate::MusicLink) -> Option<Action> {
+    use crate::util::validate::MusicLink;
+    Some(match link {
+        // Música dentro de uma playlist/álbum: toca a coleção a partir dela.
+        MusicLink::Track { video_id, playlist_id: Some(list) } => Action::PlayTarget(crate::models::PlayTarget {
+            video_id: Some(video_id.clone()),
+            playlist_id: Some(list.clone()),
+            params: None,
+        }),
+        MusicLink::Track { playlist_id: None, .. } => return None,
+        // Álbum (`OLAK5uy_…`) e mix/rádio (`RD…`) tocam direto; playlist abre a página.
+        MusicLink::Playlist(id) if id.starts_with("OLAK5uy_") || id.starts_with("RD") => {
+            Action::PlayTarget(crate::models::PlayTarget { video_id: None, playlist_id: Some(id.clone()), params: None })
+        }
+        MusicLink::Playlist(id) => Action::Browse(BrowseTarget::new(format!("VL{id}"))),
+        MusicLink::Browse(id) | MusicLink::Artist(id) => Action::Browse(BrowseTarget::new(id.clone())),
+    })
 }
 
 /// Tamanho do mini-player (pontos lógicos).
@@ -359,6 +408,10 @@ impl YtmApp {
             } else if let Err(e) = os::tray::install(os_handle.clone(), quit, state) {
                 tracing::warn!("ícone da bandeja indisponível: {e:#}");
             }
+        }
+        // v1.5: Anterior/Reproduzir/Próxima na miniatura e progresso no ícone da barra.
+        if !cfg!(test) {
+            os::taskbar::install(os_handle.clone());
         }
 
         let mut app = Self {
@@ -1170,6 +1223,10 @@ impl YtmApp {
                 AppMsg::Mutation(result) => self.on_mutation(result),
                 AppMsg::Like { video_id, status, prev, result } => self.on_like(&video_id, status, prev, result),
                 AppMsg::WatchInfo { video_id, result } => self.on_watch_info(video_id, result),
+                AppMsg::LinkTrack(result) => match result {
+                    Ok(item) => self.handle_action(Action::PlayItem(Box::new(item))),
+                    Err(e) => self.toast(format!("Link: {}", crate::util::net::friendly_err(&e))),
+                },
                 AppMsg::Lyrics { video_id, result } => {
                     if self.panel.video_id.as_deref() == Some(video_id.as_str()) {
                         self.panel.lyrics = match result {
@@ -1797,9 +1854,9 @@ impl YtmApp {
             Action::QueueRemove(i) => {
                 // Pedido do chat removido aqui sai da fila do Nightbot também.
                 // (Reserva/pool: só não volta a ser entregue.)
-                let req = self.player.view().queue.items.get(i).and_then(|t| t.request.clone());
-                if let Some(r) = req {
-                    self.nightbot.send(NbCmd::Remove(r.id));
+                let track = self.player.view().queue.items.get(i).filter(|t| t.request.is_some()).cloned();
+                if let Some(t) = track {
+                    self.nightbot.send(NbCmd::Remove(Box::new(t)));
                 }
                 self.player.send(PlayerCmd::Remove(i));
             }
@@ -1906,6 +1963,21 @@ impl YtmApp {
                 let id = st.id;
                 self.thumbs.cancel_pending();
                 self.load_state(id);
+            }
+            Action::OpenLink(link) => {
+                self.search.text.clear();
+                self.search.close();
+                match link_action(&link) {
+                    Some(action) => self.handle_action(action),
+                    None => {
+                        let crate::util::validate::MusicLink::Track { video_id, .. } = link else { return };
+                        let api = self.api.clone();
+                        self.spawn(async move {
+                            let r = api.watch_queue(Some(&video_id), None, None).await;
+                            AppMsg::LinkTrack(r.and_then(|wq| link_item(&video_id, wq)))
+                        });
+                    }
+                }
             }
             Action::Search { query, params } => {
                 let q = query.trim().to_owned();
@@ -2432,7 +2504,12 @@ impl YtmApp {
     fn handle_search_events(&mut self, events: Vec<SearchEvent>) {
         for ev in events {
             match ev {
-                SearchEvent::Submit(q) => self.handle_action(Action::Search { query: q, params: None }),
+                // Enter com um link na caixa: abre o link em vez de buscar o texto.
+                SearchEvent::Submit(q) => match crate::util::validate::parse_music_link(&q) {
+                    Some(link) => self.handle_action(Action::OpenLink(link)),
+                    None => self.handle_action(Action::Search { query: q, params: None }),
+                },
+                SearchEvent::Link(link) => self.handle_action(Action::OpenLink(link)),
                 SearchEvent::HistoryPrefix(p) => self.search.history = self.store.search_history(&p, 5),
                 SearchEvent::RemoveHistory(q) => self.handle_action(Action::RemoveSearchHistory(q)),
                 SearchEvent::OpenItem(item) => {
@@ -3026,6 +3103,27 @@ impl YtmApp {
                 }
                 None
             }
+            ShotStep::QueueHistory => {
+                self.panel.open = true;
+                self.panel.tab = PanelTab::Queue;
+                self.panel.queue.show_previous = true;
+                self.panel.queue.scroll_to_current = true;
+                // A 4ª faixa do catálogo (pedidos/pool fictícios não aparecem na A seguir
+                // nem contam como "anteriores"): sobram 3 anteriores visíveis.
+                let (ids, target) = {
+                    let v = self.player.view();
+                    let catalog: Vec<usize> = (0..v.queue.items.len()).filter(|&i| v.queue.items[i].request.is_none()).collect();
+                    let ids: Vec<String> = catalog.iter().skip(1).step_by(2).take(2).map(|&i| v.queue.items[i].video_id.clone()).collect();
+                    (ids, catalog.get(3).copied())
+                };
+                for id in ids {
+                    self.likes.set(&id, LikeStatus::Like);
+                }
+                if let Some(i) = target {
+                    self.player.send(PlayerCmd::PlayIndex(i));
+                }
+                None
+            }
             ShotStep::NightbotForm => {
                 if let Some(Dialog::Settings { draft, nightbot, .. }) = &mut self.dialog {
                     nightbot.user = None;
@@ -3243,7 +3341,9 @@ impl YtmApp {
                 let frames0 = window::frames();
                 let cpu0 = crate::util::sysinfo::process_cpu_time();
                 let pos0 = self.player.engine().status().position;
+                let rect0 = window::raw_rect();
                 self.hide_to_tray();
+                let visible_hidden = window::debug_state().0;
                 let (player, ctx, slot) = (self.player.clone(), self.ctx.clone(), self.soak_tray.clone());
                 let _ = std::thread::Builder::new().name("ytm-soak-tray".into()).spawn(move || {
                     let t0 = Instant::now();
@@ -3258,12 +3358,16 @@ impl YtmApp {
                         played_secs: player.engine().status().position.saturating_sub(pos0).as_secs_f32(),
                         ws_hidden: mem.working_set,
                         private_hidden: mem.private,
+                        visible_hidden,
+                        rect_kept: false,
                     };
+                    window::show_window(&ctx, false);
+                    std::thread::sleep(Duration::from_millis(300));
+                    let stats = soak::TrayStats { rect_kept: rect0.is_some() && window::raw_rect() == rect0, ..stats };
                     tracing::info!("soak/bandeja: {stats:?}");
                     if let Ok(mut s) = slot.lock() {
                         *s = Some(stats);
                     }
-                    window::show_window(&ctx, false);
                 });
                 None
             }
@@ -3665,7 +3769,8 @@ impl eframe::App for YtmApp {
                     let playing = current.as_ref().map(|t| t.video_id.as_str());
                     self.panel.song_request = Some(sr);
                     self.panel.queue.autoplay = self.settings.autoplay;
-                    panel::show(ui, &mut self.panel, &view, status.position, &mut self.thumbs, playing, &mut actions);
+                    let rows = super::likes::RowLikes::new(&self.likes, self.logged_in);
+                    panel::show(ui, &mut self.panel, &view, status.position, &mut self.thumbs, playing, rows, &mut actions);
                 });
         }
 

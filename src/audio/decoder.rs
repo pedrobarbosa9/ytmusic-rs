@@ -4,8 +4,10 @@
 //! Crossfade (opcional, só quando o controlador pede na pré-carga): quando a
 //! faixa atual entra nos últimos N segundos, a pré-carregada vira a ativa e a
 //! anterior continua sendo decodificada por baixo ([`Fade`]), reamostrada para a
-//! taxa da nova e misturada com curvas de potência constante. Os blocos
-//! misturados já pertencem à faixa nova (a UI troca no início da transição).
+//! taxa da nova (Hermite cúbica desde a v1.5, como a saída) e misturada com
+//! curvas de potência constante. Os blocos misturados já pertencem à faixa nova
+//! (a UI troca no início da transição). v1.5: até 12 s, limitado à metade da
+//! faixa que sai (uma faixa curta não vira só transição).
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -26,6 +28,7 @@ use symphonia::core::units::{Time, TimeBase};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::engine::{AudioEvent, Chunk, MediaSource, PlaybackState, Shared};
+use super::resample::{Frame, Hermite};
 use super::stream::StreamFile;
 
 /// Frames por bloco enviado à saída (~93 ms a 44,1 kHz).
@@ -64,6 +67,12 @@ struct Pending {
 /// Abaixo disto o fim já está perto demais: a troca fica gapless.
 const MIN_CROSSFADE_MS: u64 = 300;
 
+/// Duração efetiva do crossfade (ms): o pedido, limitado à metade da faixa que
+/// sai (v1.5, crossfade de até 12 s numa faixa curta).
+pub(crate) fn crossfade_window_ms(requested: Duration, outgoing_ms: u64) -> u64 {
+    (requested.as_millis() as u64).min(outgoing_ms / 2)
+}
+
 /// Faixa que sai durante o crossfade.
 struct Fade {
     track: ActiveTrack,
@@ -71,8 +80,9 @@ struct Fade {
     done: u64,
     total: u64,
     /// Frames estéreo da faixa que sai, na taxa dela, ainda não usados.
-    buf: VecDeque<[f32; 2]>,
-    frac: f64,
+    buf: VecDeque<Frame>,
+    /// Reamostrador da faixa que sai (criado no 1º frame, já na amostra certa).
+    rs: Option<Hermite>,
     eof: bool,
 }
 
@@ -243,7 +253,7 @@ impl DecoderThread {
     fn maybe_crossfade(&mut self, chunk: &Chunk) {
         let Some(p) = self.pending.as_ref() else { return };
         let Some(at) = self.active.as_ref() else { return };
-        let xf = p.crossfade.as_millis() as u64;
+        let xf = crossfade_window_ms(p.crossfade, at.dur_ms);
         if xf == 0 || at.dur_ms == 0 || chunk.rate == 0 {
             return;
         }
@@ -259,7 +269,7 @@ impl DecoderThread {
                 let total = remaining * incoming.rate.max(1) as u64 / 1000;
                 let outgoing = self.active.replace(incoming).expect("faixa ativa");
                 tracing::debug!("crossfade de {remaining} ms");
-                self.fading = Some(Fade { track: outgoing, done: 0, total, buf: VecDeque::new(), frac: 0.0, eof: false });
+                self.fading = Some(Fade { track: outgoing, done: 0, total, buf: VecDeque::new(), rs: None, eof: false });
             }
             // A atual segue até o fim; o controlador resolve a próxima de novo.
             Err(e) => tracing::warn!("crossfade: a próxima faixa não abriu ({e:#})"),
@@ -283,7 +293,11 @@ impl DecoderThread {
                 out.extend_from_slice(&new);
                 continue;
             }
-            while f.buf.len() < 2 && !f.eof {
+            // Entrada suficiente para a próxima saída (3 para começar; depois o que a
+            // fase pedir — até 2 por frame de 48 para 44,1 kHz). Só o fim da faixa que
+            // sai antes do fim da transição vira silêncio por baixo.
+            let need = f.rs.as_ref().map_or(3, Hermite::pending_inputs);
+            while f.buf.len() < need && !f.eof {
                 match decode_chunk(&mut f.track, gen) {
                     Ok(Step::Chunk(c)) => {
                         let cc = c.channels.max(1) as usize;
@@ -292,19 +306,20 @@ impl DecoderThread {
                     Ok(Step::Eof) | Err(_) => f.eof = true,
                 }
             }
-            let old = match (f.buf.front(), f.buf.get(1)) {
-                (Some(a), Some(b)) => {
-                    let t = f.frac as f32;
-                    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+            let mut next = || f.buf.pop_front().unwrap_or([0.0; 2]);
+            let rs = match f.rs.as_mut() {
+                Some(rs) => {
+                    while rs.needs_input() {
+                        rs.push(next());
+                    }
+                    rs
                 }
-                (Some(a), None) => *a,
-                _ => [0.0; 2],
+                None => {
+                    let (a, b, c) = (next(), next(), next());
+                    f.rs.insert(Hermite::primed(a, b, c))
+                }
             };
-            f.frac += step;
-            while f.frac >= 1.0 && !f.buf.is_empty() {
-                f.buf.pop_front();
-                f.frac -= 1.0;
-            }
+            let old = rs.output(step);
             let (gin, gout) = crossfade_gains(f.done, f.total);
             out.push(new[0] * gin + old[0] * ratio * gout);
             out.push(new[1] * gin + old[1] * ratio * gout);

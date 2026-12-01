@@ -35,7 +35,8 @@ Detalhes e histórico: `docs/ai/technical-map.md` §8 (segurança) e §7 (VPN/pr
 - Structs com segredo têm `Debug` manual sem os valores.
 
 ## Segredos em disco e memória
-- Sessão e token do Nightbot só via DPAPI (`secure_store::protect_with`, entropias separadas `ytmusic-rs/session/v1` e `ytmusic-rs/nightbot/v1`); gravação `.tmp` com ACL → `rename`.
+- Sessão e token do Nightbot só via DPAPI (`secure_store::protect_with`, entropias separadas `ytmusic-rs/session/v1` e `ytmusic-rs/nightbot/v1`); gravação só por `secure_store::write_private` (`.tmp` criado já com a ACL → `rename`).
+- v1.5: pasta ou arquivo sensível novo nasce restrito — `create_private_dir` (`CreateDirectoryW` com descritor) e `create_private_file` (`CreateFileW` + `CREATE_NEW` com descritor). Nunca `create_dir_all`/`File::create` seguido de "restringir depois" (o processo pode morrer no meio, como no `--login` antigo). `config_dir()` já cria a pasta assim; o `--login` usa `session::save_login` (endurece os antigos antes).
 - ACL protegida `D:P(A;;FA;;;<SID>)(A;;FA;;;SY)` em `session.dat`, `nightbot.dat`, pasta de configuração, perfil do WebView2 e `cache\import`; arquivos antigos endurecidos na abertura (`harden_stored_files`).
 - `zeroize`/`Zeroizing` em tokens, cookies, corpo da resposta de token e código OAuth; structs com segredo zeram no `Drop` (não use `..Default::default()`). Campos secretos do egui: histórico de desfazer zerado a cada frame.
 - Cópias do Firefox: `create_new` + ACL, sobrescritas com zeros e apagadas (`-wal/-shm/-journal` também) com sucesso ou erro.

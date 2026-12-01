@@ -77,6 +77,9 @@ pub enum ShotStep {
     NightbotForm,
     CloseDialog,
     Mini(bool),
+    /// v1.5: pula para a 4ª faixa da fila, abre "Mostrar N faixas anteriores" na
+    /// aba A seguir e marca "Gostei" fictício em duas faixas da fila.
+    QueueHistory,
     Capture(String),
 }
 
@@ -168,6 +171,8 @@ pub fn script() -> Vec<ShotStep> {
         ]);
     }
     s.push(Size(1280.0, 720.0));
+    s.extend([QueueHistory, Capture("1280x720-a-seguir-anteriores".into()), Size(900.0, 560.0), Capture("900x560-a-seguir-anteriores".into())]);
+    s.extend([Size(1280.0, 720.0), Panel(None)]);
     for (t, name) in THEME_NAMES.iter().enumerate().skip(1) {
         s.extend([
             Theme(t),
@@ -297,7 +302,9 @@ mod tests {
             .into_iter()
             .filter_map(|s| if let ShotStep::Capture(n) = s { Some(n) } else { None })
             .collect();
-        assert_eq!(caps.len(), 4 * 23 + 3 * 6 + 4);
+        // v1.5: + a fila com as faixas anteriores abertas em 1280×720 e 900×560.
+        assert_eq!(caps.len(), 4 * 23 + 3 * 6 + 4 + 2);
+        assert!(caps.iter().any(|c| c == "1280x720-a-seguir-anteriores") && caps.iter().any(|c| c == "900x560-a-seguir-anteriores"));
         for (w, h) in RESOLUTIONS {
             for screen in [
                 "inicio",

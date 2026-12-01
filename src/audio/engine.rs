@@ -17,6 +17,9 @@ pub enum AudioEvent {
     /// A faixa terminou e não havia próxima pré-carregada.
     Finished(u64),
     Error(u64, String),
+    /// v1.5: a saída escolhida sumiu e o player foi pausado ("pausar se o
+    /// dispositivo de saída desconectar"). Leva o nome do dispositivo.
+    DeviceLost(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +88,10 @@ pub(crate) struct Shared {
     pub eq_gen: AtomicU64,
     /// Espera por reconexão do streaming (s) para os próximos downloads.
     pub reconnect_secs: AtomicU32,
+    /// Batidas do callback de saída (a cada 256 frames): paradas = stream morto.
+    pub out_beat: AtomicU64,
+    /// Escolhido desconectado: pausa em vez de tocar no padrão do sistema.
+    pub pause_on_loss: AtomicBool,
 }
 
 impl Shared {
@@ -104,6 +111,8 @@ impl Shared {
             eq: Mutex::new(Default::default()),
             eq_gen: AtomicU64::new(0),
             reconnect_secs: AtomicU32::new(crate::models::DEFAULT_RECONNECT_SECS as u32),
+            out_beat: AtomicU64::new(0),
+            pause_on_loss: AtomicBool::new(false),
         }
     }
 
@@ -211,6 +220,11 @@ impl AudioEngine {
         }
         self.shared.device_gen.fetch_add(1, AcqRel);
         self.wake_output();
+    }
+
+    /// Saída escolhida desconectada: `true` pausa (e avisa), `false` toca no padrão.
+    pub fn set_pause_on_device_loss(&self, on: bool) {
+        self.shared.pause_on_loss.store(on, Release);
     }
 
     /// Quanto o streaming espera a rede voltar antes de falhar (vale para as

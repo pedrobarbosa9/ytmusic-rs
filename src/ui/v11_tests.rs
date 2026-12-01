@@ -251,7 +251,7 @@ fn queue_nightbot_card_hides_requests_and_opens_song_request() {
             let sr = Summary::new(&s.view, &s.nb);
             egui::CentralPanel::default().show(ui, |ui| {
                 let thumbs = s.thumbs.as_mut().unwrap();
-                queue::show(ui, &s.view, &mut s.st, thumbs, Some(&sr), &mut s.out);
+                queue::show(ui, &s.view, &mut s.st, thumbs, Some(&sr), queue::QueueLikes::NONE, &mut s.out);
             });
         },
         state,

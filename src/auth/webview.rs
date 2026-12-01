@@ -153,8 +153,8 @@ impl ProfileGuard {
 pub fn temp_profile(tag: &str) -> Result<ProfileGuard> {
     let profile = std::env::temp_dir().join(format!("{PROFILE_PREFIX}{tag}{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&profile);
-    std::fs::create_dir_all(&profile).context("perfil temporário do WebView2")?;
-    super::secure_store::restrict_permissions(&profile);
+    // v1.5: nasce com a ACL só do usuário (cookies do Google/Twitch dentro).
+    super::secure_store::create_private_dir(&profile).context("perfil temporário do WebView2")?;
     Ok(ProfileGuard(profile))
 }
 

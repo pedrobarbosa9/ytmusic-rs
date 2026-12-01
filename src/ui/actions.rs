@@ -42,6 +42,8 @@ pub enum Action {
     Retry,
     HomeChip(Option<String>),
     Search { query: String, params: Option<String> },
+    /// v1.5: link colado na busca (música, playlist, álbum ou artista).
+    OpenLink(crate::util::validate::MusicLink),
     SearchChip(Option<String>),
     RemoveSearchHistory(String),
     LibraryTab(LibraryTab),

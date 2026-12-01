@@ -99,16 +99,15 @@ fn open_shared(path: &Path) -> std::io::Result<std::fs::File> {
 /// Copia `src` para `dst` (criado só para o usuário atual) sem travar `src`.
 fn copy_shared(src: &Path, dst: &Path) -> std::io::Result<u64> {
     let mut from = open_shared(src)?;
-    let mut to = std::fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
-    super::secure_store::restrict_permissions(dst);
+    // v1.5: a cópia (cookies em texto) já nasce com a ACL só do usuário.
+    let mut to = super::secure_store::create_private_file(dst)?;
     std::io::copy(&mut from, &mut to)
 }
 
 /// Cookies Google/YouTube de um `cookies.sqlite` do Firefox, mesmo aberto e em WAL.
 /// `work`: pasta privada onde a cópia vive por alguns milissegundos.
 fn cookies_from_firefox_db(db: &Path, work: &Path) -> Result<Vec<StoredCookie>> {
-    std::fs::create_dir_all(work)?;
-    super::secure_store::restrict_permissions(work);
+    super::secure_store::create_private_dir(work)?;
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
     let copy = work.join(format!("ff-{}-{nonce}.sqlite", std::process::id()));
     let side = |suffix: &str| {
@@ -170,9 +169,9 @@ fn read_moz_cookies(conn: &rusqlite::Connection) -> Result<Vec<StoredCookie>> {
 
 async fn via_ytdlp(ytdlp: &Path, browser: &str) -> Result<Session> {
     let dir = crate::cache::paths::cache_dir().join("import");
-    std::fs::create_dir_all(&dir)?;
-    // O cookie jar fica em texto por alguns segundos: pasta só do usuário atual.
-    super::secure_store::restrict_permissions(&dir);
+    // O cookie jar fica em texto por alguns segundos: pasta só do usuário atual
+    // desde a criação (v1.5), para o arquivo do yt-dlp já herdar a ACL restrita.
+    super::secure_store::create_private_dir(&dir)?;
     let tmp = dir.join(format!("jar-{}.txt", std::process::id()));
     let mut cmd = tokio::process::Command::new(ytdlp);
     cmd.args(["--ignore-config", "--cookies-from-browser", browser, "--cookies"])

@@ -47,7 +47,7 @@ impl Extension for NowPlayingFile {
         match event {
             PlayerEvent::TrackChanged(t) => write_atomic(&self.path, &t.now_playing_line()),
             PlayerEvent::Stopped => write_atomic(&self.path, ""),
-            PlayerEvent::Finished(_) => {}
+            PlayerEvent::Finished(_) | PlayerEvent::Unavailable(_) => {}
         }
     }
 }

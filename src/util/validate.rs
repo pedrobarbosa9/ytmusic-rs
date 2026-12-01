@@ -125,9 +125,118 @@ pub fn is_allowed_browser_url(url: &str) -> bool {
     https_host(url).is_some_and(|h| HOSTS.contains(&h.as_str()))
 }
 
+/// Link do YouTube Music/YouTube colado na barra de busca (v1.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MusicLink {
+    /// `watch?v=…` ou `youtu.be/…` (com a playlist de contexto do `list=`, se houver).
+    Track { video_id: String, playlist_id: Option<String> },
+    /// `playlist?list=…` (`PL…`, `OLAK5uy_…` = álbum, `RD…` = mix, `LM`).
+    Playlist(String),
+    /// `browse/…`: álbum (`MPREb_…`), playlist (`VL…`) e outras páginas.
+    Browse(String),
+    /// `channel/UC…`.
+    Artist(String),
+}
+
+/// Hosts aceitos nos links colados (exatos; `music.` e o YouTube comum).
+const LINK_HOSTS: &[&str] = &["music.youtube.com", "youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"];
+
+/// Id de playlist/página vindo de um link: alfabeto seguro e tamanho curto.
+fn is_link_id(s: &str) -> bool {
+    s.len() <= 128 && is_safe_token(s)
+}
+
+/// Identifica um link colado (com ou sem `https://`) pelo parser real de URL:
+/// host exato em [`LINK_HOSTS`], sem credenciais nem porta estranha, e ids
+/// validados (`is_video_id`/`is_safe_token`). Nenhuma requisição é feita à URL:
+/// só os ids viram `PlayTarget`/`BrowseTarget`. Texto que não é link = `None`
+/// (a busca normal segue).
+pub fn parse_music_link(text: &str) -> Option<MusicLink> {
+    let t = text.trim();
+    if t.is_empty() || t.len() > 2048 || t.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    // "music.youtube.com/watch?v=…" sem esquema; nada de outro esquema (`file:`, `javascript:`).
+    let full = if t.contains("://") { t.to_owned() } else { format!("https://{t}") };
+    let u = reqwest::Url::parse(&full).ok()?;
+    if !matches!(u.scheme(), "https" | "http") || !u.username().is_empty() || u.password().is_some() {
+        return None;
+    }
+    if u.port().is_some_and(|p| p != 443 && p != 80) {
+        return None;
+    }
+    let host = u.domain()?;
+    if !LINK_HOSTS.contains(&host) {
+        return None;
+    }
+    let query = |key: &str| u.query_pairs().find(|(k, _)| k == key).map(|(_, v)| v.into_owned());
+    let list = query("list").filter(|l| is_link_id(l));
+    let segs: Vec<&str> = u.path_segments().map(|s| s.filter(|x| !x.is_empty()).collect()).unwrap_or_default();
+    let track = |id: &str| is_video_id(id).then(|| MusicLink::Track { video_id: id.to_owned(), playlist_id: list.clone() });
+    if host == "youtu.be" {
+        return match segs.as_slice() {
+            [id] => track(id),
+            _ => None,
+        };
+    }
+    match segs.as_slice() {
+        ["watch"] => track(&query("v")?),
+        ["shorts" | "embed" | "live", id] => track(id),
+        ["playlist"] => list.map(MusicLink::Playlist),
+        ["browse", id] if is_link_id(id) => Some(MusicLink::Browse((*id).to_owned())),
+        ["channel", id] if id.starts_with("UC") && is_link_id(id) => Some(MusicLink::Artist((*id).to_owned())),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pasted_links_are_parsed_by_the_real_url_parser() {
+        let track = |v: &str, l: Option<&str>| Some(MusicLink::Track { video_id: v.into(), playlist_id: l.map(Into::into) });
+        for (text, want) in [
+            ("https://music.youtube.com/watch?v=dQw4w9WgXcQ", track("dQw4w9WgXcQ", None)),
+            ("  music.youtube.com/watch?v=dQw4w9WgXcQ&si=abc  ", track("dQw4w9WgXcQ", None)),
+            ("https://music.youtube.com/watch?v=dQw4w9WgXcQ&list=OLAK5uy_mAtgy6sw0rcFYFED3seFZcUsF4wwLCGJQ", track("dQw4w9WgXcQ", Some("OLAK5uy_mAtgy6sw0rcFYFED3seFZcUsF4wwLCGJQ"))),
+            ("https://youtu.be/dQw4w9WgXcQ?si=xyz", track("dQw4w9WgXcQ", None)),
+            ("youtu.be/dQw4w9WgXcQ?list=PL4fGSI1pDJn4Gs2meaJRo9O8PNYvhjHIg", track("dQw4w9WgXcQ", Some("PL4fGSI1pDJn4Gs2meaJRo9O8PNYvhjHIg"))),
+            ("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s", track("dQw4w9WgXcQ", None)),
+            ("https://m.youtube.com/shorts/dQw4w9WgXcQ", track("dQw4w9WgXcQ", None)),
+            ("HTTPS://MUSIC.YOUTUBE.COM/watch?v=dQw4w9WgXcQ", track("dQw4w9WgXcQ", None)),
+            ("https://music.youtube.com/playlist?list=PL4fGSI1pDJn4Gs2meaJRo9O8PNYvhjHIg", Some(MusicLink::Playlist("PL4fGSI1pDJn4Gs2meaJRo9O8PNYvhjHIg".into()))),
+            ("https://music.youtube.com/playlist?list=OLAK5uy_mAtgy6sw0rcFYFED3seFZcUsF4wwLCGJQ", Some(MusicLink::Playlist("OLAK5uy_mAtgy6sw0rcFYFED3seFZcUsF4wwLCGJQ".into()))),
+            ("https://music.youtube.com/browse/MPREb_9nqEki4ZDpp", Some(MusicLink::Browse("MPREb_9nqEki4ZDpp".into()))),
+            ("https://music.youtube.com/channel/UCuAXFkgsw1L7xaCfnd5JJOw", Some(MusicLink::Artist("UCuAXFkgsw1L7xaCfnd5JJOw".into()))),
+        ] {
+            assert_eq!(parse_music_link(text), want, "{text}");
+        }
+        for bad in [
+            "",
+            "rick astley",
+            "dQw4w9WgXcQ",
+            "https://evil.com/watch?v=dQw4w9WgXcQ",
+            "https://music.youtube.com.evil.com/watch?v=dQw4w9WgXcQ",
+            r"https://evil.com\@music.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://user:pw@music.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://music.youtube.com:8443/watch?v=dQw4w9WgXcQ",
+            "file:///C:/music.youtube.com/watch?v=dQw4w9WgXcQ",
+            "javascript:alert(1)//music.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://music.youtube.com/watch?v=short",
+            "https://music.youtube.com/watch?v=dQw4w9WgXc%22",
+            "https://music.youtube.com/playlist?list=PL<script>",
+            "https://music.youtube.com/playlist",
+            "https://music.youtube.com/browse/../etc",
+            "https://music.youtube.com/channel/notachannel",
+            "https://music.youtube.com/watch?v=dQw4w9WgXcQ extra",
+            "https://youtu.be/a/b",
+        ] {
+            assert_eq!(parse_music_link(bad), None, "{bad:?}");
+        }
+        // `list=` inválido some sem derrubar o link da música.
+        assert_eq!(parse_music_link("https://youtu.be/dQw4w9WgXcQ?list=a%2Fb"), track("dQw4w9WgXcQ", None));
+    }
 
     #[test]
     fn browser_url_allowlist() {

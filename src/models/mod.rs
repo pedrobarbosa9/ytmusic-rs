@@ -659,8 +659,18 @@ pub struct Settings {
     /// Equalizador de 10 bandas (décimos de dB) e o preset escolhido.
     pub eq: crate::audio::eq::EqSettings,
     pub eq_preset: crate::audio::eq::EqPreset,
-    /// Crossfade (0–5 s) só no aleatório/rádio; álbuns seguem gapless.
+    /// Crossfade (0–12 s) no aleatório/rádio (e nas playlists com
+    /// [`Settings::crossfade_playlists`]); álbuns seguem gapless.
     pub crossfade_secs: u8,
+    /// v1.5: crossfade também nas playlists tocadas em ordem (`PL…`, `LM`, `VL…`);
+    /// álbuns (`OLAK5uy_…`) continuam gapless puro.
+    pub crossfade_playlists: bool,
+    /// v1.5: a saída escolhida desconectou (fone Bluetooth desligado): pausa e
+    /// avisa em vez de passar o som para o padrão do sistema.
+    pub pause_on_device_loss: bool,
+    /// v1.5: impede a suspensão do Windows enquanto o áudio toca
+    /// (`SetThreadExecutionState`, liberado ao pausar/parar).
+    pub keep_awake: bool,
     /// Mini-player semitransparente quando a janela perde o foco.
     pub mini_dim: bool,
     /// Formato dos novos downloads offline (AAC/M4A ou Opus/WebM).
@@ -878,8 +888,9 @@ impl CloseAction {
     }
 }
 
-/// Limite do crossfade (segundos).
-pub const MAX_CROSSFADE_SECS: u8 = 5;
+/// Limite do crossfade (segundos). v1.5: 5 → 12 s (a pré-carga começa a 20 s do
+/// fim, então a próxima faixa já está aberta quando a transição começa).
+pub const MAX_CROSSFADE_SECS: u8 = 12;
 /// Limite configurável da duração de pedidos (minutos).
 pub const MAX_REQUEST_MINUTES: u32 = 60;
 
@@ -939,6 +950,9 @@ impl Default for Settings {
             eq: crate::audio::eq::EqSettings::default(),
             eq_preset: crate::audio::eq::EqPreset::Flat,
             crossfade_secs: 0,
+            crossfade_playlists: false,
+            pause_on_device_loss: false,
+            keep_awake: false,
             mini_dim: false,
             offline_format: OfflineFormat::Aac,
             reconnect_secs: DEFAULT_RECONNECT_SECS,

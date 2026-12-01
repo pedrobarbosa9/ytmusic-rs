@@ -12,10 +12,11 @@ Detalhes: `docs/ai/technical-map.md` §2 (`audio/`), §3 (`PlayerCmd`, `PlayerEv
 - **Nunca** emitir `Finished` em Próxima, Anterior, Stop, erro, troca manual de faixa (`PlayIndex`, `PlayItem`, chips, Música↔Vídeo) ou fila substituída.
 - `Finished` é emitido em `announce_finished` **antes** do `TrackChanged`/`Stopped` seguinte. O pool do Nightbot e os testes `live_controller`/`live_qa` (10× Próxima sem nenhum `Finished`) dependem dessa ordem.
 - Extensões que fazem `match` em `PlayerEvent` precisam do braço `Finished`.
+- `PlayerEvent::Unavailable` (v1.5) só em `fail` e só para erro da faixa (`is_unavailable_error`), antes do `TrackChanged`/`Stopped` seguinte; nunca para rede/yt-dlp ausente. Falhas lembradas em `failed` não voltam por `Requests`/`PlayRequest`; `MAX_FAIL_STREAK` (3) falhas seguidas param com aviso (nada de rajada de yt-dlp).
 
 ## Transições e pré-carga
 - Pré-carga da próxima faixa a ~20 s do fim (`PRELOAD_LEAD`); `warm_next` após 5 s; pré-resolução especulativa (`Prewarm`, até 2 ids, espera de 600 ms, a nova cancela a anterior) e `Resolver::dedup` (um yt-dlp por chave em voo).
-- Álbuns e playlists em ordem tocam **gapless**. Crossfade só quando `crossfade_for` pede: `crossfade_secs` > 0 **e** (aleatório ligado ou `playlist_id` `RD…`), nunca com repetir faixa. No decodificador, crossfade sem pedido na pré-carga não existe.
+- Álbuns (`OLAK5uy_…`) tocam **gapless** sempre (fora do aleatório); playlists em ordem também, a menos que `crossfade_playlists` esteja ligado (v1.5). Crossfade só quando `crossfade_secs_for` pede: `crossfade_secs` > 0 (máx. 12) **e** (aleatório ligado, `playlist_id` `RD…` ou playlist com a opção), nunca com repetir faixa nem na fila avulsa sem origem. No decodificador, crossfade sem pedido na pré-carga não existe, e a janela é limitada à metade da faixa que sai (`crossfade_window_ms`).
 - Falha ao abrir a próxima no início do crossfade: a atual segue até o fim e o controlador resolve a próxima de novo; nunca interromper a faixa atual.
 - Seek/Load/Stop/PlayPreloaded descartam o `Fade`.
 
@@ -24,6 +25,10 @@ Detalhes: `docs/ai/technical-map.md` §2 (`audio/`), §3 (`PlayerCmd`, `PlayerEv
 - Fallback AAC-LC (`FALLBACK_FORMAT` 140, `aac_fallback`) **no máximo 1× por faixa**, só quando o stream escolhido falha na resolução, no download ou antes de 1 s de áudio decodificado.
 - Download quebrado nunca vira "formato não suportado": 3xx recusado, `Content-Type` HTML/texto ou tamanho 0 = erro do download; `open_track` devolve o erro do download.
 - yt-dlp sem cookies sempre com `--no-js-runtimes` (deno ao lado do exe troca o cliente para TVHTML → 403). Bugs de "funciona aqui" = reproduzir com os binários do pacote (`YTMUSIC_TEST_YTDLP`/`YTMUSIC_TEST_DENO`).
+
+## Saída e reamostragem (v1.5)
+- Reamostragem só pela `resample::Hermite` (saída e faixa que sai do crossfade); estado contínuo entre blocos/faixas; a faixa que sai começa com `Hermite::primed` (nunca do silêncio). Não volte para a linear.
+- O `Consumer` bate `Shared.out_beat` em todo frame pedido pelo cpal (inclusive pausado); o supervisor (`Watchdog`, `STALL` 1,5 s) depende disso. Decisão de dispositivo sumido só por `device_action`/`handle_stall`: com `pause_on_device_loss` e o escolhido ausente → `pause_for_lost_device` (+ `AudioEvent::DeviceLost`, que **não** é `Finished` nem `Error`); senão reabre.
 
 ## Memória
 - `stream.rs`: `Range` de 10 MB, um único `Vec` de 128 KB reutilizado (`Writer`), gravação a cada 64 KB (16 KB no começo). Não volte a alocar/notificar por pedaço da rede.

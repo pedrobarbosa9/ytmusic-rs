@@ -81,15 +81,11 @@ fn dpapi(data: &[u8], encrypt: bool, entropy: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// ACL explícita só para o usuário atual (+ SYSTEM), sem herança da pasta-mãe.
-/// O blob já é DPAPI; isto protege também quando `YTMUSIC_DATA_DIR` aponta
-/// para uma pasta compartilhada/permissiva. Falha vira aviso (ex.: FAT32).
-#[cfg(windows)]
-pub fn restrict_permissions(path: &Path) {
-    if let Err(e) = set_owner_only_dacl(path) {
-        tracing::warn!("não foi possível restringir a ACL de {}: {e:#}", path.display());
-    }
-}
+// v1.5: o antigo `restrict_permissions` (restringir DEPOIS de criar) saiu do
+// Windows: pastas e arquivos sensíveis nascem restritos ([`create_private_dir`],
+// [`create_private_file`], [`write_private`]) e os de versões antigas são
+// endurecidos por [`harden_existing`]. A ACL protege também quando
+// `YTMUSIC_DATA_DIR` aponta para uma pasta compartilhada/permissiva; o blob já é DPAPI.
 
 #[cfg(windows)]
 pub fn set_owner_only_dacl(path: &Path) -> Result<()> {
@@ -195,6 +191,138 @@ fn dacl_sddl(path: &Path) -> Result<String> {
     }
 }
 
+/// Descritor de segurança "só o usuário atual + SYSTEM" (`D:P…`, OI/CI em pastas)
+/// alocado pelo sistema e liberado no `Drop`.
+#[cfg(windows)]
+struct OwnerOnlySd(windows_sys::Win32::Security::PSECURITY_DESCRIPTOR);
+
+#[cfg(windows)]
+impl OwnerOnlySd {
+    fn new(dir: bool) -> Result<Self> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+        let sid = current_user_sid()?;
+        let inherit = if dir { "OICI" } else { "" };
+        let sddl = format!("D:P(A;{inherit};FA;;;{sid})(A;{inherit};FA;;;SY)");
+        let w: Vec<u16> = std::ffi::OsStr::new(&sddl).encode_wide().chain(Some(0)).collect();
+        let mut sd: windows_sys::Win32::Security::PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: string terminada em NUL viva durante a chamada; o descritor volta
+        // alocado pelo sistema e é liberado no Drop.
+        if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(w.as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) } == 0 {
+            anyhow::bail!("SDDL inválido: {}", std::io::Error::last_os_error());
+        }
+        Ok(Self(sd))
+    }
+
+    fn attributes(&self) -> windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
+        windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<windows_sys::Win32::Security::SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.0,
+            bInheritHandle: 0,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for OwnerOnlySd {
+    fn drop(&mut self) {
+        // SAFETY: descritor alocado por ConvertStringSecurityDescriptorToSecurityDescriptorW.
+        unsafe { windows_sys::Win32::Foundation::LocalFree(self.0 as _) };
+    }
+}
+
+#[cfg(windows)]
+fn wide_path(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str().encode_wide().chain(Some(0)).collect()
+}
+
+/// Pasta privada (v1.5): criada **já** com a ACL só do usuário + SYSTEM
+/// (`CreateDirectoryW` com descritor), nunca existindo com a herdada — nem por
+/// um instante, nem num processo que morre antes de restringir (o `--login`
+/// antigo criava a pasta pelo `create_dir_all` e só restringia ao gravar).
+/// Pasta que já existe é endurecida se preciso ([`harden_existing`]); link
+/// simbólico/junção é recusado. As pastas-mãe ausentes são criadas normalmente.
+#[cfg(windows)]
+pub fn create_private_dir(path: &Path) -> Result<()> {
+    use windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS;
+    use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => anyhow::bail!("{} é um link: recusado", path.display()),
+        Ok(m) if m.is_dir() => {
+            harden_existing(path);
+            return Ok(());
+        }
+        Ok(_) => anyhow::bail!("{} existe e não é pasta", path.display()),
+        Err(_) => {}
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let sd = OwnerOnlySd::new(true)?;
+    let sa = sd.attributes();
+    let w = wide_path(path);
+    // SAFETY: caminho terminado em NUL e atributos válidos durante a chamada.
+    if unsafe { CreateDirectoryW(w.as_ptr(), &sa) } == 0 {
+        let e = std::io::Error::last_os_error();
+        // Outro processo criou no meio do caminho: endurece a que existe.
+        if e.raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32) && path.is_dir() {
+            harden_existing(path);
+            return Ok(());
+        }
+        anyhow::bail!("CreateDirectoryW: {e}");
+    }
+    Ok(())
+}
+
+/// Arquivo novo (falha se já existir, inclusive link) criado **já** com a ACL só
+/// do usuário + SYSTEM (`CreateFileW` com descritor e `CREATE_NEW`).
+#[cfg(windows)]
+pub fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL};
+    let sd = OwnerOnlySd::new(false).map_err(std::io::Error::other)?;
+    let sa = sd.attributes();
+    let w = wide_path(path);
+    // SAFETY: caminho terminado em NUL e atributos válidos durante a chamada; o
+    // handle devolvido passa a ser dono do `File`.
+    let h = unsafe {
+        CreateFileW(w.as_ptr(), GENERIC_READ | GENERIC_WRITE, 0, &sa, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, std::ptr::null_mut())
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: handle de arquivo válido e exclusivo, recém-aberto.
+    Ok(unsafe { std::fs::File::from_raw_handle(h as _) })
+}
+
+/// Grava um segredo (blob DPAPI) em `path` sem que o arquivo final exista com
+/// a ACL herdada: temporário privado ao lado ([`create_private_file`]) → `rename`.
+/// A pasta é criada/endurecida antes ([`create_private_dir`]).
+pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        create_private_dir(dir)?;
+    }
+    let tmp = path.with_extension("tmp");
+    // Sobra de uma gravação interrompida: o CREATE_NEW recusaria (e um arquivo
+    // existente nunca receberia o descritor novo).
+    let _ = std::fs::remove_file(&tmp);
+    let result = (|| -> Result<()> {
+        let mut f = create_private_file(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
 /// Arquivo/pasta sensível criado por uma versão antiga (sem ACL restrita):
 /// aplica a ACL na hora, sem pedir novo login. Retorna `true` se mudou algo.
 #[cfg(windows)]
@@ -280,6 +408,20 @@ pub fn unprotect_with(data: &[u8], _entropy: &[u8]) -> Result<Vec<u8>> {
 }
 
 #[cfg(not(windows))]
+pub fn create_private_dir(path: &Path) -> Result<()> {
+    std::fs::create_dir_all(path)?;
+    restrict_permissions(path);
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let f = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(path)?;
+    restrict_permissions(path);
+    Ok(f)
+}
+
+#[cfg(not(windows))]
 pub fn restrict_permissions(path: &Path) {
     #[cfg(unix)]
     {
@@ -329,6 +471,36 @@ mod tests {
         assert_eq!(std::fs::read(&file).unwrap(), b"blob", "conteúdo intacto (sem novo login)");
         assert!(!super::harden_existing(&dir.join("nao-existe.dat")));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// v1.5: pasta e arquivo privados já nascem com a ACL só do usuário (sem
+    /// nenhum `restrict_permissions` depois), dentro de uma pasta-mãe herdável.
+    #[test]
+    fn private_dir_and_file_are_owner_only_at_creation() {
+        let base = std::env::temp_dir().join(format!("ytm-acl-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("config");
+        super::create_private_dir(&dir).unwrap();
+        assert!(super::is_owner_only(&dir).unwrap(), "pasta nasce restrita");
+        assert!(!super::is_owner_only(&base).unwrap(), "a mãe continua herdando do %TEMP%");
+        let f = dir.join("x.tmp");
+        drop(super::create_private_file(&f).unwrap());
+        assert!(super::is_owner_only(&f).unwrap(), "arquivo nasce restrito");
+        assert!(super::create_private_file(&f).is_err(), "CREATE_NEW: nunca reabre um existente");
+        // Pasta que já existia com a ACL herdada: endurecida na hora.
+        let old = base.join("antiga");
+        std::fs::create_dir_all(&old).unwrap();
+        assert!(!super::is_owner_only(&old).unwrap());
+        super::create_private_dir(&old).unwrap();
+        assert!(super::is_owner_only(&old).unwrap());
+        // write_private: final restrito, sem sobra do temporário, conteúdo certo.
+        let secret = old.join("session.dat");
+        std::fs::write(old.join("session.tmp"), b"sobra").unwrap();
+        super::write_private(&secret, b"blob").unwrap();
+        assert!(super::is_owner_only(&secret).unwrap());
+        assert_eq!(std::fs::read(&secret).unwrap(), b"blob");
+        assert!(!old.join("session.tmp").exists());
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

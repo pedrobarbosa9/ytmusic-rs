@@ -9,6 +9,7 @@ use super::theme;
 use super::thumbs::ThumbCache;
 use super::widgets::{text_line, thumb};
 use crate::models::{ItemKind, MediaItem, Suggestions};
+use crate::util::validate::{parse_music_link, MusicLink};
 
 pub const DEBOUNCE: Duration = Duration::from_millis(250);
 
@@ -19,6 +20,9 @@ pub enum SearchEvent {
     HistoryPrefix(String),
     OpenItem(Box<MediaItem>),
     RemoveHistory(String),
+    /// v1.5: link do YouTube Music/youtu.be colado (ou confirmado com Enter):
+    /// abre/toca direto, sem buscar.
+    Link(MusicLink),
 }
 
 #[derive(Default)]
@@ -84,6 +88,13 @@ impl SearchBar {
             self.selected = None;
             self.last_edit = Some(Instant::now());
             events.push(SearchEvent::HistoryPrefix(self.text.clone()));
+            // Colou um link válido: abre na hora (sem sugestões nem histórico).
+            let pasted = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
+            if let Some(link) = parse_music_link(&self.text).filter(|_| pasted) {
+                self.last_edit = None;
+                self.close();
+                events.push(SearchEvent::Link(link));
+            }
         }
 
         // Debounce: só consulta o servidor 250 ms após a última tecla.
@@ -92,7 +103,7 @@ impl SearchBar {
             if elapsed >= DEBOUNCE {
                 self.last_edit = None;
                 let q = self.text.trim().to_owned();
-                if !q.is_empty() && q != self.requested_for {
+                if !q.is_empty() && q != self.requested_for && parse_music_link(&q).is_none() {
                     self.requested_for = q.clone();
                     events.push(SearchEvent::FetchSuggestions(q));
                 }

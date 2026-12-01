@@ -118,6 +118,7 @@ impl PanelState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut Ui,
     st: &mut PanelState,
@@ -125,13 +126,20 @@ pub fn show(
     position: Duration,
     thumbs: &mut ThumbCache,
     playing: Option<&str>,
+    rows: super::likes::RowLikes<'_>,
     out: &mut Vec<Action>,
 ) {
     ui.add_space(10.0);
     tabs(ui, st);
     ui.add_space(12.0);
     match st.tab {
-        PanelTab::Queue => queue::show(ui, view, &mut st.queue, thumbs, st.song_request.as_ref(), out),
+        PanelTab::Queue => {
+            // Avaliação da faixa atual que o `next` trouxe (`WatchInfo::like_status`).
+            let like = st.info.ready().and_then(|i| i.like_status);
+            let current = st.video_id.as_deref().zip(like);
+            let likes = queue::QueueLikes { rows, current };
+            queue::show(ui, view, &mut st.queue, thumbs, st.song_request.as_ref(), likes, out)
+        }
         PanelTab::Lyrics => lyrics_tab(ui, st, view, position, out),
         PanelTab::Related => related_tab(ui, st, view, thumbs, playing, out),
     }
@@ -293,7 +301,7 @@ mod tests {
                 }
                 egui::CentralPanel::default().show(ui, |ui| {
                     let thumbs = s.thumbs.as_mut().unwrap();
-                    show(ui, &mut s.panel, &s.view, Duration::from_millis(6_000), thumbs, None, &mut s.actions);
+                    show(ui, &mut s.panel, &s.view, Duration::from_millis(6_000), thumbs, None, crate::ui::likes::RowLikes::NONE, &mut s.actions);
                 });
             },
             state,

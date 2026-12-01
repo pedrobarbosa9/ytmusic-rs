@@ -58,6 +58,8 @@ struct Mock {
     token_bodies: Vec<String>,
     /// Atraso de cada `GET /queue` (para sobrepor eventos à consulta).
     queue_delay: Duration,
+    /// Próximo `skip`/`DELETE` recusado com este status (v1.5).
+    fail_finish: Option<u16>,
     authorize: Authorize,
     /// Query recebida em /oauth2/authorize.
     authorize_queries: Vec<String>,
@@ -78,6 +80,7 @@ impl Mock {
             fail_queue: Vec::new(),
             token_bodies: Vec::new(),
             queue_delay: Duration::ZERO,
+            fail_finish: None,
             authorize: Authorize::Grant,
             authorize_queries: Vec::new(),
         }
@@ -223,6 +226,10 @@ fn route(m: &mut Mock, method: &str, path: &str, auth: &str, body: &str) -> Repl
                 json!({"_total": m.queue.len(), "_currentSong": m.current, "_requestsEnabled": true, "status": 200, "queue": m.queue}),
             ),
         },
+        ("DELETE", _) | ("POST", "/1/song_requests/queue/skip") if m.fail_finish.is_some() => {
+            let code = m.fail_finish.take().unwrap_or(403);
+            Reply::Json(code, json!({"status": code, "message": "Recusado"}))
+        }
         ("POST", "/1/song_requests/queue/skip") => {
             m.current = if m.queue.is_empty() { None } else { Some(m.queue.remove(0)) };
             Reply::Json(200, json!({"status": 200, "item": m.current}))
@@ -443,7 +450,8 @@ fn nightbot_remove_refresh_and_mode_off() {
     let bodies = r.mock.lock().unwrap().token_bodies.clone();
     assert!(bodies[0].contains("client_secret=segredo") && bodies[0].contains("grant_type=refresh_token"));
 
-    r.handle.send(NbCmd::Remove("c3".into()));
+    let c3 = r.last_tracks().into_iter().find(|t| t.request.as_ref().is_some_and(|q| q.id == "c3")).expect("pedido c3 entregue");
+    r.handle.send(NbCmd::Remove(Box::new(c3)));
     r.wait("DELETE do item", |r| r.log_has("DELETE /1/song_requests/queue/c3"));
     r.wait("só o restante", |r| r.last_sent() == Some(vec!["9bZkp7q19f0".into()]));
 
@@ -513,7 +521,7 @@ fn nightbot_playlist_fallback_and_errors() {
     assert!(req.id.starts_with("pl.p9.") && req.user.is_none() && req.label().is_none());
     assert!(r.handle.status().error.is_none(), "erro some depois de uma consulta boa");
     // Reserva tirada da fila do app não volta na consulta seguinte.
-    r.handle.send(NbCmd::Remove(req.id.clone()));
+    r.handle.send(NbCmd::Remove(Box::new(reserve.clone())));
     r.finish(&reserve); // terminar sozinha não põe a reserva no pool
     std::thread::sleep(Duration::from_millis(300));
     assert!(r.pool_ids().is_empty());
@@ -1002,4 +1010,141 @@ fn nightbot_v14_real_player_album_runs_without_pool_after_catalog_play() {
     wait("2ª faixa do álbum", &|| player.view().queue.index == Some(1));
     assert_eq!(player.view().current().map(|t| t.video_id.clone()).as_deref(), Some("9bZkp7q19f0"));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// v1.5 (loop no Song Request): o player avisa que o pedido do chat não toca
+/// (`PlayerEvent::Unavailable`). O pedido sai do Nightbot na hora (skip, era o
+/// atual), não volta no ciclo seguinte, nunca entra no pool e a tela ganha um
+/// aviso curto. Outro pedido da mesma música é pulado (DELETE) sem ir ao player.
+#[test]
+fn nightbot_v15_unavailable_request_is_finished_and_never_resent() {
+    let mut mock = Mock::new();
+    mock.current = Some(item("a1", "dQw4w9WgXcQ", Some("Fulano")));
+    mock.queue = vec![item("b2", "fJ9rUzIMcZQ", Some("Ciclano"))];
+    let r = rig(mock, auth("tok1", "ref1"), settings(NightbotFallback::Radio, true));
+    r.wait("pedidos entregues", |r| r.last_sent() == Some(vec!["dQw4w9WgXcQ".into(), "fJ9rUzIMcZQ".into()]));
+    let bad = r.last_tracks().remove(0);
+    let before = r.sent.lock().unwrap().len();
+    r.events.send(PlayerEvent::Unavailable(Box::new(bad.clone()))).unwrap();
+    r.wait("skip do pedido indisponível", |r| r.log_has("POST /1/song_requests/queue/skip"));
+    r.wait("ciclo seguinte sem ele", |r| r.last_sent() == Some(vec!["fJ9rUzIMcZQ".into()]));
+    let notice = r.handle.status().notice_text(Instant::now()).map(str::to_owned).expect("aviso na tela");
+    assert!(notice.contains("Pedido indisponível pulado") && notice.contains("@Fulano"), "{notice}");
+    assert!(r.pool_ids().is_empty(), "indisponível nunca entra no pool");
+
+    // Alguém pede a mesma música de novo: concluída no Nightbot sem voltar ao player.
+    r.mock.lock().unwrap().queue.push(item("c3", "dQw4w9WgXcQ", Some("Beltrano")));
+    r.wait("pedido repetido removido", |r| r.log_has("DELETE /1/song_requests/queue/c3"));
+    let sends = r.sent.lock().unwrap().len();
+    std::thread::sleep(Duration::from_millis(5_600)); // mais um ciclo de consulta
+    let sent = r.sent.lock().unwrap().clone();
+    assert!(sent.len() > sends, "consultou de novo");
+    for batch in &sent[before..] {
+        assert!(!batch.iter().any(|t| t.video_id == "dQw4w9WgXcQ"), "a música indisponível nunca voltou: {:?}", r.last_sent());
+    }
+    assert_eq!(r.count("/skip"), 1, "uma conclusão só: {:?}", r.mock.lock().unwrap().log);
+}
+
+/// v1.5: sorteado do pool que não toca é descartado e o próximo sorteio escolhe
+/// outra música; com todas indisponíveis, o pool para de sortear (lista vazia) em
+/// vez de reenviar a mesma em loop.
+#[test]
+fn nightbot_v15_unavailable_pool_track_is_dropped_from_the_draw() {
+    let r = rig(Mock::new(), auth("tok1", "ref1"), settings(NightbotFallback::Radio, true));
+    r.pool.pool_add(&plain("XnQJbp5JpUs"), Some("a"));
+    r.pool.pool_add(&plain("jNQXAC9IVRw"), Some("b"));
+    r.wait("1º sorteio", |r| r.last_sent().is_some_and(|v| v.len() == 1));
+    let first = r.last_tracks().remove(0);
+    assert_eq!(first.request.as_ref().unwrap().source, RequestSource::Pool);
+    r.events.send(PlayerEvent::Unavailable(Box::new(first.clone()))).unwrap();
+    r.wait("outro sorteado", |r| r.last_sent().is_some_and(|v| v.len() == 1 && v[0] != first.video_id));
+    let second = r.last_tracks().remove(0);
+    r.events.send(PlayerEvent::Unavailable(Box::new(second.clone()))).unwrap();
+    r.wait("pool sem músicas tocáveis: nada a enviar", |r| r.last_sent() == Some(Vec::new()));
+    let notice = r.handle.status().notice_text(Instant::now()).map(str::to_owned).unwrap_or_default();
+    assert!(notice.contains("pool indisponível"), "{notice}");
+    let n = r.sent.lock().unwrap().len();
+    std::thread::sleep(Duration::from_millis(5_600));
+    let sent = r.sent.lock().unwrap().clone();
+    assert!(sent[n..].iter().all(|b| b.is_empty()), "nenhum reenvio das indisponíveis: {:?}", &sent[n..]);
+    assert_eq!(r.pool_ids().len(), 2, "o pool continua com as duas (podem voltar a tocar noutra sessão)");
+    assert!(!r.mock.lock().unwrap().log.iter().any(|l| l.contains("skip") || l.starts_with("DELETE")), "pool não chama a API");
+}
+
+/// Todo envio ao player desde o lote `from` (para conferir que nada volta).
+fn sent_since(r: &Rig, from: usize) -> Vec<Vec<String>> {
+    r.sent.lock().unwrap()[from..].iter().map(|b| b.iter().map(|t| t.video_id.clone()).collect()).collect()
+}
+
+/// v1.5: remover à mão um pedido do chat tira o item **do servidor** (DELETE na fila
+/// do Nightbot) e o ciclo seguinte de polling, logo depois, não o traz de volta.
+/// Se a API recusar, o aviso aparece na tela e o item mesmo assim não volta ao app.
+#[test]
+fn nightbot_v15_manual_removal_reaches_the_server_and_polling_does_not_bring_it_back() {
+    let mut mock = Mock::new();
+    mock.current = Some(item("a1", "dQw4w9WgXcQ", Some("Fulano")));
+    mock.queue = vec![item("b2", "fJ9rUzIMcZQ", Some("Ciclano")), item("c3", "9bZkp7q19f0", Some("Beltrano"))];
+    let r = rig(mock, auth("tok1", "ref1"), settings(NightbotFallback::Radio, false));
+    r.wait("pedidos entregues", |r| r.last_sent().is_some_and(|v| v.len() == 3));
+    let tracks = r.last_tracks();
+    let from = r.sent.lock().unwrap().len();
+    r.handle.send(NbCmd::Remove(Box::new(tracks[1].clone())));
+    r.wait("DELETE no servidor", |r| r.log_has("DELETE /1/song_requests/queue/b2"));
+    assert!(!r.mock.lock().unwrap().queue.iter().any(|i| i["_id"] == "b2"), "saiu da fila do Nightbot");
+    // O polling roda logo depois (≈1 s) e de novo no intervalo normal.
+    r.wait("ciclo logo após a remoção", |r| r.sent.lock().unwrap().len() > from);
+    std::thread::sleep(Duration::from_millis(5_600));
+    let after = sent_since(&r, from);
+    assert!(after.len() >= 2, "pelo menos dois ciclos depois: {after:?}");
+    assert!(after.iter().all(|b| !b.contains(&"fJ9rUzIMcZQ".to_owned())), "o removido nunca voltou: {after:?}");
+
+    // API recusa o DELETE de vez (400; 401/403 renovam o token e refazem): aviso
+    // claro na tela; o item continua fora do app.
+    r.mock.lock().unwrap().fail_finish = Some(400);
+    let from = r.sent.lock().unwrap().len();
+    r.handle.send(NbCmd::Remove(Box::new(tracks[2].clone())));
+    r.wait("aviso da recusa", |r| r.handle.status().notice_text(Instant::now()).is_some_and(|n| n.contains("recusou")));
+    assert!(r.mock.lock().unwrap().queue.iter().any(|i| i["_id"] == "c3"), "o servidor recusou: segue lá");
+    std::thread::sleep(Duration::from_millis(5_600));
+    let after = sent_since(&r, from);
+    assert!(!after.is_empty() && after.iter().all(|b| !b.contains(&"9bZkp7q19f0".to_owned())), "nem assim voltou: {after:?}");
+}
+
+/// v1.5: pedido indisponível com o Nightbot fora do ar na hora: a conclusão é
+/// adiada (aviso na tela), refeita no ciclo seguinte (skip no servidor) e o pedido
+/// não volta ao player em nenhum ciclo.
+#[test]
+fn nightbot_v15_unavailable_completion_is_retried_after_a_network_drop() {
+    let mut mock = Mock::new();
+    mock.current = Some(item("a1", "dQw4w9WgXcQ", Some("Fulano")));
+    mock.queue = vec![item("b2", "fJ9rUzIMcZQ", Some("Ciclano"))];
+    let r = rig(mock, auth("tok1", "ref1"), settings(NightbotFallback::Radio, false));
+    r.wait("pedidos entregues", |r| r.last_sent().is_some_and(|v| v.len() == 2));
+    let bad = r.last_tracks().remove(0);
+    let from = r.sent.lock().unwrap().len();
+    r.mock.lock().unwrap().fail_queue = vec![Fail::Drop]; // o GET do `finish` cai
+    r.events.send(PlayerEvent::Unavailable(Box::new(bad))).unwrap();
+    r.wait("aviso de conclusão adiada", |r| r.handle.status().notice_text(Instant::now()).is_some_and(|n| n.contains("conexão")));
+    r.wait("skip refeito no servidor", |r| r.log_has("POST /1/song_requests/queue/skip"));
+    std::thread::sleep(Duration::from_millis(5_600));
+    let after = sent_since(&r, from);
+    assert!(!after.is_empty() && after.iter().all(|b| !b.contains(&"dQw4w9WgXcQ".to_owned())), "{after:?}");
+    assert_eq!(r.count("/skip"), 1, "um skip só (o da conclusão adiada)");
+}
+
+/// v1.5: sorteado do pool removido à mão não volta com outro id no sorteio
+/// seguinte, nem com o pool de uma música só.
+#[test]
+fn nightbot_v15_removed_pool_track_is_not_drawn_again() {
+    let r = rig(Mock::new(), auth("tok1", "ref1"), settings(NightbotFallback::Radio, true));
+    r.pool.pool_add(&plain("XnQJbp5JpUs"), Some("a"));
+    r.wait("sorteado entregue", |r| r.last_sent() == Some(vec!["XnQJbp5JpUs".into()]));
+    let drawn = r.last_tracks().remove(0);
+    let from = r.sent.lock().unwrap().len();
+    r.handle.send(NbCmd::Remove(Box::new(drawn)));
+    r.wait("nada a sortear", |r| r.last_sent() == Some(Vec::new()));
+    std::thread::sleep(Duration::from_millis(5_600));
+    let after = sent_since(&r, from);
+    assert!(after.iter().all(|b| b.is_empty()), "o pool não devolveu a removida: {after:?}");
+    assert_eq!(r.pool_ids(), ["XnQJbp5JpUs"], "continua salva no pool (só não volta nesta sessão)");
 }

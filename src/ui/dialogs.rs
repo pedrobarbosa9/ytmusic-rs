@@ -452,6 +452,10 @@ const NAV_W: f32 = 196.0;
 /// Coluna dos valores dos sliders: largura fixa (o número muda, a linha não).
 const VALUE_W: f32 = 70.0;
 pub const AUTOPLAY_TOGGLE: &str = "Reprodução automática (rádio ao tocar uma música avulsa e recomendações no fim da fila)";
+/// v1.5: rótulos das opções novas (os testes de UI clicam por eles).
+pub const CROSSFADE_PLAYLISTS: &str = "Usar crossfade também em playlists ordenadas";
+pub const PAUSE_ON_DEVICE_LOSS: &str = "Pausar reprodução se o dispositivo de saída escolhido desconectar";
+pub const KEEP_AWAKE: &str = "Impedir a suspensão do Windows enquanto a música toca";
 
 /// Geometria fixa do modal: (largura, altura do painel de conteúdo). Só depende
 /// do tamanho da janela, nunca do conteúdo — nada de auto-resize por frame.
@@ -620,6 +624,10 @@ fn general_tab(ui: &mut egui::Ui, draft: &mut Settings, system: &mut SystemPanel
     ui.checkbox(&mut draft.tray_on_minimize, "Minimizar esconde na bandeja");
     hint(ui, "Oculto na bandeja, a interface não desenha nada (0% de GPU). \"Sair\" fica no menu do ícone.");
     ui.checkbox(&mut draft.mini_dim, "Mini-player: opacidade reduzida quando sem foco");
+
+    section(ui, "Energia");
+    ui.checkbox(&mut draft.keep_awake, KEEP_AWAKE);
+    hint(ui, "Só enquanto o áudio toca de verdade: pausar ou parar libera na hora. A tela ainda pode apagar.");
 
     section(ui, "Inicialização");
     let mut autostart = system.autostart;
@@ -792,7 +800,12 @@ fn playback_tab(ui: &mut egui::Ui, draft: &mut Settings, storage: &mut StoragePa
         widgets::slider(ui, egui::Slider::new(&mut draft.crossfade_secs, 0..=MAX_CROSSFADE_SECS).show_value(false));
         if draft.crossfade_secs == 0 { "desligado".to_owned() } else { format!("{:>2} s", draft.crossfade_secs) }
     });
-    hint(ui, "Só no aleatório e no rádio/mix: álbuns e playlists em ordem continuam sem lacuna (gapless).");
+    ui.add_enabled_ui(draft.crossfade_secs > 0, |ui| ui.checkbox(&mut draft.crossfade_playlists, CROSSFADE_PLAYLISTS));
+    hint(ui, if draft.crossfade_playlists {
+        "No aleatório, no rádio/mix e nas playlists em ordem; álbuns continuam sem lacuna (gapless)."
+    } else {
+        "Só no aleatório e no rádio/mix: álbuns e playlists em ordem continuam sem lacuna (gapless)."
+    });
     slider_row(ui, "Reconexão em quedas de rede", |ui| {
         widgets::slider(ui, egui::Slider::new(&mut draft.reconnect_secs, 0..=MAX_RECONNECT_SECS).show_value(false));
         format!("{:>3} s", draft.reconnect_secs)
@@ -898,8 +911,17 @@ fn audio_section(ui: &mut egui::Ui, draft: &mut Settings, system: &SystemPanel) 
             }
         });
     });
-    if !draft.audio_device.is_empty() && !system.devices.contains(&draft.audio_device) {
-        hint(ui, "Dispositivo desconectado: o padrão do sistema toca até ele voltar.");
+    ui.add_enabled_ui(!draft.audio_device.is_empty(), |ui| ui.checkbox(&mut draft.pause_on_device_loss, PAUSE_ON_DEVICE_LOSS));
+    if draft.audio_device.is_empty() {
+        hint(ui, "Escolha uma saída específica para usar esta opção (o padrão do sistema acompanha o Windows).");
+    } else if !system.devices.contains(&draft.audio_device) {
+        hint(ui, if draft.pause_on_device_loss {
+            "Dispositivo desconectado: a reprodução fica pausada até ele voltar (ou até você escolher outra saída)."
+        } else {
+            "Dispositivo desconectado: o padrão do sistema toca até ele voltar."
+        });
+    } else {
+        hint(ui, "Ex.: fone Bluetooth desligado no meio da música — pausa e avisa em vez de tocar nos alto-falantes.");
     }
 
     section(ui, "Equalizador de 10 bandas");

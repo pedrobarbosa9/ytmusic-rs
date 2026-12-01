@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -164,27 +164,40 @@ impl Session {
     }
 }
 
+const SESSION_FILE: &str = "session.dat";
+
 fn session_path() -> PathBuf {
-    paths::config_dir().join("session.dat")
+    paths::config_dir().join(SESSION_FILE)
 }
 
 /// Salva a sessão criptografada (DPAPI no Windows, vinculada ao usuário).
 pub fn save(session: &Session) -> Result<()> {
+    save_to(&session_path(), session)
+}
+
+/// v1.5: pasta criada/endurecida e temporário criado **já** com a ACL só do
+/// usuário (`secure_store::write_private`): nada existe com a ACL herdada, nem
+/// por um instante.
+pub(crate) fn save_to(path: &Path, session: &Session) -> Result<()> {
     use zeroize::Zeroize;
     let mut json = serde_json::to_vec(session)?;
     let blob = secure_store::protect(&json);
     json.zeroize();
     let blob = blob?;
-    let path = session_path();
-    if let Some(dir) = path.parent() {
-        secure_store::restrict_permissions(dir);
-    }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, blob).context("falha ao gravar a sessão")?;
-    // ACL antes do rename: o arquivo final nunca existe com permissões herdadas.
-    secure_store::restrict_permissions(&tmp);
-    std::fs::rename(&tmp, &path).context("falha ao gravar a sessão")?;
-    Ok(())
+    secure_store::write_private(path, &blob).context("falha ao gravar a sessão")
+}
+
+/// Fluxo `--login` (v1.5): endurece o que versões antigas deixaram na pasta de
+/// configuração (pasta, `session.dat`, `nightbot.dat`) **antes** de gravar a
+/// sessão nova — o processo do `--login` não passa pelo início do app, onde o
+/// `harden_stored_files` rodava, e antes deixava a pasta com a ACL herdada.
+pub fn save_login(session: &Session) -> Result<()> {
+    save_login_in(&paths::config_dir(), session)
+}
+
+pub(crate) fn save_login_in(dir: &Path, session: &Session) -> Result<()> {
+    harden_in(dir);
+    save_to(&dir.join(SESSION_FILE), session)
 }
 
 pub fn load() -> Option<Session> {
@@ -209,10 +222,16 @@ pub fn delete() {
 /// endurece a pasta de configuração, `session.dat` e `nightbot.dat` na abertura,
 /// sem exigir novo login.
 pub fn harden_stored_files() {
-    let dir = paths::config_dir();
-    for p in [session_path(), dir.join(crate::nightbot::token::FILE_NAME)] {
+    harden_in(&paths::config_dir());
+}
+
+fn harden_in(dir: &Path) {
+    // A pasta sempre (v1.5: mesmo sem segredo ainda; ela guarda os dois arquivos).
+    if dir.is_dir() {
+        secure_store::harden_existing(dir);
+    }
+    for p in [dir.join(SESSION_FILE), dir.join(crate::nightbot::token::FILE_NAME)] {
         if p.exists() {
-            secure_store::harden_existing(&dir);
             secure_store::harden_existing(&p);
         }
     }
@@ -232,6 +251,40 @@ mod tests {
             http_only: false,
             expires: None,
         }
+    }
+
+    /// v1.5: fluxo do `--login` numa pasta de configuração deixada por uma versão
+    /// antiga (pasta, `session.dat` e `nightbot.dat` com a ACL herdada): tudo sai
+    /// só do usuário + SYSTEM sem reabrir o app, e a sessão nova é legível.
+    #[test]
+    #[cfg(windows)]
+    fn login_flow_leaves_owner_only_acl() {
+        use crate::auth::secure_store::is_owner_only;
+        let base = std::env::temp_dir().join(format!("ytm-login-acl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("ytmusic-rs");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(SESSION_FILE), b"antigo").unwrap();
+        std::fs::write(dir.join(crate::nightbot::token::FILE_NAME), b"antigo").unwrap();
+        assert!(!is_owner_only(&dir).unwrap() && !is_owner_only(&dir.join(SESSION_FILE)).unwrap(), "herdadas do %TEMP%");
+
+        let s = Session::new(vec![c("SAPISID", ".youtube.com"), c("SID", ".youtube.com")], SessionSource::Webview).unwrap();
+        save_login_in(&dir, &s).unwrap();
+        for p in [dir.clone(), dir.join(SESSION_FILE), dir.join(crate::nightbot::token::FILE_NAME)] {
+            assert!(is_owner_only(&p).unwrap(), "{} restrito logo no --login", p.display());
+        }
+        let blob = std::fs::read(dir.join(SESSION_FILE)).unwrap();
+        assert!(!String::from_utf8_lossy(&blob).contains("SAPISID"), "DPAPI, nunca texto puro");
+        let json = secure_store::unprotect(&blob).unwrap();
+        let back: Session = serde_json::from_slice(&json).unwrap();
+        assert_eq!(back.cookies.len(), 2);
+
+        // Pasta que ainda não existe: nasce restrita junto com o arquivo.
+        let fresh = base.join("nova").join("ytmusic-rs");
+        save_login_in(&fresh, &s).unwrap();
+        assert!(is_owner_only(&fresh).unwrap() && is_owner_only(&fresh.join(SESSION_FILE)).unwrap());
+        assert!(!fresh.join("session.tmp").exists(), "sem sobra do temporário");
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

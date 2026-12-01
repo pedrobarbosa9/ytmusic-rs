@@ -13,7 +13,7 @@ Detalhes: `docs/ai/technical-map.md` §2 (`ui/`), §3 (`Action`, `DialogAction`,
 
 ## Renderização reativa
 - Repaint só quando preciso: tocando 500 ms, letra sincronizada visível 150 ms, arrastando seek 16 ms, download ativo 1 s, minimizado/oculto nada.
-- Bandeja = **0% de GPU**: janela oculta é minimizada + cloaked + tool window (nunca `SW_HIDE`, que deixa o eframe em `Poll` a 100% de um núcleo); oculta, todo repaint passa por `os::window::request_repaint` (no-op) e o `update` retorna logo no início.
+- Bandeja = **0% de GPU**: desde a v1.5 a janela oculta é só `SW_HIDE` (o eframe 0.37 não entra mais em `Poll`; medido no `--soak`: CPU ~0%, invisível ao SO, posição/Snap intactos — minimizar + cloak + tool window saíram); oculta, todo repaint passa por `os::window::request_repaint` (no-op) e o `update` retorna logo no início.
 - Nada de trabalho pesado por frame: HTTP/yt-dlp/SQLite lentos vão por `spawn` → `AppMsg`.
 
 ## Fontes e glifos
@@ -34,6 +34,9 @@ Detalhes: `docs/ai/technical-map.md` §2 (`ui/`), §3 (`Action`, `DialogAction`,
 - Links externos só por `YtmApp::open_external` (allowlist + `ShellExecuteW`, erro visível); `ctx.open_url` não faz nada (recurso `links` desligado). Widget extra numa linha de `egui::Grid` vai na célula da ÚLTIMA coluna (`with_layout(left_to_right(Center))`): coluna do meio herda a largura do frame anterior (40 px).
 - Sliders sempre por `widgets::slider` (o egui estende o preenchimento pelo `corner_radius` de 18 dos botões); valor ao lado em caixa de largura fixa. `TextEdit` em formulários com id fixo (`Id::unique`).
 
+- Menu de música: `widgets::song_menu_items(ui, track, extra, rows, out)` — passe o `RowLikes` da tela (logado ganha "Não gostei"); a barra do player passa `RowLikes::NONE` (tem os polegares).
+- Barra de tarefas (`os::taskbar`) e "impedir suspensão" (`os::power`) não passam pela UI: estado publicado pela thread `ytm-os`; nada de chamar `ITaskbarList3` fora da thread da janela.
+
 ## Testes
-- `egui_kittest` 0.37 (`cargo test layout_`, `v11_`, `v112_`, `v113_`, `v12_`, `v13_`, `v131_`, `v132_`, `v133_`, `v134_`, `v135_`, `v14_`); spinners repintam sempre: `run_steps`, não `run`. `click()` é clique de ponteiro (precisa estar visível): use `click_accesskit()`; eventos por `h.event(…)` (1 frame de 0,25 s por evento: duplo clique = os 2 cliques em `h.input_mut().events` + `h.step()`).
+- `egui_kittest` 0.37 (`cargo test layout_`, `v11_`, `v112_`, `v113_`, `v12_`, `v13_`, `v131_`, `v132_`, `v133_`, `v134_`, `v135_`, `v14_`, `v15_`); spinners repintam sempre: `run_steps`, não `run`. `click()` é clique de ponteiro (precisa estar visível): use `click_accesskit()`; eventos por `h.event(…)` (1 frame de 0,25 s por evento: duplo clique = os 2 cliques em `h.input_mut().events` + `h.step()`).
 - Sem mouse real: nunca cliques por PostMessage nem captura de tela inteira; auditoria visual só por `--shots` (PrintWindow).

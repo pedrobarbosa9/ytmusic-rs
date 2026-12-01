@@ -317,7 +317,7 @@ pub fn show(
                         }
                         ui.separator();
                     }
-                    song_menu_items(ui, t, RowExtra::None, &mut picked);
+                    song_menu_items(ui, t, RowExtra::None, super::likes::RowLikes::NONE, &mut picked);
                     ui.separator();
                     sleep_menu(ui, bar.sleep, &mut sleep_pick);
                     if ui.button(MINI_PLAYER).clicked() {
