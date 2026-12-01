@@ -48,14 +48,14 @@ fn queue_tracks() -> Vec<Track> {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Variant {
-    size: [f32; 2],
-    ppp: f32,
-    panel: bool,
-    deps_banner: bool,
+pub(super) struct Variant {
+    pub(super) size: [f32; 2],
+    pub(super) ppp: f32,
+    pub(super) panel: bool,
+    pub(super) deps_banner: bool,
 }
 
-fn app_harness(v: Variant) -> Harness<'static, YtmApp> {
+pub(super) fn app_harness(v: Variant) -> Harness<'static, YtmApp> {
     isolate();
     let mut h = Harness::builder()
         .with_size(Vec2::from(v.size))
@@ -96,7 +96,7 @@ fn app_harness(v: Variant) -> Harness<'static, YtmApp> {
     h
 }
 
-fn texts(shape: &Shape, clip: Rect, out: &mut Vec<(Rect, Rect, String)>) {
+pub(super) fn texts(shape: &Shape, clip: Rect, out: &mut Vec<(Rect, Rect, String)>) {
     match shape {
         Shape::Text(t) => {
             let r = t.visual_bounding_rect();
@@ -119,7 +119,7 @@ fn bands(h: &Harness<'_, YtmApp>, screen: Rect) -> (f32, f32) {
 }
 
 /// Retorna a lista de problemas encontrados.
-fn audit(h: &Harness<'_, YtmApp>, label: &str, whole_screen: bool) -> Vec<String> {
+pub(super) fn audit(h: &Harness<'_, YtmApp>, label: &str, whole_screen: bool) -> Vec<String> {
     let screen = Rect::from_min_size(pos2(0.0, 0.0), h.state().ctx.content_rect().size());
     let (top, bottom) = bands(h, screen);
     let top_band = Rect::from_min_max(screen.min, pos2(screen.right(), top));
@@ -188,7 +188,7 @@ fn audit(h: &Harness<'_, YtmApp>, label: &str, whole_screen: bool) -> Vec<String
 }
 
 /// Nós `Group` com o rótulo do painel fixo (pode haver mais de um banner).
-fn find_groups<'t>(node: egui_kittest::Node<'t>, label: &str, out: &mut Vec<egui_kittest::Node<'t>>) {
+pub(super) fn find_groups<'t>(node: egui_kittest::Node<'t>, label: &str, out: &mut Vec<egui_kittest::Node<'t>>) {
     use egui_kittest::kittest::NodeT;
     let ak = node.accesskit_node();
     if ak.role() == egui::accesskit::Role::Group && ak.label().as_deref() == Some(label) {
@@ -200,7 +200,7 @@ fn find_groups<'t>(node: egui_kittest::Node<'t>, label: &str, out: &mut Vec<egui
     }
 }
 
-fn collect_controls(node: egui_kittest::Node<'_>, out: &mut Vec<(Rect, String)>) {
+pub(super) fn collect_controls(node: egui_kittest::Node<'_>, out: &mut Vec<(Rect, String)>) {
     use egui::accesskit::Role;
     use egui_kittest::kittest::NodeT;
     let ak = node.accesskit_node();

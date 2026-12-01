@@ -20,6 +20,7 @@ use super::search_bar::{SearchBar, SearchEvent};
 use super::sidebar;
 use super::shots::{ShotStep, Shots};
 use super::soak::{self, Soak, SoakTab, Step};
+use super::song_request::{self, SongRequestUi, SrTab};
 use super::thumbs::ThumbCache;
 use super::widgets;
 use super::theme;
@@ -140,6 +141,10 @@ mod v131_app_tests;
 #[path = "v133_app_tests.rs"]
 mod v133_app_tests;
 
+#[cfg(test)]
+#[path = "v134_app_tests.rs"]
+mod v134_app_tests;
+
 pub struct YtmApp {
     rt: Option<tokio::runtime::Runtime>,
     handle: tokio::runtime::Handle,
@@ -200,6 +205,11 @@ pub struct YtmApp {
     nightbot: NightbotHandle,
     nightbot_api: nightbot::api::NightbotApi,
     nightbot_task: Option<AbortHandle>,
+    /// Tela Song Request (aba compacta, busca e cópia do pool).
+    song_request: SongRequestUi,
+    /// Estado do Nightbot fictício (`--shots` e testes de UI): substitui o da
+    /// tarefa de sincronização só para desenhar e alternar o modo.
+    nb_fake: Option<nightbot::NbStatus>,
     /// "Gostei" feito nesta sessão (vence o valor das linhas carregadas).
     likes: super::likes::Likes,
     /// Liga/desliga a extensão `now_playing.txt` sem reiniciar.
@@ -372,6 +382,14 @@ impl YtmApp {
             nightbot,
             nightbot_api,
             nightbot_task: None,
+            song_request: SongRequestUi::default(),
+            nb_fake: opts.shots_dir.is_some().then(|| nightbot::NbStatus {
+                user: Some("MeuCanal".into()),
+                mode: true,
+                requests_enabled: true,
+                pool_on: true,
+                ..Default::default()
+            }),
             likes: Default::default(),
             now_playing,
             exiting: false,
@@ -766,6 +784,9 @@ impl YtmApp {
 
     fn load_state(&mut self, id: u64) {
         let api = self.api.clone();
+        if self.nav.find_mut(id).is_some_and(|s| s.route == Route::SongRequest) {
+            return; // desenhada direto do estado do player e do Nightbot
+        }
         if let Some(Route::Library(LibraryTab::Stats)) = self.nav.find_mut(id).map(|s| s.route.clone()) {
             // Estatísticas: consultas no SQLite fora da thread da UI.
             let store = self.store.clone();
@@ -813,6 +834,7 @@ impl YtmApp {
                 Route::Browse(t) => api.browse(&t).await.map(|p| Loaded::Page(Box::new(p))),
                 Route::Library(tab) => api.library(tab, sort).await.map(|p| Loaded::Page(Box::new(p))),
                 Route::Search { query, params } => api.search(&query, params.as_deref()).await.map(|s| Loaded::Search(Box::new(s))),
+                Route::SongRequest => unreachable!("Song Request não carrega conteúdo"),
             };
             AppMsg::Page { state_id: id, append: false, result }
         };
@@ -1068,6 +1090,9 @@ impl YtmApp {
     /// "Repetir pedidos concluídos aleatoriamente quando a fila acabar" (aba A seguir).
     fn set_nightbot_pool(&mut self, on: bool) {
         self.settings.nightbot_pool = on;
+        if let Some(f) = &mut self.nb_fake {
+            f.pool_on = on;
+        }
         self.store.save_settings(&self.settings);
         self.nightbot.send(NbCmd::Settings(Box::new(self.settings.clone())));
         self.toast(if on {
@@ -1095,12 +1120,16 @@ impl YtmApp {
         });
     }
 
-    /// Liga/desliga o Modo Nightbot (aba A seguir ou Configurações).
+    /// Liga/desliga o Modo Nightbot (tela Song Request, pílula da barra superior
+    /// ou Configurações). Sem conta conectada, abre Configurações → Integrações.
     fn set_nightbot_mode(&mut self, on: bool) {
-        if on && self.nightbot.status().user.is_none() {
-            self.toast("Conecte o Nightbot em Configurações primeiro");
-            self.handle_action(Action::OpenSettings);
+        if on && self.nb_status().user.is_none() {
+            self.toast("Conecte o Nightbot em Configurações → Integrações primeiro");
+            self.open_settings(Some(dialogs::SettingsTab::Integrations));
             return;
+        }
+        if let Some(f) = &mut self.nb_fake {
+            f.mode = on;
         }
         self.settings.nightbot_mode = on;
         self.store.save_settings(&self.settings);
@@ -1406,6 +1435,59 @@ impl YtmApp {
         self.spawn(async move { AppMsg::Mutation(fut.await) });
     }
 
+    /// Abre as Configurações (`tab` = categoria inicial; `None` = Geral, ou a do
+    /// `--shots`). "Ajustes do Nightbot / OBS" e o estado desconectado do Song
+    /// Request abrem direto em Integrações.
+    fn open_settings(&mut self, tab: Option<dialogs::SettingsTab>) {
+        let storage = self.storage_panel();
+        let tools = self.resolver.tools();
+        let path = tools.ytdlp.clone();
+        let ytdlp = dialogs::YtdlpPanel {
+            path: path.as_ref().map(|p| p.display().to_string()),
+            origin: path.as_deref().map(|p| tools.ytdlp_origin.describe(p)),
+            ..Default::default()
+        };
+        let nb = self.nb_status();
+        let nightbot = dialogs::NightbotPanel::new(nb.user, nb.pool);
+        let themes = theme::available(&theme::themes_dir()).into_iter().map(|e| (e.id, e.name)).collect();
+        let system = dialogs::SystemPanel {
+            devices: if cfg!(test) { Vec::new() } else { crate::audio::output::output_devices() },
+            #[cfg(windows)]
+            autostart: !cfg!(test) && os::shell::autostart_enabled(),
+            #[cfg(not(windows))]
+            autostart: false,
+        };
+        let about = dialogs::AboutPanel {
+            js_origin: tools.js_origin_text(),
+            libopus: crate::util::diag::libopus_version(),
+            update: match &self.app_update {
+                Some(r) => dialogs::UpdateState::Available(r.version_label()),
+                None => dialogs::UpdateState::Idle,
+            },
+            ..Default::default()
+        };
+        // `--shots`: abre direto na categoria a fotografar.
+        let flag = |k: &str| self.ctx.data(|d| d.get_temp::<bool>(egui::Id::unique(k))).unwrap_or(false);
+        let tab = tab.unwrap_or(if flag(SHOTS_SETTINGS_SCROLL) {
+            dialogs::SettingsTab::Integrations
+        } else if flag(SHOTS_SETTINGS_AUDIO) {
+            dialogs::SettingsTab::Audio
+        } else if flag(SHOTS_SETTINGS_SYSTEM) {
+            dialogs::SettingsTab::System
+        } else {
+            dialogs::SettingsTab::General
+        });
+        self.dialog = Some(Dialog::Settings { draft: self.settings.clone(), storage, ytdlp, nightbot, themes, system, about, tab });
+        if path.is_some() {
+            let resolver = self.resolver.clone();
+            self.spawn(async move { AppMsg::YtdlpVersion(resolver.ytdlp_version().await) });
+        }
+        if !cfg!(test) {
+            let resolver = self.resolver.clone();
+            self.spawn(async move { AppMsg::JsVersion(resolver.js_runtime_version().await) });
+        }
+    }
+
     fn handle_action(&mut self, action: Action) {
         let api = self.api.clone();
         match action {
@@ -1466,7 +1548,39 @@ impl YtmApp {
             Action::NightbotPool(on) => self.set_nightbot_pool(on),
             Action::Autoplay(on) => self.set_autoplay(on),
             Action::OpenNightbotPool => {
-                self.dialog = Some(Dialog::NightbotPool { entries: self.store.pool_list(), confirm_clear: false });
+                self.song_request.tab = SrTab::Pool;
+                if self.nav.current().route != Route::SongRequest {
+                    self.navigate(Route::SongRequest);
+                }
+            }
+            Action::OpenNightbotSettings => self.open_settings(Some(dialogs::SettingsTab::Integrations)),
+            Action::NightbotPoolRemove(video_id) => {
+                // Cópia da tela já sem a música; a contagem esperada evita reler o
+                // SQLite quando a tarefa do Nightbot confirmar a remoção.
+                self.song_request.pool.retain(|e| e.video_id != video_id);
+                let expected = self.nb_status().pool.saturating_sub(1);
+                if let Some(f) = &mut self.nb_fake {
+                    f.pool = expected;
+                }
+                self.song_request.pool_count = Some(expected);
+                self.nightbot.send(NbCmd::PoolRemove(video_id));
+                self.toast("Música tirada do pool da comunidade");
+            }
+            Action::NightbotPoolClear => {
+                self.song_request.pool.clear();
+                self.song_request.pool_count = Some(0);
+                if let Some(f) = &mut self.nb_fake {
+                    f.pool = 0;
+                }
+                self.nightbot.send(NbCmd::PoolClear);
+                self.toast("Pool da comunidade limpo");
+            }
+            Action::SkipCurrent => self.player.send(PlayerCmd::Next),
+            Action::OpenLyrics => {
+                if self.mini.is_none() {
+                    self.panel.open = true;
+                    self.panel.tab = PanelTab::Lyrics;
+                }
             }
             Action::QueueMove { from, to } => self.player.send(PlayerCmd::Move { from, to }),
             Action::QueueChip(i) => self.player.send(PlayerCmd::QueueChip(i)),
@@ -1582,55 +1696,7 @@ impl YtmApp {
                 self.toast(format!("Removida dos downloads ({n} arquivo(s) apagado(s))"));
                 self.refresh_downloads_view();
             }
-            Action::OpenSettings => {
-                let storage = self.storage_panel();
-                let tools = self.resolver.tools();
-                let path = tools.ytdlp.clone();
-                let ytdlp = dialogs::YtdlpPanel {
-                    path: path.as_ref().map(|p| p.display().to_string()),
-                    origin: path.as_deref().map(|p| tools.ytdlp_origin.describe(p)),
-                    ..Default::default()
-                };
-                let nb = self.nb_status();
-                let nightbot = dialogs::NightbotPanel::new(nb.user, nb.pool);
-                let themes = theme::available(&theme::themes_dir()).into_iter().map(|e| (e.id, e.name)).collect();
-                let system = dialogs::SystemPanel {
-                    devices: if cfg!(test) { Vec::new() } else { crate::audio::output::output_devices() },
-                    #[cfg(windows)]
-                    autostart: !cfg!(test) && os::shell::autostart_enabled(),
-                    #[cfg(not(windows))]
-                    autostart: false,
-                };
-                let about = dialogs::AboutPanel {
-                    js_origin: tools.js_origin_text(),
-                    libopus: crate::util::diag::libopus_version(),
-                    update: match &self.app_update {
-                        Some(r) => dialogs::UpdateState::Available(r.version_label()),
-                        None => dialogs::UpdateState::Idle,
-                    },
-                    ..Default::default()
-                };
-                // `--shots`: abre direto na categoria a fotografar.
-                let flag = |k: &str| self.ctx.data(|d| d.get_temp::<bool>(egui::Id::unique(k))).unwrap_or(false);
-                let tab = if flag(SHOTS_SETTINGS_SCROLL) {
-                    dialogs::SettingsTab::Integrations
-                } else if flag(SHOTS_SETTINGS_AUDIO) {
-                    dialogs::SettingsTab::Audio
-                } else if flag(SHOTS_SETTINGS_SYSTEM) {
-                    dialogs::SettingsTab::System
-                } else {
-                    dialogs::SettingsTab::General
-                };
-                self.dialog = Some(Dialog::Settings { draft: self.settings.clone(), storage, ytdlp, nightbot, themes, system, about, tab });
-                if path.is_some() {
-                    let resolver = self.resolver.clone();
-                    self.spawn(async move { AppMsg::YtdlpVersion(resolver.ytdlp_version().await) });
-                }
-                if !cfg!(test) {
-                    let resolver = self.resolver.clone();
-                    self.spawn(async move { AppMsg::JsVersion(resolver.js_runtime_version().await) });
-                }
-            }
+            Action::OpenSettings => self.open_settings(None),
             Action::OpenCreatePlaylist { video_ids } => {
                 if self.require_login() {
                     self.dialog = Some(Dialog::Create {
@@ -1868,19 +1934,7 @@ impl YtmApp {
                 }
             }
             DialogAction::NightbotPaste(field) => self.paste_nightbot_field(field),
-            DialogAction::NightbotPoolRemove(video_id) => {
-                if let Some(Dialog::NightbotPool { entries, .. }) = &mut self.dialog {
-                    entries.retain(|e| e.video_id != video_id);
-                }
-                self.nightbot.send(NbCmd::PoolRemove(video_id));
-            }
-            DialogAction::NightbotPoolClear => {
-                if let Some(Dialog::NightbotPool { entries, .. }) = &mut self.dialog {
-                    entries.clear();
-                }
-                self.nightbot.send(NbCmd::PoolClear);
-                self.toast("Pool do Nightbot limpo");
-            }
+            DialogAction::NightbotPoolClear => self.handle_action(Action::NightbotPoolClear),
             DialogAction::NightbotConnect { client_id, client_secret, redirect } => {
                 if let Some(Dialog::Settings { nightbot, .. }) = &mut self.dialog {
                     nightbot.busy = true;
@@ -2062,7 +2116,7 @@ impl YtmApp {
 
     // ---- desenho -------------------------------------------------------------
 
-    fn top_bar(&mut self, root: &mut egui::Ui, out: &mut Vec<Action>) {
+    fn top_bar(&mut self, root: &mut egui::Ui, sr: &song_request::Summary, out: &mut Vec<Action>) {
         egui::Panel::top("top")
             .exact_size(64.0)
             .frame(egui::Frame::new().fill(theme::bg()).inner_margin(egui::Margin::symmetric(16, 0)))
@@ -2088,8 +2142,14 @@ impl YtmApp {
                         out.push(Action::Navigate(Route::Home));
                     }
 
-                    // Aviso de versão nova à direita: a busca encolhe para não ficar por baixo.
-                    let extra = if self.app_update.is_some() { 96.0 } else { 0.0 };
+                    // Aviso de versão nova e pílula do Nightbot à direita: a busca
+                    // encolhe para não ficar por baixo.
+                    let update_w = if self.app_update.is_some() { 96.0 } else { 0.0 };
+                    let full_w = song_request::top_pill_width(ui, sr, false);
+                    // Sem espaço para a busca mínima: pílula compacta ("🎤 Ativo (N)").
+                    let compact_pill = ui.available_width() - 260.0 - update_w - full_w < 200.0;
+                    let pill_w = if compact_pill { song_request::top_pill_width(ui, sr, true) } else { full_w };
+                    let extra = update_w + pill_w;
                     let search_w = (ui.available_width() - 260.0 - extra).clamp(200.0, 560.0);
                     ui.add_space(((ui.available_width() - search_w) / 2.0 - 120.0 - extra).max(16.0));
                     let events = self.search.show(ui, search_w, &mut self.thumbs);
@@ -2114,6 +2174,8 @@ impl YtmApp {
                                 out.push(Action::OpenAppUpdate);
                             }
                         }
+                        ui.add_space(4.0);
+                        song_request::top_pill(ui, sr, compact_pill, out);
                         ui.add_space(4.0);
                         if self.logged_in {
                             let name = self.account.as_ref().map(|a| a.name.as_str()).unwrap_or("Conta Google");
@@ -2416,16 +2478,8 @@ impl YtmApp {
 
     /// Estado do Nightbot para a UI (no `--shots`, uma conta fictícia só para desenhar).
     fn nb_status(&self) -> nightbot::NbStatus {
-        if self.shots.is_some() {
-            return nightbot::NbStatus {
-                user: Some("MeuCanal".into()),
-                mode: true,
-                pending: 2,
-                requests_enabled: true,
-                pool: 12,
-                pool_on: true,
-                ..Default::default()
-            };
+        if let Some(f) = &self.nb_fake {
+            return f.clone();
         }
         self.nightbot.status()
     }
@@ -2455,7 +2509,7 @@ impl YtmApp {
             }
         }
         let st = self.nav.current();
-        let page_ready = !st.loading && !st.loading_more && (st.content.is_some() || st.error.is_some());
+        let page_ready = st.settled();
         let lyrics_ready = !(self.panel.open && self.panel.tab == PanelTab::Lyrics) || self.panel.lyrics.ready().is_some();
         let stable = page_ready && lyrics_ready && self.thumbs.stats().pending == 0 && !self.player.view().loading;
         let step = self.shots.as_mut()?.tick(stable)?;
@@ -2513,6 +2567,42 @@ impl YtmApp {
                     })
                     .collect();
                 self.player.send(PlayerCmd::Requests(reqs));
+                // Faixa atual como pedido do chat (cartão "Tocando agora") e pool fictício.
+                let pool: Vec<Track> = {
+                    let mut v = self.player.view();
+                    if let Some(cur) = v.queue.index.and_then(|i| v.queue.items.get_mut(i)) {
+                        if cur.request.is_none() {
+                            cur.request = Some(crate::models::SongRequest {
+                                id: "shot-atual".into(),
+                                user: Some("espectador_123".into()),
+                                source: RequestSource::Current,
+                            });
+                        }
+                    }
+                    v.queue.items.iter().take(8).cloned().collect()
+                };
+                for (k, t) in pool.iter().enumerate() {
+                    self.store.pool_add(t, Some(["fulano_dos_games", "ciclano", "beltrano", "ジョン"][k % 4]));
+                }
+                let n = self.store.pool_count();
+                if let Some(f) = &mut self.nb_fake {
+                    f.pool = n;
+                }
+                None
+            }
+            ShotStep::ClearRequests => {
+                self.player.send(PlayerCmd::Requests(Vec::new()));
+                None
+            }
+            ShotStep::NightbotConnected(on) => {
+                if let Some(f) = &mut self.nb_fake {
+                    f.user = on.then(|| "MeuCanal".into());
+                }
+                None
+            }
+            ShotStep::SongRequest => Some(Action::Navigate(Route::SongRequest)),
+            ShotStep::SongRequestTab(t) => {
+                self.song_request.tab = t;
                 None
             }
             ShotStep::Panel(tab) => {
@@ -2624,7 +2714,7 @@ impl YtmApp {
         }
         ctx.request_repaint_after(Duration::from_millis(100));
         let st = self.nav.current();
-        let ready = !st.loading && !st.loading_more && (st.content.is_some() || st.error.is_some());
+        let ready = st.settled();
         let stats = self.thumbs.stats();
         let loaded = self.nav.loaded_count();
         let covers = self.store.covers_bytes();
@@ -2649,8 +2739,8 @@ impl YtmApp {
             seen.settings |= matches!(self.dialog, Some(Dialog::Settings { .. }));
             seen.mini |= self.mini.is_some();
             seen.nb_requests = seen.nb_requests.max(v.queue.items.iter().filter(|t| t.request.is_some()).count());
-            if let Some(Dialog::NightbotPool { entries, .. }) = &self.dialog {
-                seen.pool_seen = seen.pool_seen.max(entries.len());
+            if st.route == Route::SongRequest {
+                seen.pool_seen = seen.pool_seen.max(self.song_request.pool.len());
             }
             if let Some(t) = self.soak_tray.lock().ok().and_then(|mut s| s.take()) {
                 seen.tray = Some(t);
@@ -3155,7 +3245,9 @@ impl eframe::App for YtmApp {
 
         self.deps_banner(root, &mut actions);
         self.expired_banner(root, &mut actions);
-        self.top_bar(root, &mut actions);
+        let nb = self.nb_status();
+        let sr = song_request::Summary::new(&self.player.view(), &nb);
+        self.top_bar(root, &sr, &mut actions);
 
         let mut player_action = None;
         egui::Panel::bottom("player")
@@ -3183,7 +3275,7 @@ impl eframe::App for YtmApp {
             .exact_size(if self.sidebar_open { sidebar::WIDTH_OPEN } else { sidebar::WIDTH_COLLAPSED })
             .frame(egui::Frame::new().fill(theme::sidebar()).inner_margin(egui::Margin::symmetric(8, 0)))
             .show(root, |ui| {
-                sidebar::show(ui, self.sidebar_open, self.logged_in, sidebar_idx, &self.playlists, &mut actions)
+                sidebar::show(ui, self.sidebar_open, self.logged_in, sidebar_idx, &self.playlists, &sr, &mut actions)
             });
 
         if self.panel.open {
@@ -3194,7 +3286,7 @@ impl eframe::App for YtmApp {
                 .show(root, |ui| {
                     let view = self.player.view().clone();
                     let playing = current.as_ref().map(|t| t.video_id.as_str());
-                    self.panel.nightbot = Some(self.nb_status());
+                    self.panel.song_request = Some(sr);
                     self.panel.queue.autoplay = self.settings.autoplay;
                     panel::show(ui, &mut self.panel, &view, status.position, &mut self.thumbs, playing, &mut actions);
                 });
@@ -3212,7 +3304,15 @@ impl eframe::App for YtmApp {
                     likes: &self.likes,
                     focus_filter: std::mem::take(&mut self.focus_filter),
                 };
-                pages::show(ui, self.nav.current_mut(), &mut cx, &mut actions);
+                if self.nav.current().route == Route::SongRequest {
+                    // Pool relido do SQLite só quando a contagem muda.
+                    let store = self.store.clone();
+                    self.song_request.sync_pool(nb.pool, || store.pool_list());
+                    let view = self.player.view().clone();
+                    song_request::show(ui, &mut self.song_request, &view, &nb, cx.thumbs, &mut actions);
+                } else {
+                    pages::show(ui, self.nav.current_mut(), &mut cx, &mut actions);
+                }
             });
 
         // Pré-resolução no hover: cursor parado ~300 ms sobre uma música.

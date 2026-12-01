@@ -1,16 +1,20 @@
 //! Aba "A seguir": capa da faixa atual, chips de refinamento do `next` e fila
 //! virtualizada com arrastar para reordenar, remover e menu de contexto.
+//!
+//! v1.3.4: a fila mostrada aqui é só a do YouTube Music. Pedidos do chat e faixas
+//! do pool (que continuam na fila do player, logo depois da atual) ficam fora da
+//! lista e são geridos na tela Song Request; com o Modo Nightbot ativo e pedidos
+//! aguardando, um cartão compacto no topo leva até ela.
 
 use eframe::egui::{self, pos2, vec2, CursorIcon, Rect, Sense, Ui};
 
 use super::actions::Action;
-use super::dialogs::{pool_count_label, POOL_TOGGLE};
+use super::song_request::{self, Summary};
 use super::theme;
 use super::thumbs::ThumbCache;
 use super::widgets::{song_menu_items, text_line, thumb, RowExtra};
 use crate::audio::controller::PlayerView;
 use crate::models::{fmt_duration, RequestSource, Track};
-use crate::nightbot::NbStatus;
 
 const ROW_H: f32 = 56.0;
 /// Título + artista + espaços abaixo da capa.
@@ -33,8 +37,6 @@ pub const SAVE_QUEUE: &str = "💾  Salvar fila como playlist";
 pub const PROMOTE: &str = "⬆  Mover para o topo (Promover)";
 pub const SKIP_UNPOOL: &str = "⏭  Pular e remover do pool";
 
-pub const NIGHTBOT_MODE: &str = "Modo Nightbot";
-
 /// "Pedido por @fulano • Artista" (ou só o artista).
 pub fn subtitle(t: &Track) -> String {
     match t.request.as_ref().and_then(|r| r.label()) {
@@ -44,60 +46,17 @@ pub fn subtitle(t: &Track) -> String {
     }
 }
 
-/// Cabeçalho do Nightbot: alterna o modo e mostra pedidos/erros.
-fn nightbot_header(ui: &mut Ui, nb: &NbStatus, out: &mut Vec<Action>) {
-    ui.horizontal(|ui| {
-        let (fill, color) = if nb.mode { (theme::accent(), theme::on_accent()) } else { (theme::surface(), theme::text()) };
-        let btn = egui::Button::new(egui::RichText::new(NIGHTBOT_MODE).color(color).font(theme::font(13.0)))
-            .fill(fill)
-            .corner_radius(8)
-            .min_size(vec2(0.0, 30.0));
-        let resp = ui.add(btn).on_hover_text(if nb.mode {
-            "Ligado: pedidos do chat tocam antes da fila (clique para desligar)"
-        } else {
-            "Tocar os pedidos do chat (Nightbot Song Request) antes da fila"
-        });
-        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, nb.mode, NIGHTBOT_MODE));
-        if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-            out.push(Action::NightbotMode(!nb.mode));
-        }
-        let (text, color) = match &nb.error {
-            Some(e) => (e.clone(), theme::error()),
-            None if !nb.mode => (String::new(), theme::text_dim()),
-            None if nb.pending == 0 && nb.pool_active => ("Fila vazia: sorteando do pool".into(), theme::text_dim()),
-            None if nb.pending == 0 && !nb.requests_enabled => ("Pedidos fechados no Nightbot".into(), theme::text_dim()),
-            None if nb.pending == 0 => ("Aguardando pedidos".into(), theme::text_dim()),
-            None if nb.pending == 1 => ("1 pedido".into(), theme::text_dim()),
-            None => (format!("{} pedidos", nb.pending), theme::text_dim()),
-        };
-        if !text.is_empty() {
-            ui.add(egui::Label::new(egui::RichText::new(text).font(theme::font(12.0)).color(color)).truncate());
-        }
-    });
-    // Pool comunitário: interruptor à vista + contagem e "Gerenciar" discreto.
-    ui.add_space(4.0);
-    let mut on = nb.pool_on;
-    let toggle = ui.checkbox(&mut on, egui::RichText::new(POOL_TOGGLE).font(theme::font(13.0)));
-    if toggle.on_hover_text("Pedidos que tocaram até o fim voltam sorteados quando o chat não tem pedidos; pulados não entram").changed() {
-        out.push(Action::NightbotPool(on));
-    }
-    ui.horizontal(|ui| {
-        ui.add_space(ui.spacing().icon_width + ui.spacing().icon_spacing);
-        ui.label(egui::RichText::new(pool_count_label(nb.pool)).font(theme::font(12.0)).color(theme::text_dim()));
-        let manage = egui::Button::new(egui::RichText::new(POOL_MANAGE).font(theme::font(12.0)).color(theme::text_dim()).underline()).frame(false);
-        if ui.add(manage).on_hover_cursor(CursorIcon::PointingHand).clicked() {
-            out.push(Action::OpenNightbotPool);
-        }
-    });
-    ui.add_space(8.0);
+/// Linhas visíveis (índices reais da fila): pedidos do chat e faixas do pool
+/// ficam na tela Song Request; só a atual aparece mesmo sendo um pedido.
+pub fn visible_rows(view: &PlayerView) -> Vec<usize> {
+    let q = &view.queue;
+    (0..q.items.len()).filter(|&i| q.items[i].request.is_none() || q.index == Some(i)).collect()
 }
 
-pub const POOL_MANAGE: &str = "Gerenciar";
-
-pub fn show(ui: &mut Ui, view: &PlayerView, st: &mut QueueUi, thumbs: &mut ThumbCache, nb: Option<&NbStatus>, out: &mut Vec<Action>) {
+pub fn show(ui: &mut Ui, view: &PlayerView, st: &mut QueueUi, thumbs: &mut ThumbCache, nb: Option<&Summary>, out: &mut Vec<Action>) {
     let q = &view.queue;
-    if let Some(nb) = nb.filter(|n| n.user.is_some()) {
-        nightbot_header(ui, nb, out);
+    if let Some(nb) = nb {
+        song_request::queue_card(ui, nb, out);
     }
     if let Some(cur) = view.current() {
         // Única imagem carregada em alta resolução: a da faixa atual. A capa
@@ -136,7 +95,8 @@ pub fn show(ui: &mut Ui, view: &PlayerView, st: &mut QueueUi, thumbs: &mut Thumb
         });
     });
     ui.add_space(6.0);
-    if q.is_empty() {
+    let rows = visible_rows(view);
+    if rows.is_empty() {
         ui.label(egui::RichText::new(if view.loading { "Carregando fila…" } else { "A fila está vazia" }).color(theme::text_dim()));
         return;
     }
@@ -150,12 +110,12 @@ pub fn show(ui: &mut Ui, view: &PlayerView, st: &mut QueueUi, thumbs: &mut Thumb
     st.drop_at = None;
     let mut area = egui::ScrollArea::vertical().id_salt("queue").auto_shrink([false, false]);
     if std::mem::take(&mut st.scroll_to_current) {
-        if let Some(i) = q.index {
+        if let Some(i) = q.index.and_then(|i| rows.iter().position(|&r| r == i)) {
             area = area.vertical_scroll_offset((i as f32 * (ROW_H + ui.spacing().item_spacing.y) - 2.0 * ROW_H).max(0.0));
         }
     }
-    area.show_rows(ui, ROW_H, q.len(), |ui, range| {
-        for i in range {
+    area.show_rows(ui, ROW_H, rows.len(), |ui, range| {
+        for i in range.map(|k| rows[k]) {
             let t = &q.items[i];
             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click_and_drag());
             // egui 0.37: sem `WidgetInfo` a linha não entra na árvore de acessibilidade.

@@ -1,0 +1,711 @@
+//! Song Request (Nightbot) fora das Configurações: tela dedicada
+//! ([`Route::SongRequest`](super::router::Route::SongRequest)), pílula de controle
+//! rápido na barra superior e o resumo usado pela barra lateral (ponto de estado +
+//! contador) e pelo cartão compacto da aba A seguir.
+//!
+//! Os pedidos continuam na fila do player (é ela que garante a prioridade real
+//! na reprodução: `PlayerCmd::Requests` os põe logo depois da faixa atual); esta
+//! tela só os **mostra separados** — fila do chat × pool da comunidade × fila
+//! normal do YouTube Music — e age por `Action`s já existentes (remover =
+//! `QueueRemove`, que tira do Nightbot também; promover = `NightbotPromote`).
+//! Conexão (Client ID/Secret/Redirect) fica só em Configurações → Integrações.
+
+use eframe::egui::{self, pos2, vec2, Align2, CursorIcon, Rect, Sense, Ui};
+
+use super::actions::Action;
+use super::pages::detail::fold;
+use super::theme;
+use super::thumbs::ThumbCache;
+use super::widgets::{text_line, thumb, toggle_switch, virtual_rows};
+use crate::audio::controller::PlayerView;
+use crate::models::{fmt_duration, PoolEntry, RequestSource, Track};
+use crate::nightbot::NbStatus;
+
+pub const TITLE: &str = "Song Request";
+/// Rótulo curto do item da barra lateral recolhida.
+pub const TITLE_SHORT: &str = "Pedidos";
+pub const MODE_TOGGLE: &str = "Modo Nightbot";
+pub const POOL_SWITCH: &str = "Tocar pool da comunidade quando a fila acabar";
+pub const OPEN_SETTINGS: &str = "⚙  Ajustes do Nightbot / OBS";
+pub const CONNECT_CTA: &str = "Configurar conexão nas Configurações";
+pub const OPEN_SCREEN: &str = "Abrir Song Request";
+/// Nome acessível do interruptor dentro da pílula da barra superior.
+pub const PILL_TOGGLE: &str = "Ligar ou desligar o Modo Nightbot";
+pub const SKIP: &str = "⏭  Pular";
+pub const SKIP_UNPOOL: &str = "Pular e remover do pool";
+pub const LYRICS: &str = "Abrir letras";
+pub const CHAT_QUEUE: &str = "Fila de pedidos do chat";
+pub const POOL_TITLE: &str = "Pool da comunidade";
+pub const POOL_CLEAR: &str = "Limpar pool";
+pub const POOL_FILTER: &str = "Buscar no pool";
+pub const NOW_PLAYING: &str = "Tocando agora";
+pub const BADGE_CHAT: &str = "PEDIDO DO CHAT";
+pub const BADGE_POOL: &str = "POOL DA COMUNIDADE";
+pub const BADGE_RESERVE: &str = "PLAYLIST RESERVA";
+pub const EMPTY_CHAT: &str = "Nenhum pedido na fila";
+
+/// Largura mínima da área central para a fila do chat e o pool lado a lado
+/// (colunas de ~340 px). 1280 px com a barra lateral aberta deixa ~990 px (lado a
+/// lado); 900 px deixa ~610 px e 1280 px com o painel A seguir aberto também: abas.
+pub const SPLIT_MIN_W: f32 = 700.0;
+/// A partir daqui o atalho "Ajustes" divide a linha do Modo Nightbot (economiza
+/// uma linha em 900 px e em 1280 px com o painel aberto).
+const CONTROLS_INLINE_W: f32 = 560.0;
+const CHAT_ROW_H: f32 = 56.0;
+const POOL_ROW_H: f32 = 52.0;
+/// Id fixo do campo de busca do pool.
+const POOL_FILTER_ID: &str = "song-request-pool-filter";
+
+/// Aba visível em janelas compactas (fila do chat × pool).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SrTab {
+    #[default]
+    Chat,
+    Pool,
+}
+
+/// Estado da tela entre frames.
+#[derive(Default)]
+pub struct SongRequestUi {
+    pub tab: SrTab,
+    pub filter: String,
+    /// "Limpar pool" armado (2º clique confirma).
+    pub confirm_clear: bool,
+    /// Pool lido do SQLite; o app relê quando a contagem do `NbStatus` muda.
+    pub pool: Vec<PoolEntry>,
+    pub pool_count: Option<usize>,
+}
+
+impl SongRequestUi {
+    /// Relê o pool quando a contagem mudou (`load` = `Store::pool_list`, só nessa hora).
+    pub fn sync_pool(&mut self, count: usize, load: impl FnOnce() -> Vec<PoolEntry>) {
+        if self.pool_count != Some(count) {
+            self.pool = load();
+            self.pool_count = Some(count);
+            if self.pool.is_empty() {
+                self.confirm_clear = false;
+            }
+        }
+    }
+}
+
+/// Resumo por frame: barra lateral, pílula da barra superior e cartão da aba A seguir.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Summary {
+    pub connected: bool,
+    /// Modo Nightbot ligado (e conta conectada).
+    pub mode: bool,
+    /// Pedidos do chat aguardando na fila (sem contar o que já está tocando).
+    pub waiting: usize,
+    /// A próxima faixa sai do pool da comunidade (fila do chat vazia).
+    pub pool_next: bool,
+}
+
+impl Summary {
+    pub fn new(view: &PlayerView, nb: &NbStatus) -> Self {
+        let connected = nb.user.is_some();
+        let mode = connected && nb.mode;
+        let waiting = if mode { chat_queue(view).len() } else { 0 };
+        let pool_next = mode && waiting == 0 && next_source(view) == Some(RequestSource::Pool);
+        Self { connected, mode, waiting, pool_next }
+    }
+
+    /// Texto da pílula: "Nightbot: Ativo (N)" / "Nightbot: Off" (também o nome
+    /// acessível). `compact` (barra superior sem espaço): "🎤 Ativo (N)" / "🎤 Off".
+    pub fn pill_label(&self, compact: bool) -> String {
+        let prefix = if compact { "🎤 " } else { "Nightbot: " };
+        if self.mode {
+            format!("{prefix}Ativo ({})", self.waiting)
+        } else {
+            format!("{prefix}Off")
+        }
+    }
+}
+
+/// Pedido do chat (não sorteado do pool nem da playlist reserva).
+pub fn is_chat(t: &Track) -> bool {
+    matches!(t.request.as_ref().map(|r| r.source), Some(RequestSource::Current | RequestSource::Queue))
+}
+
+/// Índices (na fila do player) dos pedidos do chat que ainda vão tocar, em ordem.
+pub fn chat_queue(view: &PlayerView) -> Vec<usize> {
+    let q = &view.queue;
+    let start = q.index.map_or(0, |i| i + 1);
+    (start..q.items.len()).filter(|&i| is_chat(&q.items[i])).collect()
+}
+
+/// Origem da faixa logo depois da atual (`None` = fila normal ou nada).
+fn next_source(view: &PlayerView) -> Option<RequestSource> {
+    let q = &view.queue;
+    q.items.get(q.index.map_or(0, |i| i + 1)).and_then(|t| t.request.as_ref()).map(|r| r.source)
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {many}")
+    }
+}
+
+/// Texto do cartão compacto da aba A seguir (`None` = sem cartão).
+pub fn queue_card_text(s: &Summary) -> Option<String> {
+    if !s.mode {
+        return None;
+    }
+    if s.waiting > 0 {
+        Some(format!("Modo Nightbot ativo  •  {} na fila", plural(s.waiting, "pedido", "pedidos")))
+    } else if s.pool_next {
+        Some("Modo Nightbot ativo  •  a seguir: pool da comunidade".into())
+    } else {
+        None
+    }
+}
+
+/// Cartão compacto no topo da aba A seguir: estado + "Abrir Song Request".
+/// Os pedidos em si não aparecem misturados na fila normal.
+pub fn queue_card(ui: &mut Ui, s: &Summary, out: &mut Vec<Action>) {
+    let Some(text) = queue_card_text(s) else { return };
+    egui::Frame::new().fill(theme::surface()).corner_radius(10).inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            status_dot(ui, true);
+            ui.add(egui::Label::new(egui::RichText::new(text).font(theme::font(13.0))).truncate());
+        });
+        ui.add_space(6.0);
+        let btn = egui::Button::new(egui::RichText::new(OPEN_SCREEN).font(theme::font(13.0)).color(theme::on_accent()))
+            .fill(theme::accent())
+            .corner_radius(14)
+            .min_size(vec2(0.0, 28.0));
+        if ui.add(btn).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+            out.push(Action::Navigate(super::router::Route::SongRequest));
+        }
+    });
+    ui.add_space(10.0);
+}
+
+/// Ponto de estado: verde = modo ligado, cinza = desligado.
+fn status_dot(ui: &mut Ui, on: bool) {
+    let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+    ui.painter().circle_filled(r.center(), 4.5, if on { theme::offline() } else { theme::disabled() });
+}
+
+/// Pílula da barra superior (layout da direita para a esquerda): rótulo abre a
+/// tela; o interruptor (só com a conta conectada) liga/desliga o modo em 1 clique.
+pub fn top_pill(ui: &mut Ui, s: &Summary, compact: bool, out: &mut Vec<Action>) {
+    let label = s.pill_label(false);
+    let galley = ui.painter().layout_no_wrap(s.pill_label(compact), theme::font(13.0), theme::text());
+    let switch_w = if s.connected { 42.0 } else { 0.0 };
+    let w = 12.0 + 9.0 + 8.0 + galley.size().x + 12.0 + switch_w;
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 30.0), Sense::hover());
+    let id = egui::Id::unique("nightbot-pill");
+    let label_rect = Rect::from_min_max(rect.min, pos2(rect.right() - switch_w, rect.bottom()));
+    let open = ui.interact(label_rect, id.with("open"), Sense::click());
+    let p = ui.painter();
+    p.rect_filled(rect, 15, if open.hovered() { theme::hover() } else { theme::surface() });
+    if s.mode {
+        p.rect_stroke(rect, 15, egui::Stroke::new(1.0_f32, theme::offline()), egui::StrokeKind::Inside);
+    }
+    let dot = pos2(rect.left() + 12.0 + 4.5, rect.center().y);
+    p.circle_filled(dot, 4.5, if s.mode { theme::offline() } else { theme::disabled() });
+    p.galley(pos2(dot.x + 4.5 + 8.0, rect.center().y - galley.size().y / 2.0), galley, theme::text());
+    let open_label = label.clone();
+    open.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &open_label));
+    let open = open.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(OPEN_SCREEN);
+    if open.clicked() {
+        out.push(Action::Navigate(super::router::Route::SongRequest));
+    }
+    if s.connected {
+        let sw = Rect::from_center_size(pos2(rect.right() - 6.0 - 15.0, rect.center().y), vec2(30.0, 16.0));
+        let resp = ui.interact(sw.expand(4.0), id.with("toggle"), Sense::click());
+        let p = ui.painter();
+        p.rect_filled(sw, 8, if s.mode { theme::accent() } else { theme::progress_track() });
+        let x = if s.mode { sw.right() - 8.0 } else { sw.left() + 8.0 };
+        p.circle_filled(pos2(x, sw.center().y), 6.0, if s.mode { theme::on_accent() } else { theme::text() });
+        let on = s.mode;
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, true, on, PILL_TOGGLE));
+        let resp = resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(if on {
+            "Desligar o Modo Nightbot"
+        } else {
+            "Ligar o Modo Nightbot: pedidos do chat tocam primeiro"
+        });
+        if resp.clicked() {
+            out.push(Action::NightbotMode(!on));
+        }
+    }
+}
+
+/// Largura que a pílula ocupa (a busca encolhe para dar espaço).
+pub fn top_pill_width(ui: &Ui, s: &Summary, compact: bool) -> f32 {
+    let w = ui.ctx().fonts_mut(|f| f.layout_no_wrap(s.pill_label(compact), theme::font(13.0), theme::text()).size().x);
+    12.0 + 9.0 + 8.0 + w + 12.0 + if s.connected { 42.0 } else { 0.0 } + ui.spacing().item_spacing.x
+}
+
+/// Tela dedicada. Ordem pensada para a live: controles e o que toca agora em
+/// faixas baixas no topo, para a fila do chat aparecer sem rolar já em 1280×720.
+pub fn show(ui: &mut Ui, st: &mut SongRequestUi, view: &PlayerView, nb: &NbStatus, thumbs: &mut ThumbCache, out: &mut Vec<Action>) {
+    egui::ScrollArea::vertical().id_salt("song-request").auto_shrink([false, false]).show(ui, |ui| {
+        ui.add_space(14.0);
+        if nb.user.is_none() {
+            ui.add(egui::Label::new(egui::RichText::new(TITLE).font(theme::font_bold(34.0))).truncate());
+            ui.add_space(4.0);
+            disconnected(ui, out);
+            return;
+        }
+        header(ui, nb);
+        ui.add_space(10.0);
+        controls(ui, nb, out);
+        ui.add_space(10.0);
+        now_playing(ui, view, thumbs, out);
+        lists(ui, st, view, nb, thumbs, out);
+        ui.add_space(24.0);
+    });
+}
+
+/// Estado inicial sem conta conectada: explica o recurso e leva às Configurações.
+fn disconnected(ui: &mut Ui, out: &mut Vec<Action>) {
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new("Toque os pedidos do chat da sua live (!sr do Nightbot) direto no app.").color(theme::text_dim()),
+        )
+        .wrap(),
+    );
+    ui.add_space(24.0);
+    egui::Frame::new().fill(theme::surface()).corner_radius(12).inner_margin(egui::Margin::same(20)).show(ui, |ui| {
+        ui.set_width(ui.available_width().min(640.0));
+        ui.label(egui::RichText::new("Conecte sua conta do Nightbot").font(theme::font_bold(20.0)));
+        ui.add_space(10.0);
+        for line in [
+            "▶  Pedidos do chat tocam antes da sua fila, com quem pediu à vista",
+            "🔁  Pool da comunidade: pedidos que tocaram inteiros voltam quando o chat fica quieto",
+            "📺  Arquivos para o OBS com a música atual e quem pediu",
+        ] {
+            ui.add(egui::Label::new(egui::RichText::new(line).font(theme::font(14.0))).wrap());
+            ui.add_space(4.0);
+        }
+        ui.add_space(8.0);
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new("Client ID, Client Secret e Redirect URI ficam em Configurações → Integrações.")
+                    .font(theme::font(13.0))
+                    .color(theme::text_dim()),
+            )
+            .wrap(),
+        );
+        ui.add_space(14.0);
+        let btn = egui::Button::new(egui::RichText::new(CONNECT_CTA).font(theme::font(15.0)).color(theme::on_accent()))
+            .fill(theme::accent())
+            .corner_radius(18)
+            .min_size(vec2(0.0, 36.0));
+        if ui.add(btn).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+            out.push(Action::OpenNightbotSettings);
+        }
+    });
+}
+
+/// Título + conta e estado dos pedidos na mesma linha (erro do Nightbot abaixo).
+fn header(ui: &mut Ui, nb: &NbStatus) {
+    let user = nb.user.as_deref().unwrap_or_default();
+    let mut text = format!("Conectado como {user}");
+    if nb.mode {
+        text.push_str(if nb.requests_enabled { "  •  pedidos abertos" } else { "  •  pedidos fechados no Nightbot" });
+    }
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(TITLE).font(theme::font_bold(24.0)));
+        ui.add_space(8.0);
+        status_dot(ui, nb.mode);
+        ui.add(egui::Label::new(egui::RichText::new(text).font(theme::font(13.0)).color(theme::text_dim())).truncate());
+    });
+    if let Some(e) = &nb.error {
+        ui.add_space(4.0);
+        ui.add(egui::Label::new(egui::RichText::new(e).font(theme::font(13.0)).color(theme::error())).wrap());
+    }
+}
+
+/// Cabeçalho de controle da live: modo (destacado), pool e atalho para as
+/// Configurações. ≥ 560 px: 2 linhas com o atalho à direita; abaixo, 3 linhas.
+fn controls(ui: &mut Ui, nb: &NbStatus, out: &mut Vec<Action>) {
+    let stroke = if nb.mode { theme::offline() } else { theme::window_stroke() };
+    let wide = ui.available_width() >= CONTROLS_INLINE_W;
+    egui::Frame::new()
+        .fill(theme::surface())
+        .corner_radius(12)
+        .stroke(egui::Stroke::new(1.0_f32, stroke))
+        .inner_margin(egui::Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let mut on = nb.mode;
+                let r = toggle_switch(ui, &mut on, MODE_TOGGLE).on_hover_text(if nb.mode {
+                    "Ligado: pedidos do chat tocam logo depois da música atual, antes da fila do YouTube Music"
+                } else {
+                    "Desligado: o chat não interfere na reprodução"
+                });
+                if r.changed() {
+                    out.push(Action::NightbotMode(on));
+                }
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(MODE_TOGGLE).font(theme::font_bold(18.0)));
+                let (state, color) = if nb.mode { ("Ativo", theme::offline()) } else { ("Desligado", theme::text_dim()) };
+                ui.label(egui::RichText::new(state).font(theme::font_bold(13.0)).color(color));
+                if wide {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| settings_link(ui, out));
+                }
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let mut on = nb.pool_on;
+                let r = toggle_switch(ui, &mut on, POOL_SWITCH)
+                    .on_hover_text("Pedidos que tocaram até o fim voltam sorteados quando o chat não tem pedidos; pulados não entram");
+                if r.changed() {
+                    out.push(Action::NightbotPool(on));
+                }
+                ui.add_space(4.0);
+                let text = format!("{POOL_SWITCH}  ({})", plural(nb.pool, "música salva", "músicas salvas"));
+                ui.add(egui::Label::new(egui::RichText::new(text).font(theme::font(13.0))).wrap());
+            });
+            if !wide {
+                ui.add_space(4.0);
+                settings_link(ui, out);
+            }
+        });
+}
+
+fn settings_link(ui: &mut Ui, out: &mut Vec<Action>) {
+    let link = egui::Button::new(egui::RichText::new(OPEN_SETTINGS).font(theme::font(13.0)).color(theme::text_dim()).underline()).frame(false);
+    let resp = ui.add(link).on_hover_text("Configurações → Integrações: conta, limite de duração e arquivos do OBS");
+    if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+        out.push(Action::OpenNightbotSettings);
+    }
+}
+
+/// Selo de origem da faixa atual (`None` = faixa normal do YouTube Music).
+pub fn badge_for(t: &Track) -> Option<&'static str> {
+    match t.request.as_ref()?.source {
+        RequestSource::Current | RequestSource::Queue => Some(BADGE_CHAT),
+        RequestSource::Pool => Some(BADGE_POOL),
+        RequestSource::Playlist => Some(BADGE_RESERVE),
+    }
+}
+
+fn badge(ui: &mut Ui, text: &str, chat: bool) {
+    let (fill, color) = if chat { (theme::accent(), theme::on_accent()) } else { (theme::hover(), theme::text()) };
+    egui::Frame::new().fill(fill).corner_radius(4).inner_margin(egui::Margin::symmetric(6, 2)).show(ui, |ui| {
+        ui.label(egui::RichText::new(text).font(theme::font_bold(12.0)).color(color));
+    });
+}
+
+/// "Tocando agora" quando a faixa atual é um pedido (ou saiu do pool/reserva):
+/// capa, selo de origem, quem pediu e ações (à direita em telas largas).
+fn now_playing(ui: &mut Ui, view: &PlayerView, thumbs: &mut ThumbCache, out: &mut Vec<Action>) {
+    let (Some(i), Some(cur)) = (view.queue.index, view.current()) else { return };
+    let Some(label) = badge_for(cur) else { return };
+    let by = cur.request.as_ref().and_then(|r| r.user.as_deref()).filter(|u| !u.is_empty()).map(|u| {
+        if label == BADGE_POOL {
+            format!("Pedido antes por @{u}")
+        } else {
+            format!("Pedido por @{u}")
+        }
+    });
+    let wide = ui.available_width() >= SPLIT_MIN_W;
+    let actions = |ui: &mut Ui, out: &mut Vec<Action>| {
+        let small = |t: &str| egui::Button::new(egui::RichText::new(t).font(theme::font(13.0))).corner_radius(14).min_size(vec2(0.0, 30.0));
+        // Na ordem do layout (larga = da direita para a esquerda).
+        let mut buttons = [
+            (SKIP, "Próxima: o pedido sai do Nightbot e não entra no pool", Action::SkipCurrent),
+            (SKIP_UNPOOL, "Pula e impede que esta música volte pelo pool da comunidade", Action::NightbotSkipUnpool(i)),
+            (LYRICS, "Abre a aba Letras no painel lateral", Action::OpenLyrics),
+        ];
+        if wide {
+            buttons.reverse();
+        }
+        for (text, hint, action) in buttons {
+            if ui.add(small(text)).on_hover_text(hint).clicked() {
+                out.push(action);
+            }
+        }
+    };
+    egui::Frame::new().fill(theme::surface()).corner_radius(12).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(64.0, 64.0), Sense::hover());
+            thumb(ui, thumbs, cur.thumbnail.as_deref(), r, 6);
+            ui.add_space(4.0);
+            let text_w = if wide { (ui.available_width() - 400.0).max(160.0) } else { ui.available_width() };
+            // "Tocando agora" só quando cabe com o selo e quem pediu (o selo basta).
+            let room = text_w >= 360.0;
+            ui.allocate_ui_with_layout(vec2(text_w, 64.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.horizontal(|ui| {
+                    if room {
+                        ui.label(egui::RichText::new(NOW_PLAYING).font(theme::font_bold(12.0)).color(theme::text_dim()));
+                    }
+                    badge(ui, label, is_chat(cur));
+                    if let Some(by) = &by {
+                        ui.add(egui::Label::new(egui::RichText::new(by).font(theme::font_bold(13.0))).truncate());
+                    }
+                });
+                ui.add(egui::Label::new(egui::RichText::new(&cur.title).font(theme::font_bold(15.0))).truncate());
+                ui.add(egui::Label::new(egui::RichText::new(&cur.artist).font(theme::font(13.0)).color(theme::text_dim())).truncate());
+            });
+            if wide {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    actions(ui, out);
+                });
+            }
+        });
+        if !wide {
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                actions(ui, out);
+            });
+        }
+    });
+    ui.add_space(12.0);
+}
+
+fn lists(ui: &mut Ui, st: &mut SongRequestUi, view: &PlayerView, nb: &NbStatus, thumbs: &mut ThumbCache, out: &mut Vec<Action>) {
+    let chat = chat_queue(view);
+    if ui.available_width() >= SPLIT_MIN_W {
+        ui.columns(2, |cols| {
+            chat_section(&mut cols[0], &chat, view, nb, thumbs, true, out);
+            pool_section(&mut cols[1], st, thumbs, true, out);
+        });
+        return;
+    }
+    // Janela compacta: abas.
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let w = ui.available_width() / 2.0;
+        let counts = [(SrTab::Chat, format!("Fila do chat ({})", chat.len())), (SrTab::Pool, format!("Pool ({})", st.pool.len()))];
+        for (tab, text) in counts {
+            let (rect, resp) = ui.allocate_exact_size(vec2(w, 36.0), Sense::click());
+            let sel = st.tab == tab;
+            let color = if sel { theme::text() } else { theme::text_dim() };
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, &text, theme::font_bold(14.0), color);
+            let line = if sel { 2.0 } else { 1.0 };
+            let stroke = if sel { theme::text() } else { theme::separator() };
+            ui.painter().hline(rect.x_range(), rect.bottom() - line / 2.0, egui::Stroke::new(line, stroke));
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, sel, &text));
+            if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                st.tab = tab;
+            }
+        }
+    });
+    ui.add_space(10.0);
+    // A aba já tem o título e a contagem.
+    match st.tab {
+        SrTab::Chat => chat_section(ui, &chat, view, nb, thumbs, false, out),
+        SrTab::Pool => pool_section(ui, st, thumbs, false, out),
+    }
+}
+
+fn section_title(ui: &mut Ui, title: &str, count: String) {
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(title).font(theme::font_bold(18.0)));
+        ui.label(egui::RichText::new(count).font(theme::font(13.0)).color(theme::text_dim()));
+    });
+    ui.add_space(8.0);
+}
+
+/// Botão de ícone dentro de uma linha desenhada à mão (nome acessível próprio).
+fn row_button(ui: &mut Ui, rect: Rect, id: egui::Id, icon: &str, name: String, enabled: bool) -> egui::Response {
+    let resp = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &name));
+    if enabled && resp.hovered() {
+        ui.painter().circle_filled(rect.center(), rect.width() / 2.0, theme::icon_hover());
+    }
+    let color = if enabled { theme::text() } else { theme::disabled() };
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon, theme::font(14.0), color);
+    if enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // estado da tela + dependências do desenho
+fn chat_section(ui: &mut Ui, chat: &[usize], view: &PlayerView, nb: &NbStatus, thumbs: &mut ThumbCache, title: bool, out: &mut Vec<Action>) {
+    if title {
+        section_title(ui, CHAT_QUEUE, plural(chat.len(), "pedido", "pedidos"));
+    }
+    if chat.is_empty() {
+        chat_empty(ui, view, nb);
+        return;
+    }
+    let items = &view.queue.items;
+    virtual_rows(ui, chat.len(), CHAT_ROW_H, |ui, k, rect| {
+        let i = chat[k];
+        let t = &items[i];
+        let Some(req) = t.request.as_ref() else { return };
+        let resp = ui.interact(rect, egui::Id::unique(("sr-chat-row", &req.id)), Sense::hover());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ListItem, true, format!("#{} {} — {}", k + 1, t.title, t.artist)));
+        if resp.hovered() {
+            ui.painter().rect_filled(rect, 6, theme::row_hover());
+        }
+        let p = ui.painter();
+        p.text(pos2(rect.left() + 6.0, rect.center().y), Align2::LEFT_CENTER, format!("#{}", k + 1), theme::font_bold(15.0), theme::text_dim());
+        let img = Rect::from_min_size(pos2(rect.left() + 40.0, rect.top() + 8.0), vec2(40.0, 40.0));
+        thumb(ui, thumbs, t.thumbnail.as_deref(), img, 4);
+        let x = img.right() + 10.0;
+        let buttons_w = 2.0 * 32.0 + 4.0;
+        let dur = t.duration.map(fmt_duration).unwrap_or_default();
+        let dur_w = if dur.is_empty() { 0.0 } else { 44.0 };
+        let w = (rect.right() - x - buttons_w - dur_w - 8.0).max(40.0);
+        text_line(ui, pos2(x, rect.top() + 9.0), &t.title, theme::font_bold(14.0), theme::text(), w);
+        let by = match req.user.as_deref().filter(|u| !u.is_empty()) {
+            Some(u) if t.artist.is_empty() => format!("@{u}"),
+            Some(u) => format!("@{u}  •  {}", t.artist),
+            None => t.artist.clone(),
+        };
+        text_line(ui, pos2(x, rect.top() + 30.0), &by, theme::font(12.0), theme::text_dim(), w);
+        if !dur.is_empty() {
+            ui.painter().text(
+                pos2(rect.right() - buttons_w - 8.0, rect.center().y),
+                Align2::RIGHT_CENTER,
+                dur,
+                theme::font(12.0),
+                theme::text_dim(),
+            );
+        }
+        let remove = Rect::from_center_size(pos2(rect.right() - 16.0, rect.center().y), vec2(30.0, 30.0));
+        let promote = remove.translate(vec2(-34.0, 0.0));
+        // Só quem ainda espera na fila do Nightbot (o `_currentSong` já é o 1º).
+        let can_promote = k > 0 && req.source == RequestSource::Queue;
+        let id = egui::Id::unique(("sr-chat", &req.id));
+        let pr = row_button(ui, promote, id.with("promote"), "⬆", format!("Promover para o topo: {}", t.title), can_promote);
+        if pr.on_hover_text("Promover para o topo da fila do Nightbot").clicked() {
+            out.push(Action::NightbotPromote(req.id.clone()));
+        }
+        let rm = row_button(ui, remove, id.with("remove"), "✖", format!("Remover da fila: {}", t.title), true);
+        if rm.on_hover_text("Remover da fila (sai do Nightbot também)").clicked() {
+            out.push(Action::QueueRemove(i));
+        }
+    });
+}
+
+/// Fila do chat vazia: o que toca a seguir.
+fn chat_empty(ui: &mut Ui, view: &PlayerView, nb: &NbStatus) {
+    egui::Frame::new().fill(theme::faint()).corner_radius(10).inner_margin(egui::Margin::same(16)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(egui::RichText::new(format!("💬  {EMPTY_CHAT}")).font(theme::font_bold(15.0)));
+        ui.add_space(4.0);
+        let hint = if !nb.mode {
+            "Ligue o Modo Nightbot para os pedidos do chat (!sr) tocarem antes da fila.".to_owned()
+        } else if nb.pool_on && nb.pool > 0 {
+            format!("Quando a música atual acabar, toca o Pool da comunidade ({}).", plural(nb.pool, "música", "músicas"))
+        } else if !nb.requests_enabled {
+            "Pedidos fechados no Nightbot. A seguir: a fila/rádio do YouTube Music.".to_owned()
+        } else {
+            "A seguir: a fila/rádio do YouTube Music. Pedidos novos do chat (!sr) entram aqui e tocam primeiro.".to_owned()
+        };
+        ui.add(egui::Label::new(egui::RichText::new(hint).font(theme::font(13.0)).color(theme::text_dim())).wrap());
+        let q = &view.queue;
+        if let Some(next) = q.items.get(q.index.map_or(0, |i| i + 1)) {
+            let origin = match next.request.as_ref().map(|r| r.source) {
+                Some(RequestSource::Pool) => "pool da comunidade",
+                Some(RequestSource::Playlist) => "playlist reserva",
+                _ => "YouTube Music",
+            };
+            ui.add_space(6.0);
+            let line = format!("Próxima ({origin}): {} — {}", next.title, next.artist);
+            ui.add(egui::Label::new(egui::RichText::new(line).font(theme::font(13.0))).truncate());
+        }
+    });
+}
+
+/// Índices de `pool` que casam com o filtro (título, artista ou quem pediu; sem acento).
+pub fn pool_matches(pool: &[PoolEntry], filter: &str) -> Vec<usize> {
+    let f = fold(filter.trim());
+    (0..pool.len())
+        .filter(|&i| {
+            let e = &pool[i];
+            f.is_empty() || fold(&e.title).contains(&f) || fold(&e.artist).contains(&f) || e.requested_by.as_deref().is_some_and(|u| fold(u).contains(&f))
+        })
+        .collect()
+}
+
+fn pool_section(ui: &mut Ui, st: &mut SongRequestUi, thumbs: &mut ThumbCache, title: bool, out: &mut Vec<Action>) {
+    if title {
+        section_title(ui, POOL_TITLE, plural(st.pool.len(), "música", "músicas"));
+    }
+    if st.pool.is_empty() {
+        egui::Frame::new().fill(theme::faint()).corner_radius(10).inner_margin(egui::Margin::same(16)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(egui::RichText::new("Pool vazio").font(theme::font_bold(15.0)));
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new("Pedidos do chat entram aqui depois de tocarem inteiros (pulados não entram).")
+                        .font(theme::font(13.0))
+                        .color(theme::text_dim()),
+                )
+                .wrap(),
+            );
+        });
+        return;
+    }
+    ui.horizontal(|ui| {
+        let clear_w = 130.0;
+        let edit = egui::TextEdit::singleline(&mut st.filter)
+            .id(egui::Id::unique(POOL_FILTER_ID))
+            .hint_text(format!("🔍  {POOL_FILTER}"))
+            .desired_width((ui.available_width() - clear_w - ui.spacing().item_spacing.x).max(80.0));
+        // O `name_inputs` pula campos com dica (ela nomearia o campo), mas o
+        // accesskit do egui 0.37 não a expõe como rótulo: nome explícito.
+        let resp = ui.add(edit);
+        ui.ctx().accesskit_node_builder(resp.id, |n| n.set_label(POOL_FILTER));
+        let (text, fill, color) = if st.confirm_clear {
+            (format!("Apagar {}?", st.pool.len()), theme::danger(), theme::on_dark())
+        } else {
+            (POOL_CLEAR.to_owned(), theme::surface(), theme::text())
+        };
+        let btn = egui::Button::new(egui::RichText::new(text).font(theme::font(13.0)).color(color)).fill(fill).min_size(vec2(clear_w, 28.0));
+        let resp = ui.add(btn).on_hover_text("Apaga todas as músicas do pool (o 2º clique confirma)");
+        if resp.clicked() {
+            if st.confirm_clear {
+                st.confirm_clear = false;
+                out.push(Action::NightbotPoolClear);
+            } else {
+                st.confirm_clear = true;
+            }
+        }
+    });
+    ui.add_space(8.0);
+    let shown = pool_matches(&st.pool, &st.filter);
+    if shown.is_empty() {
+        ui.label(egui::RichText::new(format!("Nada no pool corresponde a \"{}\"", st.filter.trim())).color(theme::text_dim()));
+        return;
+    }
+    let pool = &st.pool;
+    virtual_rows(ui, shown.len(), POOL_ROW_H, |ui, k, rect| {
+        let e = &pool[shown[k]];
+        let resp = ui.interact(rect, egui::Id::unique(("sr-pool-row", &e.video_id)), Sense::hover());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ListItem, true, format!("{} — {}", e.title, e.artist)));
+        if resp.hovered() {
+            ui.painter().rect_filled(rect, 6, theme::row_hover());
+        }
+        let img = Rect::from_min_size(pos2(rect.left() + 4.0, rect.top() + 6.0), vec2(40.0, 40.0));
+        let url = format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", e.video_id);
+        thumb(ui, thumbs, Some(&url), img, 4);
+        let x = img.right() + 10.0;
+        let dur = e.duration.map(fmt_duration).unwrap_or_default();
+        let dur_w = if dur.is_empty() { 0.0 } else { 44.0 };
+        let w = (rect.right() - x - 36.0 - dur_w - 8.0).max(40.0);
+        text_line(ui, pos2(x, rect.top() + 7.0), &e.title, theme::font(14.0), theme::text(), w);
+        let by = match e.requested_by.as_deref().filter(|u| !u.is_empty()) {
+            Some(u) => format!("@{u}  •  {}", e.artist),
+            None => e.artist.clone(),
+        };
+        text_line(ui, pos2(x, rect.top() + 27.0), &by, theme::font(12.0), theme::text_dim(), w);
+        if !dur.is_empty() {
+            ui.painter().text(pos2(rect.right() - 44.0, rect.center().y), Align2::RIGHT_CENTER, dur, theme::font(12.0), theme::text_dim());
+        }
+        let remove = Rect::from_center_size(pos2(rect.right() - 16.0, rect.center().y), vec2(30.0, 30.0));
+        let rm = row_button(ui, remove, egui::Id::unique(("sr-pool", &e.video_id)), "✖", format!("Tirar {} do pool", e.title), true);
+        if rm.on_hover_text("Tirar do pool").clicked() {
+            out.push(Action::NightbotPoolRemove(e.video_id.clone()));
+        }
+    });
+}

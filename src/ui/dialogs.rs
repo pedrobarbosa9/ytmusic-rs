@@ -7,7 +7,7 @@ use super::theme;
 use super::widgets;
 use crate::audio::eq::{EqPreset, BANDS, MAX_TENTHS};
 use crate::models::{
-    fmt_duration, AudioQuality, CloseAction, NightbotFallback, OfflineFormat, PoolEntry, Privacy, Settings, MAX_CROSSFADE_SECS,
+    AudioQuality, CloseAction, NightbotFallback, OfflineFormat, Privacy, Settings, MAX_CROSSFADE_SECS,
     MAX_RECONNECT_SECS, MAX_REQUEST_MINUTES,
 };
 
@@ -32,8 +32,6 @@ pub enum Dialog {
         /// Categoria aberta no menu lateral.
         tab: SettingsTab,
     },
-    /// Pool comunitário do Nightbot (pedidos que tocaram até o fim).
-    NightbotPool { entries: Vec<PoolEntry>, confirm_clear: bool },
     /// 1º clique no X: bandeja ou sair (com "Lembrar minha escolha").
     Close { remember: bool },
     /// Músicas que já estão na playlist de destino: adicionar mesmo assim?
@@ -164,7 +162,6 @@ pub const THEMES_FOLDER: &str = "Abrir pasta de temas";
 /// Interruptor do pool comunitário (A seguir e Configurações).
 pub const POOL_TOGGLE: &str = "Repetir pedidos concluídos aleatoriamente quando a fila acabar";
 pub const POOL_CLEAR: &str = "Limpar pool";
-pub const POOL_TITLE: &str = "Pool do Nightbot";
 
 /// "Nenhuma música no pool" / "1 música no pool" / "N músicas no pool".
 pub fn pool_count_label(n: usize) -> String {
@@ -208,7 +205,7 @@ impl Dialog {
             | Dialog::Delete { busy, .. }
             | Dialog::AddTo { busy, .. }
             | Dialog::Duplicates { busy, .. } => *busy = b,
-            Dialog::Settings { .. } | Dialog::NightbotPool { .. } | Dialog::Close { .. } => {}
+            Dialog::Settings { .. } | Dialog::Close { .. } => {}
         }
     }
 
@@ -220,7 +217,7 @@ impl Dialog {
             | Dialog::Delete { error, .. }
             | Dialog::AddTo { error, .. }
             | Dialog::Duplicates { error, .. } => *error = e,
-            Dialog::Settings { .. } | Dialog::NightbotPool { .. } | Dialog::Close { .. } => {}
+            Dialog::Settings { .. } | Dialog::Close { .. } => {}
         }
     }
 }
@@ -251,8 +248,6 @@ pub enum DialogAction {
     OpenNightbotApps,
     /// Botão "Colar": substitui o campo pelo texto da área de transferência do Windows.
     NightbotPaste(NightbotField),
-    /// Tira uma música (videoId) do pool comunitário.
-    NightbotPoolRemove(String),
     NightbotPoolClear,
     /// Equalizador mexido nas Configurações: aplicado na hora (Cancelar desfaz).
     PreviewEq(crate::audio::eq::EqSettings),
@@ -1192,61 +1187,6 @@ fn footer(ui: &mut egui::Ui, busy: bool, error: &Option<String>, confirm: &str, 
     (ok, cancel)
 }
 
-/// Lista do pool comunitário: remover músicas uma a uma ou limpar tudo (com confirmação).
-fn pool_dialog(ui: &mut egui::Ui, entries: &[PoolEntry], confirm_clear: &mut bool) -> Option<DialogAction> {
-    header(ui, POOL_TITLE);
-    hint(ui, "Pedidos do chat que tocaram até o fim. Com a fila do Nightbot vazia, o app sorteia daqui sem repetir até passar por todas.");
-    ui.add_space(6.0);
-    ui.label(egui::RichText::new(pool_count_label(entries.len())).font(theme::font(13.0)));
-    ui.add_space(4.0);
-    let mut action = None;
-    if entries.is_empty() {
-        ui.label(egui::RichText::new("Os pedidos entram aqui depois de tocarem inteiros.").color(theme::text_dim()));
-    }
-    let row_h = 44.0;
-    egui::ScrollArea::vertical().max_height(320.0).auto_shrink([false, true]).show_rows(ui, row_h, entries.len(), |ui, range| {
-        for e in &entries[range] {
-            ui.allocate_ui_with_layout(vec2(ui.available_width(), row_h), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let remove = ui.add(egui::Button::new(egui::RichText::new("✖").font(theme::font(13.0))).frame(false)).on_hover_text("Tirar do pool");
-                remove.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Tirar {} do pool", e.title)));
-                if remove.clicked() {
-                    action = Some(DialogAction::NightbotPoolRemove(e.video_id.clone()));
-                }
-                if let Some(d) = e.duration {
-                    ui.label(egui::RichText::new(fmt_duration(d)).font(theme::font(12.0)).color(theme::text_dim()));
-                }
-                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                    ui.add(egui::Label::new(egui::RichText::new(&e.title).font(theme::font(14.0))).truncate());
-                    let by = e.requested_by.as_deref().map(|u| format!("@{u}  •  {}", e.artist)).unwrap_or_else(|| e.artist.clone());
-                    ui.add(egui::Label::new(egui::RichText::new(by).font(theme::font(12.0)).color(theme::text_dim())).truncate());
-                });
-            });
-        }
-    });
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        if ui.add(egui::Button::new("Fechar").min_size(vec2(90.0, 32.0))).clicked() {
-            action = Some(DialogAction::Close);
-        }
-        if !entries.is_empty() {
-            let (text, fill, color) = if *confirm_clear {
-                (format!("Apagar {} do pool", entries.len()), theme::danger(), theme::on_dark())
-            } else {
-                (POOL_CLEAR.to_owned(), theme::surface(), theme::text())
-            };
-            if ui.add(egui::Button::new(egui::RichText::new(text).color(color)).fill(fill).min_size(vec2(110.0, 32.0))).clicked() {
-                if *confirm_clear {
-                    *confirm_clear = false;
-                    action = Some(DialogAction::NightbotPoolClear);
-                } else {
-                    *confirm_clear = true;
-                }
-            }
-        }
-    });
-    action
-}
-
 /// Desenha o diálogo aberto. `playlists` = (id, título) da biblioteca do usuário
 /// (`loading` = ainda sincronizando com a conta).
 pub fn show(ctx: &egui::Context, dialog: &mut Dialog, playlists: &[(String, String)], loading: bool) -> Option<DialogAction> {
@@ -1359,7 +1299,6 @@ pub fn show(ctx: &egui::Context, dialog: &mut Dialog, playlists: &[(String, Stri
             Dialog::Settings { draft, storage, ytdlp, nightbot, themes, system, about, tab } => {
                 action = settings_form(ui, draft, storage, ytdlp, nightbot, themes, system, about, tab)
             }
-            Dialog::NightbotPool { entries, confirm_clear } => action = pool_dialog(ui, entries, confirm_clear),
             Dialog::Close { remember } => {
                 header(ui, CLOSE_TITLE);
                 ui.label("A música pode continuar tocando com a janela escondida na bandeja (ícone perto do relógio).");

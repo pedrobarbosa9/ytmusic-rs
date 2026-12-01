@@ -28,6 +28,7 @@ mod search_bar;
 mod shots;
 mod sidebar;
 mod soak;
+mod song_request;
 pub(crate) mod theme;
 mod thumbs;
 mod widgets;

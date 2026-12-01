@@ -22,7 +22,7 @@ Fala direto com a API do YouTube Music, sem navegador embutido nem Electron.
 - Estatísticas locais: mais tocadas, artistas mais ouvidos e histórico pesquisável, 100% no seu PC.
 - Integração com o Windows: controles de mídia do sistema, bandeja, atalhos globais, iniciar com o Windows, mini-player e instância única.
 - Temas (Dark, OLED, Meia-Noite, Alto Contraste e temas próprios em JSON) com cor de destaque.
-- Integrações: **Nightbot Song Request**, arquivos para o **OBS** e **Discord Rich Presence**.
+- Integrações: **Nightbot Song Request** (tela própria na barra lateral, com a fila do chat e o pool da comunidade separados), arquivos para o **OBS** e **Discord Rich Presence**.
 
 ## Instalação e uso rápido
 
@@ -57,7 +57,7 @@ O menu lateral organiza tudo em seis categorias:
 | Reprodução & Offline | Reprodução automática, qualidade, normalização, crossfade, reconexão, formato e espaço dos downloads |
 | Áudio & Equalizador | Dispositivo de saída, equalizador de 10 bandas, pré-amp e presets (aplicados na hora) |
 | Aparência & Atalhos | Tema, cor de destaque, exportar tema em JSON, atalhos globais e tabela de atalhos |
-| Integrações | Nightbot, pool comunitário, arquivos do OBS e Discord |
+| Integrações | Conexão do Nightbot (Client ID/Secret, Redirect), limite de duração, pool comunitário, arquivos do OBS e Discord |
 | Sistema & Diagnóstico | Versões e origem de yt-dlp/deno/libopus, atualizar yt-dlp, logs e resumo de diagnóstico |
 
 ## Atalhos
@@ -83,7 +83,9 @@ Atalhos globais (opcionais, configuráveis): Ctrl+Alt+P tocar/pausar, Ctrl+Alt+N
 
 1. Em [nightbot.tv/settings/connections](https://nightbot.tv/settings/connections) (o botão **Criar app no Nightbot** abre essa página), clique em **New App** e cole como Redirect URI exatamente `http://127.0.0.1:48912/callback` (o botão **Copiar URL de redirecionamento** copia).
 2. Abra o app criado, clique em **New Secret** e cole o **Client ID** e o **Client Secret** em **Configurações › Integrações** (Ctrl+V ou o botão **Colar** ao lado de cada campo).
-3. **Conectar Nightbot** abre a autorização no seu navegador padrão. Depois, ligue o **Modo Nightbot** na aba **A seguir**.
+3. **Conectar Nightbot** abre a autorização no seu navegador padrão. Depois, ligue o **Modo Nightbot** na tela **Song Request** (barra lateral) ou pela pílula **Nightbot** na barra superior, de qualquer tela.
+
+Na tela **Song Request** ficam o interruptor do modo e o do pool, o que está tocando agora (com o selo **PEDIDO DO CHAT** ou **POOL DA COMUNIDADE** e quem pediu, com **Pular**, **Pular e remover do pool** e **Abrir letras**), a **fila de pedidos do chat** (promover para o topo, remover) e o **pool da comunidade** (busca, remover, limpar) — lado a lado em janelas largas, em abas nas estreitas. A aba **A seguir** fica só com a fila/rádio do YouTube Music e um cartão "Modo Nightbot ativo • N pedidos na fila". O item da barra lateral mostra um ponto verde com o modo ligado e quantos pedidos aguardam.
 
 Com a fila do chat vazia, o app pode sortear pedidos antigos que tocaram até o fim (**pool comunitário**) ou seguir com o rádio ou a playlist reserva. Feche o player do Nightbot no navegador para não tocar em dobro.
 

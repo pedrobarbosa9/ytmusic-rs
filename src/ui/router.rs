@@ -17,6 +17,9 @@ pub enum Route {
     Browse(BrowseTarget),
     Search { query: String, params: Option<String> },
     Library(LibraryTab),
+    /// Tela dedicada do Song Request (Nightbot): desenhada direto do estado do
+    /// player e do Nightbot, sem conteúdo a carregar.
+    SongRequest,
 }
 
 impl Route {
@@ -25,6 +28,7 @@ impl Route {
             Route::Home => Some(0),
             Route::Explore => Some(1),
             Route::Library(_) => Some(2),
+            Route::SongRequest => Some(3),
             _ => None,
         }
     }
@@ -99,8 +103,14 @@ impl PageState {
         }
     }
 
+    /// Tela assentada para o `--soak`/`--shots`: carregada (ou com erro) e sem
+    /// carregamento em andamento. Song Request não tem conteúdo a carregar.
+    pub fn settled(&self) -> bool {
+        self.route == Route::SongRequest || (!self.loading && !self.loading_more && (self.content.is_some() || self.error.is_some()))
+    }
+
     pub fn needs_load(&self) -> bool {
-        self.content.is_none() && !self.loading && self.error.is_none()
+        self.route != Route::SongRequest && self.content.is_none() && !self.loading && self.error.is_none()
     }
 
     /// Cancela requisições em andamento desta tela (HTTP é abortado junto).

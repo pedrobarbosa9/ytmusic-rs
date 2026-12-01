@@ -66,8 +66,8 @@ pub struct PanelState {
     pub lyrics: Load<Option<Lyrics>>,
     pub related: Load<Related>,
     pub queue: QueueUi,
-    /// Estado do Nightbot (conectado/modo/pedidos) para o cabeçalho da aba A seguir.
-    pub nightbot: Option<crate::nightbot::NbStatus>,
+    /// Resumo do Song Request para o cartão compacto da aba A seguir.
+    pub song_request: Option<super::song_request::Summary>,
     /// Rolagem automática da letra (desliga quando o usuário rola à mão).
     follow: bool,
     last_line: Option<usize>,
@@ -83,7 +83,7 @@ impl Default for PanelState {
             lyrics: Load::Idle,
             related: Load::Idle,
             queue: QueueUi::default(),
-            nightbot: None,
+            song_request: None,
             follow: true,
             last_line: None,
         }
@@ -131,7 +131,7 @@ pub fn show(
     tabs(ui, st);
     ui.add_space(12.0);
     match st.tab {
-        PanelTab::Queue => queue::show(ui, view, &mut st.queue, thumbs, st.nightbot.as_ref(), out),
+        PanelTab::Queue => queue::show(ui, view, &mut st.queue, thumbs, st.song_request.as_ref(), out),
         PanelTab::Lyrics => lyrics_tab(ui, st, view, position, out),
         PanelTab::Related => related_tab(ui, st, view, thumbs, playing, out),
     }

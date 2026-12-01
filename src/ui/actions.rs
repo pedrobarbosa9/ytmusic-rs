@@ -87,8 +87,18 @@ pub enum Action {
     NightbotPool(bool),
     /// Interruptor "Reprodução automática" (aba A seguir).
     Autoplay(bool),
-    /// Lista do pool comunitário (remover músicas / limpar).
+    /// Pool comunitário: abre a tela Song Request na aba/coluna do pool.
     OpenNightbotPool,
+    /// Configurações → Integrações (conexão do Nightbot, limite, OBS).
+    OpenNightbotSettings,
+    /// Tira uma música (videoId) do pool comunitário (tela Song Request).
+    NightbotPoolRemove(String),
+    /// Esvazia o pool comunitário (tela Song Request, depois da confirmação).
+    NightbotPoolClear,
+    /// "Pular" do cartão Tocando agora (= Próxima).
+    SkipCurrent,
+    /// Abre o painel lateral na aba Letras.
+    OpenLyrics,
     /// Pedido do chat levado ao topo da fila do Nightbot (id do pedido).
     NightbotPromote(String),
     /// Pula o pedido (índice na fila do app) e tira a música do pool comunitário.

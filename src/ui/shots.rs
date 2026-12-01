@@ -1,7 +1,8 @@
 //! Modo `--shots <pasta>`: auditoria visual com capturas reais da janela.
 //!
 //! O app percorre sozinho telas × tamanhos de janela × temas (Início, Explorar,
-//! Busca, A seguir com pedidos do Nightbot e selo do pool, Letras sincronizadas,
+//! Busca, A seguir com o cartão do Song Request, Letras sincronizadas, a tela
+//! Song Request (com pedidos, aba do pool, fila vazia e desconectada),
 //! Configurações, Estatísticas, Downloads em lote e mini-player) e, a cada tela estável, grava `<pasta>\ready.txt`
 //! com o nome da captura. Um script externo tira a captura só da janela
 //! (`PrintWindow` com `PW_RENDERFULLCONTENT`), salva `<nome>.png` e apaga o
@@ -23,8 +24,17 @@ pub enum ShotStep {
     Search(&'static str),
     /// Toca a 1ª música da busca, vai para `secs` e pausa (letra parada no mesmo verso).
     PlayFirstAndPark(u64),
-    /// Pedidos fictícios do chat + um do pool logo depois da atual.
+    /// Pedidos fictícios do chat + um do pool logo depois da atual; a faixa atual
+    /// vira pedido do chat ("Tocando agora") e o pool ganha músicas fictícias.
     Requests,
+    /// Tira os pedidos pendentes (fila do chat vazia; a atual continua pedido).
+    ClearRequests,
+    /// Conta do Nightbot fictícia conectada (`false` = estado desconectado).
+    NightbotConnected(bool),
+    /// Tela Song Request.
+    SongRequest,
+    /// Aba da tela Song Request em janelas compactas.
+    SongRequestTab(super::song_request::SrTab),
     /// "Gostei" fictício nas 2 primeiras músicas da tela (sem conta não há curtidas).
     SeedLikes,
     /// Painel lateral: `None` fecha; senão abre na aba.
@@ -96,6 +106,20 @@ pub fn script() -> Vec<ShotStep> {
             Panel(Some(SoakTab::Lyrics)),
             Capture(format!("{tag}-letras")),
             Panel(None),
+            SongRequest,
+            Capture(format!("{tag}-song-request")),
+            Panel(Some(SoakTab::Queue)),
+            Capture(format!("{tag}-song-request-painel")),
+            Panel(None),
+            SongRequestTab(super::song_request::SrTab::Pool),
+            Capture(format!("{tag}-song-request-pool")),
+            SongRequestTab(super::song_request::SrTab::Chat),
+            ClearRequests,
+            Capture(format!("{tag}-song-request-vazia")),
+            NightbotConnected(false),
+            Capture(format!("{tag}-song-request-desconectado")),
+            NightbotConnected(true),
+            Requests,
             Settings(false),
             Capture(format!("{tag}-config")),
             SettingsTab(super::dialogs::SettingsTab::Playback),
@@ -140,6 +164,8 @@ pub fn script() -> Vec<ShotStep> {
             Panel(Some(SoakTab::Lyrics)),
             Capture(format!("tema-{name}-letras")),
             Panel(None),
+            SongRequest,
+            Capture(format!("tema-{name}-song-request")),
             Settings(true),
             Capture(format!("tema-{name}-config-nightbot")),
             CloseDialog,
@@ -257,7 +283,7 @@ mod tests {
             .into_iter()
             .filter_map(|s| if let ShotStep::Capture(n) = s { Some(n) } else { None })
             .collect();
-        assert_eq!(caps.len(), 4 * 16 + 3 * 5 + 4);
+        assert_eq!(caps.len(), 4 * 21 + 3 * 6 + 4);
         for (w, h) in RESOLUTIONS {
             for screen in [
                 "inicio",
@@ -276,6 +302,11 @@ mod tests {
                 "config-destaque",
                 "config-sistema",
                 "config-reproducao",
+                "song-request",
+                "song-request-painel",
+                "song-request-pool",
+                "song-request-vazia",
+                "song-request-desconectado",
             ] {
                 let n = format!("{}x{}-{screen}", w as u32, h as u32);
                 assert!(caps.contains(&n), "{n}");
