@@ -48,5 +48,10 @@ Detalhes e histórico: `docs/ai/technical-map.md` §8 (segurança) e §7 (VPN/pr
 - Escritas em pastas acessíveis a outros programas (OBS, temas) nunca seguem link simbólico (`util::fsx`, `symlink_metadata`).
 - Mutações exigem login e validam ids (`is_video_id`, `is_safe_token`) e títulos (`<`/`>` proibidos, ≤ 150).
 
+## Servidor local do OBS (`src/ext/obs_server.rs`, v1.7)
+- Opcional e desligado por padrão; bind só `127.0.0.1` (nunca `0.0.0.0`/`::`), peer conferido como loopback, exatamente um `Host` = `127.0.0.1:<porta>`/`localhost:<porta>` (senão 421: DNS rebinding).
+- Só `GET`/`HEAD` sem corpo, caminhos exatos, pedido ≤ 8 KB com prazo, ≤ 8 conexões; nada da requisição volta na resposta e nenhuma rota escreve.
+- Toda resposta com `Cache-Control: no-store`, `nosniff`, `no-referrer` e CSP (`default-src 'none'`; script/estilo do overlay por hash); nunca `Access-Control-Allow-Origin`. Só metadados da faixa e "pedido por" no JSON.
+
 ## Validação
 - `cargo test` (inclui `qa_` com JSON hostil, `util::redact`, `util::validate`, `auth::secure_store`, `nightbot::oauth`) e `cargo clippy --all-targets -- -D warnings`. TLS ao vivo: `cargo test live_tls -- --ignored --nocapture`.

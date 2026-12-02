@@ -7,8 +7,8 @@ use super::theme;
 use super::widgets;
 use crate::audio::eq::{EqPreset, BANDS, MAX_TENTHS};
 use crate::models::{
-    AudioQuality, CloseAction, NightbotFallback, OfflineFormat, Privacy, Settings, MAX_CROSSFADE_SECS,
-    MAX_RECONNECT_SECS, MAX_REQUEST_MINUTES,
+    AudioQuality, BlockEntry, BlockKind, CloseAction, NightbotFallback, OfflineFormat, Privacy, Settings, MAX_CROSSFADE_SECS,
+    MAX_OFFLINE_PARALLEL, MAX_RECONNECT_SECS, MAX_REPEAT_MINUTES, MAX_REQUEST_MINUTES, MAX_USER_COOLDOWN_MINUTES,
 };
 
 // Um diálogo aberto por vez (`Option<Dialog>` no app): o tamanho do maior não pesa.
@@ -39,7 +39,82 @@ pub enum Dialog {
     /// Aviso ⬆ vX.Y.Z (v1.4): atualizador assistido. `package` = tamanho do `.zip`
     /// (`None` = a release não trouxe o pacote); `flow` é renovado a cada frame.
     AppUpdate { version: String, package: Option<u64>, flow: UpdateFlow },
+    /// v1.7: "Importar lista de músicas" (texto/CSV → busca → playlist nova).
+    Import(Box<ImportPanel>),
 }
+
+/// Etapas do "Importar lista de músicas".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ImportStage {
+    #[default]
+    Input,
+    Searching,
+    Review,
+}
+
+/// Uma linha da lista importada e o que a busca achou.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportRow {
+    pub entry: crate::api::import::Entry,
+    pub found: Option<crate::api::import::Match>,
+    /// Busca concluída (achou ou não).
+    pub done: bool,
+    /// Entra na playlist (só as encontradas; o usuário pode desmarcar).
+    pub include: bool,
+    /// Falha de rede na busca desta linha.
+    pub failed: bool,
+}
+
+/// Estado do diálogo de importação.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ImportPanel {
+    pub text: String,
+    /// Nome do arquivo aberto (`None` = texto colado).
+    pub source: Option<String>,
+    /// Músicas reconhecidas no texto (recontadas quando o texto muda).
+    pub count: usize,
+    pub rows: Vec<ImportRow>,
+    pub stage: ImportStage,
+    pub title: String,
+    pub privacy: Privacy,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
+impl ImportPanel {
+    pub fn recount(&mut self) {
+        self.count = crate::api::import::parse(&self.text).0.len();
+    }
+
+    /// videoIds marcados, sem repetição, na ordem da lista.
+    pub fn video_ids(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for r in self.rows.iter().filter(|r| r.include) {
+            if let Some(m) = &r.found {
+                if !out.contains(&m.track.video_id) {
+                    out.push(m.track.video_id.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// (buscadas, encontradas).
+    pub fn progress(&self) -> (usize, usize) {
+        (self.rows.iter().filter(|r| r.done).count(), self.rows.iter().filter(|r| r.found.is_some()).count())
+    }
+}
+
+pub const IMPORT_TITLE: &str = "Importar lista de músicas";
+pub const IMPORT_OPEN_FILE: &str = "Abrir arquivo .csv/.txt";
+pub const IMPORT_SEARCH: &str = "Buscar no YouTube Music";
+pub const IMPORT_CANCEL_SEARCH: &str = "Cancelar busca";
+pub const IMPORT_BACK: &str = "Voltar à lista";
+pub const IMPORT_CREATE: &str = "Criar playlist";
+/// Id fixo do campo da lista (texto grande; nunca automático).
+pub const IMPORT_TEXT_FIELD: &str = "import_list_text";
+/// Teto do texto colado (caracteres).
+pub const IMPORT_TEXT_MAX: usize = 200_000;
 
 /// Partes das Configurações que vêm do sistema (não do banco).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -60,6 +135,19 @@ pub struct StoragePanel {
     pub unpinned: usize,
     /// "Remover faixas não-fixadas" clicado uma vez: o botão vira a confirmação.
     pub confirm_remove: bool,
+    /// v1.7: faixas guardadas em AAC/M4A e em Opus/WebM (conversão).
+    pub m4a_tracks: usize,
+    pub webm_tracks: usize,
+}
+
+impl StoragePanel {
+    /// Faixas guardadas num formato diferente de `target`.
+    pub fn other_format(&self, target: OfflineFormat) -> usize {
+        match target {
+            OfflineFormat::Aac => self.webm_tracks,
+            OfflineFormat::Opus => self.m4a_tracks,
+        }
+    }
 }
 
 /// Estado do "Verificar atualizações do app".
@@ -145,11 +233,74 @@ pub struct NightbotPanel {
     pub pool: usize,
     /// "Limpar pool" clicado uma vez: o botão vira a confirmação.
     pub confirm_clear: bool,
+    /// v1.7: resultado do "Testar conexão" (renovado a cada frame).
+    pub test: Option<crate::nightbot::ConnTest>,
+    /// v1.7: músicas e artistas bloqueados (blacklist local).
+    pub blocked: Vec<BlockEntry>,
 }
 
 impl NightbotPanel {
     pub fn new(user: Option<String>, pool: usize) -> Self {
-        Self { user, secret: String::new(), busy: false, error: None, pool, confirm_clear: false }
+        Self { user, secret: String::new(), busy: false, error: None, pool, confirm_clear: false, test: None, blocked: Vec::new() }
+    }
+}
+
+pub const NIGHTBOT_TEST: &str = "Testar conexão";
+pub const NIGHTBOT_UNBLOCK: &str = "Desbloquear";
+pub const COOLDOWN_LABEL: &str = "Cada pessoa pode pedir 1 música a cada";
+pub const REPEAT_LABEL: &str = "Ignorar música que já tocou nos últimos";
+pub const OBS_SERVER_TOGGLE: &str = "Servidor local para o OBS (Browser Source)";
+pub const OBS_PORT: &str = "Porta";
+pub const OBS_COPY: &str = "Copiar";
+pub const PARALLEL_LABEL: &str = "Downloads simultâneos";
+
+/// Problema no Client ID/Secret digitado: (impede conectar, mensagem). `other` = o
+/// outro campo (Secret igual ao ID é erro de cópia). Vazio = nada a dizer.
+pub fn credential_issue(field: NightbotField, value: &str, other: &str) -> Option<(bool, &'static str)> {
+    if value.is_empty() {
+        return None;
+    }
+    let v = value.trim();
+    let lower = v.to_ascii_lowercase();
+    if lower.contains("://") || lower.starts_with("www.") || lower.contains("nightbot.tv") || lower.contains('/') {
+        return Some((true, "Parece uma URL: cole só o código do app (o valor ao lado do nome do campo no Nightbot)"));
+    }
+    if v.chars().any(char::is_whitespace) {
+        return Some((true, "Tem espaço no meio: copie o valor de novo, inteiro"));
+    }
+    if !v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.') {
+        return Some((true, "Caracteres inesperados: o Nightbot usa só letras e números"));
+    }
+    if v.len() < 16 {
+        return Some((true, match field {
+            NightbotField::ClientId => "Curto demais para um Client ID (confira se copiou inteiro)",
+            NightbotField::ClientSecret => "Curto demais para um Client Secret (confira se copiou inteiro)",
+        }));
+    }
+    if field == NightbotField::ClientSecret && v == other.trim() {
+        return Some((true, "O Client Secret está igual ao Client ID: clique em \"New Secret\" no app do Nightbot"));
+    }
+    if v != value {
+        return Some((false, "Espaço no começo/fim será removido"));
+    }
+    None
+}
+
+/// Cabo de áudio virtual reconhecido pelo nome do dispositivo (assistente do VOD).
+pub fn virtual_cable_kind(name: &str) -> Option<&'static str> {
+    let n = name.to_ascii_lowercase();
+    if n.contains("voicemeeter") {
+        Some("Voicemeeter")
+    } else if n.contains("vb-audio") || n.contains("cable input") || n.contains("cable-a") || n.contains("cable-b") {
+        Some("VB-Audio Virtual Cable")
+    } else if n.contains("sonar") || n.contains("steelseries") {
+        Some("SteelSeries Sonar")
+    } else if n.contains("virtual audio cable") || n.contains("line 1 (virtual") {
+        Some("Virtual Audio Cable")
+    } else if n.contains("wave link") || n.contains("elgato") {
+        Some("Elgato Wave Link")
+    } else {
+        None
     }
 }
 
@@ -253,6 +404,7 @@ impl Dialog {
             | Dialog::Delete { busy, .. }
             | Dialog::AddTo { busy, .. }
             | Dialog::Duplicates { busy, .. } => *busy = b,
+            Dialog::Import(p) => p.busy = b,
             Dialog::Settings { .. } | Dialog::Close { .. } | Dialog::AppUpdate { .. } => {}
         }
     }
@@ -265,6 +417,7 @@ impl Dialog {
             | Dialog::Delete { error, .. }
             | Dialog::AddTo { error, .. }
             | Dialog::Duplicates { error, .. } => *error = e,
+            Dialog::Import(p) => p.error = e,
             Dialog::Settings { .. } | Dialog::Close { .. } | Dialog::AppUpdate { .. } => {}
         }
     }
@@ -328,6 +481,21 @@ pub enum DialogAction {
     OpenInstallFolder,
     /// Página de releases (URL fixa).
     OpenReleasesPage,
+    // ---- v1.7 ----
+    /// "Testar conexão": valida o token atual na API do Nightbot (pela tarefa única).
+    NightbotTest,
+    /// Tira uma música/artista da blacklist.
+    NightbotUnblock { kind: BlockKind, value: String },
+    /// Copia uma URL do overlay do OBS.
+    CopyObsUrl(String),
+    /// Baixa de novo no formato indicado as faixas offline guardadas no outro.
+    ConvertOffline(OfflineFormat),
+    /// Importação: abrir arquivo, buscar, cancelar, voltar e criar a playlist.
+    ImportPickFile,
+    ImportSearch,
+    ImportCancel,
+    ImportBack,
+    ImportCreate { title: String, privacy: Privacy, video_ids: Vec<String> },
 }
 
 pub const SETTINGS_SAVE: &str = "Salvar";
@@ -570,7 +738,7 @@ fn settings_form(
                         SettingsTab::Playback => playback_tab(ui, draft, storage),
                         SettingsTab::Audio => audio_section(ui, draft, system),
                         SettingsTab::Appearance => appearance_tab(ui, draft, themes),
-                        SettingsTab::Integrations => integrations_tab(ui, draft, nightbot),
+                        SettingsTab::Integrations => integrations_tab(ui, draft, nightbot, system),
                         SettingsTab::System => system_tab(ui, draft, ytdlp, about),
                     };
                     ui.add_space(8.0);
@@ -839,8 +1007,35 @@ fn playback_tab(ui: &mut egui::Ui, draft: &mut Settings, storage: &mut StoragePa
         });
         hint(ui, "Opus: Alta = 251 (~160 kbps), Média = 250 (~70 kbps), Economia = 249 (~50 kbps). Os dois formatos tocam no app; os já baixados continuam como estão.");
     }
+    slider_row(ui, PARALLEL_LABEL, |ui| {
+        widgets::slider(ui, egui::Slider::new(&mut draft.offline_parallel, 1..=MAX_OFFLINE_PARALLEL).show_value(false));
+        match draft.offline_parallel {
+            1 => "1 por vez".to_owned(),
+            n => format!("{n} por vez"),
+        }
+    });
+    hint(ui, "Vale para os próximos downloads. Mais de um ao mesmo tempo termina playlists grandes mais rápido; com internet fraca, use 1.");
+    let mut action = None;
+    let target = draft.offline_format.effective();
+    let other = storage.other_format(target);
+    if storage.m4a_tracks + storage.webm_tracks > 0 && cfg!(feature = "opus") {
+        let name = if target == OfflineFormat::Opus { "Opus" } else { "AAC" };
+        let text = match other {
+            0 => format!("Todas as faixas offline já estão em {name}"),
+            1 => format!("Converter 1 faixa para {name}"),
+            n => format!("Converter {n} faixas para {name}"),
+        };
+        if ui
+            .add_enabled(other > 0, egui::Button::new(text))
+            .on_hover_text("Baixa de novo do YouTube no formato escolhido acima (sem recodificar: nenhuma perda extra). O arquivo antigo só sai quando o novo termina; fixações continuam.")
+            .clicked()
+        {
+            action = Some(DialogAction::ConvertOffline(target));
+        }
+        hint(ui, format!("Guardadas: {} em AAC/M4A, {} em Opus/WebM.", storage.m4a_tracks, storage.webm_tracks));
+    }
     ui.add_space(4.0);
-    storage_section(ui, draft, storage)
+    storage_section(ui, draft, storage).or(action)
 }
 
 /// Aparência & Atalhos: tema, destaque, atalhos globais e tabela dos atalhos do app.
@@ -871,9 +1066,19 @@ fn appearance_tab(ui: &mut egui::Ui, draft: &mut Settings, themes: &[(String, St
     action
 }
 
-/// Integrações: Nightbot (+ arquivos do OBS) e Discord.
-fn integrations_tab(ui: &mut egui::Ui, draft: &mut Settings, nb: &mut NightbotPanel) -> Option<DialogAction> {
-    let action = nightbot_section(ui, draft, nb);
+/// Integrações: Nightbot (+ moderação), OBS (arquivos e overlay local), áudio do
+/// VOD e Discord.
+fn integrations_tab(ui: &mut egui::Ui, draft: &mut Settings, nb: &mut NightbotPanel, system: &SystemPanel) -> Option<DialogAction> {
+    let mut action = nightbot_section(ui, draft, nb);
+    if let Some(a) = moderation_section(ui, draft, nb) {
+        action = Some(a);
+    }
+    if let Some(a) = obs_section(ui, draft) {
+        action = Some(a);
+    }
+    if let Some(a) = vod_section(ui, draft, system) {
+        action = Some(a);
+    }
 
     section(ui, "Discord");
     ui.checkbox(&mut draft.discord_rpc, "Mostrar o que estou ouvindo no Discord (Rich Presence)");
@@ -1192,10 +1397,29 @@ fn nightbot_section(ui: &mut egui::Ui, draft: &mut Settings, nb: &mut NightbotPa
         Some(user) => {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(format!("Conectado como {user}")).color(theme::offline()));
+                let testing = matches!(nb.test, Some(crate::nightbot::ConnTest::Running));
+                if ui.add_enabled(!testing, egui::Button::new(NIGHTBOT_TEST)).on_hover_text("Confere o token atual na API do Nightbot e mostra o canal conectado").clicked() {
+                    action = Some(DialogAction::NightbotTest);
+                }
                 if ui.button(NIGHTBOT_DISCONNECT).clicked() {
                     action = Some(DialogAction::NightbotDisconnect);
                 }
             });
+            match &nb.test {
+                Some(crate::nightbot::ConnTest::Running) => {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(14.0));
+                        ui.label(egui::RichText::new("Testando a conexão…").font(theme::font(13.0)).color(theme::text_dim()));
+                    });
+                }
+                Some(crate::nightbot::ConnTest::Ok(channel)) => {
+                    ui.label(egui::RichText::new(format!("Conexão ok — canal {channel}")).font(theme::font_bold(13.0)).color(theme::offline()));
+                }
+                Some(crate::nightbot::ConnTest::Failed(e)) => {
+                    ui.add(egui::Label::new(egui::RichText::new(format!("Falhou: {e}")).font(theme::font(13.0)).color(theme::error())).wrap());
+                }
+                None => {}
+            }
         }
         None => {
             hint(
@@ -1206,6 +1430,9 @@ fn nightbot_section(ui: &mut egui::Ui, draft: &mut Settings, nb: &mut NightbotPa
             );
             // Campo + "Colar" cabem na coluna mesmo em 900×560 (o campo encolhe, o botão não).
             let field_w = (ui.available_width() - 190.0).clamp(160.0, 280.0);
+            let id_issue = credential_issue(NightbotField::ClientId, &draft.nightbot_client_id, "");
+            let secret_issue = credential_issue(NightbotField::ClientSecret, &nb.secret, &draft.nightbot_client_id);
+            let creds_ok = !id_issue.is_some_and(|i| i.0) && !secret_issue.is_some_and(|i| i.0);
             egui::Grid::new("nightbot-app").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                 let paste = |ui: &mut egui::Ui, field: NightbotField| {
                     let r = ui.add(egui::Button::new(egui::RichText::new(NIGHTBOT_PASTE).font(theme::font(12.0))).small());
@@ -1242,6 +1469,18 @@ fn nightbot_section(ui: &mut egui::Ui, draft: &mut Settings, nb: &mut NightbotPa
                     }
                 });
                 ui.end_row();
+                // Validação imediata (URL colada por engano, espaços, Secret = ID).
+                for (field, issue) in [
+                    (NightbotField::ClientId, id_issue),
+                    (NightbotField::ClientSecret, secret_issue),
+                ] {
+                    if let Some((blocking, msg)) = issue {
+                        ui.label("");
+                        let color = if blocking { theme::error() } else { theme::text_dim() };
+                        ui.add(egui::Label::new(egui::RichText::new(format!("{}: {msg}", field.label())).font(theme::font(12.0)).color(color)).wrap());
+                        ui.end_row();
+                    }
+                }
                 let l = ui.label("Redirect URI").id;
                 let id = egui::Id::unique(NIGHTBOT_REDIRECT_FIELD);
                 ui.add(egui::TextEdit::singleline(&mut draft.nightbot_redirect).id(id).desired_width(field_w).char_limit(300)).labelled_by(l);
@@ -1267,7 +1506,7 @@ fn nightbot_section(ui: &mut egui::Ui, draft: &mut Settings, nb: &mut NightbotPa
                         action = Some(DialogAction::NightbotCancel);
                     }
                 } else {
-                    let ready = !draft.nightbot_client_id.trim().is_empty() && !nb.secret.trim().is_empty() && redirect_error.is_none();
+                    let ready = !draft.nightbot_client_id.trim().is_empty() && !nb.secret.trim().is_empty() && redirect_error.is_none() && creds_ok;
                     if ui.add_enabled(ready, egui::Button::new(NIGHTBOT_CONNECT)).clicked() {
                         action = Some(DialogAction::NightbotConnect {
                             client_id: draft.nightbot_client_id.trim().to_owned(),
@@ -1324,11 +1563,141 @@ fn nightbot_section(ui: &mut egui::Ui, draft: &mut Settings, nb: &mut NightbotPa
             }
         }
     });
-    section(ui, "Arquivos para o OBS");
+    action
+}
+
+/// v1.7: moderação dos pedidos (cooldown, anti-repetição e blacklist).
+fn moderation_section(ui: &mut egui::Ui, draft: &mut Settings, nb: &NightbotPanel) -> Option<DialogAction> {
+    section(ui, "Moderação de pedidos");
+    let mut action = None;
+    ui.add_enabled_ui(nb.user.is_some(), |ui| {
+        labeled_row(ui, COOLDOWN_LABEL, |ui| {
+            ui.add(egui::DragValue::new(&mut draft.nightbot_user_cooldown_min).range(0..=MAX_USER_COOLDOWN_MINUTES).suffix(" min"));
+        });
+        labeled_row(ui, REPEAT_LABEL, |ui| {
+            ui.add(egui::DragValue::new(&mut draft.nightbot_repeat_min).range(0..=MAX_REPEAT_MINUTES).suffix(" min"));
+        });
+        hint(
+            ui,
+            "0 = desligado. Pedido recusado sai do Nightbot e aparece na tela Song Request com o motivo; o dono do canal fica fora dessas duas regras.",
+        );
+    });
+    let n = nb.blocked.len();
+    ui.label(egui::RichText::new(match n {
+        0 => "Nada bloqueado".to_owned(),
+        1 => "1 bloqueio".to_owned(),
+        n => format!("{n} bloqueios"),
+    }).font(theme::font_bold(13.0)));
+    if n == 0 {
+        hint(ui, "Use \"Pular e bloquear\" na tela Song Request para bloquear uma música ou o artista/canal dela (vale para todos, inclusive o pool).");
+    } else {
+        egui::ScrollArea::vertical().id_salt("nightbot-blocked").max_height(150.0).show(ui, |ui| {
+            for e in &nb.blocked {
+                ui.horizontal(|ui| {
+                    let kind = match e.kind {
+                        BlockKind::Video => "Música",
+                        BlockKind::Artist => "Artista",
+                    };
+                    let r = ui.add(egui::Button::new(egui::RichText::new(NIGHTBOT_UNBLOCK).font(theme::font(12.0))).small());
+                    let name = format!("{NIGHTBOT_UNBLOCK} {}", e.label);
+                    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+                    if r.clicked() {
+                        action = Some(DialogAction::NightbotUnblock { kind: e.kind, value: e.value.clone() });
+                    }
+                    ui.label(egui::RichText::new(kind).font(theme::font(12.0)).color(theme::text_dim()));
+                    ui.add(egui::Label::new(egui::RichText::new(&e.label).font(theme::font(13.0))).truncate());
+                });
+            }
+        });
+    }
+    action
+}
+
+/// Arquivos do OBS e o servidor local do overlay (v1.7, desligado por padrão).
+fn obs_section(ui: &mut egui::Ui, draft: &mut Settings) -> Option<DialogAction> {
+    let mut action = None;
+    section(ui, "OBS");
     ui.checkbox(&mut draft.now_playing_file, "Gravar a faixa atual em now_playing.txt (overlays do OBS)");
     hint(ui, "%APPDATA%\\ytmusic-rs\\now_playing.txt: \"Música - Artista (Pedido por @usuario)\". Feche o player do Nightbot no navegador para não tocar em dobro.");
     ui.checkbox(&mut draft.obs_files, "Também gravar now_playing.json e now_playing_cover.jpg");
     hint(ui, "Na mesma pasta, sem abrir porta: título, artista, duração, @usuario, origem (chat/pool) e estado (playing/paused), mais a capa.");
+    ui.add_space(6.0);
+    ui.checkbox(&mut draft.obs_server, OBS_SERVER_TOGGLE);
+    ui.add_enabled_ui(draft.obs_server, |ui| {
+        labeled_row(ui, OBS_PORT, |ui| {
+            ui.add(egui::DragValue::new(&mut draft.obs_server_port).range(1024..=65535).speed(1.0));
+        });
+    });
+    use crate::ext::obs_server::ServerState;
+    let port = draft.obs_server_port;
+    match (draft.obs_server, crate::ext::obs_server::state()) {
+        (true, ServerState::Running(p)) if p == port => {
+            ui.label(egui::RichText::new(format!("No ar em 127.0.0.1:{p} (só este computador)")).font(theme::font(13.0)).color(theme::offline()));
+        }
+        (true, ServerState::Failed(p, e)) if p == port => {
+            ui.add(egui::Label::new(egui::RichText::new(format!("Não foi possível abrir: {e}")).font(theme::font(13.0)).color(theme::error())).wrap());
+        }
+        (true, _) => hint(ui, "Salve para ligar o servidor."),
+        (false, ServerState::Running(_)) => hint(ui, "Salve para desligar o servidor."),
+        (false, _) => hint(ui, "Desligado: nenhuma porta aberta."),
+    }
+    if draft.obs_server {
+        for (name, url) in crate::ext::obs_server::overlay_urls(port) {
+            ui.horizontal(|ui| {
+                let r = ui.add(egui::Button::new(egui::RichText::new(OBS_COPY).font(theme::font(12.0))).small());
+                let label = format!("{OBS_COPY} URL {name}");
+                r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+                if r.clicked() {
+                    action = Some(DialogAction::CopyObsUrl(url.clone()));
+                }
+                ui.label(egui::RichText::new(name).font(theme::font_bold(13.0)));
+                ui.add(egui::Label::new(egui::RichText::new(&url).font(theme::font(12.0)).color(theme::text_dim())).truncate());
+            });
+        }
+        hint(
+            ui,
+            "No OBS: Fontes › + › Navegador, cole a URL (cartão 600 × 200, barra 1280 × 80). Acrescente &tema=claro para o fundo claro. \
+             Só leitura em 127.0.0.1: capa, título, artista, progresso e quem pediu — nada da conta nem dos tokens.",
+        );
+    }
+    action
+}
+
+/// v1.7: assistente do áudio separado para o VOD da Twitch (música fora da faixa do VOD).
+fn vod_section(ui: &mut egui::Ui, draft: &mut Settings, system: &SystemPanel) -> Option<DialogAction> {
+    let mut action = None;
+    section(ui, "Áudio separado para o VOD (Twitch)");
+    let current = if draft.audio_device.is_empty() { DEFAULT_DEVICE } else { draft.audio_device.as_str() };
+    let cable = virtual_cable_kind(&draft.audio_device);
+    let line = match cable {
+        Some(kind) => format!("Saída atual: {current} ({kind}) — pronta para separar a música"),
+        None => format!("Saída atual: {current}"),
+    };
+    let color = if cable.is_some() { theme::offline() } else { theme::text() };
+    ui.add(egui::Label::new(egui::RichText::new(line).font(theme::font(13.0)).color(color)).wrap());
+    hint(
+        ui,
+        "1) Instale um cabo virtual (VB-Audio Virtual Cable, Voicemeeter ou SteelSeries Sonar). \
+         2) Escolha o cabo como saída do ytmusic-rs aqui (ou em Áudio & Equalizador). \
+         3) No OBS, adicione \"Captura de entrada de áudio\" com o cabo; em Propriedades avançadas de áudio, marque essa fonte só nas faixas da live e desmarque a faixa do VOD (Twitch VOD Track). \
+         4) Para ouvir, ative \"Monitorar e reproduzir\" nessa fonte.",
+    );
+    let cables: Vec<&String> = system.devices.iter().filter(|d| virtual_cable_kind(d).is_some() && **d != draft.audio_device).collect();
+    if cables.is_empty() && cable.is_none() {
+        hint(ui, "Nenhum cabo virtual encontrado entre as saídas do Windows.");
+    }
+    ui.horizontal_wrapped(|ui| {
+        for d in cables {
+            if ui.button(format!("Usar {d}")).clicked() {
+                draft.audio_device = d.clone();
+                action = Some(DialogAction::PreviewDevice(d.clone()));
+            }
+        }
+        if cable.is_some() && ui.button(format!("Voltar para {DEFAULT_DEVICE}")).clicked() {
+            draft.audio_device.clear();
+            action = Some(DialogAction::PreviewDevice(String::new()));
+        }
+    });
     action
 }
 
@@ -1391,6 +1760,144 @@ fn footer(ui: &mut egui::Ui, busy: bool, error: &Option<String>, confirm: &str, 
     (ok, cancel)
 }
 
+/// v1.7: "Importar lista de músicas" — colar/abrir, buscar e revisar antes de criar.
+fn import_dialog(ui: &mut egui::Ui, p: &mut ImportPanel) -> Option<DialogAction> {
+    let mut action = None;
+    header(ui, IMPORT_TITLE);
+    let list_h = (ui.ctx().content_rect().height() - 330.0).clamp(120.0, 340.0);
+    let primary = |ui: &mut egui::Ui, text: &str, enabled: bool| {
+        let btn = egui::Button::new(egui::RichText::new(text).font(theme::font_bold(13.0)).color(theme::on_accent()))
+            .fill(theme::accent())
+            .min_size(vec2(0.0, 32.0));
+        ui.add_enabled(enabled, btn).clicked()
+    };
+    match p.stage {
+        ImportStage::Input => {
+            hint(ui, "Uma música por linha, como \"Artista - Música\" (numeração e marcadores são ignorados). Também abre .csv (Exportify/Spotify: colunas Track Name e Artist Name(s)) e .txt.");
+            ui.add_space(4.0);
+            let l = ui.label("Lista de músicas").id;
+            egui::ScrollArea::vertical().id_salt("import-text").max_height(list_h).show(ui, |ui| {
+                let r = ui
+                    .add(
+                        egui::TextEdit::multiline(&mut p.text)
+                            .id(egui::Id::unique(IMPORT_TEXT_FIELD))
+                            .hint_text("Queen - Bohemian Rhapsody\nLegião Urbana - Tempo Perdido")
+                            .desired_rows(10)
+                            .desired_width(f32::INFINITY)
+                            .char_limit(IMPORT_TEXT_MAX),
+                    )
+                    .labelled_by(l);
+                if r.changed() {
+                    p.source = None;
+                    p.recount();
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.button(IMPORT_OPEN_FILE).clicked() {
+                    action = Some(DialogAction::ImportPickFile);
+                }
+                let mut text = match p.count {
+                    0 => "Nenhuma música reconhecida ainda".to_owned(),
+                    1 => "1 música reconhecida".to_owned(),
+                    n => format!("{n} músicas reconhecidas"),
+                };
+                if p.count >= crate::api::import::MAX_ENTRIES {
+                    text.push_str(&format!(" (máximo {})", crate::api::import::MAX_ENTRIES));
+                }
+                if let Some(s) = &p.source {
+                    text.push_str(&format!("  •  {s}"));
+                }
+                ui.add(egui::Label::new(egui::RichText::new(text).font(theme::font(13.0)).color(theme::text_dim())).truncate());
+            });
+            if let Some(e) = &p.error {
+                ui.add(egui::Label::new(egui::RichText::new(e).font(theme::font(13.0)).color(theme::error())).wrap());
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new("Cancelar").min_size(vec2(90.0, 32.0))).clicked() {
+                    action = Some(DialogAction::Close);
+                }
+                if primary(ui, IMPORT_SEARCH, p.count > 0) {
+                    action = Some(DialogAction::ImportSearch);
+                }
+            });
+        }
+        ImportStage::Searching => {
+            let (done, found) = p.progress();
+            let total = p.rows.len().max(1);
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(16.0));
+                ui.label(egui::RichText::new(format!("Procurando {} de {}…  ({found} encontradas)", (done + 1).min(total), total)).font(theme::font(14.0)));
+            });
+            ui.add_space(4.0);
+            ui.add(egui::ProgressBar::new(done as f32 / total as f32).desired_height(6.0).fill(theme::accent()));
+            ui.add_space(8.0);
+            if ui.add(egui::Button::new(IMPORT_CANCEL_SEARCH).min_size(vec2(0.0, 30.0))).clicked() {
+                action = Some(DialogAction::ImportCancel);
+            }
+        }
+        ImportStage::Review => {
+            let (_, found) = p.progress();
+            let missing = p.rows.len() - found;
+            let mut summary = format!("{found} de {} encontradas no YouTube Music", p.rows.len());
+            if missing > 0 {
+                summary.push_str(&format!("  •  {missing} sem resultado (ficam de fora)"));
+            }
+            ui.label(egui::RichText::new(summary).font(theme::font_bold(14.0)));
+            hint(ui, "Desmarque o que não quiser. O resultado escolhido é o mais parecido com artista e título (versões ao vivo, karaokê e cover só entram quando a linha pede).");
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical().id_salt("import-review").max_height(list_h).auto_shrink([false, true]).show_rows(ui, 40.0, p.rows.len(), |ui, range| {
+                for r in &mut p.rows[range] {
+                    ui.allocate_ui_with_layout(vec2(ui.available_width(), 38.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let label = egui::RichText::new(r.entry.label()).font(theme::font(13.0));
+                        ui.add_enabled(r.found.is_some(), egui::Checkbox::new(&mut r.include, label));
+                        let (text, color) = match (&r.found, r.failed) {
+                            (Some(m), _) => (format!("→ {} — {}", m.track.title, m.track.artist), theme::text_dim()),
+                            (None, true) => ("falha na busca (rede)".to_owned(), theme::error()),
+                            (None, false) => ("não encontrada".to_owned(), theme::error()),
+                        };
+                        ui.horizontal(|ui| {
+                            ui.add_space(26.0);
+                            ui.add(egui::Label::new(egui::RichText::new(text).font(theme::font(12.0)).color(color)).truncate());
+                        });
+                    });
+                }
+            });
+            ui.add_space(6.0);
+            let l = ui.label("Nome da playlist").id;
+            ui.add(egui::TextEdit::singleline(&mut p.title).id(egui::Id::unique("import_title")).desired_width(f32::INFINITY).char_limit(150)).labelled_by(l);
+            labeled_row(ui, "Privacidade", |ui| {
+                egui::ComboBox::from_id_salt("import-privacy").selected_text(p.privacy.label()).show_ui(ui, |ui| {
+                    for v in [Privacy::Private, Privacy::Unlisted, Privacy::Public] {
+                        ui.selectable_value(&mut p.privacy, v, v.label());
+                    }
+                });
+            });
+            if let Some(e) = &p.error {
+                ui.add(egui::Label::new(egui::RichText::new(e).font(theme::font(13.0)).color(theme::error())).wrap());
+            }
+            ui.add_space(8.0);
+            let ids = p.video_ids();
+            ui.horizontal(|ui| {
+                if p.busy {
+                    ui.add(egui::Spinner::new().size(18.0));
+                    ui.label(egui::RichText::new("Criando a playlist na sua conta…").font(theme::font(13.0)).color(theme::text_dim()));
+                    return;
+                }
+                if ui.add(egui::Button::new(IMPORT_BACK).min_size(vec2(0.0, 32.0))).clicked() {
+                    action = Some(DialogAction::ImportBack);
+                }
+                let ok = !ids.is_empty() && !p.title.trim().is_empty();
+                if primary(ui, &format!("{IMPORT_CREATE} ({})", ids.len()), ok) {
+                    action = Some(DialogAction::ImportCreate { title: p.title.trim().to_owned(), privacy: p.privacy, video_ids: ids.clone() });
+                }
+            });
+        }
+    }
+    action
+}
+
 /// Desenha o diálogo aberto. `playlists` = (id, título) da biblioteca do usuário
 /// (`loading` = ainda sincronizando com a conta).
 pub fn show(ctx: &egui::Context, dialog: &mut Dialog, playlists: &[(String, String)], loading: bool) -> Option<DialogAction> {
@@ -1398,7 +1905,11 @@ pub fn show(ctx: &egui::Context, dialog: &mut Dialog, playlists: &[(String, Stri
     let modal = egui::Modal::new(egui::Id::unique("playlist-dialog")).show(ctx, |ui| {
         // Configurações têm geometria própria (fixa, 2 colunas); os demais, 420 px.
         if !matches!(dialog, Dialog::Settings { .. }) {
-            ui.set_width(if matches!(dialog, Dialog::AppUpdate { .. }) { 460.0 } else { 420.0 });
+            ui.set_width(match dialog {
+                Dialog::AppUpdate { .. } => 460.0,
+                Dialog::Import(_) => 560.0_f32.min(ui.ctx().content_rect().width() - 64.0),
+                _ => 420.0,
+            });
         }
         match dialog {
             Dialog::Create { title, description, privacy, video_ids, collaborative, busy, error } => {
@@ -1550,6 +2061,7 @@ pub fn show(ctx: &egui::Context, dialog: &mut Dialog, playlists: &[(String, Stri
                     }
                 }
             }
+            Dialog::Import(p) => action = import_dialog(ui, p),
             Dialog::Duplicates { playlist_id, playlist, video_ids, dups, busy, error } => {
                 header(ui, "Música repetida");
                 ui.label(duplicates_message(dups.len(), video_ids.len(), playlist));
@@ -1582,7 +2094,8 @@ pub fn show(ctx: &egui::Context, dialog: &mut Dialog, playlists: &[(String, Stri
     if modal.should_close() && action.is_none() {
         let busy = matches!(dialog,
             Dialog::Create { busy: true, .. } | Dialog::Edit { busy: true, .. }
-            | Dialog::Delete { busy: true, .. } | Dialog::AddTo { busy: true, .. } | Dialog::Duplicates { busy: true, .. });
+            | Dialog::Delete { busy: true, .. } | Dialog::AddTo { busy: true, .. } | Dialog::Duplicates { busy: true, .. })
+            || matches!(dialog, Dialog::Import(p) if p.busy || p.stage == ImportStage::Searching);
         if !busy {
             action = Some(DialogAction::Close);
         }

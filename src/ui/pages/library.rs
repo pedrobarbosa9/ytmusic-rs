@@ -14,6 +14,10 @@ use crate::ui::widgets::{self, RowExtra, ROW_H, TRACK_ROW_H};
 use crate::ui::theme;
 
 pub const CANCEL_BATCH: &str = "Cancelar lote";
+/// v1.7: importação e exportação.
+pub const IMPORT_LIST: &str = "Importar lista de músicas";
+pub const EXPORT: &str = "Exportar";
+pub const EXPORT_ALL: &str = "Exportar para uma pasta";
 pub const STATS_TOP_TRACKS: &str = "Mais tocadas";
 pub const STATS_TOP_ARTISTS: &str = "Artistas mais ouvidos";
 pub const STATS_HISTORY: &str = "Histórico local";
@@ -57,6 +61,9 @@ fn tab_chips(ui: &mut Ui, st: &PageState, tab: LibraryTab, cx: &Ctx, out: &mut V
             if widgets::pill(ui, "➕  Nova playlist", false).clicked() {
                 out.push(Action::OpenCreatePlaylist { video_ids: Vec::new() });
             }
+            if widgets::pill(ui, IMPORT_LIST, false).on_hover_text("Cole \"Artista - Música\" ou abra um .csv/.txt e crie uma playlist na conta").clicked() {
+                out.push(Action::OpenImportList);
+            }
         }
     });
 }
@@ -70,7 +77,7 @@ fn downloads(ui: &mut Ui, st: &PageState, cx: &mut Ctx, out: &mut Vec<Action>) {
     );
     if status.batch.is_none() {
         if let Some(a) = &status.active {
-            line.push_str(&format!("  •  baixando “{a}” ({} na fila)", status.queued.saturating_sub(1)));
+            line.push_str(&format!("  •  baixando “{a}” ({} na fila)", status.queued.saturating_sub(status.active_count.max(1))));
         }
     }
     ui.horizontal(|ui| {
@@ -126,6 +133,9 @@ fn downloads(ui: &mut Ui, st: &PageState, cx: &mut Ctx, out: &mut Vec<Action>) {
                     if ui.small_button("▶ Tocar offline").clicked() {
                         out.push(Action::PlayOffline(id.clone()));
                     }
+                    if ui.small_button(EXPORT).on_hover_text("Copia as músicas para uma pasta, com título, artista, álbum e capa embutidos").clicked() {
+                        out.push(Action::ExportOffline { playlist_id: Some(id.clone()), title: item.title.clone() });
+                    }
                     if ui.small_button("Remover").on_hover_text("Desafixar e apagar as faixas baixadas só por ela").clicked() {
                         out.push(Action::UnpinOffline(id));
                     }
@@ -145,7 +155,13 @@ fn downloads(ui: &mut Ui, st: &PageState, cx: &mut Ctx, out: &mut Vec<Action>) {
         );
         return;
     }
-    ui.label(egui::RichText::new(format!("Músicas ({})", p.tracks.len())).font(theme::font_bold(20.0)));
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(format!("Músicas ({})", p.tracks.len())).font(theme::font_bold(20.0)));
+        ui.add_space(8.0);
+        if ui.small_button(EXPORT_ALL).on_hover_text("Copia todas as músicas baixadas para uma pasta, com metadados e capa").clicked() {
+            out.push(Action::ExportOffline { playlist_id: None, title: "Músicas offline".into() });
+        }
+    });
     ui.add_space(6.0);
     virtual_track_list(ui, p, true, cx.playing, RowExtra::Downloaded, None, cx, out);
 }

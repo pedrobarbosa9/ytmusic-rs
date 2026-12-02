@@ -355,6 +355,55 @@ impl SongRequest {
 /// Selo das faixas sorteadas do pool comunitário.
 pub const POOL_LABEL: &str = "Pool Nightbot";
 
+/// v1.7: o que a blacklist do Song Request bloqueia (tabela `nightbot_blacklist`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BlockKind {
+    /// Uma música (videoId).
+    Video,
+    /// Um canal/artista (nome normalizado por [`artist_key`]).
+    Artist,
+}
+
+impl BlockKind {
+    pub fn key(self) -> &'static str {
+        match self {
+            BlockKind::Video => "video",
+            BlockKind::Artist => "artist",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Option<Self> {
+        match s {
+            "video" => Some(BlockKind::Video),
+            "artist" => Some(BlockKind::Artist),
+            _ => None,
+        }
+    }
+}
+
+/// Item da blacklist: `value` = videoId ou nome normalizado; `label` = o que a tela mostra.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockEntry {
+    pub kind: BlockKind,
+    pub value: String,
+    pub label: String,
+    /// Carimbo do `Store` (ms).
+    pub added_at: i64,
+}
+
+/// Nome de canal/artista comparável: minúsculas, espaços únicos, sem " - Topic"
+/// e sem o sufixo "VEVO" (o mesmo canal aparece assim nos pedidos do Nightbot).
+pub fn artist_key(name: &str) -> String {
+    let mut s: String = name.chars().filter(|c| !c.is_control()).collect::<String>().to_lowercase();
+    s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    for suffix in [" - topic", " – topic", "vevo"] {
+        if let Some(rest) = s.strip_suffix(suffix) {
+            s = rest.trim_end().to_owned();
+        }
+    }
+    s.chars().take(120).collect()
+}
+
 /// Pedido do chat que tocou até o fim (tabela `nightbot_request_pool`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PoolEntry {
@@ -783,6 +832,17 @@ pub struct Settings {
     /// v1.6: espectro discreto na barra do player e na tela Tocando agora (desligado
     /// por padrão; nada é calculado com ele oculto, minimizado ou na bandeja).
     pub visualizer: bool,
+    /// v1.7: servidor HTTP local (só `127.0.0.1`) para o Browser Source do OBS
+    /// (`/status.json`, `/cover.jpg`, `/overlay.html`). Desligado por padrão.
+    pub obs_server: bool,
+    /// v1.7: porta do servidor do OBS (1024–65535; padrão [`OBS_SERVER_PORT`]).
+    pub obs_server_port: u16,
+    /// v1.7: cada pessoa do chat só pode pedir 1 música a cada N minutos (0 = sem limite).
+    pub nightbot_user_cooldown_min: u32,
+    /// v1.7: ignora pedido de música tocada nos últimos N minutos (0 = desligado).
+    pub nightbot_repeat_min: u32,
+    /// v1.7: downloads offline simultâneos (1–[`MAX_OFFLINE_PARALLEL`], padrão 2).
+    pub offline_parallel: u8,
 }
 
 /// Formato dos downloads offline.
@@ -991,6 +1051,24 @@ impl CloseAction {
 pub const MAX_CROSSFADE_SECS: u8 = 12;
 /// Limite configurável da duração de pedidos (minutos).
 pub const MAX_REQUEST_MINUTES: u32 = 60;
+/// v1.7: teto do cooldown por pessoa no Song Request (minutos).
+pub const MAX_USER_COOLDOWN_MINUTES: u32 = 120;
+/// v1.7: teto do bloqueio de repetição (minutos; 12 h).
+pub const MAX_REPEAT_MINUTES: u32 = 720;
+/// v1.7: porta padrão do servidor local do OBS (ao lado da 48912 do retorno do Nightbot).
+pub const OBS_SERVER_PORT: u16 = 48913;
+/// v1.7: downloads offline simultâneos (máximo e padrão).
+pub const MAX_OFFLINE_PARALLEL: u8 = 3;
+pub const DEFAULT_OFFLINE_PARALLEL: u8 = 2;
+
+/// Porta aceita para o servidor do OBS: fora das reservadas (< 1024).
+pub fn clean_obs_port(p: u16) -> u16 {
+    if p < 1024 {
+        OBS_SERVER_PORT
+    } else {
+        p
+    }
+}
 
 /// O que tocar quando a fila de pedidos do Nightbot está vazia.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1059,6 +1137,11 @@ impl Default for Settings {
             autoplay: true,
             follow_system_theme: false,
             visualizer: false,
+            obs_server: false,
+            obs_server_port: OBS_SERVER_PORT,
+            nightbot_user_cooldown_min: 0,
+            nightbot_repeat_min: 0,
+            offline_parallel: DEFAULT_OFFLINE_PARALLEL,
         }
     }
 }
@@ -1225,8 +1308,9 @@ impl LibrarySort {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Privacy {
+    #[default]
     Private,
     Unlisted,
     Public,

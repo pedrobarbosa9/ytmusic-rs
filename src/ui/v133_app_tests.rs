@@ -96,34 +96,34 @@ fn v133_create_nightbot_app_reports_browser_failure() {
 #[test]
 fn v133_paste_buttons_fill_client_id_and_secret() {
     let mut h = integrations(Vec2::new(900.0, 560.0));
-    clipboard::test_double::set(Some("  meu-client-id-123\r\n"));
+    clipboard::test_double::set(Some("  meu-client-id-1234567890\r\n"));
     h.get_by_label("Colar Client ID").click_accesskit();
     h.run_steps(3);
-    assert_eq!(fields(&h).0, "meu-client-id-123", "aparado, sem a quebra de linha");
+    assert_eq!(fields(&h).0, "meu-client-id-1234567890", "aparado, sem a quebra de linha");
     assert!(has_toast(&h, "Client ID colado"));
-    clipboard::test_double::set(Some("segredo\tXYZ"));
+    clipboard::test_double::set(Some("segredo\tXYZ0123456789"));
     h.get_by_label("Colar Client Secret").click_accesskit();
     h.run_steps(3);
-    assert_eq!(fields(&h), ("meu-client-id-123".into(), "segredoXYZ".into()), "controle removido; o Client ID não muda");
+    assert_eq!(fields(&h), ("meu-client-id-1234567890".into(), "segredoXYZ0123456789".into()), "controle removido; o Client ID não muda");
     assert!(!h.state().toasts.iter().any(|(t, _)| t.contains("segredo")), "o segredo nunca vai para toast");
     // Colar de novo substitui (não concatena).
-    clipboard::test_double::set(Some("outro-id"));
+    clipboard::test_double::set(Some("outro-id-0123456789abc"));
     h.get_by_label("Colar Client ID").click_accesskit();
     h.run_steps(3);
-    assert_eq!(fields(&h).0, "outro-id");
+    assert_eq!(fields(&h).0, "outro-id-0123456789abc");
     // Com Client ID + Secret, "Conectar" fica habilitado.
     assert!(!h.get_by_label(dialogs::NIGHTBOT_CONNECT).accesskit_node().is_disabled());
     // Área de transferência sem texto: erro claro e campos intactos.
     clipboard::test_double::set(None);
     h.get_by_label("Colar Client ID").click_accesskit();
     h.run_steps(3);
-    assert_eq!(fields(&h).0, "outro-id");
+    assert_eq!(fields(&h).0, "outro-id-0123456789abc");
     let err = nightbot_error(&h).expect("erro visível");
     assert!(err.contains("não tem texto"), "{err}");
     clipboard::test_double::set(Some("   \n"));
     h.get_by_label("Colar Client Secret").click_accesskit();
     h.run_steps(3);
-    assert_eq!(fields(&h).1, "segredoXYZ");
+    assert_eq!(fields(&h).1, "segredoXYZ0123456789");
     assert!(nightbot_error(&h).is_some_and(|e| e.contains("Nada para colar")));
     // Limite do campo respeitado.
     clipboard::test_double::set(Some(&"a".repeat(1000)));

@@ -6,8 +6,13 @@
 //!   `offline_playlists`, `offline_links`).
 //! - Formato dos novos downloads (v1.3): AAC/M4A (padrão) ou Opus/WebM
 //!   (`Settings::offline_format`, só com o recurso `opus`). Os dois tocam nativos.
-//! - Um download por vez (semáforo), por faixas de bytes `Range` como no streaming,
-//!   gravando em `.part` e renomeando só quando completo.
+//! - v1.7: 1 a 3 downloads simultâneos (`Settings::offline_parallel`, padrão 2;
+//!   semáforo trocado na hora, vale para os próximos), por faixas de bytes `Range`
+//!   como no streaming, gravando em `.part` e renomeando só quando completo.
+//! - v1.7: [`Offline::convert`] baixa de novo, no formato escolhido, as faixas
+//!   guardadas no outro formato (AAC ↔ Opus; sem recodificar, sem perda extra) e
+//!   [`export`] copia uma playlist para uma pasta do usuário com metadados e capa
+//!   embutidos ([`tags`]).
 //! - Lote (v1.3): os downloads enfileirados juntos formam um lote com progresso
 //!   ("Baixando 14 de 80…") e "Cancelar lote" (aborta as tarefas e apaga o `.part`).
 //! - Teto configurável (`Settings::offline_limit_mb`): um download que não cabe é
@@ -32,6 +37,9 @@ use crate::cache::store::{Store, OFFLINE_EXTS};
 use crate::models::{OfflineFormat, Settings, Track};
 use crate::util::redact;
 use crate::util::validate::is_video_id;
+
+pub mod export;
+pub mod tags;
 
 const RANGE_CHUNK: u64 = 2 * 1024 * 1024;
 const MAX_RETRIES: u32 = 4;
@@ -83,15 +91,29 @@ pub struct OfflineStatus {
     pub limit_bytes: u64,
     /// Lote em andamento (vários downloads de uma vez).
     pub batch: Option<BatchProgress>,
-    /// Bytes recebidos / total do arquivo em andamento (0 = desconhecido).
+    /// Bytes recebidos / total dos arquivos em andamento (0 = desconhecido).
     pub active_bytes: (u64, u64),
+    /// v1.7: downloads acontecendo agora (1..=3).
+    pub active_count: usize,
+}
+
+/// Progresso (recebidos, total) de um download.
+type Progress = Arc<(AtomicU64, AtomicU64)>;
+
+/// Extensão do arquivo offline de cada formato.
+pub fn format_ext(f: OfflineFormat) -> &'static str {
+    match f {
+        OfflineFormat::Aac => "m4a",
+        OfflineFormat::Opus => "webm",
+    }
 }
 
 #[derive(Default)]
 struct State {
     /// videoIds na fila ou baixando.
     pending: HashSet<String>,
-    active: Option<String>,
+    /// Downloads em andamento: videoId → (título, progresso).
+    active: Vec<(String, String, Progress)>,
     /// Avisos para a UI (concluído, falhou, limite).
     notices: Vec<String>,
     batch: BatchProgress,
@@ -108,10 +130,9 @@ pub struct Offline {
     api: Arc<InnerTube>,
     resolver: Arc<Resolver>,
     rt: tokio::runtime::Handle,
-    sem: Arc<Semaphore>,
+    /// (limite, semáforo): trocar o limite troca o semáforo (vale para os próximos).
+    sem: Mutex<(u8, Arc<Semaphore>)>,
     state: Mutex<State>,
-    /// (recebidos, total) do arquivo em andamento.
-    progress: Arc<(AtomicU64, AtomicU64)>,
     repaint: Repaint,
 }
 
@@ -128,15 +149,15 @@ impl Offline {
         // Downloads interrompidos na execução anterior.
         clean_parts(&dir);
         let settings = store.settings();
+        let n = settings.offline_parallel.clamp(1, crate::models::MAX_OFFLINE_PARALLEL);
         Arc::new(Self {
             store,
             dir,
             api,
             resolver,
             rt,
-            sem: Arc::new(Semaphore::new(1)),
+            sem: Mutex::new((n, Arc::new(Semaphore::new(usize::from(n))))),
             state: Mutex::new(State { settings, ..Default::default() }),
-            progress: Arc::new((AtomicU64::new(0), AtomicU64::new(0))),
             repaint,
         })
     }
@@ -146,8 +167,20 @@ impl Offline {
     }
 
     pub fn set_settings(&self, s: Settings) {
+        let n = s.offline_parallel.clamp(1, crate::models::MAX_OFFLINE_PARALLEL);
         self.state().settings = s;
+        let mut sem = self.sem.lock().unwrap_or_else(|p| p.into_inner());
+        if sem.0 != n {
+            // Os downloads em andamento terminam no semáforo antigo; os próximos usam o novo.
+            *sem = (n, Arc::new(Semaphore::new(usize::from(n))));
+        }
     }
+
+    /// Semáforo atual dos downloads.
+    fn semaphore(&self) -> Arc<Semaphore> {
+        self.sem.lock().unwrap_or_else(|p| p.into_inner()).1.clone()
+    }
+
 
     /// `<videoId>.<ext>` na pasta offline (id validado, extensão da lista fixa).
     fn path_for(&self, video_id: &str, ext: &str) -> Option<PathBuf> {
@@ -197,13 +230,22 @@ impl Offline {
 
     pub fn status(&self) -> OfflineStatus {
         let st = self.state();
+        let active = match st.active.as_slice() {
+            [] => None,
+            [(_, t, _)] => Some(t.clone()),
+            [(_, t, _), rest @ ..] => Some(format!("{t} (+{} em paralelo)", rest.len())),
+        };
+        let bytes = st.active.iter().fold((0u64, 0u64), |(r, t), (_, _, p)| {
+            (r + p.0.load(Ordering::Relaxed), t + p.1.load(Ordering::Relaxed))
+        });
         OfflineStatus {
             queued: st.pending.len(),
-            active: st.active.clone(),
+            active,
             used_bytes: self.store.offline_bytes(),
             limit_bytes: st.settings.offline_limit_mb * 1024 * 1024,
             batch: (st.batch.total > 1 && !st.pending.is_empty()).then(|| st.batch.clone()),
-            active_bytes: (self.progress.0.load(Ordering::Relaxed), self.progress.1.load(Ordering::Relaxed)),
+            active_bytes: bytes,
+            active_count: st.active.len(),
         }
     }
 
@@ -218,7 +260,39 @@ impl Offline {
 
     /// Baixa as faixas; com `pin`, fixa a playlist (as faixas saem junto ao desafixar).
     pub fn download(self: &Arc<Self>, tracks: Vec<Track>, pin: Option<(String, String)>) {
-        let manual = pin.is_none();
+        self.enqueue(tracks, pin, None);
+    }
+
+    /// Faixas guardadas num formato diferente de `target`.
+    pub fn convert_candidates(&self, target: OfflineFormat) -> Vec<Track> {
+        let want = format_ext(target);
+        self.store
+            .offline_tracks()
+            .into_iter()
+            .filter(|t| self.store.offline_file(&t.video_id).is_some_and(|(_, _, ext)| ext != want))
+            .collect()
+    }
+
+    /// v1.7: baixa de novo no formato `target` as faixas guardadas no outro (o arquivo
+    /// antigo só sai depois que o novo está completo; fixações e "manual" ficam).
+    /// Devolve quantas entraram na fila.
+    pub fn convert(self: &Arc<Self>, target: OfflineFormat) -> usize {
+        let tracks = self.convert_candidates(target);
+        let n = tracks.len();
+        if n > 0 {
+            {
+                let mut st = self.state();
+                if st.batch.title.is_none() && st.pending.is_empty() {
+                    st.batch.title = Some(format!("Conversão para {}", if target == OfflineFormat::Opus { "Opus" } else { "AAC" }));
+                }
+            }
+            self.enqueue(tracks, None, Some(target));
+        }
+        n
+    }
+
+    fn enqueue(self: &Arc<Self>, tracks: Vec<Track>, pin: Option<(String, String)>, convert: Option<OfflineFormat>) {
+        let manual = pin.is_none() && convert.is_none();
         if let Some((id, title)) = &pin {
             let ids: Vec<String> = tracks.iter().map(|t| t.video_id.clone()).collect();
             if let Err(e) = self.store.offline_pin(id, title, &ids) {
@@ -230,7 +304,7 @@ impl Offline {
             if !is_video_id(&t.video_id) {
                 continue;
             }
-            if self.is_downloaded(&t.video_id) {
+            if convert.is_none() && self.is_downloaded(&t.video_id) {
                 if manual {
                     self.store.offline_mark_manual(&t.video_id);
                 }
@@ -249,19 +323,19 @@ impl Offline {
             };
             let me = self.clone();
             let video_id = t.video_id.clone();
+            let sem = self.semaphore();
             let task = self.rt.spawn(async move {
-                let _permit = me.sem.clone().acquire_owned().await;
+                let _permit = sem.acquire_owned().await;
+                let progress: Progress = Arc::new((AtomicU64::new(0), AtomicU64::new(0)));
                 {
                     let mut st = me.state();
                     if st.generation != generation {
                         return; // lote cancelado enquanto esperava a vez
                     }
-                    st.active = Some(t.title.clone());
+                    st.active.push((t.video_id.clone(), t.title.clone(), progress.clone()));
                 }
-                me.progress.0.store(0, Ordering::Relaxed);
-                me.progress.1.store(0, Ordering::Relaxed);
                 (me.repaint)();
-                let result = me.fetch(&t, manual).await;
+                let result = me.fetch(&t, manual, convert, &progress).await;
                 let summary = {
                     let mut st = me.state();
                     if st.generation != generation {
@@ -269,7 +343,7 @@ impl Offline {
                     }
                     st.pending.remove(&t.video_id);
                     st.tasks.remove(&t.video_id);
-                    st.active = None;
+                    st.active.retain(|(id, _, _)| id != &t.video_id);
                     match &result {
                         Ok(()) => st.batch.done += 1,
                         Err(_) => st.batch.failed += 1,
@@ -285,6 +359,11 @@ impl Offline {
                     me.notice(format!("Falha ao baixar \"{}\": {}", t.title, redact::error(e)));
                 }
                 match summary {
+                    Some(b) if b.done > 0 && b.title.as_deref().is_some_and(|x| x.starts_with("Conversão")) => me.notice(match b.failed {
+                        0 if b.done == 1 => "Conversão concluída (1 faixa)".to_owned(),
+                        0 => format!("Conversão concluída ({} faixas)", b.done),
+                        f => format!("Conversão concluída ({} faixas, {f} com falha — o arquivo antigo ficou)", b.done),
+                    }),
                     Some(b) if b.done == 1 && b.failed == 0 => me.notice(format!("Download offline concluído: \"{}\"", t.title)),
                     Some(b) if b.done > 0 => me.notice(match b.failed {
                         0 => format!("Downloads offline concluídos ({} faixas)", b.done),
@@ -306,7 +385,7 @@ impl Offline {
             st.generation += 1;
             let left = st.pending.len();
             st.pending.clear();
-            st.active = None;
+            st.active.clear();
             st.batch = BatchProgress::default();
             (std::mem::take(&mut st.tasks), left)
         };
@@ -314,19 +393,23 @@ impl Offline {
             t.abort();
         }
         clean_parts(&self.dir);
-        self.progress.0.store(0, Ordering::Relaxed);
-        self.progress.1.store(0, Ordering::Relaxed);
         (self.repaint)();
         left
     }
 
-    async fn fetch(&self, t: &Track, manual: bool) -> Result<()> {
+    async fn fetch(&self, t: &Track, manual: bool, convert: Option<OfflineFormat>, progress: &Progress) -> Result<()> {
         ensure!(is_video_id(&t.video_id), "videoId inválido");
         let (quality, limit, format) = {
             let st = self.state();
             (st.settings.quality, st.settings.offline_limit_mb * 1024 * 1024, st.settings.offline_format.effective())
         };
-        let room = limit.saturating_sub(self.store.offline_bytes());
+        let format = convert.unwrap_or(format);
+        // Na conversão, o arquivo antigo sai no fim: o espaço dele conta como livre.
+        let old = if convert.is_some() { self.store.offline_file(&t.video_id) } else { None };
+        if let (Some(f), Some((_, _, ext))) = (convert, &old) {
+            ensure!(ext != format_ext(f), "a faixa já está nesse formato");
+        }
+        let room = (limit + old.as_ref().map_or(0, |o| o.0)).saturating_sub(self.store.offline_bytes());
         ensure!(room > 0, "limite do modo offline atingido (ajuste em Configurações)");
         let session = self.api.session();
         // AAC/M4A (Alta = 141/140, Média/Economia = 140) ou Opus/WebM (251/250/249).
@@ -344,7 +427,7 @@ impl Offline {
             _ => None,
         };
         let part = path.with_extension(format!("{ext}.part"));
-        let size = match download_file(self.api.http(), &resolved.url, &part, room, &self.progress).await {
+        let size = match download_file(self.api.http(), &resolved.url, &part, room, progress).await {
             Ok(n) => n,
             Err(e) => {
                 let _ = std::fs::remove_file(&part);
@@ -366,6 +449,7 @@ impl Offline {
         if meta.duration.is_none() {
             meta.duration = resolved.duration;
         }
+        // Conversão: `manual` = false mantém o que estava (o índice guarda o maior).
         self.store.offline_put_ext(&meta, size, lufs, manual, ext)?;
         tracing::info!("offline: {} ({} KB, {ext})", t.video_id, size / 1024);
         // Letra junto com o áudio: o painel de letras funciona sem rede.
@@ -407,14 +491,63 @@ impl Offline {
         let mut st = self.state();
         st.batch = BatchProgress { title: Some(title.to_owned()), total, done, failed: 0 };
         st.pending = (done..total).map(|i| format!("demo{i:07}")).collect();
-        st.active = Some(active.to_owned());
-        self.progress.0.store(2_400_000, Ordering::Relaxed);
-        self.progress.1.store(4_100_000, Ordering::Relaxed);
+        st.active = vec![("demo0000000".into(), active.to_owned(), Arc::new((AtomicU64::new(2_400_000), AtomicU64::new(4_100_000))))];
     }
 
     /// Faixas avulsas (não fixadas) baixadas.
     pub fn unpinned_count(&self) -> usize {
         self.store.offline_unpinned().len()
+    }
+
+    /// v1.7: exporta as faixas baixadas de uma playlist fixada (ou todas as baixadas,
+    /// com `playlist_id` = `None`) para uma subpasta nova de `dest`, com metadados e
+    /// capa. Roda em segundo plano; o resultado chega como aviso.
+    pub fn export(self: &Arc<Self>, playlist_id: Option<String>, title: String, dest: PathBuf) {
+        let me = self.clone();
+        self.rt.spawn(async move {
+            let msg = match me.export_now(playlist_id.as_deref(), &title, &dest).await {
+                Ok(r) if r.written == 0 => "Nada exportado: nenhuma faixa dessa playlist está baixada".to_owned(),
+                Ok(r) => r.message(),
+                Err(e) => format!("Falha ao exportar: {}", redact::error(&e)),
+            };
+            me.notice(msg);
+        });
+    }
+
+    async fn export_now(&self, playlist_id: Option<&str>, title: &str, dest: &std::path::Path) -> Result<export::ExportReport> {
+        let ids: Vec<String> = match playlist_id {
+            Some(p) => self.store.offline_playlist_tracks(p),
+            None => self.store.offline_tracks().into_iter().map(|t| t.video_id).collect(),
+        };
+        ensure!(!ids.is_empty(), "a playlist não tem faixas baixadas");
+        let all = self.store.offline_tracks();
+        let folder = export::create_folder(dest, title)?;
+        let mut report = export::ExportReport { folder: folder.clone(), ..Default::default() };
+        let total = ids.len();
+        for (i, id) in ids.iter().enumerate() {
+            let (Some(t), Some((path, _))) = (all.iter().find(|t| &t.video_id == id), self.local_file(id)) else {
+                report.missing += 1;
+                continue;
+            };
+            let src_ext = path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+            let cover = crate::ext::obs::cover_jpeg(self.api.http(), &self.store, t.thumbnail.as_deref()).await;
+            let tags = export::tags_for(t, i + 1, total, title, cover);
+            let (t2, folder2) = (t.clone(), folder.clone());
+            let written = tokio::task::spawn_blocking(move || -> Result<bool> {
+                let src = std::fs::read(&path).context("não foi possível ler o arquivo offline")?;
+                let (ext, bytes, tagged) = export::render(src, &src_ext, &tags);
+                export::write_new(&folder2, &export::file_name(i + 1, total, &t2, ext), &bytes)?;
+                Ok(tagged)
+            })
+            .await
+            .context("tarefa de exportação interrompida")??;
+            report.written += 1;
+            if !written {
+                report.untagged += 1;
+            }
+        }
+        tracing::info!("exportação offline: {} faixas ({} faltando)", report.written, report.missing);
+        Ok(report)
     }
 }
 

@@ -129,6 +129,16 @@ struct Bridge {
     /// v1.6: faixa longa observada (id, posição, duração) e quando foi gravada.
     resume: Option<(String, Duration, Option<Duration>)>,
     resume_saved: Option<Instant>,
+    /// v1.7: servidor local do OBS (só com a opção) e a capa atual que ele serve.
+    obs_server: Option<crate::ext::obs_server::ObsServer>,
+    obs_cover: Arc<std::sync::Mutex<CoverSlot>>,
+}
+
+/// Capa da faixa atual para o servidor do OBS (`generation` descarta tarefas antigas).
+#[derive(Default)]
+struct CoverSlot {
+    generation: u64,
+    jpeg: Option<Arc<Vec<u8>>>,
 }
 
 impl Bridge {
@@ -160,10 +170,78 @@ impl Bridge {
             ticks: 0,
             resume: None,
             resume_saved: None,
+            obs_server: None,
+            obs_cover: Arc::new(std::sync::Mutex::new(CoverSlot::default())),
         }
     }
 
+    /// v1.7: liga/desliga (ou troca a porta do) servidor local do OBS conforme a opção.
+    fn apply_obs_server(&mut self) {
+        use crate::ext::obs_server::{set_state, ObsServer, ServerState, Source};
+        let want = self.ctx.settings.obs_server.then(|| crate::models::clean_obs_port(self.ctx.settings.obs_server_port));
+        if self.obs_server.as_ref().map(|s| s.port()) == want {
+            return;
+        }
+        self.obs_server = None; // Drop = para e espera a thread
+        let Some(port) = want else {
+            set_state(ServerState::Off);
+            return;
+        };
+        let player = self.ctx.player.clone();
+        let cover = self.obs_cover.clone();
+        let src = Source {
+            status: Arc::new(move || {
+                let status = player.engine().status();
+                let track = player.view().current().cloned();
+                let duration = status.duration.or(track.as_ref().and_then(|t| t.duration));
+                crate::ext::obs::json_for(track.as_ref(), status.state, status.position, duration, unix_ms())
+            }),
+            cover: Arc::new(move || cover.lock().unwrap_or_else(|p| p.into_inner()).jpeg.clone()),
+        };
+        match ObsServer::start(port, src) {
+            Ok(s) => {
+                set_state(ServerState::Running(s.port()));
+                self.obs_server = Some(s);
+            }
+            Err(e) => {
+                tracing::warn!("servidor do OBS: {e}");
+                set_state(ServerState::Failed(port, e.to_string()));
+                self.notify(UiNotice::Toast(format!("Servidor do OBS não iniciou: {e}")));
+            }
+        }
+    }
+
+    /// Capa da faixa nova para os arquivos e/ou o servidor do OBS.
+    fn refresh_obs_cover(&self, track: Option<&Track>) {
+        let (files, server) = (self.ctx.settings.obs_files, self.obs_server.is_some());
+        let generation = {
+            let mut slot = self.obs_cover.lock().unwrap_or_else(|p| p.into_inner());
+            slot.generation += 1;
+            slot.jpeg = None;
+            slot.generation
+        };
+        if !files && !server {
+            return;
+        }
+        let (http, store) = (self.ctx.api.http().clone(), self.ctx.store.clone());
+        let thumb = track.and_then(|t| t.thumbnail.clone());
+        let slot = self.obs_cover.clone();
+        self.ctx.rt.spawn(async move {
+            if files {
+                crate::ext::obs::write_cover(http.clone(), store.clone(), thumb.clone(), crate::ext::obs::cover_path()).await;
+            }
+            if server {
+                let jpg = crate::ext::obs::cover_jpeg(&http, &store, thumb.as_deref()).await;
+                let mut s = slot.lock().unwrap_or_else(|p| p.into_inner());
+                if s.generation == generation {
+                    s.jpeg = jpg.map(Arc::new);
+                }
+            }
+        });
+    }
+
     fn run(mut self, rx: Receiver<OsCmd>) {
+        self.apply_obs_server();
         loop {
             match rx.recv_timeout(Duration::from_secs(1)) {
                 Ok(cmd) => self.on_cmd(cmd),
@@ -181,6 +259,9 @@ impl Bridge {
         }
         self.flush_resume();
         self.discord.configure(false, "");
+        if self.obs_server.take().is_some() {
+            crate::ext::obs_server::set_state(crate::ext::obs_server::ServerState::Off);
+        }
     }
 
     fn notify(&self, n: UiNotice) {
@@ -220,6 +301,7 @@ impl Bridge {
                 }
                 self.published = Published::default();
                 self.ctx.settings = *s;
+                self.apply_obs_server();
             }
         }
     }
@@ -298,11 +380,7 @@ impl Bridge {
             if let Some(s) = &mut self.smtc {
                 s.set_track(track.as_ref(), duration);
             }
-            if self.ctx.settings.obs_files {
-                let (http, store) = (self.ctx.api.http().clone(), self.ctx.store.clone());
-                let thumb = track.as_ref().and_then(|t| t.thumbnail.clone());
-                self.ctx.rt.spawn(crate::ext::obs::write_cover(http, store, thumb, crate::ext::obs::cover_path()));
-            }
+            self.refresh_obs_cover(track.as_ref());
             self.published = Published { video_id: vid.clone(), ..Default::default() };
             // Momento ocioso: devolve ao sistema as páginas livres do heap (JSON, capas e
             // blocos de áudio transitórios da faixa anterior; ver `sysinfo::compact_heap`).
@@ -325,8 +403,7 @@ impl Bridge {
             }
             self.discord.update(track.as_ref(), state, status.position, duration);
             if self.ctx.settings.obs_files {
-                let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-                let text = crate::ext::obs::json_for(track.as_ref(), state, status.position, duration, now_ms);
+                let text = crate::ext::obs::json_for(track.as_ref(), state, status.position, duration, unix_ms());
                 crate::ext::obs::write_json(&crate::ext::obs::json_path(), &text);
             }
             self.published.state = Some(state);
@@ -337,6 +414,10 @@ impl Bridge {
         taskbar::publish(taskbar::state_for(state, track.is_some(), status.position, duration));
         self.track_resume(track.as_ref(), &status, duration);
     }
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
 /// v1.6: intervalo de gravação da posição das faixas longas.

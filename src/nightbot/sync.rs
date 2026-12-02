@@ -45,6 +45,13 @@
 //! - Sem pedidos nem pool: a fila/rádio do app continua; com "playlist reserva",
 //!   um item aleatório da playlist do Nightbot entra como próximo.
 //!
+//! - **Moderação (v1.7, [`super::moderation`])**: cada pedido novo do chat passa pela
+//!   blacklist (música/artista), pela anti-repetição e pelo cooldown por pessoa;
+//!   recusado = concluído no Nightbot (nunca pool) com o motivo na tela. Pedido de
+//!   outro provedor (SoundCloud) fica no Nightbot e a tela avisa uma vez. O pool e a
+//!   playlist reserva também respeitam a blacklist.
+//! - **Testar conexão (v1.7)**: [`NbCmd::Test`] confere o token atual com `GET /1/me`
+//!   nesta mesma tarefa (nunca em paralelo com uma renovação).
 //! - **Limite de duração** (`nightbot_max_minutes`): pedido mais longo é pulado
 //!   (sai do Nightbot como concluído) e o pool não sorteia músicas acima dele.
 //! - **Faixa indisponível (v1.5)**: o player avisa com [`PlayerEvent::Unavailable`]
@@ -63,7 +70,7 @@
 //! processa um evento por vez (`&mut self`), então duas renovações nunca correm
 //! juntas com o mesmo refresh.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -71,6 +78,7 @@ use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 use super::api::{NbError, NightbotApi, QueueState};
+use super::moderation::{self, Rules};
 pub use super::provider::TokenSaver;
 use super::provider::{NightbotProvider, SongRequestProvider};
 use super::token::NightbotAuth;
@@ -87,6 +95,12 @@ const PENDING_CAP: usize = 20;
 const FAILED_CAP: usize = 200;
 /// Quanto tempo o aviso de faixa indisponível fica na tela Song Request.
 pub const NOTICE_TTL: Duration = Duration::from_secs(30);
+/// v1.7: pedidos ignorados pela moderação mostrados na tela (os mais recentes).
+pub const IGNORED_MAX: usize = 5;
+/// v1.7: quanto tempo um pedido ignorado fica listado.
+pub const IGNORED_TTL: Duration = Duration::from_secs(180);
+/// v1.7: pessoas lembradas pelo cooldown.
+const COOLDOWN_USERS_MAX: usize = 500;
 
 /// Comandos da UI. `A` = credencial do provedor (Nightbot: tokens OAuth).
 pub enum NbCmd<A = NightbotAuth> {
@@ -110,6 +124,19 @@ pub enum NbCmd<A = NightbotAuth> {
     PoolPlayNow,
     /// Duplo clique numa música do pool (videoId): toca já; o sorteio segue depois.
     PoolPlay(String),
+    /// v1.7: a blacklist mudou (a UI gravou no SQLite): reavalia logo.
+    BlacklistChanged,
+    /// v1.7: "Testar conexão" — confere o token atual no serviço.
+    Test,
+}
+
+/// v1.7: resultado do "Testar conexão".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnTest {
+    Running,
+    /// Nome do canal conectado.
+    Ok(String),
+    Failed(String),
 }
 
 /// Estado mostrado na aba A seguir / Configurações.
@@ -131,12 +158,21 @@ pub struct NbStatus {
     pub pool_active: bool,
     /// v1.5: aviso curto (faixa indisponível pulada) e até quando mostrar.
     pub notice: Option<(String, Instant)>,
+    /// v1.7: pedidos ignorados pela moderação/provedor (texto e quando), do mais novo.
+    pub ignored: Vec<(String, Instant)>,
+    /// v1.7: último "Testar conexão".
+    pub test: Option<ConnTest>,
 }
 
 impl NbStatus {
     /// Aviso ainda válido para a tela.
     pub fn notice_text(&self, now: Instant) -> Option<&str> {
         self.notice.as_ref().filter(|(_, until)| now < *until).map(|(t, _)| t.as_str())
+    }
+
+    /// v1.7: pedidos ignorados recentes (até [`IGNORED_TTL`]).
+    pub fn ignored_recent(&self, now: Instant) -> impl Iterator<Item = &str> {
+        self.ignored.iter().filter(move |(_, at)| now.duration_since(*at) < IGNORED_TTL).map(|(t, _)| t.as_str())
     }
 }
 
@@ -225,6 +261,11 @@ impl NightbotHandle {
             cleared: true,
             claim_pending: None,
             claim_off: false,
+            rules: Rules::from_settings(settings),
+            accepted: VecDeque::new(),
+            user_last: HashMap::new(),
+            foreign_seen: VecDeque::new(),
+            rescreen: false,
         };
         rt.spawn(task.run(rx, events));
         Self { tx, status }
@@ -382,6 +423,16 @@ struct SyncTask<P: SongRequestProvider> {
     /// O serviço não aceitou marcar um pedido como atual nesta sessão: não tenta
     /// de novo (evita `promote`/`skip` inúteis a cada faixa).
     claim_off: bool,
+    /// v1.7: cooldown por pessoa e anti-repetição.
+    rules: Rules,
+    /// v1.7: pedidos do chat já aprovados pela moderação (não são reavaliados).
+    accepted: VecDeque<String>,
+    /// v1.7: último pedido aceito de cada pessoa (nome em minúsculas).
+    user_last: HashMap<String, Instant>,
+    /// v1.7: pedidos de outro provedor já avisados (um aviso por pedido).
+    foreign_seen: VecDeque<String>,
+    /// Blacklist mudou: pedidos já aceitos (fora o que toca) passam por ela de novo.
+    rescreen: bool,
 }
 
 impl<P: SongRequestProvider> SyncTask<P> {
@@ -553,6 +604,11 @@ impl<P: SongRequestProvider> SyncTask<P> {
                     }
                     self.poll_soon();
                 }
+                let rules = Rules::from_settings(&s);
+                if rules != self.rules {
+                    self.rules = rules;
+                    self.poll_soon();
+                }
                 let pool_on = self.pool_on;
                 self.set_status(|st| st.pool_on = pool_on);
             }
@@ -657,6 +713,14 @@ impl<P: SongRequestProvider> SyncTask<P> {
                 }
                 self.play_reserve();
             }
+            NbCmd::BlacklistChanged => {
+                self.rescreen = true;
+                if self.reserve.as_ref().is_some_and(|t| self.blacklisted(t)) {
+                    self.reserve = None;
+                }
+                self.poll_soon();
+            }
+            NbCmd::Test => self.test_connection().await,
             NbCmd::PoolPlay(video_id) => {
                 self.pool_rescue = None;
                 let Some(e) = self.pool.pool_list().into_iter().find(|e| e.video_id == video_id) else {
@@ -675,6 +739,142 @@ impl<P: SongRequestProvider> SyncTask<P> {
                 self.play_reserve();
             }
         }
+    }
+
+    /// v1.7: confere a conexão (mesma tarefa: nunca concorre com uma renovação).
+    async fn test_connection(&mut self) {
+        let name = self.provider.name();
+        if self.provider.user().is_none() {
+            self.set_status(|s| s.test = Some(ConnTest::Failed(format!("Nenhuma conta do {name} conectada"))));
+            return;
+        }
+        if let Some(until) = self.rate_until.filter(|t| Instant::now() < *t) {
+            let secs = until.saturating_duration_since(Instant::now()).as_secs().max(1);
+            self.set_status(|s| s.test = Some(ConnTest::Failed(format!("O {name} pediu para esperar {secs} s; teste de novo depois"))));
+            return;
+        }
+        self.set_status(|s| s.test = Some(ConnTest::Running));
+        let result = self.provider.verify().await;
+        let test = match result {
+            Ok(user) => {
+                let label = if user.is_empty() { self.provider.user().unwrap_or_default() } else { user };
+                ConnTest::Ok(label)
+            }
+            Err(NbError::Unauthorized) => {
+                self.mark_broken();
+                ConnTest::Failed(format!("O {name} recusou o token: desconecte e conecte de novo"))
+            }
+            Err(NbError::RateLimited(d)) => {
+                self.rate_until = Some(Instant::now() + d);
+                ConnTest::Failed(NbError::RateLimited(d).to_string())
+            }
+            Err(e) => ConnTest::Failed(e.to_string()),
+        };
+        if let ConnTest::Ok(_) = &test {
+            tracing::info!("conexão com o {name} conferida");
+        }
+        self.set_status(|s| s.test = Some(test));
+    }
+
+    /// v1.7: registra um pedido ignorado (moderação/provedor) para a tela.
+    fn ignore(&self, text: String) {
+        tracing::info!("Song Request: pedido ignorado pela moderação");
+        self.set_status(|s| {
+            s.ignored.insert(0, (text, Instant::now()));
+            s.ignored.truncate(IGNORED_MAX);
+        });
+    }
+
+    fn was_accepted(&self, id: &str) -> bool {
+        self.accepted.iter().any(|a| a == id)
+    }
+
+    /// v1.7: aplica blacklist, anti-repetição e cooldown aos pedidos novos do chat
+    /// (os já aceitos nesta sessão não são reavaliados). Recusado = concluído no
+    /// serviço (sai da fila de lá; nunca entra no pool) e listado na tela.
+    async fn moderate(&mut self, state: &QueueState) {
+        // Bloqueio novo: pedido aceito antes (ainda esperando) que caiu nele sai também.
+        if std::mem::take(&mut self.rescreen) {
+            let list = self.pool.blacklist_list();
+            let stale: Vec<Track> = plan(state, self.fallback, &|id| self.is_done(id))
+                .into_iter()
+                .filter(|t| {
+                    t.request.as_ref().is_some_and(|r| {
+                        is_chat_request(r) && self.was_accepted(&r.id) && !self.playing.as_ref().is_some_and(|p| p.id == r.id)
+                    })
+                })
+                .filter(|t| moderation::blocked(t, &list).is_some())
+                .collect();
+            for t in stale {
+                let (Some(r), Some(why)) = (t.request.clone(), moderation::blocked(&t, &list)) else { continue };
+                self.ignore(moderation::reject_notice(&t, &why));
+                self.mark_done(&r.id);
+                self.complete(r).await;
+            }
+        }
+        let fresh: Vec<Track> = plan(state, self.fallback, &|id| self.is_done(id))
+            .into_iter()
+            .filter(|t| t.request.as_ref().is_some_and(|r| is_chat_request(r) && !self.was_accepted(&r.id)))
+            .collect();
+        // Avisa (uma vez) pedidos que o app não toca (SoundCloud, link inválido).
+        let foreign: Vec<_> = state
+            .current
+            .iter()
+            .chain(state.queue.iter())
+            .filter(|i| i.video_id.is_none() && i.user.is_some() && !self.is_done(&i.id) && !self.foreign_seen.contains(&i.id))
+            .cloned()
+            .collect();
+        for item in foreign {
+            self.foreign_seen.push_back(item.id.clone());
+            if self.foreign_seen.len() > DONE_CAP {
+                self.foreign_seen.pop_front();
+            }
+            self.ignore(moderation::foreign_notice(&item));
+        }
+        if fresh.is_empty() {
+            return;
+        }
+        let list = self.pool.blacklist_list();
+        let owner = self.provider.user().map(|u| u.to_lowercase());
+        let now_unix = crate::cache::url_cache::now_unix();
+        for t in fresh {
+            let Some(r) = t.request.clone() else { continue };
+            let user = r.user.as_deref().unwrap_or_default().to_lowercase();
+            // O que já está tocando aqui nunca é recusado depois do fato.
+            let playing = self.playing.as_ref().is_some_and(|p| p.id == r.id);
+            let exempt = playing || owner.as_deref() == Some(user.as_str());
+            let played = self.rules.repeat.is_some_and(|w| self.pool.played_since(&t.video_id, now_unix.saturating_sub(w.as_secs())));
+            let since_last = self.user_last.get(&user).map(Instant::elapsed);
+            let verdict = if playing { None } else { moderation::screen(&t, &list, &self.rules, played, since_last, exempt) };
+            match verdict {
+                Some(why) => {
+                    self.ignore(moderation::reject_notice(&t, &why));
+                    self.mark_done(&r.id);
+                    self.complete(r).await;
+                }
+                None => {
+                    self.accepted.push_back(r.id.clone());
+                    if self.accepted.len() > DONE_CAP {
+                        self.accepted.pop_front();
+                    }
+                    if !exempt || playing {
+                        if self.user_last.len() >= COOLDOWN_USERS_MAX {
+                            let cutoff = self.rules.cooldown.unwrap_or_default();
+                            self.user_last.retain(|_, at| at.elapsed() < cutoff);
+                            if self.user_last.len() >= COOLDOWN_USERS_MAX {
+                                self.user_last.clear();
+                            }
+                        }
+                        self.user_last.insert(user, Instant::now());
+                    }
+                }
+            }
+        }
+    }
+
+    /// v1.7: a faixa (sorteado/reserva) caiu na blacklist?
+    fn blacklisted(&self, t: &Track) -> bool {
+        moderation::blocked(t, &self.pool.blacklist_list()).is_some()
     }
 
     /// Toca já o sorteado do pool em `reserve` (consumido no `TrackChanged`).
@@ -822,6 +1022,8 @@ impl<P: SongRequestProvider> SyncTask<P> {
                     self.mark_done(&r.id);
                     self.complete(r).await;
                 }
+                // v1.7: blacklist, anti-repetição e cooldown nos pedidos novos.
+                self.moderate(&state).await;
                 let live = plan(&state, self.fallback, &|id| self.is_done(id));
                 self.live_chat =
                     live.iter().filter_map(|t| t.request.as_ref()).filter(|r| is_chat_request(r)).map(|r| r.id.clone()).collect();
@@ -881,8 +1083,14 @@ impl<P: SongRequestProvider> SyncTask<P> {
             return true;
         }
         let max = self.max_len;
-        let mut entries: Vec<PoolEntry> =
-            self.pool.pool_list().into_iter().filter(|e| !too_long(e.duration, max) && !self.is_blocked_video(&e.video_id)).collect();
+        let list = self.pool.blacklist_list();
+        let mut entries: Vec<PoolEntry> = self
+            .pool
+            .pool_list()
+            .into_iter()
+            .filter(|e| !too_long(e.duration, max) && !self.is_blocked_video(&e.video_id))
+            .filter(|e| moderation::blocked(&e.to_track(0), &list).is_none())
+            .collect();
         if entries.len() > 1 {
             if let Some(a) = avoid {
                 entries.retain(|e| e.video_id != a);
@@ -906,10 +1114,12 @@ impl<P: SongRequestProvider> SyncTask<P> {
             Ok(items) => {
                 let max = self.max_len;
                 let failed = &self.blocked_videos;
+                let list = self.pool.blacklist_list();
                 if let Some(mut t) = items
                     .into_iter()
                     .filter(|i| !too_long(i.duration, max))
-                    .find_map(|i| i.to_track(RequestSource::Playlist))
+                    .filter_map(|i| i.to_track(RequestSource::Playlist))
+                    .find(|t| moderation::blocked(t, &list).is_none())
                     .filter(|t| !failed.iter().any(|v| *v == t.video_id))
                 {
                     // Id único por vez que a reserva toca (a mesma música pode voltar depois).

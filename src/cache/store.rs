@@ -38,6 +38,8 @@ pub const OFFLINE_EXTS: [&str; 2] = ["m4a", "webm"];
 pub const LYRICS_OFFSETS_MAX: usize = 2000;
 /// v1.6: faixas longas com posição lembrada para retomar.
 pub const RESUME_MAX: usize = 500;
+/// v1.7: itens da blacklist do Song Request.
+pub const BLACKLIST_MAX: i64 = 1000;
 /// Teto do id gravado nas tabelas da v1.6 (`videoId` = 11; `local:<hash>` = 22).
 const MAX_ID_CHARS: usize = 64;
 
@@ -121,6 +123,10 @@ impl Store {
              CREATE TABLE IF NOT EXISTS lyrics_offsets(
                  video_id TEXT PRIMARY KEY, offset_ms INTEGER NOT NULL, updated_at INTEGER NOT NULL);
              -- v1.6: onde parou nas faixas longas (> 20 min: sets, lives, podcasts).
+             -- v1.7: blacklist da moderação do Song Request (música ou canal/artista).
+             CREATE TABLE IF NOT EXISTS nightbot_blacklist(
+                 kind TEXT NOT NULL, value TEXT NOT NULL, label TEXT NOT NULL, added_at INTEGER NOT NULL,
+                 PRIMARY KEY(kind, value));
              CREATE TABLE IF NOT EXISTS resume_positions(
                  video_id TEXT PRIMARY KEY, position_ms INTEGER NOT NULL, duration_ms INTEGER NOT NULL,
                  updated_at INTEGER NOT NULL);",
@@ -608,6 +614,69 @@ impl Store {
         let _ = self.conn().execute("DELETE FROM nightbot_request_pool", []);
     }
 
+    // ---- v1.7: moderação do Song Request ---------------------------------------
+
+    /// Bloqueia uma música (videoId validado) ou um canal/artista (nome normalizado,
+    /// não vazio). `false` = valor inválido. Teto [`BLACKLIST_MAX`] (os mais antigos saem).
+    pub fn blacklist_add(&self, kind: crate::models::BlockKind, value: &str, label: &str) -> bool {
+        use crate::models::BlockKind;
+        let value = match kind {
+            BlockKind::Video if crate::util::validate::is_video_id(value) => value.to_owned(),
+            BlockKind::Artist => crate::models::artist_key(value),
+            BlockKind::Video => return false,
+        };
+        if value.is_empty() {
+            return false;
+        }
+        let label: String = label.chars().filter(|c| !c.is_control()).take(200).collect();
+        let label = if label.trim().is_empty() { value.clone() } else { label.trim().to_owned() };
+        let at = self.stamp();
+        let conn = self.conn();
+        let ok = conn
+            .execute(
+                "INSERT OR REPLACE INTO nightbot_blacklist(kind,value,label,added_at) VALUES(?1,?2,?3,?4)",
+                params![kind.key(), value, label, at],
+            )
+            .is_ok();
+        let _ = conn.execute(
+            "DELETE FROM nightbot_blacklist WHERE rowid IN
+               (SELECT rowid FROM nightbot_blacklist ORDER BY added_at DESC LIMIT -1 OFFSET ?1)",
+            [BLACKLIST_MAX],
+        );
+        ok
+    }
+
+    pub fn blacklist_remove(&self, kind: crate::models::BlockKind, value: &str) {
+        let _ = self.conn().execute("DELETE FROM nightbot_blacklist WHERE kind=?1 AND value=?2", params![kind.key(), value]);
+    }
+
+    /// Blacklist, da entrada mais recente para a mais antiga.
+    pub fn blacklist_list(&self) -> Vec<crate::models::BlockEntry> {
+        let conn = self.conn();
+        let Ok(mut st) = conn.prepare("SELECT kind,value,label,added_at FROM nightbot_blacklist ORDER BY added_at DESC") else {
+            return Vec::new();
+        };
+        st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?)))
+            .map(|rows| {
+                rows.flatten()
+                    .filter_map(|(k, value, label, added_at)| {
+                        Some(crate::models::BlockEntry { kind: crate::models::BlockKind::from_key(&k)?, value, label, added_at })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// v1.7 (anti-repetição): a música tocou (histórico local) desde `since` (s Unix)?
+    pub fn played_since(&self, video_id: &str, since: u64) -> bool {
+        self.conn()
+            .query_row("SELECT 1 FROM plays WHERE video_id=?1 AND played_at>=?2 LIMIT 1", params![video_id, since as i64], |_| Ok(()))
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
     // ---- preferências ---------------------------------------------------------
 
     pub fn settings(&self) -> Settings {
@@ -678,6 +747,19 @@ impl Store {
             autoplay: flag("autoplay", d.autoplay),
             follow_system_theme: flag("follow_system_theme", d.follow_system_theme),
             visualizer: flag("visualizer", d.visualizer),
+            obs_server: flag("obs_server", d.obs_server),
+            obs_server_port: get("obs_server_port")
+                .and_then(|v| v.parse().ok())
+                .map_or(d.obs_server_port, crate::models::clean_obs_port),
+            nightbot_user_cooldown_min: get("nightbot_user_cooldown_min")
+                .and_then(|v| v.parse().ok())
+                .map_or(d.nightbot_user_cooldown_min, |v: u32| v.min(crate::models::MAX_USER_COOLDOWN_MINUTES)),
+            nightbot_repeat_min: get("nightbot_repeat_min")
+                .and_then(|v| v.parse().ok())
+                .map_or(d.nightbot_repeat_min, |v: u32| v.min(crate::models::MAX_REPEAT_MINUTES)),
+            offline_parallel: get("offline_parallel")
+                .and_then(|v| v.parse().ok())
+                .map_or(d.offline_parallel, |v: u8| v.clamp(1, crate::models::MAX_OFFLINE_PARALLEL)),
         }
     }
 
@@ -693,6 +775,10 @@ impl Store {
         let crossfade = s.crossfade_secs.min(MAX_CROSSFADE_SECS).to_string();
         let reconnect = s.reconnect_secs.min(MAX_RECONNECT_SECS).to_string();
         let accent = crate::models::clean_accent(&s.accent);
+        let obs_port = crate::models::clean_obs_port(s.obs_server_port).to_string();
+        let cooldown = s.nightbot_user_cooldown_min.min(crate::models::MAX_USER_COOLDOWN_MINUTES).to_string();
+        let repeat = s.nightbot_repeat_min.min(crate::models::MAX_REPEAT_MINUTES).to_string();
+        let parallel = s.offline_parallel.clamp(1, crate::models::MAX_OFFLINE_PARALLEL).to_string();
         let mut pairs: Vec<(&str, &str)> = vec![
             ("quality", s.quality.key()),
             ("normalize", b(s.normalize)),
@@ -729,6 +815,11 @@ impl Store {
             ("autoplay", b(s.autoplay)),
             ("follow_system_theme", b(s.follow_system_theme)),
             ("visualizer", b(s.visualizer)),
+            ("obs_server", b(s.obs_server)),
+            ("obs_server_port", obs_port.as_str()),
+            ("nightbot_user_cooldown_min", cooldown.as_str()),
+            ("nightbot_repeat_min", repeat.as_str()),
+            ("offline_parallel", parallel.as_str()),
         ];
         for (k, _, v) in s.hotkeys.entries() {
             pairs.push((k, v.as_str()));
@@ -897,6 +988,14 @@ impl Store {
         conn.execute("DELETE FROM offline_tracks WHERE video_id=?1", [video_id]).map(|n| n > 0).unwrap_or(false)
     }
 
+    /// v1.7: faixas offline por formato: (AAC/M4A, Opus/WebM).
+    pub fn offline_ext_counts(&self) -> (usize, usize) {
+        let count = |ext: &str| {
+            self.conn().query_row("SELECT COUNT(*) FROM offline_tracks WHERE ext=?1", [ext], |r| r.get::<_, i64>(0)).unwrap_or(0) as usize
+        };
+        (count("m4a"), count("webm"))
+    }
+
     pub fn offline_bytes(&self) -> u64 {
         self.conn().query_row("SELECT COALESCE(SUM(size),0) FROM offline_tracks", [], |r| r.get::<_, i64>(0)).unwrap_or(0)
             as u64
@@ -1041,6 +1140,11 @@ mod tests {
             autoplay: false,
             follow_system_theme: true,
             visualizer: true,
+            obs_server: true,
+            obs_server_port: 50123,
+            nightbot_user_cooldown_min: 5,
+            nightbot_repeat_min: 90,
+            offline_parallel: 3,
         };
         store.save_settings(&s);
         assert_eq!(store.settings(), s);
@@ -1053,6 +1157,10 @@ mod tests {
             ("reconnect_secs", "250"),
             ("accent", "red; DROP TABLE"),
             ("offline_format", "flac"),
+            ("obs_server_port", "80"),
+            ("nightbot_user_cooldown_min", "100000"),
+            ("nightbot_repeat_min", "99999"),
+            ("offline_parallel", "9"),
         ] {
             conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,?2)", params![k, v]).unwrap();
         }
@@ -1063,6 +1171,10 @@ mod tests {
         assert_eq!(got.eq.preamp, 0, "texto inválido = padrão");
         assert_eq!(got.crossfade_secs, MAX_CROSSFADE_SECS);
         assert_eq!(got.nightbot_max_minutes, MAX_REQUEST_MINUTES);
+        assert_eq!(got.obs_server_port, crate::models::OBS_SERVER_PORT, "porta reservada volta ao padrão");
+        assert_eq!(got.nightbot_user_cooldown_min, crate::models::MAX_USER_COOLDOWN_MINUTES);
+        assert_eq!(got.nightbot_repeat_min, crate::models::MAX_REPEAT_MINUTES);
+        assert_eq!(got.offline_parallel, crate::models::MAX_OFFLINE_PARALLEL);
         assert_eq!(got.reconnect_secs, MAX_RECONNECT_SECS);
         assert_eq!(got.accent, "", "cor inválida = a do tema");
         assert_eq!(got.offline_format, OfflineFormat::Aac);

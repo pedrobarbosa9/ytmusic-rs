@@ -101,15 +101,15 @@ fn settings_nightbot_connect_requires_credentials() {
     h.run();
     assert!(h.state().action.is_none(), "sem Client ID/Secret o botão fica desabilitado");
     if let Dialog::Settings { draft, nightbot, .. } = &mut h.state_mut().dialog {
-        draft.nightbot_client_id = " meu-app ".into();
-        nightbot.secret = "segredo".into();
+        draft.nightbot_client_id = " meu-app-0123456789abcdef ".into();
+        nightbot.secret = "segredo-0123456789abcdef".into();
     }
     h.run();
     h.get_by_label(dialogs::NIGHTBOT_CONNECT).click_accesskit();
     h.run();
     match &h.state().action {
         Some(DialogAction::NightbotConnect { client_id, client_secret, redirect }) => {
-            assert_eq!((client_id.as_str(), client_secret.as_str()), ("meu-app", "segredo"));
+            assert_eq!((client_id.as_str(), client_secret.as_str()), ("meu-app-0123456789abcdef", "segredo-0123456789abcdef"));
             assert_eq!(redirect, crate::models::NIGHTBOT_REDIRECT);
         }
         _ => panic!("esperava NightbotConnect"),

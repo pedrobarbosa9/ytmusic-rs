@@ -163,6 +163,14 @@ pub enum Action {
     ResumeLong,
     /// Fecha o aviso de retomada (continua do ponto atual).
     DismissResume,
+    // ---- v1.7 ----
+    /// "Pular e bloquear" (tela Song Request): bloqueia a música (`artist` = false)
+    /// ou o artista/canal dela, e pula/remove o pedido (índice na fila do app).
+    NightbotBlock { index: usize, artist: bool },
+    /// "Importar lista de músicas" (texto/CSV → playlist nova na conta).
+    OpenImportList,
+    /// Exporta uma playlist fixada (`None` = todas as baixadas) para uma pasta escolhida.
+    ExportOffline { playlist_id: Option<String>, title: String },
 }
 
 impl Action {

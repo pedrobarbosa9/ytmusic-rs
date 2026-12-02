@@ -274,7 +274,7 @@ fn v14_inactive_catalog_state_renders_resume() {
             }
             let pb = sr::Playback::new(&s.view, true, true);
             egui::CentralPanel::default().show(ui, |ui| {
-                sr::show(ui, &mut s.ui, &s.view, &s.nb, pb, s.thumbs.as_mut().unwrap(), &mut s.out);
+                sr::show(ui, &mut s.ui, &s.view, &s.nb, pb, "", s.thumbs.as_mut().unwrap(), &mut s.out);
             });
         },
         state,

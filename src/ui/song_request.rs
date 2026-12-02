@@ -58,6 +58,11 @@ pub const BADGE_CHAT: &str = "PEDIDO DO CHAT";
 pub const BADGE_POOL: &str = "POOL DA COMUNIDADE";
 pub const BADGE_RESERVE: &str = "PLAYLIST RESERVA";
 pub const EMPTY_CHAT: &str = "Nenhum pedido na fila";
+/// v1.7: moderação e áudio do VOD.
+pub const BLOCK: &str = "Bloquear…";
+pub const BLOCK_SONG: &str = "Pular e bloquear esta música";
+pub const BLOCK_ARTIST: &str = "Pular e bloquear o artista/canal";
+pub const VOD_LINK: &str = "Áudio separado para o VOD";
 
 /// Largura mínima da área central para a fila do chat e o pool lado a lado
 /// (colunas de ~340 px). 1280 px com a barra lateral aberta deixa ~990 px (lado a
@@ -278,7 +283,9 @@ fn status_dot(ui: &mut Ui, on: bool) {
 /// Tela dedicada. Ordem pensada para a live: controles e o que toca agora em
 /// faixas baixas no topo, para a fila do chat aparecer sem rolar já em 1280×720.
 /// `pb` = estado do player (tocando; faixa do catálogo na vez).
-pub fn show(ui: &mut Ui, st: &mut SongRequestUi, view: &PlayerView, nb: &NbStatus, pb: Playback, thumbs: &mut ThumbCache, out: &mut Vec<Action>) {
+/// `output` = saída de áudio escolhida (vazio = padrão do sistema; linha do VOD).
+#[allow(clippy::too_many_arguments)] // estado da tela + dependências do desenho
+pub fn show(ui: &mut Ui, st: &mut SongRequestUi, view: &PlayerView, nb: &NbStatus, pb: Playback, output: &str, thumbs: &mut ThumbCache, out: &mut Vec<Action>) {
     egui::ScrollArea::vertical().id_salt("song-request").auto_shrink([false, false]).show(ui, |ui| {
         ui.add_space(14.0);
         if nb.user.is_none() {
@@ -287,7 +294,7 @@ pub fn show(ui: &mut Ui, st: &mut SongRequestUi, view: &PlayerView, nb: &NbStatu
             disconnected(ui, out);
             return;
         }
-        header(ui, nb);
+        header(ui, nb, output, out);
         ui.add_space(10.0);
         controls(ui, view, nb, pb.catalog, out);
         ui.add_space(10.0);
@@ -339,7 +346,7 @@ fn disconnected(ui: &mut Ui, out: &mut Vec<Action>) {
 }
 
 /// Título + conta e estado dos pedidos na mesma linha (erro do Nightbot abaixo).
-fn header(ui: &mut Ui, nb: &NbStatus) {
+fn header(ui: &mut Ui, nb: &NbStatus, output: &str, out: &mut Vec<Action>) {
     let user = nb.user.as_deref().unwrap_or_default();
     let mut text = format!("Conectado como {user}");
     if nb.active {
@@ -360,6 +367,26 @@ fn header(ui: &mut Ui, nb: &NbStatus) {
         ui.add_space(4.0);
         ui.add(egui::Label::new(egui::RichText::new(format!("⚠  {n}")).font(theme::font(13.0)).color(theme::warning())).wrap());
     }
+    // v1.7: pedidos recusados pela moderação / de outro serviço (somem em ~3 min).
+    for n in nb.ignored_recent(std::time::Instant::now()) {
+        ui.add_space(2.0);
+        ui.add(egui::Label::new(egui::RichText::new(format!("⚠  {n}")).font(theme::font(13.0)).color(theme::warning())).wrap());
+    }
+    // v1.7: por onde a música sai (separar do VOD da Twitch).
+    ui.add_space(2.0);
+    ui.horizontal_wrapped(|ui| {
+        let device = if output.is_empty() { crate::ui::dialogs::DEFAULT_DEVICE } else { output };
+        let text = match crate::ui::dialogs::virtual_cable_kind(output) {
+            Some(kind) => format!("Saída: {device} ({kind})"),
+            None => format!("Saída: {device}"),
+        };
+        ui.add(egui::Label::new(egui::RichText::new(text).font(theme::font(12.0)).color(theme::text_dim())).wrap());
+        let link = egui::Button::new(egui::RichText::new(VOD_LINK).font(theme::font(12.0)).color(theme::text_dim()).underline()).frame(false);
+        let r = ui.add(link).on_hover_text("Configurações → Integrações: como mandar a música por um cabo virtual e deixá-la fora da faixa do VOD");
+        if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+            out.push(Action::OpenNightbotSettings);
+        }
+    });
 }
 
 /// Cabeçalho de controle da live: estado da sessão (destacado, com "Retomar"
@@ -482,20 +509,45 @@ fn now_playing(ui: &mut Ui, view: &PlayerView, thumbs: &mut ThumbCache, out: &mu
         }
     });
     let wide = ui.available_width() >= SPLIT_MIN_W;
+    let artist = cur.artist.clone();
     let actions = |ui: &mut Ui, out: &mut Vec<Action>| {
         let small = |t: &str| egui::Button::new(egui::RichText::new(t).font(theme::font(13.0))).corner_radius(14).min_size(vec2(0.0, 30.0));
-        // Na ordem do layout (larga = da direita para a esquerda).
+        // Na ordem do layout (larga = da direita para a esquerda); `None` = menu de bloqueio.
         let mut buttons = [
-            (SKIP, "Próxima: o pedido sai do Nightbot e não entra no pool", Action::SkipCurrent),
-            (SKIP_UNPOOL, "Pula e impede que esta música volte pelo pool da comunidade", Action::NightbotSkipUnpool(i)),
-            (LYRICS, "Abre a aba Letras no painel lateral", Action::OpenLyrics),
+            Some((SKIP, "Próxima: o pedido sai do Nightbot e não entra no pool", Action::SkipCurrent)),
+            Some((SKIP_UNPOOL, "Pula e impede que esta música volte pelo pool da comunidade", Action::NightbotSkipUnpool(i))),
+            None,
+            Some((LYRICS, "Abre a aba Letras no painel lateral", Action::OpenLyrics)),
         ];
         if wide {
             buttons.reverse();
         }
-        for (text, hint, action) in buttons {
-            if ui.add(small(text)).on_hover_text(hint).clicked() {
-                out.push(action);
+        for b in buttons {
+            match b {
+                Some((text, hint, action)) => {
+                    if ui.add(small(text)).on_hover_text(hint).clicked() {
+                        out.push(action);
+                    }
+                }
+                None => {
+                    let resp = ui.add(small(BLOCK)).on_hover_text("Pula e bloqueia a música ou o artista: pedidos dele passam a ser ignorados (com aviso nesta tela)");
+                    egui::Popup::from_toggle_button_response(&resp)
+                        .id(egui::Id::unique("sr-block-menu"))
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|ui| {
+                            ui.set_min_width(220.0);
+                            if ui.button(BLOCK_SONG).clicked() {
+                                out.push(Action::NightbotBlock { index: i, artist: false });
+                                egui::Popup::close_all(ui.ctx());
+                            }
+                            let can_artist = !crate::models::artist_key(&artist).is_empty();
+                            let label = if can_artist { format!("{BLOCK_ARTIST} \"{artist}\"") } else { BLOCK_ARTIST.to_owned() };
+                            if ui.add_enabled(can_artist, egui::Button::new(label)).clicked() {
+                                out.push(Action::NightbotBlock { index: i, artist: true });
+                                egui::Popup::close_all(ui.ctx());
+                            }
+                        });
+                }
             }
         }
     };
@@ -505,7 +557,7 @@ fn now_playing(ui: &mut Ui, view: &PlayerView, thumbs: &mut ThumbCache, out: &mu
             let (r, _) = ui.allocate_exact_size(vec2(64.0, 64.0), Sense::hover());
             thumb(ui, thumbs, cur.thumbnail.as_deref(), r, 6);
             ui.add_space(4.0);
-            let text_w = if wide { (ui.available_width() - 400.0).max(160.0) } else { ui.available_width() };
+            let text_w = if wide { (ui.available_width() - 470.0).max(160.0) } else { ui.available_width() };
             // "Tocando agora" só quando cabe com o selo e quem pediu (o selo basta).
             let room = text_w >= 360.0;
             ui.allocate_ui_with_layout(vec2(text_w, 64.0), egui::Layout::top_down(egui::Align::Min), |ui| {
@@ -687,7 +739,7 @@ fn chat_section(ui: &mut Ui, chat: &[usize], view: &PlayerView, nb: &NbStatus, s
         let img = Rect::from_min_size(pos2(rect.left() + 40.0, rect.top() + 8.0), vec2(40.0, 40.0));
         thumb(ui, thumbs, t.thumbnail.as_deref(), img, 4);
         let x = img.right() + 10.0;
-        let buttons_w = 2.0 * 32.0 + 4.0;
+        let buttons_w = 3.0 * 32.0 + 8.0;
         let dur = t.duration.map(fmt_duration).unwrap_or_default();
         let dur_w = if dur.is_empty() { 0.0 } else { 44.0 };
         let w = (rect.right() - x - buttons_w - dur_w - 8.0).max(40.0);
@@ -708,13 +760,18 @@ fn chat_section(ui: &mut Ui, chat: &[usize], view: &PlayerView, nb: &NbStatus, s
             );
         }
         let remove = Rect::from_center_size(pos2(rect.right() - 16.0, rect.center().y), vec2(30.0, 30.0));
-        let promote = remove.translate(vec2(-34.0, 0.0));
+        let block = remove.translate(vec2(-34.0, 0.0));
+        let promote = block.translate(vec2(-34.0, 0.0));
         // Só quem ainda espera na fila do Nightbot (o `_currentSong` já é o 1º).
         let can_promote = k > 0 && req.source == RequestSource::Queue;
         let id = egui::Id::unique(("sr-chat", &req.id));
         let pr = row_button(ui, promote, id.with("promote"), "⬆", format!("Promover para o topo: {}", t.title), can_promote);
         if pr.on_hover_text("Promover para o topo da fila do Nightbot").clicked() {
             out.push(Action::NightbotPromote(req.id.clone()));
+        }
+        let bl = row_button(ui, block, id.with("block"), "🚫", format!("{BLOCK_SONG}: {}", t.title), true);
+        if bl.on_hover_text("Remove o pedido e bloqueia a música: pedidos dela passam a ser ignorados").clicked() {
+            out.push(Action::NightbotBlock { index: i, artist: false });
         }
         let rm = row_button(ui, remove, id.with("remove"), "✖", format!("Remover da fila: {}", t.title), true);
         if rm.on_hover_text("Remover da fila (sai do Nightbot também)").clicked() {

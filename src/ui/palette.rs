@@ -126,6 +126,7 @@ pub fn commands(c: &Ctx<'_>) -> Vec<Command> {
         v.push(cmd(go, "Biblioteca", Action::Navigate(Route::Library(LibraryTab::Playlists)), false));
         v.push(cmd(go, "Músicas curtidas", Action::Navigate(Route::Library(LibraryTab::LikedSongs)), false));
         v.push(cmd(go, "Envios (músicas enviadas)", Action::Navigate(Route::Library(LibraryTab::Uploads)), false));
+        v.push(cmd(go, "Importar lista de músicas", Action::OpenImportList, false));
     }
     v.push(cmd(go, "Downloads", Action::Navigate(Route::Library(LibraryTab::Downloads)), false));
     v.push(cmd(go, "Estatísticas", Action::Navigate(Route::Library(LibraryTab::Stats)), false));

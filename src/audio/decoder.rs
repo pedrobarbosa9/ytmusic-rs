@@ -728,6 +728,129 @@ mod live_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// v1.7 ao vivo: 2 downloads em paralelo (AAC e Opus), exportação da playlist com
+    /// metadados e capa (`.m4a` + `.opus` que decodificam) e conversão para AAC.
+    /// `cargo test live_offline_v17 -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_offline_v17_parallel_export_convert() {
+        use crate::models::{AudioQuality, OfflineFormat, Settings, Track};
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = std::env::temp_dir().join(format!("ytm-live-v17-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out = dir.join("export");
+        std::fs::create_dir_all(&out).unwrap();
+        let store = Arc::new(crate::cache::store::Store::in_memory(1).unwrap());
+        let http = crate::api::build_http_client().unwrap();
+        let api = Arc::new(crate::api::innertube::InnerTube::new(http, "pt", "BR"));
+        rt.block_on(api.bootstrap()).expect("bootstrap");
+        let resolver = Arc::new(crate::audio::resolver::Resolver::new(store.clone()));
+        let off = crate::offline::Offline::new(store.clone(), dir.join("off"), api, resolver, rt.handle().clone(), Arc::new(|| {}));
+        let track = |id: &str, title: &str, artist: &str| Track {
+            video_id: id.into(),
+            title: title.into(),
+            artist: artist.into(),
+            album: Some("Álbum de Teste".into()),
+            thumbnail: Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")),
+            ..Default::default()
+        };
+        let wait = |what: &str| {
+            let t0 = std::time::Instant::now();
+            let mut peak = 0;
+            while off.status().queued > 0 && t0.elapsed() < Duration::from_secs(240) {
+                peak = peak.max(off.status().active_count);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            println!("{what}: {:.1} s, até {peak} em paralelo, avisos {:?}", t0.elapsed().as_secs_f32(), off.take_notices());
+            peak
+        };
+        let a = track("OPf0YbXqDm0", "Uptown Funk", "Mark Ronson");
+        let b = track("kJQP7kiw5Fk", "Despacito", "Luis Fonsi");
+        let c = track("9bZkp7q19f0", "Gangnam Style", "PSY");
+        // AAC: duas faixas ao mesmo tempo (padrão 2).
+        off.set_settings(Settings { quality: AudioQuality::Medium, offline_format: OfflineFormat::Aac, offline_parallel: 2, ..Default::default() });
+        off.download(vec![a.clone(), c.clone()], Some(("PLv17".into(), "Lista: v1.7".into())));
+        let peak = wait("AAC");
+        assert_eq!(peak, 2, "dois downloads simultâneos");
+        // Verificação anti-robô esporádica do YouTube (anônimo): uma nova tentativa.
+        let missing: Vec<Track> = [&a, &c].into_iter().filter(|t| !off.is_downloaded(&t.video_id)).cloned().collect();
+        if !missing.is_empty() {
+            off.download(missing, None);
+            wait("AAC (nova tentativa)");
+        }
+        off.set_settings(Settings { quality: AudioQuality::Medium, offline_format: OfflineFormat::Opus, offline_parallel: 2, ..Default::default() });
+        off.download(vec![b.clone()], None);
+        wait("Opus");
+        store.offline_pin("PLv17", "Lista: v1.7", &[a.video_id.clone(), b.video_id.clone(), c.video_id.clone()]).unwrap();
+        assert_eq!(off.convert_candidates(OfflineFormat::Opus).len(), 2);
+        off.export(Some("PLv17".into()), "Lista: v1.7".into(), out.clone());
+        let t0 = std::time::Instant::now();
+        let notices = loop {
+            let n = off.take_notices();
+            if !n.is_empty() || t0.elapsed() > Duration::from_secs(60) {
+                break n;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        println!("exportação: {notices:?}");
+        assert!(notices.iter().any(|n| n.starts_with("3 faixas exportadas para \"Lista v1.7\"")), "{notices:?}");
+        let folder = out.join("Lista v1.7");
+        let mut names: Vec<String> = std::fs::read_dir(&folder).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        println!("{names:?}");
+        assert_eq!(names, ["01 - Mark Ronson - Uptown Funk.m4a", "02 - Luis Fonsi - Despacito.opus", "03 - PSY - Gangnam Style.m4a"]);
+        for n in &names {
+            let p = folder.join(n);
+            let bytes = std::fs::read(&p).unwrap();
+            if n.ends_with(".m4a") {
+                assert!(bytes.windows(4).any(|w| w == b"ilst") && bytes.windows(4).any(|w| w == b"covr"), "{n}: ilst com capa");
+            } else {
+                let s = String::from_utf8_lossy(&bytes[..bytes.len().min(400_000)]).into_owned();
+                assert!(s.contains("TITLE=Despacito") && s.contains("ALBUM=Álbum de Teste") && s.contains("METADATA_BLOCK_PICTURE="), "{n}: OpusTags");
+            }
+            // Os tags são lidos pelo symphonia (o mesmo que tocaria o arquivo).
+            let src = std::fs::File::open(&p).unwrap();
+            let mss = MediaSourceStream::new(Box::new(src), Default::default());
+            let mut probed = symphonia::default::get_probe().format(&Hint::new(), mss, &FormatOptions::default(), &MetadataOptions::default()).unwrap();
+            let mut tags: Vec<String> = Vec::new();
+            if let Some(m) = probed.metadata.get() {
+                if let Some(r) = m.current() {
+                    tags.extend(r.tags().iter().map(|t| format!("{:?}={}", t.std_key, t.value)));
+                }
+            }
+            if let Some(r) = probed.format.metadata().current() {
+                tags.extend(r.tags().iter().map(|t| format!("{:?}={}", t.std_key, t.value)));
+                assert!(!r.visuals().is_empty(), "{n}: capa visível ao symphonia");
+            }
+            println!("{n}: {tags:?}");
+            assert!(tags.iter().any(|t| t.contains("TrackTitle")), "{n}: título lido");
+            let sf = StreamFile::local(p.clone()).unwrap();
+            let mut at = open_track(1, sf, 0, None, 1.0, &shared()).unwrap_or_else(|e| panic!("{n}: não abre: {e:#}"));
+            let (mut frames, mut peak) = (0u64, 0f32);
+            while frames < 5 * at.rate as u64 {
+                match decode_chunk(&mut at, 0) {
+                    Ok(Step::Chunk(c)) => {
+                        frames += (c.data.len() / c.channels as usize) as u64;
+                        peak = c.data.iter().fold(peak, |p, s| p.max(s.abs()));
+                    }
+                    Ok(Step::Eof) => break,
+                    Err(e) => panic!("{n}: falha ao decodificar: {e:#}"),
+                }
+            }
+            assert!(peak > 0.05 && frames >= 4 * at.rate as u64, "{n}: áudio");
+        }
+        // Conversão: a Opus volta para AAC; fixação e índice ficam.
+        off.set_settings(Settings { quality: AudioQuality::Medium, offline_format: OfflineFormat::Aac, offline_parallel: 3, ..Default::default() });
+        assert_eq!(off.convert(OfflineFormat::Aac), 1);
+        wait("conversão");
+        let (p, _) = off.local_file(&b.video_id).expect("convertida");
+        assert_eq!(p.extension().unwrap(), "m4a");
+        assert!(!p.with_extension("webm").exists(), "arquivo antigo apagado");
+        assert!(off.convert_candidates(OfflineFormat::Aac).is_empty());
+        assert_eq!(off.playlist_tracks("PLv17").len(), 3, "fixação preservada");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Pipeline real completo como o app: faixas da Início -> yt-dlp (anônimo e, se houver
     /// sessão salva, com a conta) -> download progressivo -> sondagem e 3 s decodificados,
     /// nas 3 qualidades. `cargo test live_pipeline -- --ignored --nocapture`

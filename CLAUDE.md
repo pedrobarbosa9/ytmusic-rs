@@ -1,6 +1,6 @@
 # ytmusic-rs — guia rápido
 
-Cliente desktop nativo do YouTube Music em Rust, só para **Windows** (x64, CRT estático). InnerTube `WEB_REMIX` + egui 0.37/glow + symphonia/libopus + cpal (saída escolhida com pausa se desconectar, reamostragem Hermite, EQ de 10 bandas, crossfade até 12 s, velocidade 0,5–2,0× no passo do reamostrador, visualizador opcional pós-EQ, arquivos locais do PC) + yt-dlp/deno + integração do Windows (SMTC, botões/progresso na barra de tarefas, impedir suspensão, bandeja, atalhos globais, autostart; auxiliares do pacote em `bin/`) + Nightbot Song Request (atrás do trait `SongRequestProvider`; ativo por contexto, sem interruptor) + arquivos para o OBS + estatísticas locais, offline AAC/Opus, diagnóstico e atualizador assistido (`update/`: `.zip` + `.sha256` da release, troca `.exe`→`.old`) + v1.6: tela Tocando agora/karaokê (`ui/now_playing.rs`), paleta Ctrl+K (`ui/palette.rs`), tema Claro e "Seguir tema do Windows" (`os/appearance.rs`), aba Envios e retomada de faixas longas. **v1.6.0** em `github.com/pedrobarbosa9/ytmusic-rs`, branch `main`. **UI, mensagens, comentários e commits em pt-BR.**
+Cliente desktop nativo do YouTube Music em Rust, só para **Windows** (x64, CRT estático). InnerTube `WEB_REMIX` + egui 0.37/glow + symphonia/libopus + cpal (saída escolhida com pausa se desconectar, reamostragem Hermite, EQ de 10 bandas, crossfade até 12 s, velocidade 0,5–2,0× no passo do reamostrador, visualizador opcional pós-EQ, arquivos locais do PC) + yt-dlp/deno + integração do Windows (SMTC, botões/progresso na barra de tarefas, impedir suspensão, bandeja, atalhos globais, autostart; auxiliares do pacote em `bin/`) + Nightbot Song Request (atrás do trait `SongRequestProvider`; ativo por contexto, sem interruptor) + arquivos para o OBS + estatísticas locais, offline AAC/Opus, diagnóstico e atualizador assistido (`update/`: `.zip` + `.sha256` da release, troca `.exe`→`.old`) + v1.6: tela Tocando agora/karaokê (`ui/now_playing.rs`), paleta Ctrl+K (`ui/palette.rs`), tema Claro e "Seguir tema do Windows" (`os/appearance.rs`), aba Envios e retomada de faixas longas + v1.7: servidor local opcional do OBS só em `127.0.0.1` (`ext/obs_server.rs`), moderação do Song Request (`nightbot/moderation.rs`, tabela `nightbot_blacklist`), downloads offline em paralelo/conversão/exportação com tags (`offline/{tags,export}.rs`) e importação de lista por texto/CSV (`api/import.rs`). **v1.7.0** em `github.com/pedrobarbosa9/ytmusic-rs`, branch `main`. **UI, mensagens, comentários e commits em pt-BR.**
 
 ## Contexto sob demanda
 
@@ -26,15 +26,15 @@ O mapa técnico completo está em `docs/ai/technical-map.md` (~380 linhas longas
 
 | Módulo (`src/`) | Responsabilidade |
 |---|---|
-| `api/` | InnerTube (`client.rs`, `parser.rs`), LRCLIB, cache de letras, `retry.rs` |
+| `api/` | InnerTube (`client.rs`, `parser.rs`), LRCLIB, cache de letras, `retry.rs`, importação de lista (`import.rs`) |
 | `audio/` | controlador da fila (`controller.rs`), motor, decodificador, saída cpal, EQ, download (`stream.rs`), yt-dlp (`resolver.rs`), arquivos do PC (`local.rs`), anel/FFT do visualizador (`visualizer.rs`) |
 | `auth/` | sessão Google (DPAPI/ACL), login WebView2, importação do Firefox |
-| `nightbot/` | API, OAuth loopback, token, `provider.rs`, `sync.rs` (pedidos/pool) |
-| `cache/`, `offline/`, `ext/` | SQLite, downloads offline, histórico, `now_playing.*`, OBS |
+| `nightbot/` | API, OAuth loopback, token, `provider.rs`, `sync.rs` (pedidos/pool), `moderation.rs` (blacklist, cooldown, anti-repetição) |
+| `cache/`, `offline/`, `ext/` | SQLite, downloads offline (paralelo, conversão, exportação com tags), histórico, `now_playing.*`, OBS (arquivos e servidor local `obs_server.rs`) |
 | `update/` | atualizador assistido: download com allowlist por salto, SHA-256, zip seguro (`zip.rs`), troca de binários/reinício (`apply.rs`) |
 | `os/` | SMTC, bandeja, janela (`SW_HIDE`), barra de tarefas (`taskbar.rs`), impedir suspensão (`power.rs`), atalhos, Discord, autostart, instância única |
 | `ui/` | `app.rs` (estado e despacho), telas em `pages/`, `song_request.rs` (tela/pílula/cartão do Nightbot), `now_playing.rs` (Tocando agora), `palette.rs` (Ctrl+K), `dialogs.rs`, `theme.rs`, `widgets.rs` |
-| `util/` | `redact`, `validate`, `net`, `fsx`, `sysinfo` |
+| `util/` | `redact`, `validate`, `net`, `fsx`, `sysinfo`, `b64` |
 
 Regras por caminho (carregadas sozinhas ao tocar nos arquivos): `.claude/rules/{audio,nightbot,security,ui}.md`. Skills: `release-windows` (empacotar e publicar) e `security-audit` (checklist antes de release/push).
 
@@ -50,14 +50,14 @@ Regras por caminho (carregadas sozinhas ao tocar nos arquivos): `.claude/rules/{
 ## Comandos principais
 
 ```powershell
-cargo test                                           # 391 offline; os 50 #[ignore] exigem rede, yt-dlp, dispositivo de áudio, a área de transferência real ou CONTA REAL (Google ou Nightbot)
+cargo test                                           # 417 offline; os 52 #[ignore] exigem rede, yt-dlp, dispositivo de áudio, a área de transferência real ou CONTA REAL (Google ou Nightbot)
 cargo clippy --all-targets -- -D warnings            # obrigatório limpo
 cargo build --release                                # com Opus (precisa do cmake do VS Build Tools 2022)
 cargo build --release --no-default-features          # sem libopus/cmake (Economia volta ao AAC-LC)
 ```
 
 - Testes ao vivo: `cargo test <nome> -- --ignored --nocapture` (lista completa no §1). Os `live_auth*` e o `live_nightbot_v16_current_song_on_the_real_api` mexem na conta real do usuário (desfazem as mutações): só rode quando pedido.
-- Filtros úteis: `qa_`, `nightbot`, `layout_`, `v12_`, `v13_`, `v131_`, `v132_`, `v133_`, `v134_`, `v135_`, `v14_`, `v141_`, `v15_`, `v16_`, `update`, `chaos`, `retry`, `local_stats`, `offline`.
+- Filtros úteis: `qa_`, `nightbot`, `layout_`, `v12_`, `v13_`, `v131_`, `v132_`, `v133_`, `v134_`, `v135_`, `v14_`, `v141_`, `v15_`, `v16_`, `v17_`, `update`, `chaos`, `retry`, `local_stats`, `offline`.
 - Release: skill `release-windows` (sempre com `YTMUSIC_DISCORD_APP_ID=1576937265693855836` no ambiente).
 - Shell desta máquina: heredoc com crases quebra o wrapper do Bash — para edições por script, grave um `.py` com Write; `.ps1` com acentos precisa de BOM UTF-8; nunca compile dentro do scratchpad (caminho > 260 quebra o cmake).
 
@@ -72,4 +72,5 @@ cargo build --release --no-default-features          # sem libopus/cmake (Econom
 - **Song Request por contexto**: toda reprodução iniciada fora da tela Song Request passa por `YtmApp::sr_leave_for_catalog` **antes** do `PlayerCmd` (caminho novo de reprodução = chamar também; v1.6: arquivos do PC em `on_local_files`). Nada de interruptor salvo: `NbCmd::Activate` é estado de sessão.
 - **Faixa local (v1.6)**: `Track.local_path` + `video_id` `local:<hash>` (nunca um id do YouTube): sem `next`, like, playlist, download, link, histórico local nem pré-resolução; toca por `MediaSource::File` no passo 0 do `spawn_resolve`.
 - **Atualizador**: só baixa por `update::client()` (allowlist `validate::is_allowed_update_download` em cada salto), confere SHA-256 em tempo constante antes de extrair e só instala `update::PACKAGE_FILES`; o GitHub hoje redireciona para `release-assets.githubusercontent.com`.
+- **Servidor do OBS (v1.7)**: desligado por padrão; bind só em `127.0.0.1`, `Host` único e exato (`127.0.0.1|localhost:<porta>`), só `GET`/`HEAD` sem corpo em caminhos exatos, `Cache-Control: no-store` + CSP, sem CORS e **nenhuma rota que escreva**. Rota nova = teste em `v17_obs_*`.
 - **Git**: commits no `main` com a identidade noreply do repositório e a linha `Co-Authored-By` da sessão; nunca versione `*.dat`, `*.db`, cookies, logs, dumps de `YTM_DUMP_DIR` ou `.claude/settings.local.json`.

@@ -50,6 +50,9 @@ pub trait SongRequestProvider: Send + 'static {
     fn make_current(&mut self, id: &str, promote: bool) -> impl Future<Output = Result<(), NbError>> + Send;
     /// Alguns itens aleatórios da playlist reserva do serviço.
     fn reserve_random(&mut self) -> impl Future<Output = Result<Vec<QueueItem>, NbError>> + Send;
+    /// v1.7 ("Testar conexão"): confere a credencial atual no serviço e devolve o
+    /// nome do canal; escopo faltando = `Err(NbError::Status(403, …))`.
+    fn verify(&mut self) -> impl Future<Output = Result<String, NbError>> + Send;
 }
 
 pub type TokenSaver = Box<dyn Fn(&NightbotAuth) + Send + Sync>;
@@ -210,4 +213,22 @@ impl SongRequestProvider for NightbotProvider {
     async fn reserve_random(&mut self) -> Result<Vec<QueueItem>, NbError> {
         self.with_token(|api, t| async move { api.playlist_random(&t).await }).await
     }
+
+    async fn verify(&mut self) -> Result<String, NbError> {
+        let (name, scopes) = self.with_token(|api, t| async move { api.me_info(&t).await }).await?;
+        let missing = missing_scopes(&scopes);
+        if !missing.is_empty() {
+            return Err(NbError::Status(403, format!("token sem o escopo {} (reconecte para autorizar de novo)", missing.join(", "))));
+        }
+        Ok(name)
+    }
+}
+
+/// Escopos de [`super::api::SCOPES`] que faltam (lista vazia na resposta = não
+/// informada: não reclama).
+pub fn missing_scopes(granted: &[String]) -> Vec<&'static str> {
+    if granted.is_empty() {
+        return Vec::new();
+    }
+    super::api::SCOPES.split(' ').filter(|s| !granted.iter().any(|g| g == s)).collect()
 }

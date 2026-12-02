@@ -66,6 +66,8 @@ pub struct QueueItem {
     pub duration: Option<Duration>,
     /// `user.displayName` (ou `name`); `None` em itens da playlist reserva.
     pub user: Option<String>,
+    /// v1.7: `track.provider` em minúsculas (`youtube`, `soundcloud`…; ≤ 20 caracteres).
+    pub provider: String,
 }
 
 impl QueueItem {
@@ -127,7 +129,8 @@ pub fn parse_item(v: &Value) -> Option<QueueItem> {
     if title.is_empty() {
         title = video_id.clone().unwrap_or_else(|| "Pedido sem título".into());
     }
-    Some(QueueItem { id: id.to_owned(), video_id, title, artist: text(track.get("artist"), 120), duration, user })
+    let provider = provider.chars().filter(char::is_ascii_alphanumeric).take(20).collect::<String>().to_ascii_lowercase();
+    Some(QueueItem { id: id.to_owned(), video_id, title, artist: text(track.get("artist"), 120), duration, user, provider })
 }
 
 /// Resposta de `GET /1/song_requests/queue` (tolerante a campos ausentes).
@@ -288,6 +291,22 @@ impl NightbotApi {
     pub async fn playlist_random(&self, token: &str) -> Result<Vec<QueueItem>, NbError> {
         let v = self.call(reqwest::Method::GET, "/1/song_requests/playlist?sort_by=random&limit=10", token).await?;
         Ok(parse_playlist(&v).into_iter().filter(|i| i.video_id.is_some()).collect())
+    }
+
+    /// v1.7 ("Testar conexão"): nome de exibição e escopos concedidos ao token.
+    pub async fn me_info(&self, token: &str) -> Result<(String, Vec<String>), NbError> {
+        let v = self.call(reqwest::Method::GET, "/1/me", token).await?;
+        let user = v.get("user");
+        let mut name = text(user.and_then(|u| u.get("displayName")), 40);
+        if name.is_empty() {
+            name = text(user.and_then(|u| u.get("name")), 40);
+        }
+        let scopes = v
+            .pointer("/authorization/scopes")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(|s| s.chars().filter(|c| !c.is_control()).take(40).collect()).take(20).collect())
+            .unwrap_or_default();
+        Ok((name, scopes))
     }
 
     /// Nome de exibição da conta conectada.

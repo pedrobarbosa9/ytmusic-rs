@@ -1,0 +1,43 @@
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{background:transparent;overflow:hidden;height:100%}
+body{font-family:"Segoe UI",system-ui,-apple-system,Roboto,Arial,sans-serif;color:#fff;
+  --bg:rgba(15,15,18,.82);--dim:rgba(255,255,255,.72);--track:rgba(255,255,255,.2);--accent:#ff4e45;--pill:rgba(255,78,69,.22)}
+body.claro{color:#111;--bg:rgba(255,255,255,.9);--dim:rgba(0,0,0,.62);--track:rgba(0,0,0,.14);--pill:rgba(255,78,69,.16)}
+#np{position:absolute;inset:0;display:flex;align-items:center;opacity:0;transition:opacity .45s ease}
+#np.on{opacity:1}
+#np.troca .txt{animation:entra .5s ease both}
+@keyframes entra{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+.box{display:flex;align-items:center;width:100%;height:100%;background:var(--bg);overflow:hidden;position:relative}
+#cover{flex:none;object-fit:cover;background:var(--track)}
+#cover.sem{visibility:hidden}
+.txt{flex:1;min-width:0;display:flex;flex-direction:column}
+#title,#artist,#req{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#title{font-weight:700}
+#artist{color:var(--dim)}
+#req{align-self:flex-start;max-width:100%;color:inherit;background:var(--pill);border-radius:999px;font-weight:600}
+#req:empty{display:none}
+.prog{display:flex;align-items:center;gap:.6em;color:var(--dim);font-variant-numeric:tabular-nums}
+.trk{flex:1;height:.32em;border-radius:999px;background:var(--track);overflow:hidden}
+#bar{height:100%;width:100%;background:var(--accent);transform-origin:left;transform:scaleX(0)}
+#np.pausa #bar{opacity:.55}
+/* Modelo "cartao": capa grande + texto; escala com a altura da fonte do OBS. */
+body.m-cartao{font-size:clamp(12px,min(7.2vh,4.2vw),40px)}
+body.m-cartao .box{border-radius:.9em;padding:.7em;gap:.85em}
+body.m-cartao #cover{height:100%;aspect-ratio:1;border-radius:.55em}
+body.m-cartao .txt{gap:.28em}
+body.m-cartao #title{font-size:1.12em}
+body.m-cartao #artist{font-size:.86em}
+body.m-cartao #req{font-size:.7em;padding:.18em .7em}
+body.m-cartao .prog{font-size:.66em;margin-top:.2em}
+/* Modelo "barra": faixa fina (lower third) com a linha de progresso embaixo. */
+body.m-barra{font-size:clamp(11px,min(34vh,2.6vw),30px)}
+body.m-barra .box{padding:0 .8em 0 .35em;gap:.7em;border-radius:.4em}
+body.m-barra #cover{height:78%;aspect-ratio:1;border-radius:.3em}
+body.m-barra .txt{flex-direction:row;align-items:baseline;gap:.6em}
+body.m-barra #title{flex:0 1 auto}
+body.m-barra #artist{flex:0 1 auto;font-size:.85em}
+body.m-barra #artist::before{content:"— "}
+body.m-barra #req{margin-left:auto;align-self:center;font-size:.72em;padding:.12em .65em}
+body.m-barra .prog{position:absolute;left:0;right:0;bottom:0}
+body.m-barra .prog span{display:none}
+body.m-barra .trk{height:3px;border-radius:0;background:transparent}

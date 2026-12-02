@@ -74,7 +74,7 @@ pub fn write_json(path: &Path, text: &str) {
 }
 
 /// Garante JPEG (as capas do YouTube às vezes vêm em WebP/PNG).
-fn to_jpeg(bytes: Vec<u8>) -> anyhow::Result<Vec<u8>> {
+pub fn to_jpeg(bytes: Vec<u8>) -> anyhow::Result<Vec<u8>> {
     if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         return Ok(bytes);
     }
@@ -84,16 +84,15 @@ fn to_jpeg(bytes: Vec<u8>) -> anyhow::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Copia a capa da faixa (cache SQLite; senão baixa do CDN permitido) para `dest`.
-pub async fn write_cover(http: reqwest::Client, store: Arc<Store>, thumbnail: Option<String>, dest: PathBuf) {
-    let Some(url) = thumbnail.filter(|u| is_allowed_image_url(u)) else {
-        fsx::remove_plain(&dest);
-        return;
-    };
-    let sized = sized_thumb(&url, COVER_PX);
+/// Capa da faixa em JPEG (cache SQLite; senão baixa do CDN permitido, ≤ 4 MB).
+/// `None` = sem capa (URL fora da allowlist) ou falha. Usada pelos arquivos do OBS,
+/// pelo servidor local (v1.7) e pela exportação offline.
+pub async fn cover_jpeg(http: &reqwest::Client, store: &Arc<Store>, thumbnail: Option<&str>) -> Option<Vec<u8>> {
+    let url = thumbnail.filter(|u| is_allowed_image_url(u))?;
+    let sized = sized_thumb(url, COVER_PX);
     let key = cover_key(&sized, COVER_PX);
     let cached = {
-        let (s, k) = (store.clone(), key.clone());
+        let (s, k) = (Arc::clone(store), key.clone());
         tokio::task::spawn_blocking(move || s.cover_get(&k)).await.ok().flatten()
     };
     let bytes = match cached {
@@ -113,18 +112,30 @@ pub async fn write_cover(http: reqwest::Client, store: Arc<Store>, thumbnail: Op
                     b
                 }
                 Err(e) => {
-                    tracing::debug!("{COVER_NAME}: {}", crate::util::redact::error(&e));
-                    return;
+                    tracing::debug!("capa: {}", crate::util::redact::error(&e));
+                    return None;
                 }
             }
         }
     };
-    let done = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-        let jpg = to_jpeg(bytes)?;
-        fsx::write_atomic(&dest, &jpg)?;
-        Ok(())
-    })
-    .await;
+    match tokio::task::spawn_blocking(move || to_jpeg(bytes)).await {
+        Ok(Ok(jpg)) => Some(jpg),
+        Ok(Err(e)) => {
+            tracing::debug!("capa: {e}");
+            None
+        }
+        Err(_) => None,
+    }
+}
+
+/// Copia a capa da faixa para `dest` (sem capa = apaga o arquivo antigo).
+pub async fn write_cover(http: reqwest::Client, store: Arc<Store>, thumbnail: Option<String>, dest: PathBuf) {
+    if thumbnail.as_deref().is_none_or(|u| !is_allowed_image_url(u)) {
+        fsx::remove_plain(&dest);
+        return;
+    }
+    let Some(jpg) = cover_jpeg(&http, &store, thumbnail.as_deref()).await else { return };
+    let done = tokio::task::spawn_blocking(move || fsx::write_atomic(&dest, &jpg)).await;
     if let Ok(Err(e)) = done {
         tracing::debug!("{COVER_NAME}: {e}");
     }

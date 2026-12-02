@@ -58,6 +58,8 @@ enum Mutation {
     Removed { set_video_id: String },
     Library { playlist_id: String, saved: bool },
     Subscribed(bool),
+    /// v1.7: playlist criada pelo "Importar lista de músicas".
+    Imported { id: String, count: usize },
     /// Parte das músicas já está na playlist de destino: pergunta antes de adicionar.
     Duplicates { playlist_id: String, playlist: String, video_ids: Vec<String>, dups: Vec<String> },
 }
@@ -102,7 +104,17 @@ enum AppMsg {
     LocalFiles { play: bool, tracks: Vec<Track>, skipped: usize },
     /// v1.6: dispositivos de saída para a paleta de comandos.
     Devices(Vec<String>),
+    /// v1.7: arquivo da importação lido (nome, texto normalizado); `None` = cancelado.
+    ImportFile(anyhow::Result<Option<(String, String)>>),
+    /// v1.7: resultado da busca de uma linha da importação.
+    ImportFound { generation: u64, index: usize, found: Option<crate::api::import::Match>, failed: bool },
+    ImportDone { generation: u64 },
+    /// v1.7: pasta da exportação escolhida (`false` = cancelada).
+    ExportStarted(bool),
 }
+
+/// Músicas por chamada ao criar/preencher a playlist importada.
+const IMPORT_CHUNK: usize = 100;
 
 /// Item tocável da música `video_id` de um link colado, montado com a faixa
 /// que o `next` devolveu para ela (o "play" leva a playlist do rádio, então a
@@ -216,6 +228,9 @@ mod v141_app_tests;
 #[cfg(test)]
 #[path = "v16_app_tests.rs"]
 mod v16_app_tests;
+#[cfg(test)]
+#[path = "v17_app_tests.rs"]
+mod v17_app_tests;
 
 pub struct YtmApp {
     rt: Option<tokio::runtime::Runtime>,
@@ -323,6 +338,9 @@ pub struct YtmApp {
     pub(crate) resume_offer: Option<(String, Duration)>,
     /// v1.6: analisador do visualizador (só existe com ele ligado).
     analyzer: Option<crate::audio::visualizer::Analyzer>,
+    /// v1.7: busca da importação em andamento (geração atual + tarefa).
+    import_generation: u64,
+    import_task: Option<AbortHandle>,
 }
 
 /// v1.6: barras do visualizador (barra do player e tela Tocando agora).
@@ -531,6 +549,8 @@ impl YtmApp {
             lyrics_offset: (None, 0),
             resume_offer: None,
             analyzer: None,
+            import_generation: 0,
+            import_task: None,
         };
         // Posição/tamanho da última sessão (só se ainda cabe num monitor conectado).
         if !opts.automated() {
@@ -771,13 +791,92 @@ impl YtmApp {
     }
 
     fn storage_panel(&self) -> dialogs::StoragePanel {
+        let (m4a_tracks, webm_tracks) = self.store.offline_ext_counts();
         dialogs::StoragePanel {
             offline_bytes: self.offline.status().used_bytes,
             offline_tracks: self.offline.tracks().len(),
             covers_bytes: self.store.covers_bytes(),
             unpinned: self.offline.unpinned_count(),
             confirm_remove: false,
+            m4a_tracks,
+            webm_tracks,
         }
+    }
+
+    /// v1.7: busca cada linha da importação (a 1ª sozinha descobre o filtro "Músicas";
+    /// depois 4 por vez). Os resultados chegam um a um por `AppMsg::ImportFound`.
+    fn start_import_search(&mut self) {
+        let Some(Dialog::Import(p)) = &mut self.dialog else { return };
+        let (entries, _) = crate::api::import::parse(&p.text);
+        if entries.is_empty() {
+            p.error = Some("Nenhuma música reconhecida na lista".into());
+            return;
+        }
+        p.rows = entries
+            .iter()
+            .map(|e| dialogs::ImportRow { entry: e.clone(), found: None, done: false, include: false, failed: false })
+            .collect();
+        p.stage = dialogs::ImportStage::Searching;
+        p.error = None;
+        if p.title.trim().is_empty() {
+            p.title = p
+                .source
+                .as_deref()
+                .and_then(|s| std::path::Path::new(s).file_stem())
+                .map(|s| s.to_string_lossy().chars().filter(|c| !matches!(c, '<' | '>')).take(150).collect())
+                .filter(|s: &String| !s.trim().is_empty())
+                .unwrap_or_else(|| "Lista importada".to_owned());
+        }
+        if let Some(t) = self.import_task.take() {
+            t.abort();
+        }
+        self.import_generation += 1;
+        let generation = self.import_generation;
+        let (api, tx, ctx) = (self.api.clone(), self.tx.clone(), self.ctx.clone());
+        let task = self.handle.spawn(async move {
+            let send = |index: usize, r: anyhow::Result<Option<crate::api::import::Match>>| {
+                if let Err(e) = &r {
+                    tracing::warn!("importação: busca falhou: {}", redact::error(e));
+                }
+                let failed = r.is_err();
+                let _ = tx.send(AppMsg::ImportFound { generation, index, found: r.ok().flatten(), failed });
+                window::request_repaint(&ctx);
+            };
+            let mut params = None;
+            let mut rest = entries.into_iter().enumerate();
+            if let Some((i, e)) = rest.next() {
+                let r = crate::api::import::find(&api, &e, &mut params).await;
+                send(i, r);
+            }
+            let sem = Arc::new(tokio::sync::Semaphore::new(4));
+            let mut set = tokio::task::JoinSet::new();
+            for (i, e) in rest {
+                let Ok(permit) = sem.clone().acquire_owned().await else { break };
+                let (api, mut p) = (api.clone(), params.clone());
+                set.spawn(async move {
+                    let _permit = permit;
+                    (i, crate::api::import::find(&api, &e, &mut p).await)
+                });
+                while let Some(Ok((i, r))) = set.try_join_next() {
+                    send(i, r);
+                }
+            }
+            while let Some(res) = set.join_next().await {
+                if let Ok((i, r)) = res {
+                    send(i, r);
+                }
+            }
+            let _ = tx.send(AppMsg::ImportDone { generation });
+            window::request_repaint(&ctx);
+        });
+        self.import_task = Some(task.abort_handle());
+    }
+
+    fn stop_import_search(&mut self) {
+        if let Some(t) = self.import_task.take() {
+            t.abort();
+        }
+        self.import_generation += 1;
     }
 
     /// Resumo sanitizado para "Copiar resumo de diagnóstico".
@@ -1234,6 +1333,51 @@ impl YtmApp {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 AppMsg::LocalFiles { play, tracks, skipped } => self.on_local_files(play, tracks, skipped),
+                AppMsg::ImportFile(result) => {
+                    let Some(Dialog::Import(p)) = &mut self.dialog else { continue };
+                    match result {
+                        Ok(Some((name, text))) => {
+                            p.text = text;
+                            p.source = Some(name);
+                            p.error = None;
+                            p.recount();
+                            if p.count == 0 {
+                                p.error = Some("Nenhuma música reconhecida no arquivo".into());
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => p.error = Some(format!("Não foi possível abrir o arquivo: {}", redact::error(&e))),
+                    }
+                }
+                AppMsg::ImportFound { generation, index, found, failed } => {
+                    if generation != self.import_generation {
+                        continue;
+                    }
+                    if let Some(Dialog::Import(p)) = &mut self.dialog {
+                        if let Some(r) = p.rows.get_mut(index) {
+                            r.include = found.is_some();
+                            r.found = found;
+                            r.failed = failed;
+                            r.done = true;
+                        }
+                    }
+                }
+                AppMsg::ImportDone { generation } => {
+                    if generation != self.import_generation {
+                        continue;
+                    }
+                    self.import_task = None;
+                    if let Some(Dialog::Import(p)) = &mut self.dialog {
+                        if p.stage == dialogs::ImportStage::Searching {
+                            p.stage = dialogs::ImportStage::Review;
+                        }
+                    }
+                }
+                AppMsg::ExportStarted(started) => {
+                    if started {
+                        self.toast("Exportando… um aviso aparece quando terminar");
+                    }
+                }
                 AppMsg::Devices(list) => {
                     self.palette.devices = Some(list);
                     if self.palette.open {
@@ -1665,6 +1809,15 @@ impl YtmApp {
                 self.refresh_playlists();
                 self.navigate(Route::Browse(BrowseTarget::new(format!("VL{id}"))));
             }
+            Mutation::Imported { id, count } => {
+                self.dialog = None;
+                self.toast(match count {
+                    1 => "Playlist criada com 1 música".to_owned(),
+                    n => format!("Playlist criada com {n} músicas"),
+                });
+                self.refresh_playlists();
+                self.navigate(Route::Browse(BrowseTarget::new(format!("VL{id}"))));
+            }
             Mutation::Edited => {
                 self.dialog = None;
                 self.toast("Playlist atualizada");
@@ -1859,7 +2012,9 @@ impl YtmApp {
             ..Default::default()
         };
         let nb = self.nb_status();
-        let nightbot = dialogs::NightbotPanel::new(nb.user, nb.pool);
+        let mut nightbot = dialogs::NightbotPanel::new(nb.user, nb.pool);
+        nightbot.blocked = self.store.blacklist_list();
+        nightbot.test = nb.test;
         let themes = theme::available(&theme::themes_dir()).into_iter().map(|e| (e.id, e.name)).collect();
         let system = dialogs::SystemPanel {
             devices: if cfg!(test) { Vec::new() } else { crate::audio::output::output_devices() },
@@ -1975,6 +2130,64 @@ impl YtmApp {
                     self.handle_action(Action::QueueRemove(i));
                 }
                 self.toast("Pedido pulado e removido do pool");
+            }
+            Action::NightbotBlock { index, artist } => {
+                let (track, current) = {
+                    let v = self.player.view();
+                    (v.queue.items.get(index).cloned(), v.queue.index == Some(index))
+                };
+                let Some(t) = track.filter(|t| t.request.is_some() && crate::util::validate::is_video_id(&t.video_id)) else { return };
+                let (kind, value, label) = if artist {
+                    (crate::models::BlockKind::Artist, t.artist.clone(), t.artist.clone())
+                } else {
+                    (crate::models::BlockKind::Video, t.video_id.clone(), t.title.clone())
+                };
+                if artist && crate::models::artist_key(&t.artist).is_empty() {
+                    self.toast("Esta música não informa o artista/canal: bloqueie só a música");
+                    return;
+                }
+                if !self.store.blacklist_add(kind, &value, &label) {
+                    self.toast("Não foi possível bloquear (lista de bloqueio cheia)");
+                    return;
+                }
+                self.nightbot.send(NbCmd::BlacklistChanged);
+                self.nightbot.send(NbCmd::PoolRemove(t.video_id.clone()));
+                if current {
+                    self.player.send(PlayerCmd::Next);
+                } else {
+                    self.handle_action(Action::QueueRemove(index));
+                }
+                if let Some(Dialog::Settings { nightbot, .. }) = &mut self.dialog {
+                    nightbot.blocked = self.store.blacklist_list();
+                }
+                self.toast(if artist {
+                    format!("Artista \"{}\" bloqueado: pedidos dele são ignorados", t.artist)
+                } else {
+                    format!("\"{}\" bloqueada: pedidos dela são ignorados", t.title)
+                });
+            }
+            Action::OpenImportList => {
+                if !self.logged_in {
+                    self.toast("Entre na sua conta do Google para importar listas como playlist");
+                    self.login.open = true;
+                    return;
+                }
+                self.stop_import_search();
+                self.dialog = Some(Dialog::Import(Box::default()));
+            }
+            Action::ExportOffline { playlist_id, title } => {
+                let off = self.offline.clone();
+                self.spawn(async move {
+                    let picked = tokio::task::spawn_blocking(|| rfd::FileDialog::new().set_title("Escolha a pasta para exportar as músicas").pick_folder())
+                        .await
+                        .ok()
+                        .flatten();
+                    let started = picked.is_some();
+                    if let Some(dest) = picked {
+                        off.export(playlist_id, title, dest);
+                    }
+                    AppMsg::ExportStarted(started)
+                });
             }
             Action::SaveQueueAsPlaylist => {
                 let ids = queue_video_ids(&self.player.view().queue.items);
@@ -2505,7 +2718,70 @@ impl YtmApp {
     fn handle_dialog(&mut self, action: DialogAction) {
         let api = self.api.clone();
         match action {
+            DialogAction::NightbotTest => self.nightbot.send(NbCmd::Test),
+            DialogAction::NightbotUnblock { kind, value } => {
+                self.store.blacklist_remove(kind, &value);
+                self.nightbot.send(NbCmd::BlacklistChanged);
+                if let Some(Dialog::Settings { nightbot, .. }) = &mut self.dialog {
+                    nightbot.blocked = self.store.blacklist_list();
+                }
+                self.toast("Desbloqueado: pedidos com ela voltam a ser aceitos");
+            }
+            DialogAction::CopyObsUrl(url) => {
+                self.ctx.copy_text(url);
+                self.toast("URL do overlay copiada: cole numa fonte Navegador do OBS");
+            }
+            DialogAction::ConvertOffline(format) => {
+                let n = self.offline.convert(format);
+                let name = if format == crate::models::OfflineFormat::Opus { "Opus" } else { "AAC" };
+                self.toast(match n {
+                    0 => format!("Nada para converter: tudo já está em {name}"),
+                    1 => format!("Convertendo 1 faixa para {name} (acompanhe em Biblioteca › Downloads)"),
+                    n => format!("Convertendo {n} faixas para {name} (acompanhe em Biblioteca › Downloads)"),
+                });
+            }
+            DialogAction::ImportPickFile => {
+                self.spawn(async {
+                    let picked = tokio::task::spawn_blocking(|| {
+                        rfd::FileDialog::new().set_title("Abrir lista de músicas").add_filter("Lista de músicas (.csv, .txt)", &["csv", "txt"]).pick_file()
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    let Some(path) = picked else { return AppMsg::ImportFile(Ok(None)) };
+                    let read = tokio::task::spawn_blocking(move || crate::api::import::read_file(&path)).await;
+                    AppMsg::ImportFile(read.unwrap_or_else(|e| Err(anyhow::anyhow!("leitura interrompida: {e}"))).map(Some))
+                });
+            }
+            DialogAction::ImportSearch => self.start_import_search(),
+            DialogAction::ImportCancel | DialogAction::ImportBack => {
+                self.stop_import_search();
+                if let Some(Dialog::Import(p)) = &mut self.dialog {
+                    p.stage = dialogs::ImportStage::Input;
+                    p.rows.clear();
+                    p.error = None;
+                }
+            }
+            DialogAction::ImportCreate { title, privacy, video_ids } => {
+                if !self.logged_in {
+                    if let Some(d) = &mut self.dialog {
+                        d.set_error(Some("Entre na sua conta do Google para criar a playlist".into()));
+                    }
+                    return;
+                }
+                self.mutate(async move {
+                    let first: Vec<String> = video_ids.iter().take(IMPORT_CHUNK).cloned().collect();
+                    let id = api.create_playlist(&title, "", privacy, &first, false).await?;
+                    for chunk in video_ids[first.len()..].chunks(IMPORT_CHUNK) {
+                        api.add_to_playlist(&id, chunk)
+                            .await
+                            .map_err(|e| anyhow::anyhow!("a playlist foi criada, mas parte das músicas não entrou: {}", redact::error(&e)))?;
+                    }
+                    Ok(Mutation::Imported { id, count: video_ids.len() })
+                });
+            }
             DialogAction::Close => {
+                self.stop_import_search();
                 // Cancelar as Configurações desfaz as prévias (tema, equalizador, saída).
                 if let Some(Dialog::Settings { draft, .. }) = &self.dialog {
                     if draft.theme != self.settings.theme
@@ -4241,7 +4517,8 @@ impl eframe::App for YtmApp {
                         let playing =
                             matches!(state, PlaybackState::Playing | PlaybackState::Buffering | PlaybackState::Loading) || view.loading;
                         let pb = song_request::Playback::new(&view, playing, state != PlaybackState::Stopped);
-                        song_request::show(ui, &mut self.song_request, &view, &nb, pb, cx.thumbs, &mut actions);
+                        let output = self.settings.audio_device.clone();
+                        song_request::show(ui, &mut self.song_request, &view, &nb, pb, &output, cx.thumbs, &mut actions);
                     } else {
                         pages::show(ui, self.nav.current_mut(), &mut cx, &mut actions);
                     }
@@ -4263,11 +4540,15 @@ impl eframe::App for YtmApp {
         }
 
         let login_action = login::show(ctx, &mut self.login, self.tools.ytdlp.is_some());
-        let pool = self.nb_status().pool;
+        let (pool, test) = {
+            let nb = self.nb_status();
+            (nb.pool, nb.test)
+        };
         let (flow, package) = (self.update_flow(), self.update_package_size());
         match &mut self.dialog {
             Some(Dialog::Settings { nightbot, about, .. }) => {
                 nightbot.pool = pool;
+                nightbot.test = test;
                 about.flow = flow;
                 about.package = package;
             }

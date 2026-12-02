@@ -66,6 +66,8 @@ struct Mock {
     authorize: Authorize,
     /// Query recebida em /oauth2/authorize.
     authorize_queries: Vec<String>,
+    /// v1.7: escopos devolvidos em `GET /1/me` (`authorization.scopes`).
+    scopes: Vec<&'static str>,
 }
 
 impl Mock {
@@ -87,6 +89,7 @@ impl Mock {
             skip_needs_current: false,
             authorize: Authorize::Grant,
             authorize_queries: Vec::new(),
+            scopes: vec!["song_requests", "song_requests_queue", "song_requests_playlist"],
         }
     }
 }
@@ -263,7 +266,10 @@ fn route(m: &mut Mock, method: &str, path: &str, auth: &str, body: &str) -> Repl
             }
         }
         ("GET", "/1/song_requests/playlist") => Reply::Json(200, json!({"status": 200, "playlist": m.playlist})),
-        ("GET", "/1/me") => Reply::Json(200, json!({"status": 200, "user": {"displayName": "MeuCanal", "name": "meucanal"}})),
+        ("GET", "/1/me") => Reply::Json(
+            200,
+            json!({"status": 200, "authorization": {"scopes": m.scopes}, "user": {"displayName": "MeuCanal", "name": "meucanal"}}),
+        ),
         _ => Reply::Json(404, json!({"status": 404, "message": "rota desconhecida"})),
     }
 }
@@ -1319,3 +1325,142 @@ fn live_nightbot_v16_current_song_on_the_real_api() {
         assert!(claimed, "o Nightbot não fez do pedido a música atual com promote + skip");
     });
 }
+
+/// v1.7: moderação de ponta a ponta — blacklist (música e artista), cooldown por
+/// pessoa e anti-repetição recusam o pedido (DELETE no Nightbot, aviso na tela, nunca
+/// no player); o dono do canal fica fora do cooldown; SoundCloud fica no Nightbot com
+/// um aviso só; o pool não sorteia música bloqueada.
+#[test]
+fn nightbot_v17_moderation_blacklist_cooldown_repeat_and_foreign() {
+    let mut mock = Mock::new();
+    let mut sc = item("s2", "123456789", Some("Beltrano"));
+    sc["track"]["provider"] = json!("soundcloud");
+    let mut bad_artist = item("r9", "kJQP7kiw5Fk", Some("Ana"));
+    bad_artist["track"]["artist"] = json!("Banda Proibida - Topic");
+    mock.queue = vec![
+        item("b1", "dQw4w9WgXcQ", Some("Fulano")),  // música bloqueada
+        sc,                                         // SoundCloud
+        item("c1", "fJ9rUzIMcZQ", Some("Ciclano")), // ok
+        item("c2", "9bZkp7q19f0", Some("Ciclano")), // cooldown
+        item("e1", "XnQJbp5JpUs", Some("Eva")),     // tocou há pouco
+        item("o1", "jNQXAC9IVRw", Some("MeuCanal")), // dono: fora do cooldown
+        item("o2", "OPf0YbXqDm0", Some("MeuCanal")),
+        bad_artist, // artista bloqueado
+    ];
+    let mut s = settings(NightbotFallback::Radio, true);
+    s.nightbot_user_cooldown_min = 10;
+    s.nightbot_repeat_min = 30;
+    let mock = Arc::new(Mutex::new(mock));
+    let base = serve(mock.clone());
+    // Banco preparado antes da tarefa começar (blacklist + histórico).
+    let store = Arc::new(Store::in_memory(1).unwrap());
+    assert!(store.blacklist_add(crate::models::BlockKind::Video, "dQw4w9WgXcQ", "Never Gonna"));
+    assert!(store.blacklist_add(crate::models::BlockKind::Artist, "Banda Proibida", "Banda Proibida"));
+    assert!(!store.blacklist_add(crate::models::BlockKind::Video, "../x", "lixo"), "videoId inválido recusado");
+    store.record_play(&plain("XnQJbp5JpUs"));
+    let mut old = plain("fJ9rUzIMcZQ");
+    old.title = "antiga".into();
+    store.record_play_at(&old, (now_unix() - 3 * 3600) as i64); // fora da janela de 30 min
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let (events, rx) = broadcast::channel(64);
+    let sent: Arc<Mutex<Vec<Vec<Track>>>> = Arc::default();
+    let s1 = sent.clone();
+    let handle = NightbotHandle::spawn(
+        rt.handle(),
+        NightbotApi::new(reqwest::Client::new(), base),
+        rx,
+        Box::new(move |reqs| s1.lock().unwrap().push(reqs)),
+        Box::new(|_| {}),
+        Box::new(|_| {}),
+        &s,
+        Some(auth("tok1", "ref1")),
+        store.clone(),
+        Arc::new(|| {}),
+    );
+    handle.send(NbCmd::Activate(true));
+    let r = Rig { mock, handle, events, sent, played: Arc::default(), saved: Arc::default(), pool: store, _rt: rt };
+    r.wait("só os aceitos chegam ao player", |r| {
+        r.last_sent() == Some(vec!["fJ9rUzIMcZQ".into(), "jNQXAC9IVRw".into(), "OPf0YbXqDm0".into()])
+    });
+    for id in ["b1", "c2", "e1", "r9"] {
+        r.wait("recusado sai do Nightbot", |r| r.log_has(&format!("DELETE /1/song_requests/queue/{id}")));
+    }
+    assert!(!r.log_has("DELETE /1/song_requests/queue/s2"), "SoundCloud fica no Nightbot");
+    for id in ["c1", "o1", "o2"] {
+        assert!(!r.log_has(&format!("DELETE /1/song_requests/queue/{id}")), "{id} foi aceito");
+    }
+    let st = r.handle.status();
+    let texts: Vec<&str> = st.ignored_recent(Instant::now()).collect();
+    assert_eq!(texts.len(), 5, "{texts:?}");
+    assert!(texts.iter().any(|t| t.contains("@Beltrano") && t.contains("SoundCloud")), "{texts:?}");
+    assert!(texts.iter().any(|t| t.contains("@Fulano") && t.contains("bloqueada")));
+    assert!(texts.iter().any(|t| t.contains("@Ciclano") && t.contains("pode pedir de novo em 10 min")));
+    assert!(texts.iter().any(|t| t.contains("@Eva") && t.contains("últimos 30 min")));
+    assert!(texts.iter().any(|t| t.contains("@Ana") && t.contains("Banda Proibida")));
+    // Ciclos seguintes: nada é reavaliado nem avisado de novo.
+    let n = r.sent.lock().unwrap().len();
+    r.wait("outro ciclo", |r| r.sent.lock().unwrap().len() > n + 1);
+    assert_eq!(r.handle.status().ignored.len(), 5, "aviso do SoundCloud não repete");
+    assert_eq!(r.last_sent(), Some(vec!["fJ9rUzIMcZQ".into(), "jNQXAC9IVRw".into(), "OPf0YbXqDm0".into()]));
+
+    // Pool com uma música bloqueada: só a outra é sorteada.
+    {
+        let mut m = r.mock.lock().unwrap();
+        m.queue.retain(|i| i["track"]["provider"] != "youtube");
+    }
+    let mut ok = plain("CevxZvSJLk8");
+    ok.duration = Some(Duration::from_secs(200));
+    r.pool.pool_add(&plain("dQw4w9WgXcQ"), Some("x"));
+    r.pool.pool_add(&ok, Some("y"));
+    r.handle.send(NbCmd::BlacklistChanged);
+    for _ in 0..3 {
+        r.wait("sorteio", |r| r.last_sent().is_some_and(|v| v.len() == 1));
+        assert_eq!(r.last_sent().unwrap(), ["CevxZvSJLk8"], "bloqueada nunca sai do pool");
+        let t = r.last_tracks().remove(0);
+        r.play(t);
+        let n = r.sent.lock().unwrap().len();
+        r.wait("próximo ciclo", |r| r.sent.lock().unwrap().len() > n);
+    }
+    let removed = r.pool.blacklist_list();
+    assert_eq!(removed.len(), 2);
+    r.pool.blacklist_remove(crate::models::BlockKind::Video, "dQw4w9WgXcQ");
+    assert_eq!(r.pool.blacklist_list().len(), 1);
+}
+
+/// v1.7: "Testar conexão" usa a mesma tarefa (token atual, 401 renova uma vez) e
+/// mostra o canal; escopo faltando e token recusado viram mensagens claras.
+#[test]
+fn nightbot_v17_test_connection() {
+    let r = rig(Mock::new(), auth("tok1", "ref1"), settings(NightbotFallback::Radio, false));
+    r.handle.send(NbCmd::Test);
+    r.wait("teste ok", |r| r.handle.status().test == Some(super::ConnTest::Ok("MeuCanal".into())));
+    assert!(r.log_has("GET /1/me"));
+    // Escopo da fila ausente.
+    r.mock.lock().unwrap().scopes = vec!["song_requests"];
+    r.handle.send(NbCmd::Test);
+    r.wait("escopo faltando", |r| {
+        matches!(&r.handle.status().test, Some(super::ConnTest::Failed(m)) if m.contains("song_requests_queue"))
+    });
+    // Token expirado: renova uma vez e o teste passa com o novo.
+    {
+        let mut m = r.mock.lock().unwrap();
+        m.scopes = vec![];
+        m.valid_token = "tok-novo".into();
+    }
+    r.handle.send(NbCmd::Test);
+    r.wait("renovou e passou", |r| r.handle.status().test == Some(super::ConnTest::Ok("MeuCanal".into())));
+    assert_eq!(r.mock.lock().unwrap().rotations, 1, "uma renovação só");
+    // Refresh recusado = falha clara (sem segredo na mensagem).
+    {
+        let mut m = r.mock.lock().unwrap();
+        m.valid_token = "outro".into();
+        m.valid_refresh = "x-nada".into();
+    }
+    r.handle.send(NbCmd::Test);
+    r.wait("token recusado", |r| matches!(&r.handle.status().test, Some(super::ConnTest::Failed(m)) if m.contains("recusou o token")));
+    let st = format!("{:?}", r.handle.status());
+    for secret in ["tok1", "tok-novo", "outro", "ref1", "ref2", "x-nada", "segredo"] {
+        assert!(!st.contains(secret), "nada de token no estado: {st}");
+    }
+}
+
