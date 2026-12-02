@@ -267,6 +267,23 @@ impl NightbotApi {
         self.call(reqwest::Method::POST, &format!("/1/song_requests/queue/{id}/promote"), token).await.map(drop)
     }
 
+    /// Só no teste ao vivo da v1.6.0: pede uma música na fila do canal
+    /// (`POST /1/song_requests/queue {q}`) e devolve o item criado.
+    #[cfg(test)]
+    pub async fn add_for_test(&self, token: &str, q: &str) -> Result<QueueItem, NbError> {
+        let resp = self
+            .http
+            .post(format!("{}/1/song_requests/queue", self.base))
+            .header(AUTHORIZATION, bearer(token))
+            .form(&[("q", q)])
+            .timeout(TIMEOUT)
+            .send()
+            .await
+            .map_err(net)?;
+        let v = check(resp).await?;
+        v.get("item").and_then(parse_item).ok_or_else(|| NbError::Status(200, "resposta sem item".into()))
+    }
+
     /// Itens aleatórios da playlist reserva (só os tocáveis, do YouTube).
     pub async fn playlist_random(&self, token: &str) -> Result<Vec<QueueItem>, NbError> {
         let v = self.call(reqwest::Method::GET, "/1/song_requests/playlist?sort_by=random&limit=10", token).await?;

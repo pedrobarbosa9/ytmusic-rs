@@ -42,6 +42,12 @@ pub trait SongRequestProvider: Send + 'static {
     fn finish(&mut self, id: &str) -> impl Future<Output = Result<(), NbError>> + Send;
     /// Leva o pedido para o topo da fila do serviço.
     fn promote(&mut self, id: &str) -> impl Future<Output = Result<(), NbError>> + Send;
+    /// Pedido da fila começou a tocar no app e o serviço está sem música atual
+    /// (ou com uma que o app não vai tocar): faz dele a música atual do serviço
+    /// (Nightbot: `promote` se ainda não é o 1º da fila, depois `skip` — o mesmo
+    /// "Next Song" do painel, que começa o próximo da fila). Quem chama confere
+    /// o resultado com [`SongRequestProvider::queue`].
+    fn make_current(&mut self, id: &str, promote: bool) -> impl Future<Output = Result<(), NbError>> + Send;
     /// Alguns itens aleatórios da playlist reserva do serviço.
     fn reserve_random(&mut self) -> impl Future<Output = Result<Vec<QueueItem>, NbError>> + Send;
 }
@@ -117,6 +123,19 @@ impl NightbotProvider {
     }
 }
 
+#[cfg(test)]
+impl NightbotProvider {
+    /// Teste ao vivo da v1.6.0: pede uma música com o token (renovado e salvo se preciso).
+    pub(crate) async fn add_for_test(&mut self, q: &str) -> Result<QueueItem, NbError> {
+        let q = q.to_owned();
+        self.with_token(|api, t| {
+            let q = q.clone();
+            async move { api.add_for_test(&t, &q).await }
+        })
+        .await
+    }
+}
+
 impl SongRequestProvider for NightbotProvider {
     type Auth = NightbotAuth;
 
@@ -170,6 +189,20 @@ impl SongRequestProvider for NightbotProvider {
         self.with_token(|api, t| {
             let id = id.clone();
             async move { api.promote(&t, &id).await }
+        })
+        .await
+    }
+
+    async fn make_current(&mut self, id: &str, promote: bool) -> Result<(), NbError> {
+        let id = id.to_owned();
+        self.with_token(|api, t| {
+            let id = id.clone();
+            async move {
+                if promote {
+                    api.promote(&t, &id).await?;
+                }
+                api.skip(&t).await
+            }
         })
         .await
     }

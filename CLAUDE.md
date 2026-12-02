@@ -50,13 +50,13 @@ Regras por caminho (carregadas sozinhas ao tocar nos arquivos): `.claude/rules/{
 ## Comandos principais
 
 ```powershell
-cargo test                                           # 357 offline; os 49 #[ignore] exigem rede, yt-dlp, dispositivo de áudio, a área de transferência real ou CONTA REAL
+cargo test                                           # 361 offline; os 50 #[ignore] exigem rede, yt-dlp, dispositivo de áudio, a área de transferência real ou CONTA REAL (Google ou Nightbot)
 cargo clippy --all-targets -- -D warnings            # obrigatório limpo
 cargo build --release                                # com Opus (precisa do cmake do VS Build Tools 2022)
 cargo build --release --no-default-features          # sem libopus/cmake (Economia volta ao AAC-LC)
 ```
 
-- Testes ao vivo: `cargo test <nome> -- --ignored --nocapture` (lista completa no §1). Os `live_auth*` mexem na conta real do usuário (desfazem as mutações): só rode quando pedido.
+- Testes ao vivo: `cargo test <nome> -- --ignored --nocapture` (lista completa no §1). Os `live_auth*` e o `live_nightbot_v16_current_song_on_the_real_api` mexem na conta real do usuário (desfazem as mutações): só rode quando pedido.
 - Filtros úteis: `qa_`, `nightbot`, `layout_`, `v12_`, `v13_`, `v131_`, `v132_`, `v133_`, `v134_`, `v135_`, `v14_`, `v141_`, `v15_`, `update`, `chaos`, `retry`, `local_stats`, `offline`.
 - Release: skill `release-windows` (sempre com `YTMUSIC_DISCORD_APP_ID=1576937265693855836` no ambiente).
 - Shell desta máquina: heredoc com crases quebra o wrapper do Bash — para edições por script, grave um `.py` com Write; `.ps1` com acentos precisa de BOM UTF-8; nunca compile dentro do scratchpad (caminho > 260 quebra o cmake).
