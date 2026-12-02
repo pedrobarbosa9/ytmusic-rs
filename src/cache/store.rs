@@ -5,6 +5,7 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::time::Duration;
 use std::sync::Mutex;
 
 use anyhow::{Context, Result};
@@ -33,6 +34,12 @@ pub const STATS_TOP: usize = 10;
 pub const HISTORY_MAX: usize = 2000;
 /// Extensões aceitas para arquivos offline (nada vindo de fora vira nome de arquivo).
 pub const OFFLINE_EXTS: [&str; 2] = ["m4a", "webm"];
+/// v1.6: faixas com ajuste de sincronia da letra lembrado (as mais recentes ficam).
+pub const LYRICS_OFFSETS_MAX: usize = 2000;
+/// v1.6: faixas longas com posição lembrada para retomar.
+pub const RESUME_MAX: usize = 500;
+/// Teto do id gravado nas tabelas da v1.6 (`videoId` = 11; `local:<hash>` = 22).
+const MAX_ID_CHARS: usize = 64;
 
 pub struct Store {
     conn: Mutex<Connection>,
@@ -109,7 +116,14 @@ impl Store {
                  duration_ms INTEGER, requested_by TEXT, added_at INTEGER NOT NULL);
              -- v1.3: estatísticas locais (período e histórico sem varrer a tabela inteira).
              CREATE INDEX IF NOT EXISTS plays_at ON plays(played_at);
-             CREATE INDEX IF NOT EXISTS plays_video ON plays(video_id, played_at);",
+             CREATE INDEX IF NOT EXISTS plays_video ON plays(video_id, played_at);
+             -- v1.6: ajuste fino da sincronia da letra por faixa (ms; > 0 atrasa a letra).
+             CREATE TABLE IF NOT EXISTS lyrics_offsets(
+                 video_id TEXT PRIMARY KEY, offset_ms INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+             -- v1.6: onde parou nas faixas longas (> 20 min: sets, lives, podcasts).
+             CREATE TABLE IF NOT EXISTS resume_positions(
+                 video_id TEXT PRIMARY KEY, position_ms INTEGER NOT NULL, duration_ms INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL);",
         )?;
         // v1.3: formato do arquivo offline (`m4a` até a v1.2; `webm` = Opus).
         let has_ext = conn
@@ -455,6 +469,79 @@ impl Store {
         self.conn().query_row("SELECT COUNT(*) FROM lyrics", [], |r| r.get(0)).unwrap_or(0)
     }
 
+    // ---- v1.6: sincronia da letra e retomada de faixas longas --------------------
+
+    /// Ajuste de sincronia salvo para a faixa (0 = nenhum).
+    pub fn lyrics_offset(&self, video_id: &str) -> i32 {
+        let v: Option<i64> = self
+            .conn()
+            .query_row("SELECT offset_ms FROM lyrics_offsets WHERE video_id=?1", [video_id], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten();
+        v.map_or(0, crate::models::clamp_lyrics_offset)
+    }
+
+    /// Grava o ajuste da faixa (0 apaga a linha). Mantém no máximo [`LYRICS_OFFSETS_MAX`].
+    pub fn set_lyrics_offset(&self, video_id: &str, ms: i32) {
+        let ms = crate::models::clamp_lyrics_offset(ms as i64);
+        let id: String = video_id.chars().take(MAX_ID_CHARS).collect();
+        let stamp = self.stamp();
+        let conn = self.conn();
+        if ms == 0 {
+            let _ = conn.execute("DELETE FROM lyrics_offsets WHERE video_id=?1", [&id]);
+            return;
+        }
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO lyrics_offsets(video_id,offset_ms,updated_at) VALUES(?1,?2,?3)",
+            params![id, ms, stamp],
+        );
+        let _ = conn.execute(
+            "DELETE FROM lyrics_offsets WHERE video_id NOT IN
+                 (SELECT video_id FROM lyrics_offsets ORDER BY updated_at DESC LIMIT ?1)",
+            [LYRICS_OFFSETS_MAX as i64],
+        );
+    }
+
+    /// Posição salva de uma faixa longa (`None` = começar do início).
+    pub fn resume_get(&self, video_id: &str) -> Option<Duration> {
+        let ms: i64 = self
+            .conn()
+            .query_row("SELECT position_ms FROM resume_positions WHERE video_id=?1", [video_id], |r| r.get(0))
+            .optional()
+            .ok()??;
+        (ms > 0).then(|| Duration::from_millis(ms as u64))
+    }
+
+    /// Lembra onde a faixa longa parou ([`crate::models::resume_point`]); no fim
+    /// dela esquece ([`crate::models::resume_finished`]); no começo e em faixa curta
+    /// não mexe. Teto de [`RESUME_MAX`] faixas.
+    pub fn resume_save(&self, video_id: &str, position: Duration, duration: Option<Duration>) {
+        let id: String = video_id.chars().take(MAX_ID_CHARS).collect();
+        let Some(pos) = crate::models::resume_point(position, duration) else {
+            if crate::models::resume_finished(position, duration) {
+                self.resume_clear(&id);
+            }
+            return;
+        };
+        let dur = duration.map_or(0, |d| d.as_millis() as i64);
+        let stamp = self.stamp();
+        let conn = self.conn();
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO resume_positions(video_id,position_ms,duration_ms,updated_at) VALUES(?1,?2,?3,?4)",
+            params![id, pos.as_millis() as i64, dur, stamp],
+        );
+        let _ = conn.execute(
+            "DELETE FROM resume_positions WHERE video_id NOT IN
+                 (SELECT video_id FROM resume_positions ORDER BY updated_at DESC LIMIT ?1)",
+            [RESUME_MAX as i64],
+        );
+    }
+
+    pub fn resume_clear(&self, video_id: &str) {
+        let _ = self.conn().execute("DELETE FROM resume_positions WHERE video_id=?1", [video_id]);
+    }
+
     // ---- pool de pedidos do Nightbot -------------------------------------------
 
     /// Pedido que tocou até o fim: entra no pool (mesmo videoId = uma linha só,
@@ -589,6 +676,8 @@ impl Store {
             accent: get("accent").map_or(d.accent, |v| crate::models::clean_accent(&v)),
             update_check: flag("update_check", d.update_check),
             autoplay: flag("autoplay", d.autoplay),
+            follow_system_theme: flag("follow_system_theme", d.follow_system_theme),
+            visualizer: flag("visualizer", d.visualizer),
         }
     }
 
@@ -638,6 +727,8 @@ impl Store {
             ("accent", accent.as_str()),
             ("update_check", b(s.update_check)),
             ("autoplay", b(s.autoplay)),
+            ("follow_system_theme", b(s.follow_system_theme)),
+            ("visualizer", b(s.visualizer)),
         ];
         for (k, _, v) in s.hotkeys.entries() {
             pairs.push((k, v.as_str()));
@@ -948,6 +1039,8 @@ mod tests {
             accent: "#22c55e".into(),
             update_check: true,
             autoplay: false,
+            follow_system_theme: true,
+            visualizer: true,
         };
         store.save_settings(&s);
         assert_eq!(store.settings(), s);
@@ -974,6 +1067,41 @@ mod tests {
         assert_eq!(got.accent, "", "cor inválida = a do tema");
         assert_eq!(got.offline_format, OfflineFormat::Aac);
         assert_eq!(parse_bands("1,2"), None, "precisa de 10 bandas");
+    }
+
+    #[test]
+    fn v16_lyrics_offsets_and_resume_positions() {
+        let store = Store::in_memory(1).unwrap();
+        assert_eq!(store.lyrics_offset("abcdefghijk"), 0);
+        store.set_lyrics_offset("abcdefghijk", 1_500);
+        assert_eq!(store.lyrics_offset("abcdefghijk"), 1_500);
+        store.set_lyrics_offset("abcdefghijk", -99_999);
+        assert_eq!(store.lyrics_offset("abcdefghijk"), -crate::models::MAX_LYRICS_OFFSET_MS, "limitado");
+        store.set_lyrics_offset("abcdefghijk", 0);
+        assert_eq!(store.lyrics_offset("abcdefghijk"), 0);
+        let rows: i64 = store.conn().query_row("SELECT COUNT(*) FROM lyrics_offsets", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0, "0 apaga a linha");
+
+        let min = |m: u64| Duration::from_secs(m * 60);
+        store.resume_save("set12345678", min(42), Some(min(120)));
+        assert_eq!(store.resume_get("set12345678"), Some(min(42)));
+        // Recomeçou do zero e ouviu 20 s: o ponto antigo continua.
+        store.resume_save("set12345678", Duration::from_secs(20), Some(min(120)));
+        assert_eq!(store.resume_get("set12345678"), Some(min(42)));
+        // Perto do fim = terminou: esquece.
+        store.resume_save("set12345678", min(120) - Duration::from_secs(10), Some(min(120)));
+        assert_eq!(store.resume_get("set12345678"), None);
+        // Faixa curta nunca é lembrada.
+        store.resume_save("short000000", min(2), Some(min(4)));
+        assert_eq!(store.resume_get("short000000"), None);
+        // Teto: só as RESUME_MAX mais recentes ficam.
+        for i in 0..(RESUME_MAX + 5) {
+            store.resume_save(&format!("v{i:010}"), min(30), Some(min(60)));
+        }
+        let n: i64 = store.conn().query_row("SELECT COUNT(*) FROM resume_positions", [], |r| r.get(0)).unwrap();
+        assert_eq!(n as usize, RESUME_MAX);
+        assert_eq!(store.resume_get("v0000000000"), None, "a mais antiga saiu");
+        assert!(store.resume_get(&format!("v{:010}", RESUME_MAX + 4)).is_some());
     }
 
     #[test]

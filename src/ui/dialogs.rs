@@ -338,11 +338,15 @@ pub const ADD_FILTER_HINT: &str = "Buscar playlists";
 pub const NEW_PLAYLIST: &str = "➕  Nova playlist";
 
 /// Atalhos dentro do app (mostrados nas Configurações).
-pub const APP_SHORTCUTS: [(&str, &str); 15] = [
+pub const APP_SHORTCUTS: [(&str, &str); 19] = [
     ("Espaço", "Reproduzir/pausar"),
     ("← / →", "Voltar/avançar 5 s"),
     ("↑ / ↓", "Volume +5% / −5%"),
     ("Shift+N / Shift+P", "Próxima/anterior"),
+    ("Ctrl+K", "Paleta de comandos"),
+    ("F", "Tocando agora (capa e letra em tela cheia)"),
+    ("Shift+. / Shift+,", "Velocidade um passo acima/abaixo"),
+    ("Ctrl+O", "Abrir arquivos de áudio do PC"),
     ("S", "Aleatório"),
     ("R", "Repetir (fila, faixa, desligado)"),
     ("Q", "Abrir a fila (A seguir)"),
@@ -365,6 +369,9 @@ pub const DUP_SKIP: &str = "Só as que faltam";
 pub const AUTOSTART: &str = "Iniciar com o Windows (minimizado na bandeja)";
 pub const START_MENU_SHORTCUT: &str = "Criar atalho no Menu Iniciar";
 pub const DEFAULT_DEVICE: &str = "Padrão do sistema";
+/// v1.6: "Seguir tema do Windows" e o visualizador (Aparência).
+pub const FOLLOW_SYSTEM_THEME: &str = "Seguir o modo claro/escuro do Windows";
+pub const VISUALIZER: &str = "Visualizador de áudio (barras do espectro)";
 pub const EQ_ENABLE: &str = "Equalizador";
 
 /// "Esta música já está na playlist…" (1) ou "N das M músicas já estão…".
@@ -1002,6 +1009,16 @@ fn theme_section(ui: &mut egui::Ui, draft: &mut Settings, themes: &[(String, Str
             action = Some(DialogAction::OpenThemesFolder);
         }
     });
+    if ui
+        .checkbox(&mut draft.follow_system_theme, FOLLOW_SYSTEM_THEME)
+        .on_hover_text("Windows no modo claro: tema Claro. No escuro: o tema escolhido acima.")
+        .changed()
+    {
+        action = Some(DialogAction::PreviewAccent);
+    }
+    if draft.follow_system_theme {
+        hint(ui, "Com o Windows no modo claro, o app usa o tema Claro; no modo escuro, o tema escolhido acima (troca sozinho).");
+    }
     if let Some(a) = accent_picker(ui, draft) {
         action = Some(a);
     }
@@ -1011,6 +1028,10 @@ fn theme_section(ui: &mut egui::Ui, draft: &mut Settings, themes: &[(String, Str
         }
     });
     hint(ui, "Temas próprios: arquivos .json em %APPDATA%\\ytmusic-rs\\themes (veja o exemplo criado na pasta).");
+    ui.add_space(10.0);
+    section(ui, "Visualizador");
+    ui.checkbox(&mut draft.visualizer, VISUALIZER);
+    hint(ui, "Barras discretas na barra do player e na tela Tocando agora. Desligado, nada é calculado; minimizado ou na bandeja, também não.");
     ui.add_space(10.0);
     action
 }

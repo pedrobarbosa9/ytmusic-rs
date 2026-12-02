@@ -4,11 +4,18 @@
 //! que leem a paleta ativa. O padrão é o tema escuro do YouTube Music, idêntico
 //! às constantes da v1.0 (os testes de layout não mudam).
 //!
+//! v1.6: preset **Claro** (`ytm-light`) e "Seguir tema do Windows" ([`effective_id`]:
+//! Windows no modo claro = Claro; no escuro = o tema escolhido). [`apply`] usa a
+//! base de visuais clara/escura conforme o fundo da paleta e grava os visuais nos
+//! dois estilos do egui com a preferência explícita (o modo do sistema nunca troca
+//! o estilo por baixo do app).
+//!
 //! Presets embutidos + temas do usuário em `%APPDATA%\ytmusic-rs\themes\*.json`:
 //! `{"name": "Meu tema", "base": "midnight", "colors": {"accent": "#ff8800", "row_hover": "#ffffff14"}}`
 //! (`#RRGGBB` ou `#RRGGBBAA`; chaves = nomes dos campos da `Palette`; ausentes herdam da base).
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, RwLock};
 
 use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextStyle};
@@ -140,13 +147,25 @@ pub fn contrast_ratio(a: Color32, b: Color32) -> f32 {
 
 /// Texto/ícone sobre a cor de destaque da paleta: claro enquanto tiver
 /// contraste de componente (≥ 3:1, o vermelho padrão continua com texto branco),
-/// senão escuro (amarelo do Alto Contraste, azul da Meia-Noite, âmbar).
+/// senão a cor escura da paleta com mais contraste (amarelo do Alto Contraste,
+/// azul da Meia-Noite, âmbar). No tema Claro o `on_light` é branco (texto sobre
+/// as pílulas escuras), então o texto escuro vem de `text`.
 pub fn on_accent_for(p: &Palette) -> Color32 {
-    if contrast_ratio(p.on_dark, p.accent) >= 3.0 || contrast_ratio(p.on_dark, p.accent) >= contrast_ratio(p.on_light, p.accent) {
-        p.on_dark
-    } else {
-        p.on_light
+    if contrast_ratio(p.on_dark, p.accent) >= 3.0 {
+        return p.on_dark;
     }
+    let mut best = p.on_dark;
+    for c in [p.on_light, p.text] {
+        if contrast_ratio(c, p.accent) > contrast_ratio(best, p.accent) {
+            best = c;
+        }
+    }
+    best
+}
+
+/// Paleta clara (fundo com luminância alta): base de visuais clara do egui.
+pub fn is_light(p: &Palette) -> bool {
+    luminance(p.bg) > 0.5
 }
 
 /// [`on_accent_for`] da paleta ativa.
@@ -157,9 +176,22 @@ pub fn on_accent() -> Color32 {
 // ---- presets ----------------------------------------------------------------------
 
 pub const DEFAULT_THEME: &str = "ytm-dark";
+/// v1.6: preset Claro (e o tema de "Seguir tema do Windows" no modo claro).
+pub const LIGHT_THEME: &str = "ytm-light";
+
+/// Tema em uso: com "Seguir tema do Windows", o modo claro do sistema usa o
+/// Claro e o escuro usa o escolhido (se o escolhido for o próprio Claro, o
+/// escuro cai no padrão). Sem a opção, sempre o escolhido.
+pub fn effective_id(chosen: &str, follow_system: bool, system_light: bool) -> &str {
+    match (follow_system, system_light) {
+        (true, true) => LIGHT_THEME,
+        (true, false) if chosen == LIGHT_THEME => DEFAULT_THEME,
+        _ => chosen,
+    }
+}
 
 /// Presets embutidos: (id, nome exibido, paleta).
-pub fn presets() -> [(&'static str, &'static str, Palette); 4] {
+pub fn presets() -> [(&'static str, &'static str, Palette); 5] {
     let d = Palette::DEFAULT;
     let oled = Palette {
         bg: rgb(0, 0, 0),
@@ -231,11 +263,56 @@ pub fn presets() -> [(&'static str, &'static str, Palette); 4] {
         toggle_on: white(70),
         ..d
     };
+    // v1.6: claro e bem contrastado, com a hierarquia do YouTube Music (fundo
+    // branco, barras em cinza bem claro, texto quase preto, secundário #606060).
+    let light = Palette {
+        bg: rgb(255, 255, 255),
+        sidebar: rgb(248, 248, 248),
+        player: rgb(242, 242, 242),
+        popup: rgb(255, 255, 255),
+        surface: rgb(236, 236, 236),
+        hover: rgb(222, 222, 222),
+        pressed: rgb(206, 206, 206),
+        window: rgb(255, 255, 255),
+        window_stroke: rgb(208, 208, 208),
+        faint: rgb(245, 245, 245),
+        separator: rgb(224, 224, 224),
+        toast: rgb(232, 232, 232),
+        placeholder: rgb(228, 228, 228),
+        text: rgb(15, 15, 15),
+        text_dim: rgb(96, 96, 96),
+        // Texto sobre as pílulas/chips selecionados (preenchidos com `text`, escuro aqui).
+        on_light: Color32::WHITE,
+        on_dark: Color32::WHITE,
+        disabled: rgb(158, 158, 158),
+        outline: rgb(140, 140, 140),
+        // Vermelho um pouco mais fechado que o do escuro: ≥ 4,5:1 também como texto.
+        accent: rgb(214, 0, 41),
+        selection: rgb(255, 204, 214),
+        error: rgb(190, 24, 36),
+        danger: rgb(200, 30, 45),
+        warning_bg: rgb(255, 241, 200),
+        warning: rgb(150, 96, 0),
+        avatar: rgb(0, 121, 107),
+        offline: rgb(20, 122, 58),
+        row_hover: black(10),
+        row_active: black(18),
+        nav_hover: black(12),
+        nav_selected: black(22),
+        menu_hover: black(14),
+        icon_hover: black(20),
+        progress_track: black(40),
+        toggle_on: black(32),
+        // Degradê do banner do artista termina no fundo claro (o nome fica legível).
+        banner_shade: white(235),
+        ..d
+    };
     [
         (DEFAULT_THEME, "YouTube Music Dark (Padrão)", d),
         ("oled", "OLED Preto Puro", oled),
         ("midnight", "Meia-Noite", midnight),
         ("high-contrast", "Alto Contraste", contrast),
+        (LIGHT_THEME, "Claro", light),
     ]
 }
 
@@ -530,12 +607,28 @@ pub fn snap(size: f32) -> f32 {
     SIZES.iter().copied().min_by(|a, b| (a - size).abs().total_cmp(&(b - size).abs())).unwrap_or(size)
 }
 
+/// v1.6: tamanhos da escala já pedidos (bit i = `SIZES[i]`); o `--soak` relata
+/// quantos (teto: 9). Uma operação atômica por chamada, sem alocação.
+static SIZES_USED: AtomicU16 = AtomicU16::new(0);
+
+fn record(size: f32) -> f32 {
+    if let Some(i) = SIZES.iter().position(|s| *s == size) {
+        SIZES_USED.fetch_or(1 << i, Ordering::Relaxed);
+    }
+    size
+}
+
+/// Quantos tamanhos de fonte distintos a interface já usou (≤ 9 por construção).
+pub fn sizes_used() -> u32 {
+    SIZES_USED.load(Ordering::Relaxed).count_ones()
+}
+
 pub fn font(size: f32) -> FontId {
-    FontId::new(snap(size), FontFamily::Proportional)
+    FontId::new(record(snap(size)), FontFamily::Proportional)
 }
 
 pub fn font_bold(size: f32) -> FontId {
-    FontId::new(snap(size), bold())
+    FontId::new(record(snap(size)), bold())
 }
 
 fn try_font(defs: &mut FontDefinitions, key: &str, file: &str) -> bool {
@@ -642,7 +735,8 @@ pub fn install(ctx: &egui::Context) {
 
     apply(ctx, Palette::DEFAULT);
 
-    ctx.global_style_mut(|s| {
+    // v1.6: nos dois estilos (escuro e claro) do egui: o tema Claro usa o estilo claro.
+    ctx.all_styles_mut(|s| {
         s.spacing.item_spacing = egui::vec2(8.0, 6.0);
         s.spacing.button_padding = egui::vec2(12.0, 6.0);
         s.spacing.scroll.floating = true;
@@ -657,7 +751,8 @@ pub fn install(ctx: &egui::Context) {
 /// Troca o tema na hora (paleta + visuais do egui); o próximo frame já desenha com ele.
 pub fn apply(ctx: &egui::Context, p: Palette) {
     set_current(p);
-    let mut v = egui::Visuals::dark();
+    let light = is_light(&p);
+    let mut v = if light { egui::Visuals::light() } else { egui::Visuals::dark() };
     v.panel_fill = p.bg;
     v.window_fill = p.window;
     v.window_stroke = Stroke::new(1.0_f32, p.window_stroke);
@@ -677,8 +772,20 @@ pub fn apply(ctx: &egui::Context, p: Palette) {
     v.widgets.hovered.corner_radius = CornerRadius::same(18);
     v.widgets.active.weak_bg_fill = p.pressed;
     v.widgets.active.corner_radius = CornerRadius::same(18);
+    if light {
+        // Fundo claro: caixas de seleção, campos e botões cinza-claros sumiam no
+        // branco; uma borda suave (o contorno a 60%) os delimita.
+        let soft = p.outline.gamma_multiply(0.6);
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, soft);
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.outline);
+    }
     v.slider_trailing_fill = true;
-    ctx.set_visuals(v);
+    // Mesmos visuais nos dois estilos e preferência explícita: o modo claro/escuro do
+    // Windows nunca troca o estilo por baixo do app (antes, `System` podia trocar para
+    // um estilo sem as cores do tema).
+    ctx.set_visuals_of(egui::Theme::Dark, v.clone());
+    ctx.set_visuals_of(egui::Theme::Light, v);
+    ctx.set_theme(if light { egui::Theme::Light } else { egui::Theme::Dark });
     ctx.request_repaint();
 }
 
@@ -738,7 +845,7 @@ mod tests {
         assert_eq!(presets()[0].2, d);
         assert_eq!(presets()[0].0, DEFAULT_THEME);
         let ids: Vec<_> = presets().iter().map(|p| p.0).collect();
-        assert_eq!(ids, ["ytm-dark", "oled", "midnight", "high-contrast"]);
+        assert_eq!(ids, ["ytm-dark", "oled", "midnight", "high-contrast", "ytm-light"]);
         // Texto sobre o destaque: branco no vermelho do padrão (igual à v1.0),
         // escuro nos destaques claros; contraste de componente (≥ 3:1) em todos os presets.
         assert_eq!(on_accent_for(&d), Color32::WHITE);
@@ -750,6 +857,67 @@ mod tests {
         assert_eq!(on_accent_for(&presets()[2].2), presets()[2].2.on_light, "azul claro da Meia-Noite = texto escuro");
         let (_, amber, _) = parse_theme(EXAMPLE_THEME, "x").unwrap();
         assert_eq!(on_accent_for(&amber), amber.on_light);
+    }
+
+    /// v1.6: tema Claro contrastado (WCAG: texto ≥ 4,5:1, principal ≥ 7:1) em todas
+    /// as superfícies onde o texto aparece, texto sobre o destaque e sobre as
+    /// pílulas, e a escolha do tema efetivo com "Seguir tema do Windows".
+    #[test]
+    fn v16_light_theme_contrast_and_follow_system() {
+        let l = preset(LIGHT_THEME).expect("preset Claro");
+        assert!(is_light(&l) && !is_light(&Palette::DEFAULT));
+        for (name, surface) in [
+            ("bg", l.bg),
+            ("sidebar", l.sidebar),
+            ("player", l.player),
+            ("popup", l.popup),
+            ("surface", l.surface),
+            ("hover", l.hover),
+            ("window", l.window),
+            ("toast", l.toast),
+            ("warning_bg", l.warning_bg),
+        ] {
+            let c = contrast_ratio(l.text, surface);
+            assert!(c >= 7.0, "texto sobre {name}: {c:.2}");
+            let d = contrast_ratio(l.text_dim, surface);
+            assert!(d >= 4.5 || name == "hover" || name == "surface", "texto secundário sobre {name}: {d:.2}");
+        }
+        for (name, fg) in [("accent", l.accent), ("error", l.error), ("offline", l.offline), ("warning", l.warning)] {
+            let c = contrast_ratio(fg, l.player).min(contrast_ratio(fg, l.bg));
+            assert!(c >= 4.5, "{name} como texto: {c:.2}");
+        }
+        let on = on_accent_for(&l);
+        assert!(contrast_ratio(on, l.accent) >= 4.5, "texto sobre o destaque: {:.2}", contrast_ratio(on, l.accent));
+        assert!(contrast_ratio(l.on_light, l.text) >= 7.0, "texto das pílulas selecionadas");
+        assert!(contrast_ratio(l.on_dark, l.danger) >= 4.5, "botão de perigo");
+        // Destaque claro escolhido pelo usuário no tema Claro: texto escuro (do `text`).
+        let amber = with_accent(l, "#ffb300");
+        assert_eq!(on_accent_for(&amber), l.text);
+        // Seguir o Windows.
+        assert_eq!(effective_id("midnight", false, true), "midnight");
+        assert_eq!(effective_id("midnight", true, true), LIGHT_THEME);
+        assert_eq!(effective_id("midnight", true, false), "midnight");
+        assert_eq!(effective_id(LIGHT_THEME, true, false), DEFAULT_THEME, "Claro escolhido + Windows escuro = padrão escuro");
+        assert_eq!(effective_id(LIGHT_THEME, false, false), LIGHT_THEME);
+    }
+
+    /// v1.6: o tema Claro usa os visuais claros do egui nos dois estilos e fixa a
+    /// preferência (o modo do sistema não troca o estilo).
+    #[test]
+    fn v16_apply_light_sets_both_styles() {
+        let ctx = egui::Context::default();
+        let l = preset(LIGHT_THEME).unwrap();
+        apply(&ctx, l);
+        assert_eq!(ctx.theme(), egui::Theme::Light);
+        for t in [egui::Theme::Dark, egui::Theme::Light] {
+            let v = &ctx.style_of(t).visuals;
+            assert_eq!((v.panel_fill, v.override_text_color), (l.bg, Some(l.text)), "{t:?}");
+        }
+        assert!(!ctx.global_style().visuals.dark_mode);
+        apply(&ctx, Palette::DEFAULT);
+        assert_eq!(ctx.theme(), egui::Theme::Dark);
+        assert!(ctx.style_of(egui::Theme::Light).visuals.dark_mode, "estilo claro também com os visuais escuros");
+        set_current(Palette::DEFAULT);
     }
 
     #[test]
@@ -788,8 +956,8 @@ mod tests {
         std::fs::write(dir.join("c-grande.json"), vec![b' '; (MAX_FILE_BYTES + 1) as usize]).unwrap();
         std::fs::write(dir.join("leia.txt"), "x").unwrap();
         let list = available(&dir);
-        assert_eq!(list.len(), 5, "4 presets + 1 arquivo válido");
-        assert_eq!(list[4].id, "file:b-meu");
+        assert_eq!(list.len(), 6, "5 presets + 1 arquivo válido");
+        assert_eq!(list[5].id, "file:b-meu");
         assert_eq!(resolve("file:b-meu", &dir).accent, Color32::from_rgb(0x12, 0x34, 0x56));
         assert_eq!(resolve("file:sumiu", &dir), Palette::DEFAULT);
         assert_eq!(resolve("midnight", &dir), preset("midnight").unwrap());
@@ -828,7 +996,7 @@ mod tests {
         let linked = std::os::windows::fs::symlink_file(dir.join("bom.json"), dir.join("link.json")).is_ok();
         #[cfg(not(windows))]
         let linked = false;
-        let names: Vec<String> = available(&dir).into_iter().skip(4).map(|e| e.name).collect();
+        let names: Vec<String> = available(&dir).into_iter().skip(presets().len()).map(|e| e.name).collect();
         assert_eq!(names, ["BOM", "L"], "só os arquivos comuns, UTF-8 e dentro do limite");
         if linked {
             println!("link simbólico recusado");

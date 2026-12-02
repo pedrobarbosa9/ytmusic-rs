@@ -324,6 +324,7 @@ pub fn show(ui: &mut Ui, st: &PageState, tab: LibraryTab, cx: &mut Ctx, out: &mu
             LibraryTab::LikedSongs => ("👍", "Nenhuma música curtida", "Toque em 👍 no player ou use a tecla L para curtir o que está tocando."),
             LibraryTab::Albums => ("💿", "Nenhum álbum salvo", "Abra um álbum e use “Salvar na biblioteca”."),
             LibraryTab::Artists => ("👤", "Nenhum artista", "Inscreva-se em artistas para vê-los aqui."),
+            LibraryTab::Uploads => ("⬆", "Nenhum envio", "Envie músicas pelo site do YouTube Music (Biblioteca › Envios): elas aparecem aqui e tocam com a sua conta."),
             LibraryTab::History => ("▶", "Histórico vazio", "O que você ouvir aparece aqui (com “Registrar histórico” ligado nas Configurações). O histórico local fica em Estatísticas."),
             LibraryTab::Stats | LibraryTab::Downloads => ("⬇", "Nada por aqui ainda", ""),
         };

@@ -322,6 +322,9 @@ fn bar_harness() -> Harness<'static, BarHarness> {
                     sleep: s.sleep,
                     resume_at: Some(Duration::from_secs(42)),
                     local: false,
+                    speed: 1.0,
+                    now_playing: false,
+                    viz: None,
                 };
                 let status = Status { state: PlaybackState::Stopped, track: 0, position: Duration::ZERO, duration: None };
                 if let Some(a) = player_bar::show(ui, &bar, &status, &mut s.ui, &mut s.thumbs) {

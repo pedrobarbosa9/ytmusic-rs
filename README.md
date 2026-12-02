@@ -17,12 +17,18 @@ Fala direto com a API do YouTube Music, sem navegador embutido nem Electron.
 - Início, Explorar, busca com autocomplete, artistas, álbuns, playlists e a biblioteca da sua conta (curtidas, playlists, histórico), com edição de playlists e playlists colaborativas.
 - Player completo: rádio e automix como no site, **Reprodução automática** (liga/desliga na aba **A seguir**; controla só as recomendações — álbuns, playlists e a fila que você escolheu tocam sempre até o fim), fila arrastável com as **faixas anteriores** a um clique ("Mostrar N faixas anteriores") e a avaliação de cada faixa, aleatório, repetir, Gostei/**Não gostei** (também no menu ⋮ de qualquer música, inclusive na busca e na fila), Música ↔ Vídeo.
 - **Cole um link** do YouTube Music ou `youtu.be` na busca (música, álbum, playlist ou artista) e ele abre/toca na hora.
+- **Tocando agora** (tecla **F** ou **⌃** na barra do player): tela imersiva com a capa em alta resolução, fundo em degradê com as cores da capa e a **letra sincronizada em modo karaokê** — clique num verso para ir até ele e ajuste a sincronia com **−0,5 s / +0,5 s** quando a letra do LRCLIB vier adiantada ou atrasada (o ajuste fica salvo para aquela música e vale também na aba Letras).
 - Letras sincronizadas (YouTube Music ou LRCLIB), guardadas para funcionar offline.
+- **Paleta de comandos (Ctrl+K)**: busca instantânea, sem acento, para abrir playlists da biblioteca, trocar o dispositivo de saída, aplicar presets do equalizador, trocar o tema, mudar a velocidade e disparar as ações do player — tudo pelo teclado.
+- **Velocidade de 0,5× a 2,0×** (menu ⋮ do player, Shift+. / Shift+, ou a paleta; o tom acompanha a velocidade) e **retomada de faixas longas**: sets, lives e podcasts com mais de 20 minutos lembram onde você parou e oferecem **Retomar** quando voltam a tocar.
+- **Arquivos do seu PC**: arraste MP3, FLAC, M4A/AAC, OGG/Vorbis, Opus ou WAV (ou uma pasta) para a janela — entram na fila — ou use **Abrir arquivos do PC…** (Ctrl+O) para tocar na hora, com o mesmo equalizador e a mesma saída de áudio.
+- **Envios**: as músicas que você enviou ao YouTube Music aparecem na Biblioteca, na aba **Envios**.
 - **Modo offline**: baixe faixas ou fixe álbuns e playlists em AAC/M4A ou Opus/WebM (metade do espaço).
 - Áudio: escolha do dispositivo de saída (com a opção de **pausar se o fone desconectar** em vez de passar o som para os alto-falantes), **equalizador de 10 bandas** com presets, normalização de volume, reamostragem cúbica 44,1 ↔ 48 kHz, crossfade de até **12 s** (aleatório, rádio e, se quiser, playlists em ordem) e reprodução sem lacuna (gapless) em álbuns.
 - Estatísticas locais: mais tocadas, artistas mais ouvidos e histórico pesquisável, 100% no seu PC.
 - Integração com o Windows: controles de mídia do sistema, **Anterior / Reproduzir-Pausar / Próxima na miniatura da barra de tarefas** e progresso no ícone (verde tocando, amarelo pausado), opção de **impedir a suspensão** enquanto toca, bandeja, atalhos globais, iniciar com o Windows, mini-player e instância única.
-- Temas (Dark, OLED, Meia-Noite, Alto Contraste e temas próprios em JSON) com cor de destaque.
+- Temas (Dark, **Claro**, OLED, Meia-Noite, Alto Contraste e temas próprios em JSON) com cor de destaque e a opção **Seguir o modo claro/escuro do Windows** (troca sozinho entre o Claro e o tema escuro escolhido).
+- **Visualizador de áudio** opcional (barras discretas do espectro na barra do player e na tela Tocando agora; desligado por padrão e sem custo nenhum quando oculto, minimizado ou na bandeja).
 - Integrações: **Nightbot Song Request** (tela própria na barra lateral, com a fila do chat e o pool da comunidade separados; liga e desliga sozinho pelo contexto), arquivos para o **OBS** e **Discord Rich Presence**.
 - **Atualizador assistido**: o aviso **⬆ vX.Y.Z** baixa a versão nova do GitHub, confere o SHA-256 oficial, troca os arquivos e reabre o app — com progresso e cancelar.
 
@@ -58,7 +64,7 @@ O menu lateral organiza tudo em seis categorias:
 | Geral & Janela | O que o X faz, minimizar na bandeja, impedir a suspensão do Windows enquanto toca, iniciar com o Windows, atalho no Menu Iniciar |
 | Reprodução & Offline | Reprodução automática, qualidade, normalização, crossfade (0–12 s; "também em playlists ordenadas"), reconexão, formato e espaço dos downloads |
 | Áudio & Equalizador | Dispositivo de saída, "pausar se o dispositivo de saída escolhido desconectar", equalizador de 10 bandas, pré-amp e presets (aplicados na hora) |
-| Aparência & Atalhos | Tema, cor de destaque, exportar tema em JSON, atalhos globais e tabela de atalhos |
+| Aparência & Atalhos | Tema (inclusive o Claro), seguir o modo claro/escuro do Windows, cor de destaque, exportar tema em JSON, visualizador de áudio, atalhos globais e tabela de atalhos |
 | Integrações | Conexão do Nightbot (Client ID/Secret, Redirect), limite de duração, pool comunitário, arquivos do OBS e Discord |
 | Sistema & Diagnóstico | Atualizações do app (verificar, baixar e instalar), versões e origem de yt-dlp/deno/libopus, atualizar yt-dlp, logs e resumo de diagnóstico |
 
@@ -70,6 +76,10 @@ O menu lateral organiza tudo em seis categorias:
 | ← / → | Voltar/avançar 5 s |
 | ↑ / ↓ | Volume +5% / −5% |
 | Shift+N / Shift+P | Próxima/anterior |
+| Ctrl+K | Paleta de comandos |
+| F / Esc | Abrir/fechar a tela Tocando agora |
+| Shift+. / Shift+, | Velocidade um passo acima/abaixo (0,5×–2,0×) |
+| Ctrl+O | Abrir arquivos de áudio do PC |
 | S / R | Aleatório / repetir |
 | Q / G | Abrir a fila / ir até a faixa atual |
 | Ctrl+F / Ctrl+Shift+F | Buscar / filtrar a lista aberta |
@@ -102,7 +112,7 @@ Com a fila do chat vazia, o app sorteia pedidos antigos que tocaram até o fim (
 - Sessão do Google e token do Nightbot criptografados com DPAPI, numa pasta e em arquivos que já nascem acessíveis só pelo seu usuário do Windows (inclusive no `--login` e na importação de cookies); nada de cookies ou tokens em logs.
 - Apenas HTTPS, com certificados verificados, e só para os domínios do YouTube/Google, do LRCLIB, da API do Nightbot (se conectado) e da API de releases do GitHub (se pedido).
 - O atualizador só baixa os arquivos da release deste repositório em `github.com` (e do CDN de releases do GitHub para onde ele redireciona), confere o SHA-256 antes de extrair, recusa caminhos fora da pasta e links no `.zip` e guarda o download numa pasta só do seu usuário.
-- O histórico local e as estatísticas nunca saem do computador.
+- O histórico local e as estatísticas nunca saem do computador — nem os arquivos de áudio do PC que você toca, o ajuste de sincronia das letras e a posição das faixas longas (só no banco local).
 
 ## Solução de problemas
 
@@ -116,6 +126,8 @@ Com a fila do chat vazia, o app sorteia pedidos antigos que tocaram até o fim (
 | "Não foi possível abrir o navegador" | Defina um navegador padrão no Windows ou acesse o endereço mostrado na mensagem |
 | A música pausou sozinha ao desligar o fone | É a opção **Pausar reprodução se o dispositivo de saída escolhido desconectar** (Áudio & Equalizador): reconecte o fone ou escolha outra saída e dê play. Desligada, o som passa para o padrão do Windows |
 | O PC suspende no meio da playlist | Ligue **Impedir a suspensão do Windows enquanto a música toca** (Geral & Janela); pausado, a suspensão volta a valer |
+| A letra aparece antes/depois da voz | Na tela **Tocando agora** (F) ou na aba Letras: **+0,5 s** atrasa a letra, **−0,5 s** adianta; fica salvo para a música |
+| Arquivo do PC não entra na fila | Formatos aceitos: MP3, FLAC, M4A/AAC, OGG/Vorbis, Opus e WAV (PCM). Arquivos protegidos (DRM) e outros formatos são ignorados com um aviso |
 | Relatar um problema | **Abrir pasta de logs** e **Copiar resumo de diagnóstico** (sem dados pessoais) |
 
 ## Compilar a partir do código-fonte

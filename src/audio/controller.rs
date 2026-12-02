@@ -1528,6 +1528,18 @@ impl Ctl {
             .map(|(m, _)| m);
         let task = tokio::spawn(async move {
             let video_id = track.video_id.clone();
+            // 0) v1.6: arquivo do PC (aberto/arrastado). Sem rede, sem `player`, sem
+            // normalização (não há LUFS do YouTube para ele).
+            if let Some(path) = track.local_path.as_deref() {
+                let path = std::path::PathBuf::from(path);
+                let result = tokio::task::spawn_blocking(move || super::local::check_playable(&path))
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|r| r)
+                    .map(|path| Prepared { source: MediaSource::File(path), duration: track.duration, gain: 1.0, meta: None, local: true });
+                let _ = tx.send(Msg::Resolved { id, idx, preload, video_id, result });
+                return;
+            }
             // 1) Arquivo offline: toca sem rede; metadados (telemetria) chegam depois.
             if let Some((path, lufs)) = offline.local_file(&video_id) {
                 let result = Ok(Prepared {

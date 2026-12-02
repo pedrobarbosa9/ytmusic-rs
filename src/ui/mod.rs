@@ -5,7 +5,9 @@ mod app;
 mod dialogs;
 mod likes;
 mod login;
+mod now_playing;
 mod pages;
+mod palette;
 mod panel;
 #[cfg(test)]
 mod phase4_tests;
@@ -23,6 +25,8 @@ mod v132_tests;
 mod v133_tests;
 #[cfg(test)]
 mod v15_tests;
+#[cfg(test)]
+mod v16_tests;
 mod player_bar;
 mod queue;
 mod router;

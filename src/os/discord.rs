@@ -153,12 +153,12 @@ fn run(app_id: &str, rx: std::sync::mpsc::Receiver<Msg>) {
                 if let Some(al) = &a.album {
                     assets = assets.large_text(al.as_str());
                 }
-                let mut payload = dact::Activity::new()
-                    .activity_type(dact::ActivityType::Listening)
-                    .details(a.title.as_str())
-                    .state(state)
-                    .details_url(a.link.as_str())
-                    .assets(assets);
+                let mut payload =
+                    dact::Activity::new().activity_type(dact::ActivityType::Listening).details(a.title.as_str()).state(state).assets(assets);
+                // Arquivo do PC (v1.6) não tem link.
+                if !a.link.is_empty() {
+                    payload = payload.details_url(a.link.as_str());
+                }
                 if let Some((start, end)) = a.span {
                     payload = payload.timestamps(dact::Timestamps::new().start(start).end(end));
                 }

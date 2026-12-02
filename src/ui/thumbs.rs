@@ -5,12 +5,15 @@
 //!
 //! Só baixa o que está visível, no tamanho exato de exibição, apenas de CDNs
 //! permitidos, e cancela downloads pendentes ao trocar de tela.
+//!
+//! v1.6: cada capa decodificada traz as cores dominantes ([`dominant_colors`],
+//! amostra de 32×32 fora da thread da UI) para o degradê da tela Tocando agora.
 
 use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
-use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
+use eframe::egui::{self, Color32, ColorImage, TextureHandle, TextureOptions};
 use tokio::sync::Semaphore;
 use tokio::task::AbortHandle;
 
@@ -35,9 +38,11 @@ type Key = (String, u32, Shape);
 
 enum Entry {
     Loading(AbortHandle),
-    Ready { tex: TextureHandle, last_used: u64 },
+    Ready { tex: TextureHandle, last_used: u64, colors: [Color32; 2] },
     Failed,
 }
+
+type Decoded = Option<(ColorImage, [Color32; 2])>;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ThumbStats {
@@ -48,8 +53,8 @@ pub struct ThumbStats {
 pub struct ThumbCache {
     entries: HashMap<Key, Entry>,
     frame: u64,
-    tx: Sender<(Key, Option<ColorImage>)>,
-    rx: Receiver<(Key, Option<ColorImage>)>,
+    tx: Sender<(Key, Decoded)>,
+    rx: Receiver<(Key, Decoded)>,
     http: reqwest::Client,
     rt: tokio::runtime::Handle,
     store: Arc<Store>,
@@ -80,9 +85,10 @@ impl ThumbCache {
                 continue;
             }
             let entry = match img {
-                Some(img) => Entry::Ready {
+                Some((img, colors)) => Entry::Ready {
                     tex: ctx.load_texture("thumb", img, TextureOptions::LINEAR),
                     last_used: self.frame,
+                    colors,
                 },
                 None => Entry::Failed,
             };
@@ -142,12 +148,25 @@ impl ThumbCache {
         s
     }
 
+    /// v1.6: cores dominantes ([principal, média]) da capa já carregada.
+    pub fn colors(&self, url: &str, px: u32, shape: Shape) -> Option<[Color32; 2]> {
+        let key = (url.to_owned(), Self::bucket(px), shape);
+        match self.entries.get(&key) {
+            Some(Entry::Ready { colors, .. }) => Some(*colors),
+            _ => None,
+        }
+    }
+
+    fn bucket(px: u32) -> u32 {
+        px.clamp(32, 1280).next_multiple_of(16)
+    }
+
     /// Textura para `url` com `px` pixels físicos; agenda o download se preciso.
     pub fn get(&mut self, ctx: &egui::Context, url: &str, px: u32, shape: Shape) -> Option<egui::TextureId> {
-        let px = px.clamp(32, 1280).next_multiple_of(16);
+        let px = Self::bucket(px);
         let key = (url.to_owned(), px, shape);
         match self.entries.get_mut(&key) {
-            Some(Entry::Ready { tex, last_used }) => {
+            Some(Entry::Ready { tex, last_used, .. }) => {
                 *last_used = self.frame;
                 return Some(tex.id());
             }
@@ -170,7 +189,11 @@ impl ThumbCache {
             if let Err(e) = &img {
                 tracing::debug!("miniatura falhou: {}", crate::util::redact::error(e));
             }
-            let _ = tx.send((task_key, img.ok()));
+            let decoded = img.ok().map(|i| {
+                let c = dominant_colors(&i);
+                (i, c)
+            });
+            let _ = tx.send((task_key, decoded));
             crate::os::window::request_repaint(&ctx);
         });
         self.entries.insert(key, Entry::Loading(handle.abort_handle()));
@@ -220,6 +243,60 @@ async fn load(http: &reqwest::Client, store: &Arc<Store>, url: &str, px: u32, sh
     Ok(img)
 }
 
+/// Cores dominantes da capa: [a mais "marcante" (matiz com mais peso de
+/// saturação × brilho), a média geral]. Amostra 32×32 pontos (custo fixo).
+pub fn dominant_colors(img: &ColorImage) -> [Color32; 2] {
+    const GRID: usize = 32;
+    const BINS: usize = 13; // 12 matizes + cinzas
+    let [w, h] = img.size;
+    if w == 0 || h == 0 || img.pixels.is_empty() {
+        return [Color32::from_gray(40); 2];
+    }
+    let mut sums = [[0.0f32; 4]; BINS]; // r, g, b, peso
+    let mut all = [0.0f32; 3];
+    let mut n = 0.0f32;
+    for gy in 0..GRID {
+        for gx in 0..GRID {
+            let (x, y) = ((gx * w) / GRID, (gy * h) / GRID);
+            let Some(c) = img.pixels.get(y * w + x) else { continue };
+            let (r, g, b) = (c.r() as f32, c.g() as f32, c.b() as f32);
+            all[0] += r;
+            all[1] += g;
+            all[2] += b;
+            n += 1.0;
+            let max = r.max(g).max(b);
+            let min = r.min(g).min(b);
+            let sat = if max > 0.0 { (max - min) / max } else { 0.0 };
+            let val = max / 255.0;
+            let bin = if sat < 0.18 || val < 0.12 {
+                BINS - 1
+            } else {
+                let d = max - min;
+                let hue = if max == r {
+                    ((g - b) / d).rem_euclid(6.0)
+                } else if max == g {
+                    (b - r) / d + 2.0
+                } else {
+                    (r - g) / d + 4.0
+                };
+                ((hue / 6.0 * 12.0) as usize).min(11)
+            };
+            // Cores vivas pesam mais; cinzas contam pouco (capas P&B continuam cinzas).
+            let wgt = if bin == BINS - 1 { 0.15 } else { 0.2 + sat * val };
+            let s = &mut sums[bin];
+            s[0] += r * wgt;
+            s[1] += g * wgt;
+            s[2] += b * wgt;
+            s[3] += wgt;
+        }
+    }
+    let avg = |s: [f32; 3], k: f32| Color32::from_rgb((s[0] / k) as u8, (s[1] / k) as u8, (s[2] / k) as u8);
+    let mean = avg(all, n.max(1.0));
+    let best = sums.iter().max_by(|a, b| a[3].total_cmp(&b[3])).copied().unwrap_or([0.0; 4]);
+    let main = if best[3] > 0.0 { avg([best[0], best[1], best[2]], best[3]) } else { mean };
+    [main, mean]
+}
+
 fn decode(bytes: &[u8], px: u32, shape: Shape) -> anyhow::Result<ColorImage> {
     let img = image::load_from_memory(bytes)?;
     let img = match shape {
@@ -244,6 +321,24 @@ fn decode(bytes: &[u8], px: u32, shape: Shape) -> anyhow::Result<ColorImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v16_dominant_colors_prefer_vivid_hues() {
+        // 3/4 cinza-escuro + 1/4 vermelho vivo: o principal é o vermelho, a média é escura.
+        let mut img = ColorImage::new([64, 64], vec![Color32::from_gray(30); 64 * 64]);
+        for y in 0..64 {
+            for x in 0..16 {
+                img.pixels[y * 64 + x] = Color32::from_rgb(220, 30, 40);
+            }
+        }
+        let [main, mean] = dominant_colors(&img);
+        assert!(main.r() > 180 && main.g() < 60, "principal vermelho: {main:?}");
+        assert!(mean.r() < 100, "média escura: {mean:?}");
+        let gray = ColorImage::new([8, 8], vec![Color32::from_gray(128); 64]);
+        assert_eq!(dominant_colors(&gray)[0], Color32::from_gray(128), "capa sem cor fica cinza");
+        let empty = ColorImage::new([0, 0], Vec::new());
+        let _ = dominant_colors(&empty);
+    }
 
     #[test]
     fn decode_shapes() {
@@ -302,7 +397,7 @@ mod tests {
             let key: Key = (format!("https://i.ytimg.com/{i}"), 64, Shape::Square);
             cache.frame += 1;
             let tex = ctx.load_texture("t", ColorImage::filled([4, 4], egui::Color32::RED), TextureOptions::LINEAR);
-            cache.entries.insert(key, Entry::Ready { tex, last_used: cache.frame });
+            cache.entries.insert(key, Entry::Ready { tex, last_used: cache.frame, colors: [egui::Color32::RED; 2] });
             cache.frame += 1;
             cache.end_frame();
         }

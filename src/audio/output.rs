@@ -6,6 +6,10 @@
 //! ver `resample.rs`), passa pelo equalizador, aplica volume logarítmico e um
 //! fade curto em pausa/retomada.
 //!
+//! v1.6: a velocidade (0,5×–2,0×) multiplica o passo do reamostrador (lida a
+//! cada ~10 ms, junto do equalizador); com o visualizador visível, cada frame
+//! pós-EQ vai (mono) para o anel de `visualizer.rs` — uma escrita atômica.
+//!
 //! Dispositivo: o escolhido nas Configurações (por nome) ou o padrão do
 //! sistema. Trocar reabre o stream na hora (o bloco em reprodução, ~90 ms, se
 //! perde).
@@ -256,6 +260,11 @@ struct Consumer {
     eq_gen: u64,
     /// Frames até conferir de novo se o equalizador mudou.
     eq_check: u32,
+    /// v1.6: velocidade lida de `Shared::speed_bits` (a cada ~10 ms).
+    speed: f64,
+    /// v1.6: visualizador visível (lido junto da velocidade) e contador de escrita.
+    viz_on: bool,
+    viz_idx: usize,
 }
 
 impl Consumer {
@@ -281,6 +290,9 @@ impl Consumer {
             eq: Equalizer::default(),
             eq_gen: u64::MAX,
             eq_check: 0,
+            speed: 1.0,
+            viz_on: false,
+            viz_idx: 0,
         }
     }
 
@@ -292,6 +304,14 @@ impl Consumer {
             return;
         }
         self.eq_check = 512;
+        // Velocidade e visualizador no mesmo ritmo (~10 ms): duas leituras atômicas.
+        let speed = self.shared.speed() as f64;
+        self.speed = if speed.is_finite() { speed.clamp(0.5, 2.0) } else { 1.0 };
+        let viz = self.shared.viz_on.load(Relaxed);
+        if viz && !self.viz_on {
+            self.shared.viz.set_rate(self.out_rate);
+        }
+        self.viz_on = viz;
         let gen = self.shared.eq_gen.load(Acquire);
         if gen == self.eq_gen {
             return;
@@ -369,7 +389,8 @@ impl Consumer {
     }
 
     fn resampled_frame(&mut self) -> Option<[f32; 2]> {
-        let step = self.in_rate as f64 / self.out_rate as f64;
+        // Velocidade ≠ 1: consome a entrada mais rápido/devagar (o tom acompanha).
+        let step = self.in_rate as f64 / self.out_rate as f64 * self.speed;
         while self.resampler.needs_input() {
             let f = self.pull_input()?; // underrun: estado preservado
             self.resampler.push(f);
@@ -400,6 +421,10 @@ impl Consumer {
         match self.resampled_frame() {
             Some(f) => {
                 let [l, r] = self.eq.process(f);
+                if self.viz_on {
+                    self.shared.viz.write(self.viz_idx, (l + r) * 0.5 * self.track_gain);
+                    self.viz_idx = self.viz_idx.wrapping_add(1);
+                }
                 [soft_limit(l * self.gain), soft_limit(r * self.gain)]
             }
             None => [0.0, 0.0],
@@ -545,6 +570,44 @@ mod tests {
         assert!(soft_limit(1.5) <= 1.0 && soft_limit(1.5) > 0.9);
         assert!(soft_limit(-4.0) >= -1.0, "nunca passa de 0 dBFS");
         assert!(soft_limit(0.95) < soft_limit(1.2), "monotônico");
+    }
+
+    /// v1.6: a velocidade muda quanto da entrada cada frame de saída consome
+    /// (2× = o dobro da faixa no mesmo tempo) e o visualizador só recebe PCM
+    /// com `viz_on` ligado.
+    #[test]
+    fn v16_speed_scales_consumption_and_visualizer_is_opt_in() {
+        use super::super::engine::{Chunk, Shared};
+        use super::Consumer;
+        use std::sync::atomic::Ordering::*;
+        use std::sync::Arc;
+
+        let consumed = |speed: f32, viz: bool| {
+            let shared = Arc::new(Shared::for_tests());
+            shared.volume_bits.store(1.0f32.to_bits(), Relaxed);
+            shared.speed_bits.store(speed.to_bits(), Relaxed);
+            shared.viz_on.store(viz, Relaxed);
+            shared.set_state(super::PlaybackState::Playing);
+            let (tx, rx) = crossbeam_channel::bounded(4);
+            let (ev, _evr) = tokio::sync::mpsc::unbounded_channel();
+            let mut c = Consumer::new(rx, shared.clone(), ev, 48_000);
+            let data: Vec<f32> = (0..96_000).map(|i| ((i / 2) as f32 * 0.05).sin() * 0.5).collect();
+            tx.send(Chunk { gen: 0, track: 1, rate: 48_000, channels: 2, start_frame: 0, dur_ms: 0, end: false, gain: 1.0, data }).unwrap();
+            // 10 000 frames de saída (20 000 amostras intercaladas).
+            let out: Vec<f32> = (&mut c).take(20_000).collect();
+            assert!(out.iter().all(|s| s.is_finite()));
+            let mut ring = vec![0.0; 512];
+            shared.viz.snapshot(&mut ring);
+            (shared.pos_frames.load(Acquire), ring.iter().any(|v| *v != 0.0))
+        };
+        let (normal, viz_off) = consumed(1.0, false);
+        let (double, viz_on) = consumed(2.0, true);
+        let (half, _) = consumed(0.5, false);
+        assert!(normal.abs_diff(10_000) <= 1024, "1×: {normal}");
+        assert!(double.abs_diff(20_000) <= 1024, "2×: {double}");
+        assert!(half.abs_diff(5_000) <= 1024, "0,5×: {half}");
+        assert!(!viz_off, "desligado: nada escrito no anel");
+        assert!(viz_on, "ligado: PCM pós-EQ no anel");
     }
 }
 

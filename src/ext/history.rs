@@ -24,7 +24,10 @@ impl Extension for LocalHistory {
 
     fn on_player_event(&mut self, event: &PlayerEvent) {
         if let PlayerEvent::TrackChanged(t) = event {
-            self.store.record_play(t);
+            // v1.6: arquivos do PC ficam fora (as Estatísticas tocariam um id que não existe).
+            if !t.is_local() {
+                self.store.record_play(t);
+            }
         }
     }
 }
@@ -42,5 +45,8 @@ mod tests {
         ext.on_player_event(&PlayerEvent::TrackChanged(Box::new(t)));
         ext.on_player_event(&PlayerEvent::Stopped);
         assert_eq!(store.play_count(), 1);
+        let local = Track { video_id: "local:0011223344556677".into(), local_path: Some("C:\\a.mp3".into()), ..Default::default() };
+        ext.on_player_event(&PlayerEvent::TrackChanged(Box::new(local)));
+        assert_eq!(store.play_count(), 1, "arquivo do PC não entra no histórico local");
     }
 }

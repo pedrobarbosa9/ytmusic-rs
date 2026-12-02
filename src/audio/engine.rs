@@ -92,6 +92,12 @@ pub(crate) struct Shared {
     pub out_beat: AtomicU64,
     /// Escolhido desconectado: pausa em vez de tocar no padrão do sistema.
     pub pause_on_loss: AtomicBool,
+    /// v1.6: velocidade (bits de um `f32`, 0,5–2,0): multiplica o passo do reamostrador.
+    pub speed_bits: AtomicU32,
+    /// v1.6: o visualizador está visível (o callback só escreve no anel com isto ligado).
+    pub viz_on: AtomicBool,
+    /// v1.6: últimas amostras mono pós-EQ (lidas pela UI).
+    pub viz: super::visualizer::Ring,
 }
 
 impl Shared {
@@ -113,6 +119,9 @@ impl Shared {
             reconnect_secs: AtomicU32::new(crate::models::DEFAULT_RECONNECT_SECS as u32),
             out_beat: AtomicU64::new(0),
             pause_on_loss: AtomicBool::new(false),
+            speed_bits: AtomicU32::new(1.0f32.to_bits()),
+            viz_on: AtomicBool::new(false),
+            viz: super::visualizer::Ring::new(),
         }
     }
 
@@ -129,6 +138,9 @@ impl Shared {
     }
     pub fn volume(&self) -> f32 {
         f32::from_bits(self.volume_bits.load(Relaxed))
+    }
+    pub fn speed(&self) -> f32 {
+        f32::from_bits(self.speed_bits.load(Relaxed))
     }
     /// A saída de áudio precisa estar aberta?
     pub fn wants_output(&self) -> bool {
@@ -291,6 +303,26 @@ impl AudioEngine {
     /// `v` em 0..=1 (posição do slider); convertido para ganho logarítmico.
     pub fn set_volume(&self, v: f32) {
         self.shared.volume_bits.store(perceptual_gain(v).to_bits(), Relaxed);
+    }
+
+    /// v1.6: velocidade de reprodução (0,5–2,0; o tom acompanha). Vale na hora,
+    /// para a faixa atual e as próximas, até mudar de novo (não é salva).
+    pub fn set_speed(&self, v: f32) {
+        self.shared.speed_bits.store(crate::models::clamp_speed(v).to_bits(), Relaxed);
+    }
+
+    pub fn speed(&self) -> f32 {
+        self.shared.speed()
+    }
+
+    /// v1.6: liga/desliga a escrita do PCM pós-EQ no anel do visualizador.
+    pub fn set_visualizer(&self, on: bool) {
+        self.shared.viz_on.store(on, Relaxed);
+    }
+
+    /// Anel do visualizador (a UI lê as últimas amostras).
+    pub fn visualizer(&self) -> &super::visualizer::Ring {
+        &self.shared.viz
     }
 
     pub fn status(&self) -> Status {

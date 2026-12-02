@@ -135,6 +135,8 @@ pub mod labels {
     pub const UNDISLIKE: &str = "👎  Remover Não gostei";
     pub const PLAY: &str = "▶  Reproduzir";
     pub const MORE: &str = "Mais opções";
+    /// v1.6: faixa do PC: abre o Explorador com o arquivo selecionado.
+    pub const REVEAL_LOCAL: &str = "📂  Mostrar no Explorador";
 }
 
 /// "Ir para o artista": página do canal ou, sem link, a busca pelo nome.
@@ -173,6 +175,15 @@ pub fn dislike_item(rows: RowLikes<'_>, track: &Track) -> (&'static str, LikeSta
 /// `rows`: avaliações da sessão; logado, o menu ganha "Não gostei" (v1.5). A barra
 /// do player passa [`RowLikes::NONE`] porque já tem os dois polegares.
 pub fn song_menu_items(ui: &mut Ui, track: &Track, extra: RowExtra<'_>, rows: RowLikes<'_>, out: &mut Vec<Action>) {
+    // v1.6: arquivo do PC não existe no YouTube Music (sem rádio, playlist, Gostei,
+    // download nem link): só fila e "Mostrar no Explorador".
+    if let Some(path) = &track.local_path {
+        menu_item(ui, labels::PLAY_NEXT, || Action::PlayNext(Box::new(track.clone())), out);
+        menu_item(ui, labels::ENQUEUE, || Action::Enqueue(Box::new(track.clone())), out);
+        ui.separator();
+        menu_item(ui, labels::REVEAL_LOCAL, || Action::RevealLocal(path.clone()), out);
+        return;
+    }
     let vid = track.video_id.clone();
     menu_item(ui, labels::RADIO, || Action::PlayTarget(song_radio(&track.video_id)), out);
     menu_item(ui, labels::PLAY_NEXT, || Action::PlayNext(Box::new(track.clone())), out);

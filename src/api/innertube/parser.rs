@@ -746,6 +746,7 @@ fn parse_track(r: &Value, fallback_artist: Option<&str>, fallback_thumb: Option<
         added_by: added_by(r),
         like: row_like_status(r),
         vote: row_vote(r).map(Box::new),
+        local_path: None,
     })
 }
 
@@ -1018,6 +1019,7 @@ fn parse_panel_video(r: &Value) -> Option<Track> {
         added_by: None,
         like: None,
         vote: None,
+        local_path: None,
     })
 }
 

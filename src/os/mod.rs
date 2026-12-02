@@ -9,6 +9,7 @@
 //! e o Discord com o estado do player. A UI só recebe [`UiNotice`]s (lidas no
 //! próximo frame) — com a janela oculta nenhum frame é pedido.
 
+pub mod appearance;
 pub mod browser;
 pub mod clipboard;
 pub mod discord;
@@ -64,6 +65,8 @@ pub enum UiNotice {
     /// Ocultar na bandeja (a UI libera texturas e esconde a janela).
     Hide,
     ToggleMini,
+    /// v1.6: o Windows mudou entre claro e escuro (`true` = claro).
+    SystemTheme(bool),
 }
 
 #[derive(Clone)]
@@ -120,6 +123,12 @@ struct Bridge {
     published: Published,
     /// "Impedir a suspensão" (pedido da thread `ytm-os`, que vive o processo todo).
     power: power::KeepAwake,
+    /// v1.6: último modo claro/escuro lido do Registro e o tique da próxima leitura.
+    system_light: Option<bool>,
+    ticks: u64,
+    /// v1.6: faixa longa observada (id, posição, duração) e quando foi gravada.
+    resume: Option<(String, Duration, Option<Duration>)>,
+    resume_saved: Option<Instant>,
 }
 
 impl Bridge {
@@ -147,6 +156,10 @@ impl Bridge {
             discord,
             published: Published::default(),
             power: power::KeepAwake::new(),
+            system_light: appearance::system_prefers_light(),
+            ticks: 0,
+            resume: None,
+            resume_saved: None,
         }
     }
 
@@ -161,7 +174,12 @@ impl Bridge {
                 self.on_cmd(OsCmd::ShowWindow);
             }
             self.sync();
+            self.ticks += 1;
+            if self.ticks.is_multiple_of(2) {
+                self.poll_system_theme();
+            }
         }
+        self.flush_resume();
         self.discord.configure(false, "");
     }
 
@@ -204,6 +222,47 @@ impl Bridge {
                 self.ctx.settings = *s;
             }
         }
+    }
+
+    /// v1.6: modo claro/escuro do Windows mudou → a UI reaplica o tema (se segue o sistema).
+    fn poll_system_theme(&mut self) {
+        let now = appearance::system_prefers_light();
+        if now.is_some() && now != self.system_light {
+            self.system_light = now;
+            if let Some(light) = now {
+                self.notify(UiNotice::SystemTheme(light));
+            }
+        }
+    }
+
+    /// v1.6: posição de faixas longas (> 20 min) gravada a cada [`RESUME_EVERY`]
+    /// enquanto toca/pausada, ao trocar de faixa e ao sair (também na bandeja).
+    fn track_resume(&mut self, track: Option<&Track>, status: &crate::audio::engine::Status, duration: Option<Duration>) {
+        if !self.ctx.persist {
+            return;
+        }
+        let vid = track.map(|t| t.video_id.as_str());
+        if self.resume.as_ref().map(|r| r.0.as_str()) != vid {
+            self.flush_resume();
+        }
+        let Some(t) = track else { return };
+        let long = duration.is_some_and(|d| d > crate::models::LONG_TRACK);
+        if !long || !matches!(status.state, PlaybackState::Playing | PlaybackState::Paused) {
+            return;
+        }
+        self.resume = Some((t.video_id.clone(), status.position, duration));
+        let due = self.resume_saved.is_none_or(|at| at.elapsed() >= RESUME_EVERY) || status.state == PlaybackState::Paused;
+        if due {
+            self.ctx.store.resume_save(&t.video_id, status.position, duration);
+            self.resume_saved = Some(Instant::now());
+        }
+    }
+
+    fn flush_resume(&mut self) {
+        if let Some((id, pos, dur)) = self.resume.take() {
+            self.ctx.store.resume_save(&id, pos, dur);
+        }
+        self.resume_saved = None;
     }
 
     fn like_current(&self) {
@@ -276,8 +335,12 @@ impl Bridge {
         }
         self.power.update(self.ctx.settings.keep_awake, state);
         taskbar::publish(taskbar::state_for(state, track.is_some(), status.position, duration));
+        self.track_resume(track.as_ref(), &status, duration);
     }
 }
+
+/// v1.6: intervalo de gravação da posição das faixas longas.
+const RESUME_EVERY: Duration = Duration::from_secs(15);
 
 /// Desligamento ordenado (fechar a janela ou "Sair" da bandeja): grava fila,
 /// posição e volume, para o áudio e limpa o stream temporário.
@@ -285,6 +348,13 @@ pub fn shutdown(player: &PlayerHandle, store: &Store, persist: bool) {
     let snap = player.snapshot();
     if persist && !snap.tracks.is_empty() {
         store.save_player(&snap);
+    }
+    // v1.6: faixa longa tocando/pausada ao sair: lembra onde parou.
+    let st = player.engine().status();
+    if persist && matches!(st.state, PlaybackState::Playing | PlaybackState::Paused) {
+        if let Some(t) = player.view().current().cloned() {
+            store.resume_save(&t.video_id, st.position, st.duration.or(t.duration));
+        }
     }
     player.engine().stop();
     crate::cache::paths::clean_audio_tmp();

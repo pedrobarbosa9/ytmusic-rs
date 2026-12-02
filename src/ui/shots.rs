@@ -80,13 +80,17 @@ pub enum ShotStep {
     /// v1.5: pula para a 4ª faixa da fila, abre "Mostrar N faixas anteriores" na
     /// aba A seguir e marca "Gostei" fictício em duas faixas da fila.
     QueueHistory,
+    /// v1.6: tela Tocando agora (capa grande + letra sincronizada) aberta/fechada.
+    NowPlaying(bool),
+    /// v1.6: paleta de comandos aberta com o texto (`None` fecha).
+    Palette(Option<&'static str>),
     Capture(String),
 }
 
 pub const RESOLUTIONS: [(f32, f32); 4] = [(900.0, 560.0), (1280.0, 720.0), (1920.0, 1080.0), (2560.0, 1440.0)];
 /// Álbum público (anônimo) usado na captura do filtro.
 pub const SHOTS_ALBUM: &str = "MPREb_0Zt5RTN8i8L";
-pub const THEME_NAMES: [&str; 4] = ["padrao", "oled", "meia-noite", "alto-contraste"];
+pub const THEME_NAMES: [&str; 5] = ["padrao", "oled", "meia-noite", "alto-contraste", "claro"];
 
 /// Roteiro completo: todas as telas em 4 tamanhos (tema padrão), as telas
 /// principais nos outros 3 temas a 1280×720 e o mini-player nos 4 temas.
@@ -117,6 +121,14 @@ pub fn script() -> Vec<ShotStep> {
             Panel(Some(SoakTab::Lyrics)),
             Capture(format!("{tag}-letras")),
             Panel(None),
+            NowPlaying(true),
+            Capture(format!("{tag}-tocando-agora")),
+            NowPlaying(false),
+            Palette(Some("")),
+            Capture(format!("{tag}-paleta")),
+            Palette(Some("veloc")),
+            Capture(format!("{tag}-paleta-busca")),
+            Palette(None),
             SongRequest,
             Capture(format!("{tag}-song-request")),
             Panel(Some(SoakTab::Queue)),
@@ -183,6 +195,12 @@ pub fn script() -> Vec<ShotStep> {
             Panel(Some(SoakTab::Lyrics)),
             Capture(format!("tema-{name}-letras")),
             Panel(None),
+            NowPlaying(true),
+            Capture(format!("tema-{name}-tocando-agora")),
+            NowPlaying(false),
+            Palette(Some("tema")),
+            Capture(format!("tema-{name}-paleta")),
+            Palette(None),
             SongRequest,
             Capture(format!("tema-{name}-song-request")),
             Settings(true),
@@ -303,7 +321,9 @@ mod tests {
             .filter_map(|s| if let ShotStep::Capture(n) = s { Some(n) } else { None })
             .collect();
         // v1.5: + a fila com as faixas anteriores abertas em 1280×720 e 900×560.
-        assert_eq!(caps.len(), 4 * 23 + 3 * 6 + 4 + 2);
+        // v1.6: + Tocando agora e paleta (vazia e com busca) por tamanho; + Tocando
+        // agora e paleta por tema; + o tema Claro (8 telas + mini).
+        assert_eq!(caps.len(), 4 * 26 + 4 * 8 + 5 + 2);
         assert!(caps.iter().any(|c| c == "1280x720-a-seguir-anteriores") && caps.iter().any(|c| c == "900x560-a-seguir-anteriores"));
         for (w, h) in RESOLUTIONS {
             for screen in [
@@ -330,6 +350,9 @@ mod tests {
                 "song-request-inativo",
                 "song-request-desconectado",
                 "atualizar",
+                "tocando-agora",
+                "paleta",
+                "paleta-busca",
             ] {
                 let n = format!("{}x{}-{screen}", w as u32, h as u32);
                 assert!(caps.contains(&n), "{n}");

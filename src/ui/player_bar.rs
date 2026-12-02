@@ -30,12 +30,33 @@ pub enum PlayerAction {
     Song(Action),
     Sleep(Option<SleepTimer>),
     ToggleMini,
+    /// v1.6: ⌃ abre/fecha a tela Tocando agora.
+    NowPlaying,
+    /// v1.6: velocidade escolhida no ⋮.
+    Speed(f32),
 }
 
 /// Opções do timer de desligamento (minutos).
 pub const SLEEP_MINUTES: [u64; 6] = [5, 15, 30, 45, 60, 90];
 pub const SLEEP_MENU: &str = "💤  Timer de desligamento";
 pub const MINI_PLAYER: &str = "🗕  Mini-player";
+/// v1.6: submenu de velocidade do ⋮ ("⏩  Velocidade (1×)").
+pub const SPEED_MENU: &str = "⏩  Velocidade";
+pub const SOURCE_LOCAL: &str = "💻 Arquivo do PC";
+
+/// Submenu de velocidade (0,5×–2,0×): emite a escolha em `pick`.
+pub fn speed_menu(ui: &mut Ui, current: f32, pick: &mut Option<f32>) {
+    ui.menu_button(format!("{SPEED_MENU} ({})", crate::models::speed_label(current)), |ui| {
+        for s in crate::models::PLAYBACK_SPEEDS {
+            let on = (s - current).abs() < 0.01;
+            let label = if s == 1.0 { format!("{} (normal)", crate::models::speed_label(s)) } else { crate::models::speed_label(s) };
+            if ui.selectable_label(on, label).clicked() {
+                *pick = Some(s);
+                close_menus(ui);
+            }
+        }
+    });
+}
 
 /// Texto do timer ativo ("💤 12:04" / "💤 fim da faixa").
 pub fn sleep_label(t: SleepTimer) -> String {
@@ -104,6 +125,12 @@ pub struct BarState<'a> {
     pub resume_at: Option<Duration>,
     /// A faixa atual toca do arquivo baixado (modo offline), não da rede.
     pub local: bool,
+    /// v1.6: velocidade de reprodução (1,0 = normal).
+    pub speed: f32,
+    /// v1.6: tela Tocando agora aberta (⌃ aceso).
+    pub now_playing: bool,
+    /// v1.6: níveis do visualizador (barras discretas no rodapé da barra).
+    pub viz: Option<&'a [f32]>,
 }
 
 pub const SOURCE_OFFLINE: &str = "⬇ Offline";
@@ -228,13 +255,18 @@ pub fn show(
             }
         });
     });
-    let time = format!("{} / {}", fmt_duration(Duration::from_secs_f32(pos_s)), fmt_duration(dur));
+    let mut time = format!("{} / {}", fmt_duration(Duration::from_secs_f32(pos_s)), fmt_duration(dur));
+    if (bar.speed - 1.0).abs() > 0.01 {
+        time.push_str(&format!("  •  {}", crate::models::speed_label(bar.speed)));
+    }
     let r = ui.painter().text(pos2(controls.right() + 4.0, cy), Align2::LEFT_CENTER, &time, theme::font(12.0), theme::text_dim());
     ui.interact(r, ui.scope_id().with("time"), Sense::hover()).widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &time));
     let mut left_edge = r.right();
     // Origem do áudio (acima do tempo): arquivo baixado ou rede.
     if track.is_some() && status.state != PlaybackState::Stopped {
-        let (label, color, hint) = if bar.local {
+        let (label, color, hint) = if track.is_some_and(Track::is_local) {
+            (SOURCE_LOCAL, theme::text_dim(), "Tocando um arquivo de áudio do seu PC")
+        } else if bar.local {
             (SOURCE_OFFLINE, theme::offline(), "Tocando do arquivo baixado (sem rede)")
         } else {
             (SOURCE_STREAM, theme::text_dim(), "Tocando pela internet")
@@ -274,7 +306,8 @@ pub fn show(
         thumb(ui, thumbs, t.thumbnail.as_deref(), img, 3);
         let switch_w = if t.counterpart.is_some() && center_w >= 420.0 { 132.0 } else { 0.0 };
         // Estreito: só o ⋮ (Gostei/Não gostei continuam no menu e no atalho L).
-        let compact = center_w < 330.0;
+        // Arquivo do PC (v1.6): não existe no YouTube, então nada de polegares.
+        let compact = center_w < 330.0 || t.is_local();
         let likes_w = if compact { 36.0 } else { 116.0 };
         let x = img.right() + 12.0;
         let w = info.right() - x - likes_w - switch_w - 8.0;
@@ -301,10 +334,11 @@ pub fn show(
                 let (k, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
                 let mut picked: Vec<Action> = Vec::new();
                 let mut sleep_pick = None;
+                let mut speed_pick = None;
                 let mut mini = false;
                 let mut like_pick = None;
                 kebab(ui, k, ui.scope_id().with("bar-menu"), true, |ui| {
-                    if compact {
+                    if compact && !t.is_local() {
                         let label = if liked { "👍  Remover Gostei" } else { "👍  Gostei" };
                         if ui.button(label).clicked() {
                             like_pick = Some(if liked { LikeStatus::Indifferent } else { LikeStatus::Like });
@@ -319,6 +353,7 @@ pub fn show(
                     }
                     song_menu_items(ui, t, RowExtra::None, super::likes::RowLikes::NONE, &mut picked);
                     ui.separator();
+                    speed_menu(ui, bar.speed, &mut speed_pick);
                     sleep_menu(ui, bar.sleep, &mut sleep_pick);
                     if ui.button(MINI_PLAYER).clicked() {
                         mini = true;
@@ -332,6 +367,8 @@ pub fn show(
                     action = Some(PlayerAction::Song(a));
                 } else if let Some(s) = sleep_pick {
                     action = Some(PlayerAction::Sleep(s));
+                } else if let Some(s) = speed_pick {
+                    action = Some(PlayerAction::Speed(s));
                 } else if mini {
                     action = Some(PlayerAction::ToggleMini);
                 }
@@ -356,9 +393,17 @@ pub fn show(
     let right = Rect::from_min_size(pos2(row.right() - right_w, cy - 18.0), vec2(right_w - 12.0, 36.0));
     ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let r = toggle_button(ui, "☰", 18.0, bar.panel_open).on_hover_text("A seguir / Letras / Relacionados");
+            // v1.6: ⌃ abre a tela Tocando agora (F); com ela aberta o painel some.
+            let r = super::now_playing::chevron_button(ui, !bar.now_playing, bar.now_playing, super::now_playing::OPEN)
+                .on_hover_text(if bar.now_playing { "Fechar Tocando agora (F)" } else { "Tocando agora: capa e letra em tela cheia (F)" });
             if r.clicked() {
-                action = Some(PlayerAction::TogglePanel);
+                action = Some(PlayerAction::NowPlaying);
+            }
+            if !bar.now_playing {
+                let r = toggle_button(ui, "☰", 18.0, bar.panel_open).on_hover_text("A seguir / Letras / Relacionados");
+                if r.clicked() {
+                    action = Some(PlayerAction::TogglePanel);
+                }
             }
             let (icon, on) = match bar.repeat {
                 Repeat::Off => ("🔁", false),
@@ -391,6 +436,12 @@ pub fn show(
             }
         });
     });
+
+    // v1.6: visualizador discreto no rodapé da barra (opcional).
+    if let Some(levels) = bar.viz {
+        let r = Rect::from_min_max(pos2(full.left(), full.bottom() - 12.0), full.max);
+        super::now_playing::paint_spectrum(ui, r, levels, theme::accent().gamma_multiply(0.35));
+    }
 
     action
 }

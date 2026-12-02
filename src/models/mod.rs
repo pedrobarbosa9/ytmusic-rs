@@ -265,6 +265,10 @@ pub struct Track {
     /// Playlist colaborativa: votos da faixa (tokens do `feedback`; nunca gravados).
     #[serde(skip)]
     pub vote: Option<Box<Vote>>,
+    /// v1.6: arquivo de áudio do PC (MP3/FLAC/M4A/OGG/Opus/WAV) aberto ou
+    /// arrastado para o app. O `video_id` vira `local:<hash>` (nunca um id do
+    /// YouTube: like, playlist, download e pré-resolução recusam).
+    pub local_path: Option<String>,
 }
 
 /// Meu voto numa faixa de playlist colaborativa.
@@ -384,7 +388,15 @@ impl PoolEntry {
     }
 }
 
+/// Prefixo do `video_id` sintético das faixas locais (v1.6).
+pub const LOCAL_ID_PREFIX: &str = "local:";
+
 impl Track {
+    /// Faixa de um arquivo do PC (não existe no YouTube Music).
+    pub fn is_local(&self) -> bool {
+        self.local_path.is_some() || self.video_id.starts_with(LOCAL_ID_PREFIX)
+    }
+
     /// Linha do `now_playing.txt`/overlays: "Música - Artista (Pedido por @usuario)".
     pub fn now_playing_line(&self) -> String {
         let mut s = if self.artist.trim().is_empty() { self.title.clone() } else { format!("{} - {}", self.title, self.artist) };
@@ -410,7 +422,11 @@ impl Track {
         })
     }
 
+    /// Link no YouTube Music (vazio para arquivos do PC).
     pub fn link(&self) -> String {
+        if self.is_local() {
+            return String::new();
+        }
         watch_url(&self.video_id)
     }
 
@@ -559,6 +575,83 @@ impl Lyrics {
         let n = self.lines.partition_point(|l| l.start_ms.unwrap_or(0) <= pos_ms);
         n.checked_sub(1)
     }
+
+    /// v1.6: verso ativo com o ajuste de sincronia da faixa (`offset_ms` > 0
+    /// atrasa a letra: o verso entra `offset_ms` depois do tempo do LRC).
+    pub fn active_line_at(&self, pos_ms: u64, offset_ms: i32) -> Option<usize> {
+        let shifted = pos_ms as i64 - offset_ms as i64;
+        if shifted < 0 {
+            return None;
+        }
+        self.active_line(shifted as u64)
+    }
+
+    /// Onde o player deve ir ao clicar no verso `i` (tempo do LRC + ajuste).
+    pub fn seek_target(&self, i: usize, offset_ms: i32) -> Option<Duration> {
+        let ms = self.lines.get(i)?.start_ms? as i64 + offset_ms as i64;
+        Some(Duration::from_millis(ms.max(0) as u64))
+    }
+}
+
+/// Passo dos botões de sincronia da letra (−0,5 s / +0,5 s).
+pub const LYRICS_OFFSET_STEP_MS: i32 = 500;
+/// Ajuste máximo da sincronia (±30 s).
+pub const MAX_LYRICS_OFFSET_MS: i32 = 30_000;
+
+/// Ajuste limitado a ±[`MAX_LYRICS_OFFSET_MS`].
+pub fn clamp_lyrics_offset(ms: i64) -> i32 {
+    ms.clamp(-(MAX_LYRICS_OFFSET_MS as i64), MAX_LYRICS_OFFSET_MS as i64) as i32
+}
+
+/// "+0,5 s" / "−1,0 s" / "0,0 s" (vírgula decimal, sinal tipográfico).
+pub fn lyrics_offset_label(ms: i32) -> String {
+    let abs = ms.unsigned_abs();
+    let txt = format!("{},{} s", abs / 1000, (abs % 1000) / 100);
+    match ms.signum() {
+        1 => format!("+{txt}"),
+        -1 => format!("−{txt}"),
+        _ => txt,
+    }
+}
+
+/// Velocidades do seletor (v1.6). O passo do reamostrador muda junto, então o
+/// tom acompanha a velocidade (como numa fita).
+pub const PLAYBACK_SPEEDS: [f32; 7] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
+pub const MIN_SPEED: f32 = 0.5;
+pub const MAX_SPEED: f32 = 2.0;
+
+/// Velocidade válida (fora da faixa = limitada; NaN = 1,0×), em passos de 0,05.
+pub fn clamp_speed(v: f32) -> f32 {
+    if !v.is_finite() {
+        return 1.0;
+    }
+    (v.clamp(MIN_SPEED, MAX_SPEED) * 20.0).round() / 20.0
+}
+
+/// "1,25×" / "2×" / "0,5×".
+pub fn speed_label(v: f32) -> String {
+    let s = format!("{:.2}", clamp_speed(v));
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    format!("{}×", s.replace('.', ","))
+}
+
+/// v1.6: faixas acima disto (sets, lives, podcasts) lembram onde pararam.
+pub const LONG_TRACK: Duration = Duration::from_secs(20 * 60);
+/// Só lembra depois de 1 min tocado e se faltar mais de 1 min para o fim.
+pub const RESUME_MIN_POS: Duration = Duration::from_secs(60);
+pub const RESUME_END_MARGIN: Duration = Duration::from_secs(60);
+
+/// Posição a lembrar para retomar depois (pura): `None` = não vale gravar.
+pub fn resume_point(position: Duration, duration: Option<Duration>) -> Option<Duration> {
+    let d = duration?;
+    (d > LONG_TRACK && position >= RESUME_MIN_POS && position + RESUME_END_MARGIN < d).then_some(position)
+}
+
+/// A faixa longa chegou ao fim (no último minuto): a posição lembrada sai.
+/// No começo (antes de [`RESUME_MIN_POS`]) nada muda: quem ignorou o "Retomar"
+/// e ouviu 30 s não perde o ponto antigo.
+pub fn resume_finished(position: Duration, duration: Option<Duration>) -> bool {
+    duration.is_some_and(|d| d > LONG_TRACK && position + RESUME_END_MARGIN >= d)
 }
 
 /// Aba "Relacionados" do `next`.
@@ -685,6 +778,11 @@ pub struct Settings {
     /// Reprodução automática: música avulsa vira rádio e o fim da fila busca
     /// recomendações (como no site). Desligada, a reprodução para no fim da fila.
     pub autoplay: bool,
+    /// v1.6: segue o modo claro/escuro do Windows (Claro ↔ o tema escolhido em `theme`).
+    pub follow_system_theme: bool,
+    /// v1.6: espectro discreto na barra do player e na tela Tocando agora (desligado
+    /// por padrão; nada é calculado com ele oculto, minimizado ou na bandeja).
+    pub visualizer: bool,
 }
 
 /// Formato dos downloads offline.
@@ -959,6 +1057,8 @@ impl Default for Settings {
             accent: String::new(),
             update_check: false,
             autoplay: true,
+            follow_system_theme: false,
+            visualizer: false,
         }
     }
 }
@@ -1040,6 +1140,8 @@ pub enum LibraryTab {
     LikedSongs,
     Albums,
     Artists,
+    /// v1.6: músicas enviadas pelo usuário ao YouTube Music (particulares da conta).
+    Uploads,
     History,
     /// Estatísticas e histórico local (SQLite; funciona offline e sem login).
     Stats,
@@ -1048,11 +1150,12 @@ pub enum LibraryTab {
 }
 
 impl LibraryTab {
-    pub const ALL: [LibraryTab; 7] = [
+    pub const ALL: [LibraryTab; 8] = [
         LibraryTab::Playlists,
         LibraryTab::LikedSongs,
         LibraryTab::Albums,
         LibraryTab::Artists,
+        LibraryTab::Uploads,
         LibraryTab::History,
         LibraryTab::Stats,
         LibraryTab::Downloads,
@@ -1064,6 +1167,7 @@ impl LibraryTab {
             LibraryTab::LikedSongs => "Músicas curtidas",
             LibraryTab::Albums => "Álbuns",
             LibraryTab::Artists => "Artistas",
+            LibraryTab::Uploads => "Envios",
             LibraryTab::History => "Histórico",
             LibraryTab::Stats => "Estatísticas",
             LibraryTab::Downloads => "Downloads",
@@ -1081,6 +1185,7 @@ impl LibraryTab {
             LibraryTab::LikedSongs => "VLLM",
             LibraryTab::Albums => "FEmusic_liked_albums",
             LibraryTab::Artists => "FEmusic_library_corpus_track_artists",
+            LibraryTab::Uploads => "FEmusic_library_privately_owned_tracks",
             LibraryTab::History => "FEmusic_history",
             LibraryTab::Stats | LibraryTab::Downloads => "",
         }
@@ -1227,6 +1332,47 @@ mod tests {
         assert_eq!(lyr.active_line(60_000), Some(2));
         let plain = Lyrics::new(vec![LyricLine { start_ms: None, text: "x".into() }], "y");
         assert!(!plain.synced && plain.active_line(0).is_none());
+    }
+
+    #[test]
+    fn v16_lyrics_offset_speed_and_resume_rules() {
+        let l = |ms, t: &str| LyricLine { start_ms: Some(ms), text: t.into() };
+        let lyr = Lyrics::new(vec![l(1000, "a"), l(5000, "b"), l(9000, "c")], "x");
+        // +0,5 s atrasa a letra: em 5,2 s o verso "b" ainda não entrou.
+        assert_eq!(lyr.active_line_at(5_200, 500), Some(0));
+        assert_eq!(lyr.active_line_at(5_500, 500), Some(1));
+        // −0,5 s adianta: "b" já em 4,5 s.
+        assert_eq!(lyr.active_line_at(4_500, -500), Some(1));
+        assert_eq!(lyr.active_line_at(100, 500), None);
+        assert_eq!(lyr.seek_target(1, 500), Some(Duration::from_millis(5_500)));
+        assert_eq!(lyr.seek_target(0, -5_000), Some(Duration::ZERO), "nunca antes do início");
+        assert_eq!(clamp_lyrics_offset(99_999), MAX_LYRICS_OFFSET_MS);
+        assert_eq!(lyrics_offset_label(500), "+0,5 s");
+        assert_eq!(lyrics_offset_label(-1500), "−1,5 s");
+        assert_eq!(lyrics_offset_label(0), "0,0 s");
+
+        assert_eq!(speed_label(1.25), "1,25×");
+        assert_eq!(speed_label(2.0), "2×");
+        assert_eq!(speed_label(0.5), "0,5×");
+        assert_eq!(speed_label(1.0), "1×");
+        assert_eq!(clamp_speed(9.0), MAX_SPEED);
+        assert_eq!(clamp_speed(f32::NAN), 1.0);
+        assert_eq!(clamp_speed(1.234), 1.25);
+
+        let min = |m: u64| Duration::from_secs(m * 60);
+        assert_eq!(resume_point(min(30), Some(min(90))), Some(min(30)));
+        assert_eq!(resume_point(min(30), Some(min(19))), None, "faixa curta");
+        assert_eq!(resume_point(Duration::from_secs(20), Some(min(90))), None, "começo");
+        assert_eq!(resume_point(min(90) - Duration::from_secs(30), Some(min(90))), None, "fim");
+        assert_eq!(resume_point(min(30), None), None, "duração desconhecida");
+        assert!(resume_finished(min(90) - Duration::from_secs(30), Some(min(90))));
+        assert!(!resume_finished(Duration::from_secs(20), Some(min(90))), "começo não apaga");
+        assert!(!resume_finished(min(4), Some(min(4))), "faixa curta não tem retomada");
+
+        let local = Track { video_id: format!("{LOCAL_ID_PREFIX}abc"), local_path: Some("C:\\m.mp3".into()), ..Default::default() };
+        assert!(local.is_local() && !Track::default().is_local());
+        assert_eq!(LibraryTab::Uploads.label(), "Envios");
+        assert!(!LibraryTab::Uploads.is_local());
     }
 
     #[test]

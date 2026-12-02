@@ -82,6 +82,20 @@ pub fn previous_rows(view: &PlayerView) -> Vec<usize> {
 pub const AUTOPLAY: &str = "Reprodução automática";
 
 pub const SAVE_QUEUE: &str = "💾  Salvar fila como playlist";
+/// v1.6: abre arquivos de áudio do PC (também Ctrl+O, a paleta e arrastar).
+pub const OPEN_FILES: &str = "📂  Abrir arquivos do PC…";
+
+fn open_files_button(ui: &mut Ui, out: &mut Vec<Action>) {
+    let b = egui::Button::new(egui::RichText::new(OPEN_FILES).font(theme::font(13.0))).corner_radius(14);
+    if ui
+        .add(b)
+        .on_hover_text("MP3, FLAC, M4A/AAC, OGG/Vorbis, Opus ou WAV (Ctrl+O). Também dá para arrastar arquivos e pastas para a janela.")
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .clicked()
+    {
+        out.push(Action::OpenLocalFiles);
+    }
+}
 pub const PROMOTE: &str = "⬆  Mover para o topo (Promover)";
 pub const SKIP_UNPOOL: &str = "⏭  Pular e remover do pool";
 
@@ -132,7 +146,13 @@ pub fn show(
         }
         // Uma linha cada (reticências): título longo não empurra a fila para baixo.
         ui.add(egui::Label::new(egui::RichText::new(&cur.title).font(theme::font_bold(18.0))).truncate());
-        let sub = if view.local { format!("{}  •  ⬇ offline", subtitle(cur)) } else { subtitle(cur) };
+        let sub = if cur.is_local() {
+            format!("{}  •  arquivo do PC", subtitle(cur))
+        } else if view.local {
+            format!("{}  •  ⬇ offline", subtitle(cur))
+        } else {
+            subtitle(cur)
+        };
         ui.add(egui::Label::new(egui::RichText::new(sub).color(theme::text_dim())).truncate());
         ui.add_space(10.0);
     }
@@ -158,6 +178,8 @@ pub fn show(
     let upcoming = visible_rows(view);
     if upcoming.is_empty() {
         ui.label(egui::RichText::new(if view.loading { "Carregando fila…" } else { "A fila está vazia" }).color(theme::text_dim()));
+        ui.add_space(8.0);
+        open_files_button(ui, out);
         return;
     }
     let previous = previous_rows(view);

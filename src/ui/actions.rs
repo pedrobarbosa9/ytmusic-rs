@@ -7,6 +7,16 @@ use crate::audio::controller::SleepTimer;
 use crate::models::{BrowseTarget, LibrarySort, LibraryTab, LikeStatus, MediaItem, PlayTarget, StatsPeriod, Track};
 use crate::ui::router::Route;
 
+/// v1.6: controles do player disparados pela paleta de comandos (Ctrl+K).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayerControl {
+    TogglePause,
+    Next,
+    Prev,
+    Shuffle,
+    Repeat,
+}
+
 /// O que fazer com todas as faixas de um álbum/playlist (menu do card).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CollectionOp {
@@ -122,6 +132,37 @@ pub enum Action {
     CancelOfflineBatch,
     /// Aviso discreto de versão nova (barra superior): abre a página de releases.
     OpenAppUpdate,
+    // ---- v1.6 ----
+    /// Tela imersiva Tocando agora (F, botão da barra do player): `None` alterna.
+    NowPlaying(Option<bool>),
+    /// Paleta de comandos (Ctrl+K).
+    OpenCommandPalette,
+    /// Controle do player vindo da paleta.
+    Player(PlayerControl),
+    /// Velocidade de reprodução (0,5×–2,0×; vale até mudar, não é salva).
+    SetSpeed(f32),
+    /// Saída de áudio (vazio = padrão do sistema): salva como nas Configurações.
+    SetOutputDevice(String),
+    /// Preset do equalizador (`None` desliga o equalizador).
+    SetEqPreset(Option<crate::audio::eq::EqPreset>),
+    /// Tema escolhido (id do preset ou `file:<nome>`).
+    SetTheme(String),
+    /// "Seguir tema do Windows".
+    FollowSystemTheme(bool),
+    /// Liga/desliga o visualizador de áudio.
+    ToggleVisualizer,
+    /// Ajuste da sincronia da letra da faixa atual (ms somados; 0 = zerar).
+    LyricsOffset(i32),
+    /// "Abrir arquivos do PC…" (diálogo; toca na hora).
+    OpenLocalFiles,
+    /// Arquivos/pastas soltos na janela (entram na fila; tocam se o player estiver parado).
+    AddLocalFiles(Vec<std::path::PathBuf>),
+    /// Mostra o arquivo de uma faixa local no Explorador.
+    RevealLocal(String),
+    /// "Retomar" do aviso de faixa longa: vai até onde parou.
+    ResumeLong,
+    /// Fecha o aviso de retomada (continua do ponto atual).
+    DismissResume,
 }
 
 impl Action {

@@ -53,6 +53,14 @@ pub enum Step {
     Theme(usize),
     /// v1.1.1: 12 trocas de tema no mesmo frame e volta ao tema salvo.
     ThemeBurst,
+    /// v1.6: abre/fecha a tela Tocando agora (capa grande + letra).
+    NowPlaying(bool),
+    /// v1.6: liga/desliga o visualizador (só nesta execução, não salvo).
+    Visualizer(bool),
+    /// v1.6: velocidade de reprodução (o passo do reamostrador muda).
+    Speed(f32),
+    /// v1.6: abre (com uma busca) e fecha a paleta de comandos.
+    Palette(bool),
 }
 
 /// Tempo oculto na bandeja em cada ciclo.
@@ -106,8 +114,17 @@ const CYCLE: &[Step] = &[
     Step::Theme(1),
     Step::Theme(2),
     Step::Theme(3),
+    Step::Theme(4),
     Step::ThemeBurst,
     Step::Panel(SoakTab::Lyrics),
+    Step::NowPlaying(true),
+    Step::Visualizer(true),
+    Step::Speed(1.5),
+    Step::Palette(true),
+    Step::Palette(false),
+    Step::Speed(1.0),
+    Step::Visualizer(false),
+    Step::NowPlaying(false),
     Step::Panel(SoakTab::Related),
     Step::Tray,
     Step::Mini(true),
@@ -182,6 +199,13 @@ pub struct Seen {
     pub pool_cleared: bool,
     /// Trocas de tema.
     pub themes: u32,
+    /// v1.6: tela Tocando agora aberta, paleta aberta, visualizador com barras.
+    pub now_playing: bool,
+    pub palette: bool,
+    pub visualizer: bool,
+    /// v1.6: máximo de texturas de capa residentes no fim de um frame (depois do
+    /// despejo do LRU) no ciclo — teto 80, salvo se mais que isso estiver visível.
+    pub max_textures: usize,
 }
 
 pub struct Soak {
@@ -275,6 +299,17 @@ impl Soak {
         self.lines.push(format!(
             "          nightbot: pedidos na fila {} | skips rápidos {} | pool {} → limpo {} | trocas de tema {}",
             v.nb_requests, v.nb_skips, v.pool_seen, v.pool_cleared, v.themes
+        ));
+        let sizes = crate::ui::theme::sizes_used();
+        self.lines.push(format!(
+            "          v1.6: tocando agora {} | paleta {} | visualizador {} | tamanhos de fonte usados {sizes}/9{} | texturas máx. {}/{}{}",
+            v.now_playing,
+            v.palette,
+            v.visualizer,
+            if sizes <= 9 { "" } else { " ACIMA DO TETO" },
+            v.max_textures,
+            crate::ui::thumbs::MAX_TEXTURES,
+            if v.max_textures <= crate::ui::thumbs::MAX_TEXTURES { "" } else { " ACIMA DO TETO" }
         ));
         if let Some(t) = v.tray {
             self.lines.push(format!(

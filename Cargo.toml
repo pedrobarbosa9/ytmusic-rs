@@ -1,6 +1,6 @@
 [package]
 name = "ytmusic-rs"
-version = "1.5.0"
+version = "1.6.0"
 edition = "2021"
 description = "Cliente desktop nativo e leve para o YouTube Music (InnerTube WEB_REMIX)"
 license = "Apache-2.0"
@@ -45,7 +45,8 @@ rfd = "0.15"
 
 # Áudio: symphonia decodifica (AAC-LC/M4A, Vorbis/Ogg, MP3, FLAC; Opus em WebM/Ogg pelo recurso `opus`), rodio/cpal só faz a saída
 rodio = { version = "0.20", default-features = false }
-symphonia = { version = "0.5", default-features = false, features = ["aac", "isomp4", "mkv", "ogg", "vorbis", "mp3", "flac"] }
+# v1.6: `wav` + `pcm` para tocar arquivos WAV do PC (sub-crates do próprio symphonia).
+symphonia = { version = "0.5", default-features = false, features = ["aac", "isomp4", "mkv", "ogg", "vorbis", "mp3", "flac", "wav", "pcm"] }
 # Opus (qualidade Economia, itag 250/249): libopus estático (compilado com o cmake do
 # VS Build Tools, CRT estático). Sem o recurso, Economia volta ao AAC-LC.
 symphonia-adapter-libopus = { version = "0.2.9", optional = true }
