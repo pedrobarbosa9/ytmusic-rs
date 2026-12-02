@@ -149,7 +149,12 @@ fn accept_loop(listener: TcpListener, port: u16, src: Source, stop: Arc<AtomicBo
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        let Ok(stream) = conn else { continue };
+        let Ok(stream) = conn else {
+            // Erro persistente do `accept` (sem buffers/handles): sem a pausa o laço
+            // giraria a 100% de um núcleo.
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        };
         // Bind em 127.0.0.1 já garante; confere de novo por defesa em profundidade.
         if !stream.peer_addr().is_ok_and(|a| a.ip().is_loopback()) {
             let _ = stream.shutdown(Shutdown::Both);
@@ -292,8 +297,10 @@ pub fn respond(head: &str, port: u16, src: &Source) -> Vec<u8> {
 }
 
 fn handle(mut stream: TcpStream, port: u16, src: &Source) {
-    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    // Prazo do pedido inteiro (não por leitura): 1 byte a cada 2 s seguraria uma
+    // das [`MAX_CONNS`] vagas por horas (auditoria v1.7.1).
+    let deadline = std::time::Instant::now() + IO_TIMEOUT;
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     let end = loop {
@@ -302,6 +309,10 @@ fn handle(mut stream: TcpStream, port: u16, src: &Source) {
         }
         if buf.len() >= MAX_REQUEST {
             break None;
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
+            return;
         }
         match stream.read(&mut chunk) {
             Ok(0) | Err(_) => return,
@@ -434,5 +445,36 @@ mod tests {
         assert!(TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), Duration::from_millis(500)).is_err(), "parou de ouvir");
         let urls = overlay_urls(48913);
         assert!(urls[0].1.starts_with("http://127.0.0.1:48913/overlay.html") && urls[1].1.ends_with("?modelo=barra"));
+    }
+
+    /// Auditoria v1.7.1: cliente lento (1 byte a cada 0,4 s, nunca termina o
+    /// cabeçalho) é desligado no prazo total do pedido (antes, cada leitura tinha
+    /// 3 s e ele ficava com a vaga indefinidamente).
+    #[test]
+    fn v171_obs_slow_client_is_cut_at_the_request_deadline() {
+        let server = ObsServer::start(0, src()).unwrap();
+        let port = server.port();
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+        let mut w = s.try_clone().unwrap();
+        let drip = std::thread::spawn(move || {
+            for b in b"GET /status.json HTTP/1.1\r\nHost: 127.0.0.1:1\r\nX-Lento: aaaaaaaaaaaaaaaaaaaa" {
+                if w.write_all(&[*b]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(400));
+            }
+        });
+        let t0 = std::time::Instant::now();
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out);
+        let took = t0.elapsed();
+        assert!(took < Duration::from_millis(4500), "conexão lenta ficou aberta {took:?}");
+        assert!(out.is_empty(), "nada respondido a um pedido incompleto");
+        // Um pedido normal continua sendo atendido.
+        let r = fetch(port, req(&format!("GET /status.json HTTP/1.1\r\nHost: 127.0.0.1:{port}")).as_bytes());
+        assert!(String::from_utf8_lossy(&r).starts_with("HTTP/1.1 200"));
+        drop(s);
+        let _ = drip.join();
     }
 }

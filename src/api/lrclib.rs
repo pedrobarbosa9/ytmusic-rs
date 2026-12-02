@@ -161,7 +161,7 @@ async fn get_exact(
         .await
         .map_err(|e| e.without_url())?;
     if resp.status().is_success() {
-        let e: Entry = resp.json().await.map_err(|e| e.without_url())?;
+        let e: Entry = serde_json::from_slice(&crate::util::net::read_capped(resp, MAX_BODY).await?)?;
         return Ok(e.into_lyrics());
     }
     if resp.status() != reqwest::StatusCode::NOT_FOUND {
@@ -169,6 +169,9 @@ async fn get_exact(
     }
     Ok(None)
 }
+
+/// Teto do corpo de uma resposta da LRCLIB (uma letra tem poucos KB; a busca, algumas dezenas).
+const MAX_BODY: usize = 4 * 1024 * 1024;
 
 /// Busca aproximada: prefere a versão sincronizada com duração mais próxima (±5 s).
 async fn search(http: &reqwest::Client, title: &str, artist: &str, target: Option<f64>) -> Result<Option<Lyrics>> {
@@ -183,7 +186,7 @@ async fn search(http: &reqwest::Client, title: &str, artist: &str, target: Optio
     if !resp.status().is_success() {
         return Ok(None);
     }
-    let mut list: Vec<Entry> = resp.json().await.map_err(|e| e.without_url())?;
+    let mut list: Vec<Entry> = serde_json::from_slice(&crate::util::net::read_capped(resp, MAX_BODY).await?)?;
     list.retain(|e| match (target, e.duration) {
         (Some(t), Some(d)) => (t - d).abs() <= 5.0,
         _ => true,

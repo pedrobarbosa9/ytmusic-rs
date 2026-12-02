@@ -185,6 +185,50 @@ pub fn rect_on_screen(r: [i32; 4]) -> bool {
     false
 }
 
+/// `r` (x, y, largura, altura) dentro da área útil `work` do monitor: encolhe o que
+/// passar e traz para dentro, com o canto de cima à esquerda (barra de título)
+/// sempre visível. Pura (testada sem monitor).
+pub fn fit_rect(r: [i32; 4], work: [i32; 4]) -> [i32; 4] {
+    let [x, y, w, h] = r;
+    let [wx, wy, ww, wh] = work;
+    if ww <= 0 || wh <= 0 {
+        return r;
+    }
+    let (w, h) = (w.min(ww), h.min(wh));
+    [x.clamp(wx, wx + ww - w), y.clamp(wy, wy + wh - h), w, h]
+}
+
+/// Auditoria v1.7.1: a janela nasce com 1200×740 pontos (+ barra de título) e a
+/// geometria salva vem de outro monitor/escala. Em 1366×768 a 100%, ou 1920×1080 a
+/// 150%, a barra do player ficava embaixo da barra de tarefas na 1ª execução (e ao
+/// restaurar uma janela salva num monitor maior). Ajusta `r` à área útil (sem a
+/// barra de tarefas) do monitor mais próximo; o mínimo da janela continua valendo
+/// (o Windows o impõe no `SetWindowPos`).
+pub fn fit_to_work_area(r: [i32; 4]) -> [i32; 4] {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+        let rect = RECT { left: r[0], top: r[1], right: r[0] + r[2], bottom: r[1] + r[3] };
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            rcMonitor: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+            rcWork: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+            dwFlags: 0,
+        };
+        // SAFETY: RECT e MONITORINFO locais válidos durante as chamadas; `cbSize` preenchido.
+        let ok = unsafe {
+            let mon = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
+            !mon.is_null() && GetMonitorInfoW(mon, &mut info) != 0
+        };
+        if ok {
+            let w = info.rcWork;
+            return fit_rect(r, [w.left, w.top, w.right - w.left, w.bottom - w.top]);
+        }
+    }
+    r
+}
+
 /// Move/redimensiona (pixels físicos) sem ativar nem mudar a visibilidade.
 pub fn set_outer_rect(r: [i32; 4]) {
     #[cfg(windows)]
@@ -280,6 +324,21 @@ pub fn icon_rgba(size: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Auditoria v1.7.1: janela maior que a área útil (1366×768 com barra de
+    /// tarefas de 48 px; janela padrão 1200×740 + moldura) encolhe e entra inteira;
+    /// a que cabe não muda; a que saiu pela direita/baixo volta para dentro.
+    #[test]
+    fn v171_window_fits_the_work_area() {
+        let work = [0, 0, 1366, 720];
+        assert_eq!(fit_rect([83, 14, 1216, 779], work), [83, 0, 1216, 720], "altura limitada e topo visível");
+        assert_eq!(fit_rect([100, 50, 1000, 600], work), [100, 50, 1000, 600], "já cabe");
+        assert_eq!(fit_rect([900, 500, 1000, 600], work), [366, 120, 1000, 600], "volta para dentro");
+        assert_eq!(fit_rect([-3000, 10, 4000, 2000], work), [0, 0, 1366, 720], "maior que a tela inteira");
+        // Monitor à esquerda do principal (coordenadas negativas).
+        assert_eq!(fit_rect([-1900, 0, 1216, 1200], [-1920, 0, 1920, 1040]), [-1900, 0, 1216, 1040]);
+        assert_eq!(fit_rect([1, 2, 3, 4], [0, 0, 0, 0]), [1, 2, 3, 4], "área inválida: não mexe");
+    }
 
     #[test]
     fn icon_is_round_and_has_a_white_play_mark() {

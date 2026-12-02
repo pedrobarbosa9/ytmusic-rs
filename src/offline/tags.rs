@@ -70,15 +70,25 @@ fn put_box(out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
 
 const CONTAINERS: [&[u8; 4]; 10] = [b"moov", b"trak", b"mdia", b"minf", b"stbl", b"edts", b"dinf", b"mvex", b"moof", b"traf"];
 
+/// Aninhamento máximo de caixas contêiner (o M4A real tem 5: moov/trak/mdia/minf/stbl).
+/// Sem teto, um arquivo com milhares de `trak` dentro de `trak` estourava a pilha
+/// da thread — e estouro de pilha encerra o processo (não é pânico capturável).
+const MAX_DEPTH: usize = 16;
+
 /// Copia a caixa `b` corrigindo deslocamentos absolutos por `delta`; tira `udta` do `moov`.
 fn rewrite(buf: &[u8], b: BoxRef, delta: i64, out: &mut Vec<u8>, in_moov: bool) -> Result<()> {
+    rewrite_at(buf, b, delta, out, in_moov, 0)
+}
+
+fn rewrite_at(buf: &[u8], b: BoxRef, delta: i64, out: &mut Vec<u8>, in_moov: bool, depth: usize) -> Result<()> {
     if in_moov && &b.kind == b"udta" {
         return Ok(());
     }
     if CONTAINERS.contains(&&b.kind) {
+        ensure!(depth < MAX_DEPTH, "caixas MP4 aninhadas demais");
         let mut body = Vec::with_capacity(b.end - b.body);
         for c in boxes(buf, b.body, b.end)? {
-            rewrite(buf, c, delta, &mut body, in_moov || &b.kind == b"moov")?;
+            rewrite_at(buf, c, delta, &mut body, in_moov || &b.kind == b"moov", depth + 1)?;
         }
         put_box(out, &b.kind, &body);
         return Ok(());
@@ -496,6 +506,26 @@ pub(crate) mod tests {
             track: Some((3, 12)),
             cover: Some(vec![0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3]),
         }
+    }
+
+    /// Auditoria v1.7.1: 100 mil `trak` aninhados (800 KB) eram reescritos por
+    /// recursão sem teto: estouro de pilha encerra o processo inteiro (não há
+    /// `catch_unwind` para isso). Agora é um erro comum ("sem metadados" na exportação).
+    #[test]
+    fn v171_mp4_deep_nesting_is_an_error_not_a_stack_overflow() {
+        const N: usize = 100_000;
+        let mut src = bx(b"ftyp", b"M4A \0\0\0\0isomM4A ");
+        src.extend_from_slice(&((8 + 8 * N) as u32).to_be_bytes());
+        src.extend_from_slice(b"moov");
+        for i in 0..N {
+            src.extend_from_slice(&((8 * (N - i)) as u32).to_be_bytes());
+            src.extend_from_slice(b"trak");
+        }
+        src.extend(bx(b"mdat", b"x"));
+        let e = tag_mp4(&src, &tags()).expect_err("aninhamento absurdo recusado");
+        assert!(format!("{e:#}").contains("aninhadas demais"), "{e:#}");
+        // O arquivo real (5 níveis) continua sendo etiquetado.
+        assert!(tag_mp4(&tiny_mp4(true, false).0, &tags()).is_ok());
     }
 
     #[test]

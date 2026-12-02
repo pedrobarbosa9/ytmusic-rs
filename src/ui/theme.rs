@@ -901,6 +901,42 @@ mod tests {
         assert_eq!(effective_id(LIGHT_THEME, false, false), LIGHT_THEME);
     }
 
+    /// Auditoria v1.7.1: contraste WCAG 2.x de **todos** os presets (antes só o
+    /// Claro era conferido) — texto principal, secundário e de erro ≥ 4,5:1 em toda
+    /// superfície onde aparecem; aviso sobre a faixa de aviso e texto do botão de
+    /// perigo ≥ 4,5:1; texto sobre o destaque ≥ 3:1 (componente) com qualquer cor
+    /// da paleta rápida. `disabled` fica de fora (controle inativo é isento, 1.4.3).
+    #[test]
+    fn v171_every_preset_keeps_wcag_text_contrast() {
+        for (id, _, p) in presets() {
+            let surfaces = [
+                ("bg", p.bg),
+                ("sidebar", p.sidebar),
+                ("player", p.player),
+                ("popup", p.popup),
+                ("surface", p.surface),
+                ("hover", p.hover),
+                ("window", p.window),
+                ("toast", p.toast),
+            ];
+            for (name, s) in surfaces {
+                for (fg_name, fg) in [("text", p.text), ("text_dim", p.text_dim), ("error", p.error)] {
+                    let c = contrast_ratio(fg, s);
+                    assert!(c >= 4.5, "{id}: {fg_name} sobre {name} = {c:.2}");
+                }
+            }
+            let c = contrast_ratio(p.warning, p.warning_bg);
+            assert!(c >= 4.5, "{id}: aviso sobre a faixa = {c:.2}");
+            let c = contrast_ratio(p.on_dark, p.danger);
+            assert!(c >= 4.5, "{id}: botão de perigo = {c:.2}");
+            for (swatch, hex) in std::iter::once(("do preset", to_hex_rgb(p.accent))).chain(ACCENT_SWATCHES.iter().map(|(n, h)| (*n, h.to_string()))) {
+                let q = with_accent(p, &hex);
+                let c = contrast_ratio(on_accent_for(&q), q.accent);
+                assert!(c >= 3.0, "{id}: texto sobre o destaque {swatch} = {c:.2}");
+            }
+        }
+    }
+
     /// v1.6: o tema Claro usa os visuais claros do egui nos dois estilos e fixa a
     /// preferência (o modo do sistema não troca o estilo).
     #[test]

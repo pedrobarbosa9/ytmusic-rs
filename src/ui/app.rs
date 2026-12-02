@@ -283,6 +283,8 @@ pub struct YtmApp {
     tools: crate::audio::resolver::Tools,
     /// Aviso de runtime JS ausente dispensado nesta execução.
     js_hint_dismissed: bool,
+    /// v1.7.1: `library.db` não abriu e o app usa um banco em memória (aviso no topo).
+    db_unavailable: bool,
     /// Grava/restaura a fila (desligado no `--soak` para não sobrescrever a do usuário).
     persist: bool,
     tray_tooltip: String,
@@ -311,6 +313,8 @@ pub struct YtmApp {
     exiting: bool,
     /// Geometria a aplicar no próximo frame (depois dos comandos de viewport).
     pending_rect: Option<[i32; 4]>,
+    /// v1.7.1: sem geometria salva, o 1º frame encaixa a janela padrão na área útil.
+    fit_first_frame: bool,
     /// `--tray`: esconder no 1º frame.
     start_hidden: bool,
     /// Ctrl+Shift+F neste frame.
@@ -359,10 +363,12 @@ impl YtmApp {
         let handle = rt.handle().clone();
         let ctx = cc.egui_ctx.clone();
         let http = crate::api::build_http_client().expect("cliente HTTP");
+        let mut db_failed = false;
         let store = Arc::new(
             Store::open(&paths::cache_dir().join("library.db"))
                 .or_else(|e| {
-                    tracing::warn!("banco local indisponível ({e:#}); usando memória");
+                    tracing::warn!("banco local indisponível ({}); usando memória", redact::error(&e));
+                    db_failed = true;
                     Store::open(std::path::Path::new(":memory:"))
                 })
                 .expect("SQLite"),
@@ -516,6 +522,7 @@ impl YtmApp {
             expired_dismissed: false,
             tools: Default::default(),
             js_hint_dismissed: false,
+            db_unavailable: db_failed && !opts.automated(),
             persist,
             tray_tooltip: String::new(),
             soak_tray: Arc::default(),
@@ -536,6 +543,7 @@ impl YtmApp {
             now_playing,
             exiting: false,
             pending_rect: None,
+            fit_first_frame: false,
             start_hidden: opts.start_in_tray && !opts.automated(),
             focus_filter: false,
             hover: Default::default(),
@@ -555,6 +563,7 @@ impl YtmApp {
         // Posição/tamanho da última sessão (só se ainda cabe num monitor conectado).
         if !opts.automated() {
             app.pending_rect = app.saved_rect("window_main");
+            app.fit_first_frame = app.pending_rect.is_none();
         }
         if opts.automated() {
             // O soak toca faixas de verdade para exercitar fila/letras/relacionados: sem som.
@@ -3341,6 +3350,16 @@ impl YtmApp {
         }
     }
 
+    /// v1.7.1: o `library.db` não abriu (corrompido, sem permissão, disco cheio) e o
+    /// app segue com um banco em memória: antes só uma linha no log — preferências
+    /// voltavam ao padrão, downloads/histórico/pool "sumiam" e nada era salvo, sem
+    /// aviso. O arquivo do usuário não é apagado nem sobrescrito.
+    fn db_banner(&mut self, ui: &mut egui::Ui) {
+        if self.db_unavailable && matches!(banner(ui, "db-memory", DB_MEMORY_BANNER, &[], true), Some(BannerClick::Dismiss)) {
+            self.db_unavailable = false;
+        }
+    }
+
     /// Programas externos ausentes: yt-dlp (nada toca sem ele) e, logado,
     /// deno/node (faixas que exigem conta e qualidade Alta).
     fn deps_banner(&mut self, ui: &mut egui::Ui, out: &mut Vec<Action>) {
@@ -4080,6 +4099,7 @@ async fn all_tracks(api: &InnerTube, browse: &BrowseTarget) -> anyhow::Result<Ve
 }
 
 pub const YTDLP_BANNER: &str = "yt-dlp não encontrado — sem ele as músicas não tocam. Coloque o yt-dlp.exe na pasta bin ao lado do ytmusic-rs.exe (uso portátil) ou instale com: winget install yt-dlp.yt-dlp";
+pub const DB_MEMORY_BANNER: &str = "O banco local (library.db) não abriu: nesta sessão as preferências, os downloads, o histórico e o pool não são carregados nem salvos. Feche o app e confira o log em Configurações › Sistema (o arquivo não foi apagado).";
 pub const JS_RUNTIME_BANNER: &str = "Para faixas que exigem conta e para a qualidade Alta (256 kbps), o yt-dlp precisa do Node.js ou do Deno. Instale um deles ou coloque o deno.exe na pasta bin do app.";
 pub const RESCAN: &str = "Verificar de novo";
 pub const DOWNLOAD_YTDLP: &str = "Baixar yt-dlp";
@@ -4288,7 +4308,15 @@ impl eframe::App for YtmApp {
             return;
         }
         if let Some(r) = self.pending_rect.take() {
-            window::set_outer_rect(r);
+            // Salva num monitor maior (dock desligada): cabe na área útil deste.
+            window::set_outer_rect(window::fit_to_work_area(r));
+        } else if std::mem::take(&mut self.fit_first_frame) {
+            if let Some(r) = window::outer_rect() {
+                let fit = window::fit_to_work_area(r);
+                if fit != r {
+                    window::set_outer_rect(fit);
+                }
+            }
         }
         if self.start_hidden {
             // Inicialização com o Windows: direto para a bandeja (a janela foi criada
@@ -4396,6 +4424,7 @@ impl eframe::App for YtmApp {
         }
 
         self.deps_banner(root, &mut actions);
+        self.db_banner(root);
         self.expired_banner(root, &mut actions);
         self.resume_banner(root, current.as_ref(), &status, &mut actions);
         // v1.6: arquivos soltos na janela (MP3, FLAC, M4A, OGG, Opus, WAV ou pastas).

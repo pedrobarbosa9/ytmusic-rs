@@ -180,6 +180,45 @@ pub fn proxy_host(v: &str) -> String {
     rest.split(['/', '?', '#']).next().unwrap_or_default().to_owned()
 }
 
+/// Corpo de resposta maior que o teto de [`read_capped`].
+pub const TOO_LARGE: &str = "resposta grande demais";
+
+/// Lê o corpo inteiro com teto de `max` bytes (auditoria v1.7.1: LRCLIB e Nightbot
+/// liam sem limite — só o prazo da requisição segurava um corpo gigante, até
+/// dezenas de MB de RAM numa conexão rápida). `Content-Length` acima do teto falha
+/// antes de baixar; sem ele, falha no pedaço que passar.
+pub async fn read_capped(mut resp: reqwest::Response, max: usize) -> Result<Vec<u8>, CappedError> {
+    if resp.content_length().is_some_and(|n| n > max as u64) {
+        return Err(CappedError::TooLarge);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| CappedError::Net(e.without_url()))? {
+        if body.len() + chunk.len() > max {
+            return Err(CappedError::TooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// Erro de [`read_capped`].
+#[derive(Debug)]
+pub enum CappedError {
+    Net(reqwest::Error),
+    TooLarge,
+}
+
+impl std::fmt::Display for CappedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Net(e) => write!(f, "{e}"),
+            Self::TooLarge => f.write_str(TOO_LARGE),
+        }
+    }
+}
+
+impl std::error::Error for CappedError {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -231,5 +270,42 @@ mod tests {
         assert_eq!(proxy_host("http://user:s3nha@proxy.corp:3128"), "proxy.corp:3128");
         assert_eq!(proxy_host("socks5h://10.0.0.1:1080/"), "10.0.0.1:1080");
         assert_eq!(proxy_host("proxy:8080"), "proxy:8080");
+    }
+
+    /// Auditoria v1.7.1: corpo acima do teto falha (anunciado pelo
+    /// `Content-Length` sem baixar nada, ou contado pedaço a pedaço sem ele).
+    #[tokio::test]
+    async fn v171_read_capped_refuses_oversized_bodies() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for (i, conn) in listener.incoming().take(3).enumerate() {
+                let Ok(mut s) = conn else { continue };
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let _ = match i {
+                    // Anuncia 50 MB e não manda nada.
+                    0 => s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 50000000\r\n\r\n"),
+                    // Sem Content-Length: 3 MB até fechar.
+                    1 => s.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n").and_then(|_| {
+                        let block = vec![b'x'; 64 * 1024];
+                        (0..48).try_for_each(|_| s.write_all(&block))
+                    }),
+                    _ => s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n{\"a\":1}"),
+                };
+            }
+        });
+        let http = reqwest::Client::new();
+        let url = format!("http://127.0.0.1:{port}/");
+        for want_err in [true, true, false] {
+            let resp = http.get(&url).send().await.unwrap();
+            let r = read_capped(resp, 1024 * 1024).await;
+            match (want_err, r) {
+                (true, Err(CappedError::TooLarge)) => {}
+                (false, Ok(b)) => assert_eq!(b, b"{\"a\":1}"),
+                (w, other) => panic!("esperava erro={w}: {other:?}"),
+            }
+        }
     }
 }

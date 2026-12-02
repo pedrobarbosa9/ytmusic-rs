@@ -69,12 +69,18 @@ fn csv_fields(line: &str, sep: char) -> Vec<String> {
 fn csv_records(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
+    // Paridade das aspas do registro, linha a linha: recontar o registro acumulado
+    // a cada linha era quadrático com uma aspa sem par (o resto vira um registro só).
+    let mut open = false;
     for line in text.lines() {
         if !cur.is_empty() {
             cur.push(' ');
         }
         cur.push_str(line);
-        if cur.matches('"').count().is_multiple_of(2) {
+        if !line.matches('"').count().is_multiple_of(2) {
+            open = !open;
+        }
+        if !open {
             out.push(std::mem::take(&mut cur));
         }
     }
@@ -157,12 +163,14 @@ pub fn parse(text: &str) -> (Vec<Entry>, usize) {
     let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
     let sep = [',', ';', '\t'].into_iter().max_by_key(|c| first.matches(*c).count()).filter(|c| first.contains(*c));
     let header = sep.and_then(|s| header_columns(&csv_fields(first, s)).map(|cols| (s, cols)));
-    let push = |e: Entry, out: &mut Vec<Entry>| {
+    // Chaves já vistas: procurar a lista inteira (com `fold`) a cada linha pesava na
+    // thread da UI, que reconta a cada tecla.
+    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let mut push = |e: Entry, out: &mut Vec<Entry>| {
         if out.len() >= MAX_ENTRIES {
             return false;
         }
-        let key = |x: &Entry| (fold(&x.artist), fold(&x.title));
-        if !out.iter().any(|o| key(o) == key(&e)) {
+        if seen.insert((fold(&e.artist), fold(&e.title))) {
             out.push(e);
         }
         true
@@ -463,6 +471,33 @@ mod tests {
         // Quebra de linha entre aspas.
         let (v, _) = parse("title,artist\n\"Linha\nquebrada\",Banda\n");
         assert_eq!(v, vec![e("Banda", "Linha quebrada")]);
+    }
+
+    /// Auditoria v1.7.1: `parse` roda na thread da UI a cada mudança do texto
+    /// (`ImportPanel::recount`). Antes, uma aspa sem par num CSV fazia cada linha
+    /// recontar as aspas de todo o registro acumulado (quadrático) e as duplicatas
+    /// eram procuradas lista inteira a cada linha com `fold` (alocando): um texto
+    /// colado de 200 mil caracteres travava a janela. Agora é linear.
+    #[test]
+    fn v171_import_parse_is_linear_on_hostile_text() {
+        let limit = 200_000; // `dialogs::IMPORT_TEXT_MAX`
+        // CSV com cabeçalho e uma aspa que nunca fecha.
+        let mut csv = String::from("Track Name,Artist\n\"sem fim,Banda\n");
+        while csv.len() < limit {
+            csv.push_str("x,y\n");
+        }
+        // 499 músicas distintas e depois só repetições.
+        let mut dups: String = (0..499).map(|i| format!("Artista {i} - Música {i}\n")).collect();
+        while dups.len() < limit {
+            dups.push_str("Artista 1 - Música 1\n");
+        }
+        for (name, text) in [("aspa sem par", csv), ("repetidas", dups)] {
+            let t0 = std::time::Instant::now();
+            let (v, _) = parse(&text);
+            let took = t0.elapsed();
+            println!("{name}: {} entradas em {took:?}", v.len());
+            assert!(took < std::time::Duration::from_millis(400), "{name}: {took:?}");
+        }
     }
 
     /// Busca real (anônima) de uma lista típica. `cargo test live_import -- --ignored --nocapture`

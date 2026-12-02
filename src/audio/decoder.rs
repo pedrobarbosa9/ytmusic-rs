@@ -258,7 +258,7 @@ impl DecoderThread {
             return;
         }
         let frames = (chunk.data.len() / chunk.channels.max(1) as usize) as u64;
-        let end_ms = (chunk.start_frame + frames) * 1000 / chunk.rate as u64;
+        let end_ms = chunk.start_frame.saturating_add(frames).saturating_mul(1000) / chunk.rate as u64;
         let remaining = at.dur_ms.saturating_sub(end_ms);
         if remaining > xf || remaining < MIN_CROSSFADE_MS {
             return;
@@ -398,6 +398,36 @@ pub(crate) fn crossfade_gains(done: u64, total: u64) -> (f32, f32) {
 /// tenta de novo com AAC-LC/M4A, itag 140).
 pub const UNSUPPORTED_FORMAT: &str = "formato de áudio não suportado";
 
+/// Auditoria v1.7.1: o symphonia 0.5.5 entra em pânico (inclusive em release:
+/// `assert_eq!`/`panic!`/`unwrap()` em `mkv/ebml.rs`, `mkv/demuxer.rs`,
+/// `isomp4/esds.rs`, `TimeBase` zero) com arquivos malformados — no fuzzing, 1
+/// byte trocado no tamanho de um `TrackEntry` bastava. Pânico na thread
+/// `ytm-decoder` a matava: o motor ficava "carregando" para sempre e nenhuma faixa
+/// tocava até reiniciar o app. Agora o pânico vira erro da faixa (plano B AAC /
+/// próxima), e a faixa com estado quebrado é descartada por quem chama.
+pub(crate) fn guarded<T>(what: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(r) => r,
+        Err(p) => {
+            let msg = p.downcast_ref::<&str>().map(|s| (*s).to_owned()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
+            let msg: String = crate::util::redact::redact(&msg).chars().take(160).collect();
+            tracing::warn!("{what}: pânico do decodificador contido ({msg})");
+            Err(anyhow!("{UNSUPPORTED_FORMAT}: arquivo malformado ({what})"))
+        }
+    }
+}
+
+/// Amostras não finitas (WAV float com NaN/Inf, decodificador com estado ruim)
+/// viram silêncio: NaN atravessa reamostrador, limitador e visualizador e chega ao
+/// dispositivo.
+fn sanitize(data: &mut [f32]) {
+    for s in data.iter_mut() {
+        if !s.is_finite() {
+            *s = 0.0;
+        }
+    }
+}
+
 /// Codecs do symphonia + Opus (libopus estático, recurso `opus`).
 pub(crate) fn codecs() -> &'static symphonia::core::codecs::CodecRegistry {
     static REG: std::sync::OnceLock<symphonia::core::codecs::CodecRegistry> = std::sync::OnceLock::new();
@@ -411,6 +441,24 @@ pub(crate) fn codecs() -> &'static symphonia::core::codecs::CodecRegistry {
 }
 
 fn open_track(
+    id: u64,
+    stream: Arc<StreamFile>,
+    epoch: u64,
+    duration_hint: Option<Duration>,
+    gain: f32,
+    shared: &Arc<Shared>,
+) -> Result<ActiveTrack> {
+    let s2 = stream.clone();
+    guarded("abrir", || open_track_inner(id, s2, epoch, duration_hint, gain, shared)).map_err(|e| {
+        // Download quebrado (403, HTML, queda) explica melhor que "malformado".
+        match stream.download_error() {
+            Some(dl) if e.to_string().contains("arquivo malformado") => anyhow!("{dl}"),
+            _ => e,
+        }
+    })
+}
+
+fn open_track_inner(
     id: u64,
     stream: Arc<StreamFile>,
     epoch: u64,
@@ -447,14 +495,15 @@ fn open_track(
         .make(&params, &DecoderOptions::default())
         .context("codec não suportado (AAC/M4A ou Opus/WebM)")?;
 
-    let rate = params.sample_rate.unwrap_or(44_100);
-    let channels = params.channels.map(|c| c.count() as u16).unwrap_or(2);
+    // Taxa/canais 0 (cabeçalho malformado) não podem chegar ao reamostrador.
+    let rate = params.sample_rate.filter(|r| *r > 0).unwrap_or(44_100);
+    let channels = params.channels.map(|c| c.count() as u16).filter(|c| *c > 0).unwrap_or(2);
     let dur_ms = match (params.n_frames, params.time_base) {
         (Some(n), Some(tb)) => {
             let t = tb.calc_time(n);
             (t.seconds as f64 * 1000.0 + t.frac * 1000.0) as u64
         }
-        (Some(n), None) => n * 1000 / rate as u64,
+        (Some(n), None) => n.saturating_mul(1000) / rate as u64,
         _ => duration_hint.map_or(0, |d| d.as_millis() as u64),
     };
 
@@ -497,6 +546,10 @@ fn secs_to_ts(at: &ActiveTrack, secs: f64) -> u64 {
 }
 
 fn seek_track(at: &mut ActiveTrack, shared: &Arc<Shared>, pos: Duration) -> Result<()> {
+    guarded("seek", || seek_track_inner(at, shared, pos))
+}
+
+fn seek_track_inner(at: &mut ActiveTrack, shared: &Arc<Shared>, pos: Duration) -> Result<()> {
     let time = Time::new(pos.as_secs(), pos.subsec_nanos() as f64 / 1e9);
     match at.format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(at.track_id) }) {
         Ok(seeked) => {
@@ -518,6 +571,10 @@ fn seek_track(at: &mut ActiveTrack, shared: &Arc<Shared>, pos: Duration) -> Resu
 }
 
 fn decode_chunk(at: &mut ActiveTrack, gen: u64) -> Result<Step> {
+    guarded("decodificar", || decode_chunk_inner(at, gen))
+}
+
+fn decode_chunk_inner(at: &mut ActiveTrack, gen: u64) -> Result<Step> {
     if at.eof {
         return Ok(Step::Eof);
     }
@@ -544,7 +601,7 @@ fn decode_chunk(at: &mut ActiveTrack, gen: u64) -> Result<Step> {
         }
         let ts = packet.ts();
         if let Some(skip) = at.skip_until {
-            if ts + packet.dur() <= skip {
+            if ts.saturating_add(packet.dur()) <= skip {
                 continue;
             }
             at.skip_until = None;
@@ -568,11 +625,14 @@ fn decode_chunk(at: &mut ActiveTrack, gen: u64) -> Result<Step> {
             continue;
         }
         let ch = spec.channels.count();
+        if ch == 0 || spec.rate == 0 {
+            continue; // pacote malformado: sem canais/taxa não há como tocar
+        }
         if !data.is_empty() && (ch as u16 != at.channels || spec.rate != at.rate) {
-            // Mudança de formato no meio do bloco (raro): termina o bloco aqui.
-            // O pacote atual é perdido (~23 ms), aceitável nessa situação.
-            at.channels = ch as u16;
-            at.rate = spec.rate;
+            // Mudança de formato no meio do bloco (raro): termina o bloco aqui, com
+            // o formato das amostras que ele já tem (antes saía rotulado com o novo:
+            // estéreo lido como mono, taxa errada). O pacote atual é perdido (~23 ms);
+            // o próximo bloco começa no formato novo.
             break;
         }
         at.channels = ch as u16;
@@ -597,6 +657,7 @@ fn decode_chunk(at: &mut ActiveTrack, gen: u64) -> Result<Step> {
     if data.is_empty() {
         return Ok(Step::Eof);
     }
+    sanitize(&mut data);
     Ok(Step::Chunk(Chunk {
         gen,
         track: at.id,
@@ -608,6 +669,154 @@ fn decode_chunk(at: &mut ActiveTrack, gen: u64) -> Result<Step> {
         gain: at.gain,
         data,
     }))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crossbeam_channel::{bounded, unbounded};
+
+    fn el(id: u32, payload: &[u8]) -> Vec<u8> {
+        let idb = id.to_be_bytes();
+        let mut v = idb[idb.iter().take_while(|b| **b == 0).count()..].to_vec();
+        let n = payload.len() as u64;
+        let mut w = 1;
+        while n >= (1u64 << (7 * w)) - 1 {
+            w += 1;
+        }
+        v.extend_from_slice(&((1u64 << (7 * w)) | n).to_be_bytes()[8 - w..]);
+        v.extend_from_slice(payload);
+        v
+    }
+
+    fn uint(id: u32, x: u64) -> Vec<u8> {
+        let b = x.to_be_bytes();
+        el(id, &b[b.iter().take_while(|v| **v == 0).count().min(7)..])
+    }
+
+    /// WebM/Opus sintético (1 s de silêncio CELT estéreo). `bad_track_size`:
+    /// o tamanho do `TrackEntry` vem 1 byte menor que o conteúdo (achado do fuzzing).
+    pub(crate) fn synthetic_webm(bad_track_size: bool) -> Vec<u8> {
+        let cat = |parts: &[Vec<u8>]| parts.concat();
+        let header = el(
+            0x1A45DFA3,
+            &cat(&[uint(0x4286, 1), uint(0x42F7, 1), uint(0x42F2, 4), uint(0x42F3, 8), el(0x4282, b"webm"), uint(0x4287, 4), uint(0x4285, 2)]),
+        );
+        let info = el(0x1549A966, &cat(&[uint(0x2AD7B1, 1_000_000), el(0x4489, &1000f64.to_be_bytes())]));
+        let mut head = b"OpusHead".to_vec();
+        head.extend_from_slice(&[1, 2]);
+        head.extend_from_slice(&312u16.to_le_bytes());
+        head.extend_from_slice(&48_000u32.to_le_bytes());
+        head.extend_from_slice(&[0, 0, 0]);
+        let audio = el(0xE1, &cat(&[el(0xB5, &48_000f64.to_be_bytes()), uint(0x9F, 2)]));
+        let mut entry = el(0xAE, &cat(&[uint(0xD7, 1), uint(0x73C5, 7), uint(0x83, 2), el(0x86, b"A_OPUS"), el(0x63A2, &head), audio]));
+        if bad_track_size {
+            entry[1] -= 1; // tamanho de 1 byte (< 127): um a menos que o conteúdo
+        }
+        let tracks = el(0x1654AE6B, &entry);
+        let mut blocks = uint(0xE7, 0);
+        for k in 0..50i16 {
+            let mut b = vec![0x81];
+            b.extend_from_slice(&(k * 20).to_be_bytes());
+            b.extend_from_slice(&[0x80, 0xFC, 0xFF, 0xFE]);
+            blocks.extend(el(0xA3, &b));
+        }
+        let cluster = el(0x1F43B675, &blocks);
+        cat(&[header, el(0x18538067, &cat(&[info, tracks, cluster]))])
+    }
+
+    fn temp_file(name: &str, bytes: &[u8]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ytm-dec-{}-{name}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join(name);
+        std::fs::write(&p, bytes).unwrap();
+        p
+    }
+
+    /// Auditoria v1.7.1: arquivo malformado que faz o symphonia entrar em pânico
+    /// (em release também) vira `AudioEvent::Error` da faixa, e a **mesma** thread
+    /// `ytm-decoder` continua viva e toca o arquivo seguinte. Antes a thread morria e
+    /// o player ficava "carregando" até reiniciar o app. Sem saída de áudio: os
+    /// blocos são lidos direto do canal.
+    #[test]
+    fn v171_malformed_webm_does_not_kill_the_decoder_thread() {
+        let bad = temp_file("ruim.webm", &synthetic_webm(true));
+        let good = temp_file("bom.webm", &synthetic_webm(false));
+        let shared = Arc::new(Shared::for_tests());
+        let (cmd_tx, cmd_rx) = unbounded();
+        let (chunk_tx, chunk_rx) = bounded(64);
+        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        spawn(DecoderCtx {
+            cmd_rx,
+            chunk_tx,
+            shared: shared.clone(),
+            events: ev_tx,
+            rt: rt.handle().clone(),
+            http: reqwest::Client::new(),
+            tmp_dir: std::env::temp_dir(),
+        });
+        let load = |id: u64, path: &PathBuf| {
+            let epoch = shared.epoch.fetch_add(1, AcqRel) + 1;
+            let gen = shared.gen.fetch_add(1, AcqRel) + 1;
+            cmd_tx.send(DecoderCmd::Load { id, src: MediaSource::File(path.clone()), gen, epoch, duration_hint: None, gain: 1.0 }).unwrap();
+            gen
+        };
+        load(1, &bad);
+        let t0 = std::time::Instant::now();
+        let ev = loop {
+            match ev_rx.try_recv() {
+                Ok(e) => break e,
+                Err(_) if t0.elapsed() < Duration::from_secs(10) => std::thread::sleep(Duration::from_millis(10)),
+                Err(_) => panic!("nenhum evento: a thread de decodificação morreu"),
+            }
+        };
+        match ev {
+            // "arquivo malformado" = o pânico do symphonia foi contido (não um erro comum de sondagem).
+            AudioEvent::Error(1, msg) => assert!(msg.contains(UNSUPPORTED_FORMAT) && msg.contains("arquivo malformado"), "{msg}"),
+            other => panic!("esperava erro da faixa 1: {other:?}"),
+        }
+        // A mesma thread abre e decodifica o próximo arquivo.
+        let gen = load(2, &good);
+        let chunk = chunk_rx.recv_timeout(Duration::from_secs(10)).expect("a thread continua viva e decodifica");
+        assert_eq!((chunk.track, chunk.gen), (2, gen));
+        assert!(chunk.rate == 48_000 && chunk.channels == 2 && chunk.data.iter().all(|s| s.is_finite()));
+        drop(cmd_tx);
+        let _ = std::fs::remove_dir_all(bad.parent().unwrap());
+        let _ = std::fs::remove_dir_all(good.parent().unwrap());
+    }
+
+    /// Auditoria v1.7.1: WAV float com NaN/±Inf (arquivo do PC) não leva amostra
+    /// não finita adiante (reamostrador, EQ, limitador e o próprio dispositivo).
+    #[test]
+    fn v171_float_wav_with_nan_and_inf_decodes_to_finite_samples() {
+        let samples: Vec<f32> = (0..4800).map(|i| match i % 5 { 0 => f32::NAN, 1 => f32::INFINITY, 2 => f32::NEG_INFINITY, 3 => 1e30, _ => 0.25 }).collect();
+        let data: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let mut wav = b"RIFF".to_vec();
+        wav.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&(48_000u32 * 8).to_le_bytes());
+        wav.extend_from_slice(&8u16.to_le_bytes());
+        wav.extend_from_slice(&32u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&data);
+        let p = temp_file("nan.wav", &wav);
+        let shared = Arc::new(Shared::for_tests());
+        let mut at = open_track(1, StreamFile::local(p.clone()).unwrap(), 0, None, 1.0, &shared).expect("WAV float abre");
+        let mut seen = 0;
+        while let Step::Chunk(c) = decode_chunk(&mut at, 0).unwrap() {
+            assert!(c.data.iter().all(|s| s.is_finite()), "amostra não finita saiu do decodificador");
+            seen += c.data.len();
+        }
+        assert_eq!(seen, samples.len(), "todas as amostras decodificadas");
+        drop(at);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
 }
 
 #[cfg(test)]

@@ -48,11 +48,6 @@ impl ExportReport {
     }
 }
 
-const RESERVED: [&str; 22] = [
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4",
-    "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-];
-
 /// Nome de arquivo/pasta seguro no Windows (nunca vazio, ≤ `max` caracteres).
 pub fn sanitize_name(s: &str, max: usize) -> String {
     let mut out: String = s
@@ -74,8 +69,8 @@ pub fn sanitize_name(s: &str, max: usize) -> String {
     if out.is_empty() {
         out = "sem nome".into();
     }
-    let stem = out.split('.').next().unwrap_or("").trim().to_ascii_uppercase();
-    if RESERVED.contains(&stem.as_str()) {
+    // Mesma lista do extrator do atualizador (`CONIN$`, `COM0`, `COM¹`… incluídos).
+    if crate::update::zip::is_reserved_name(&out) {
         out.insert(0, '_');
     }
     out
@@ -109,7 +104,7 @@ pub fn create_folder(dest: &Path, title: &str) -> Result<PathBuf> {
 /// `Err` só se nem a cópia crua for possível; `Ok((.., false))` = sem metadados.
 pub fn render(src: Vec<u8>, src_ext: &str, tags: &TrackTags) -> (&'static str, Vec<u8>, bool) {
     match src_ext {
-        "m4a" => match tag_mp4(&src, tags) {
+        "m4a" => match crate::audio::decoder::guarded("etiquetar M4A", || tag_mp4(&src, tags)) {
             Ok(out) => ("m4a", out, true),
             Err(e) => {
                 tracing::warn!("exportação: M4A sem metadados ({e:#})");
@@ -118,7 +113,9 @@ pub fn render(src: Vec<u8>, src_ext: &str, tags: &TrackTags) -> (&'static str, V
         },
         _ => {
             // WebM: o symphonia consome o buffer; uma cópia fica para o plano B.
-            match webm_to_ogg_opus(src.clone(), tags) {
+            // v1.7.1: pânico do demuxer (WebM malformado) = cópia sem metadados, como
+            // as outras falhas — antes abortava a exportação inteira no meio.
+            match crate::audio::decoder::guarded("remux WebM", || webm_to_ogg_opus(src.clone(), tags)) {
                 Ok(out) => ("opus", out, true),
                 Err(e) => {
                     tracing::warn!("exportação: WebM sem metadados ({e:#})");
@@ -162,6 +159,10 @@ mod tests {
         assert_eq!(sanitize_name("  ..\\..\\x. ", 80), "x");
         assert_eq!(sanitize_name("CON", 80), "_CON");
         assert_eq!(sanitize_name("nul.txt", 80), "_nul.txt");
+        // v1.7.1: nomes de dispositivo que a lista antiga deixava passar.
+        for dev in ["CONIN$", "conout$", "COM0", "LPT¹", "COM³.m4a"] {
+            assert!(sanitize_name(dev, 80).starts_with('_'), "{dev}");
+        }
         assert_eq!(sanitize_name("\u{7}\u{0}", 80), "sem nome");
         assert_eq!(sanitize_name(&"a".repeat(300), 80).len(), 80);
         let t = Track { title: "Faixa|1".into(), artist: "Banda".into(), ..Default::default() };
@@ -194,6 +195,13 @@ mod tests {
         assert!(ok && ext == "m4a" && out.len() > mp4.len());
         let (ext, out, ok) = render(b"lixo".to_vec(), "webm", &tags);
         assert!(!ok && ext == "webm" && out == b"lixo");
+        // v1.7.1: WebM que faz o demuxer entrar em pânico vai cru (antes abortava a
+        // exportação); o mesmo arquivo íntegro vira Ogg Opus etiquetado.
+        let bad = crate::audio::decoder::tests::synthetic_webm(true);
+        let (ext, out, ok) = render(bad.clone(), "webm", &tags);
+        assert!(!ok && ext == "webm" && out == bad);
+        let (ext, out, ok) = render(crate::audio::decoder::tests::synthetic_webm(false), "webm", &tags);
+        assert!(ok && ext == "opus" && out.starts_with(b"OggS"), "{ext}");
         let r = ExportReport { folder: a.clone(), written: 2, missing: 1, untagged: 1 };
         assert_eq!(r.message(), "2 faixas exportadas para \"Lista boa\" • 1 não baixada(s) • 1 sem metadados");
         let _ = std::fs::remove_dir_all(&root);

@@ -235,8 +235,10 @@ fn filter_bar(ui: &mut Ui, tracks: &[crate::models::Track], focus: bool) -> (std
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
         if f.open {
-            let edit = ui.name_inputs("Filtrar a lista", |ui| {
-                ui.add(
+            // v1.7.1: `name_inputs` pula campo com `hint_text` (o egui trata o
+            // placeholder como nome, mas o AccessKit não o expõe como rótulo).
+            let edit = ui
+                .add(
                     egui::TextEdit::singleline(&mut f.query)
                         .id(id.with("edit"))
                         .hint_text(FILTER_HINT_ENTER)
@@ -244,7 +246,7 @@ fn filter_bar(ui: &mut Ui, tracks: &[crate::models::Track], focus: bool) -> (std
                         .desired_width(300.0)
                         .char_limit(80),
                 )
-            });
+                .accessible_name("Filtrar a lista");
             let edit = edit.on_hover_text(FILTER_HINT);
             if focus {
                 edit.request_focus();

@@ -237,6 +237,11 @@ const SIZES: &[[f32; 2]] = &[
     [1280.0, 720.0],  // HD
     [1920.0, 1080.0], // Full HD
     [2560.0, 1440.0], // QHD
+    // v1.7.1 (auditoria): proporções e larguras que faltavam.
+    [1024.0, 768.0],  // 4:3 tradicional
+    [1366.0, 768.0],  // notebook comum
+    [1600.0, 900.0],  // intermediária
+    [3440.0, 1440.0], // ultrawide 21:9
 ];
 
 #[test]
@@ -251,8 +256,14 @@ fn layout_full_app_all_resolutions() {
             runs += 1;
         }
     }
-    // Escalas de DPI (pontos lógicos × fator): 125%, 150%, 200%.
-    for (size, ppp) in [([1280.0, 720.0], 1.25), ([1280.0, 720.0], 1.5), ([1280.0, 720.0], 2.0), ([900.0, 560.0], 1.5)] {
+    // Escalas de DPI (pontos lógicos × fator): 125%, 150%, 175%, 200%.
+    for (size, ppp) in [
+        ([1280.0, 720.0], 1.25),
+        ([1280.0, 720.0], 1.5),
+        ([1097.0, 617.0], 1.75), // 1920×1080 a 175%
+        ([1280.0, 720.0], 2.0),
+        ([900.0, 560.0], 1.5),
+    ] {
         let h = app_harness(Variant { size, ppp, panel: true, deps_banner: false });
         problems.extend(audit(&h, &format!("{size:?} @{ppp}x"), false));
         runs += 1;
@@ -489,6 +500,132 @@ fn layout_update_notice_fits_top_bar() {
         h.run_steps(3);
         h.get_by_label("⬆ v9.9.9");
         problems.extend(audit(&h, &format!("aviso de versão {size:?}"), false));
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// Controles interativos visíveis sem nome acessível (papel, posição).
+fn unnamed_controls(node: egui_kittest::Node<'_>, out: &mut Vec<String>) {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::NodeT;
+    let ak = node.accesskit_node();
+    let interactive = matches!(
+        ak.role(),
+        Role::Button
+            | Role::Slider
+            | Role::Link
+            | Role::CheckBox
+            | Role::TextInput
+            | Role::MultilineTextInput
+            | Role::ComboBox
+            | Role::RadioButton
+            | Role::ColorWell
+            | Role::MenuItem
+            | Role::MenuItemCheckBox
+            | Role::Tab
+            | Role::SpinButton
+    );
+    // Sem nome, ou nome só de símbolos (ex.: "🔀", "⋮"): o leitor de tela não diz o que faz.
+    let unnamed = ak.label().is_none_or(|l| !l.chars().any(char::is_alphanumeric));
+    if interactive && !ak.is_hidden() && unnamed {
+        let at = ak.bounding_box().map(|b| format!("({:.0},{:.0})", b.x0, b.y0)).unwrap_or_default();
+        out.push(format!("{:?}{at} nome={:?} valor={:?}", ak.role(), ak.label().unwrap_or_default(), ak.value().unwrap_or_default()));
+    }
+    for c in node.children() {
+        unnamed_controls(c, out);
+    }
+}
+
+/// Auditoria v1.7.1: todo controle interativo visível (botão, campo, combo,
+/// caixa, slider, aba, item de menu) tem nome acessível — leitor de tela e
+/// automação dependem disso; botão só com ícone precisa de rótulo próprio. Telas
+/// sem rede: Início (fixture), Song Request, Biblioteca local, Tocando agora,
+/// paleta, as 6 abas das Configurações, importação, pool e mini-player.
+#[test]
+fn v171_every_interactive_control_has_an_accessible_name() {
+    use crate::models::LibraryTab;
+    use crate::ui::actions::Action;
+    use crate::ui::dialogs::SettingsTab;
+    use crate::ui::router::Route;
+    use egui::accesskit::Role;
+    let mut h = app_harness(Variant { size: [1280.0, 720.0], ppp: 1.0, panel: true, deps_banner: false });
+    let mut problems: Vec<String> = Vec::new();
+    let mut check = |h: &Harness<'static, YtmApp>, what: &str| {
+        let mut out = Vec::new();
+        unnamed_controls(h.root(), &mut out);
+        problems.extend(out.into_iter().map(|p| format!("{what}: {p}")));
+    };
+    check(&h, "Início + painel");
+    // Página de álbum (fixture): filtro da lista e botões do cabeçalho.
+    {
+        let st = h.state_mut().nav.current_mut();
+        st.content = Some(Content::Page(Box::new(crate::api::innertube::parser::parse_page(&fixture("album")).unwrap())));
+        st.loading = false;
+    }
+    h.run_steps(4);
+    h.get_by_label(crate::ui::pages::detail::FILTER_BUTTON).click_accesskit();
+    h.run_steps(3);
+    h.get_by_label("Filtrar a lista"); // o filtro aberto foi desenhado (e tem nome)
+    check(&h, "Álbum");
+    for (what, action) in [
+        ("Song Request", Action::Navigate(Route::SongRequest)),
+        ("Estatísticas", Action::Navigate(Route::Library(LibraryTab::Stats))),
+        ("Downloads", Action::Navigate(Route::Library(LibraryTab::Downloads))),
+    ] {
+        h.state_mut().handle_action(action);
+        h.run_steps(4);
+        check(&h, what);
+    }
+    h.state_mut().handle_action(Action::NowPlaying(Some(true)));
+    h.run_steps(4);
+    check(&h, "Tocando agora");
+    h.state_mut().handle_action(Action::OpenCommandPalette);
+    h.run_steps(3);
+    check(&h, "Paleta");
+    h.state_mut().palette.close();
+    h.state_mut().handle_action(Action::NowPlaying(Some(false)));
+    h.run_steps(3);
+    h.state_mut().handle_action(Action::OpenSettings);
+    h.run_steps(3);
+    for tab in SettingsTab::ALL {
+        h.get_by_role_and_label(Role::Tab, tab.label()).click_accesskit();
+        h.run_steps(3);
+        check(&h, &format!("Configurações › {}", tab.label()));
+    }
+    h.state_mut().dialog = None;
+    h.run_steps(2);
+    h.state_mut().handle_action(Action::OpenImportList);
+    h.run_steps(3);
+    check(&h, "Importar lista");
+    h.state_mut().dialog = None;
+    h.state_mut().handle_action(Action::OpenNightbotPool);
+    h.run_steps(3);
+    check(&h, "Pool do Nightbot");
+    h.state_mut().dialog = None;
+    h.state_mut().mini = Some(None);
+    h.run_steps(3);
+    check(&h, "Mini-player");
+    problems.sort();
+    problems.dedup();
+    println!("{} controle(s) sem nome", problems.len());
+    assert!(problems.is_empty(), "controles sem nome acessível:\n{}", problems.join("\n"));
+}
+
+/// Auditoria v1.7.1: banco local indisponível (app em memória) avisa numa faixa
+/// que quebra linha sem cortar nada, em janela estreita e larga, e some ao dispensar.
+#[test]
+fn v171_db_memory_banner_is_visible_and_dismissible() {
+    let mut problems = Vec::new();
+    for size in [[900.0, 560.0], [1280.0, 720.0]] {
+        let mut h = app_harness(Variant { size, ppp: 1.0, panel: true, deps_banner: false });
+        h.state_mut().db_unavailable = true;
+        h.run_steps(3);
+        h.get_by_label(super::DB_MEMORY_BANNER);
+        problems.extend(audit(&h, &format!("banco em memória {size:?}"), false));
+        h.get_by_label("Fechar").click_accesskit();
+        h.run_steps(3);
+        assert!(!h.state().db_unavailable, "dispensado");
+        assert!(h.query_by_label(super::DB_MEMORY_BANNER).is_none());
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }

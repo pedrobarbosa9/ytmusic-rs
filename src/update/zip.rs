@@ -41,10 +41,19 @@ const ZIP64_LOCATOR_SIG: u32 = 0x0706_4b50;
 const CDH_SIG: u32 = 0x0201_4b50;
 const LFH_SIG: u32 = 0x0403_4b50;
 const MAX_CENTRAL_DIR: u64 = 1024 * 1024;
-const RESERVED: [&str; 22] = [
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2",
-    "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+/// Nomes de dispositivo do Win32 (inclusive `CONIN$`/`CONOUT$`, `COM0`/`LPT0` e os
+/// dígitos sobrescritos `¹²³`, que o Windows também trata como dispositivo).
+pub(crate) const RESERVED: [&str; 32] = [
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+    "COM8", "COM9", "COM¹", "COM²", "COM³", "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8",
+    "LPT9", "LPT¹", "LPT²", "LPT³",
 ];
+
+/// O componente (sem extensão, sem espaço no fim) é um nome de dispositivo?
+pub(crate) fn is_reserved_name(comp: &str) -> bool {
+    let stem = comp.split('.').next().unwrap_or_default().trim().to_ascii_uppercase();
+    RESERVED.contains(&stem.as_str())
+}
 
 fn le16(b: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([b[at], b[at + 1]])
@@ -69,8 +78,7 @@ pub fn safe_entry_path(name: &str) -> Option<PathBuf> {
         if comp.is_empty() || comp == "." || comp == ".." || comp.ends_with('.') || comp.ends_with(' ') || comp.starts_with(' ') {
             return None;
         }
-        let stem = comp.split('.').next().unwrap_or_default().to_ascii_uppercase();
-        if RESERVED.contains(&stem.as_str()) {
+        if is_reserved_name(comp) {
             return None;
         }
         out.push(comp);
@@ -355,6 +363,14 @@ pub(crate) mod tests {
             "file.txt:ads",
             "a\u{0}b",
             "",
+            // v1.7.1: dispositivos que a lista antiga deixava passar.
+            "CONIN$",
+            "bin/conout$.txt",
+            "COM0.exe",
+            "lpt0",
+            "COM¹",
+            "bin/LPT³.dll",
+            "CON .txt",
         ] {
             assert!(safe_entry_path(bad).is_none(), "{bad:?}");
             if bad.is_empty() || bad.contains('\u{0}') {

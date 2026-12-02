@@ -75,7 +75,9 @@ impl SearchBar {
             .desired_width(width)
             .margin(egui::Margin::symmetric(14, 9))
             .char_limit(200);
-        let resp = ui.name_inputs("Pesquisar", |ui| ui.add(edit));
+        // v1.7.1: `name_inputs` pula campo com `hint_text` (o egui trata o placeholder
+        // como nome): o leitor de tela anunciava só "🔍  Pesquisar músicas…" ou nada.
+        let resp = ui.add(edit).accessible_name("Pesquisar");
         if std::mem::take(&mut self.focus_request) {
             resp.request_focus();
         }

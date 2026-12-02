@@ -22,6 +22,7 @@ Detalhes e histórico: `docs/ai/technical-map.md` §8 (segurança) e §7 (VPN/pr
 - Nunca relaxar a validação de certificados: `reqwest` com `rustls-tls` + `webpki-roots` (raízes Mozilla), `https_only(true)`; proibido `danger_accept_invalid_certs`/`_hostnames`, recurso `native-tls`/`system-proxy` sem análise, e `--no-check-certificates` no yt-dlp.
 - Allowlists só com parser real de URL (`util::validate::https_host`, WHATWG): `is_allowed_redirect`, `is_allowed_image_url`, `is_allowed_stream_url`. Nunca `contains`/`starts_with`/corte de string em host.
 - Redirects só para os hosts da allowlist (HTTPS), máx. 5; a API do Nightbot não redireciona. Um 3xx recusado é erro, nunca resposta vazia válida.
+- Corpo de resposta de terceiro com teto (`util::net::read_capped`: LRCLIB 4 MB, Nightbot 2 MB, GitHub 512 KB); o prazo da requisição sozinho não limita memória.
 - Novas tentativas só em operações idempotentes (`retry::send(req, idempotent)`; `playlist/create`, `browse/edit_playlist` e `feedback` nunca repetem); nunca repetir por erro de certificado.
 
 ## Atualizador (`src/update/`, v1.4)
@@ -50,7 +51,7 @@ Detalhes e histórico: `docs/ai/technical-map.md` §8 (segurança) e §7 (VPN/pr
 
 ## Servidor local do OBS (`src/ext/obs_server.rs`, v1.7)
 - Opcional e desligado por padrão; bind só `127.0.0.1` (nunca `0.0.0.0`/`::`), peer conferido como loopback, exatamente um `Host` = `127.0.0.1:<porta>`/`localhost:<porta>` (senão 421: DNS rebinding).
-- Só `GET`/`HEAD` sem corpo, caminhos exatos, pedido ≤ 8 KB com prazo, ≤ 8 conexões; nada da requisição volta na resposta e nenhuma rota escreve.
+- Só `GET`/`HEAD` sem corpo, caminhos exatos, pedido ≤ 8 KB com prazo **total** de 3 s (não por leitura), ≤ 8 conexões; nada da requisição volta na resposta e nenhuma rota escreve.
 - Toda resposta com `Cache-Control: no-store`, `nosniff`, `no-referrer` e CSP (`default-src 'none'`; script/estilo do overlay por hash); nunca `Access-Control-Allow-Origin`. Só metadados da faixa e "pedido por" no JSON.
 
 ## Validação

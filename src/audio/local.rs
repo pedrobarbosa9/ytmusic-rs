@@ -170,7 +170,9 @@ pub fn load(paths: &[PathBuf]) -> (Vec<Track>, usize) {
     let (files, mut skipped) = expand(paths);
     let mut tracks = Vec::with_capacity(files.len());
     for f in files {
-        match probe(&f) {
+        // v1.7.1: um arquivo que faz o symphonia entrar em pânico conta como ignorado;
+        // antes derrubava a tarefa inteira e a seleção toda sumia sem aviso.
+        match crate::audio::decoder::guarded("sondar arquivo do PC", || probe(&f)) {
             Ok(t) => tracks.push(t),
             Err(e) => {
                 tracing::debug!("arquivo local ignorado: {e:#}");
@@ -230,6 +232,22 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// Auditoria v1.7.1: um arquivo malformado na seleção (aqui um WebM com 1 byte
+    /// errado e extensão `.opus`, que faz o symphonia entrar em pânico) conta como
+    /// ignorado; antes a tarefa caía e **nenhum** arquivo da pasta entrava, sem aviso.
+    #[test]
+    fn v171_one_malformed_file_does_not_drop_the_whole_selection() {
+        let dir = std::env::temp_dir().join(format!("ytm-local-panic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("boa.wav"), wav_bytes(8000, 0.5, "Boa", "Banda")).unwrap();
+        std::fs::write(dir.join("ruim.opus"), crate::audio::decoder::tests::synthetic_webm(true)).unwrap();
+        let (tracks, skipped) = load(std::slice::from_ref(&dir));
+        assert_eq!(tracks.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), ["Boa"]);
+        assert_eq!(skipped, 1, "o malformado conta como ignorado");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

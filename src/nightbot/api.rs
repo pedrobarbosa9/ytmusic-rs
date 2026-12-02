@@ -30,6 +30,8 @@ pub const AUTHORIZE_URL: &str = "https://api.nightbot.tv/oauth2/authorize";
 /// Fila + playlist reserva; `song_requests` (configurações) para ler o estado do recurso.
 pub const SCOPES: &str = "song_requests song_requests_queue song_requests_playlist";
 const TIMEOUT: Duration = Duration::from_secs(12);
+/// Teto do corpo de uma resposta da API (a fila/playlist cabe em poucos KB).
+const MAX_BODY: usize = 2 * 1024 * 1024;
 
 #[derive(Debug)]
 pub enum NbError {
@@ -207,7 +209,16 @@ async fn check(resp: reqwest::Response) -> Result<Value, NbError> {
         .map(|s| Duration::from_secs(s.clamp(1, 600)));
     // Corpo 2xx que não é JSON (proxy/captive portal/resposta cortada) é erro:
     // tratá-lo como fila vazia tiraria os pedidos do app.
-    let bytes = resp.bytes().await.map_err(net)?;
+    // Teto do corpo (v1.7.1): a fila do Nightbot tem poucos KB. Corpo gigante num 2xx
+    // é resposta inválida; num erro, só o status vale (429/5xx mantêm o sentido).
+    let bytes = match crate::util::net::read_capped(resp, MAX_BODY).await {
+        Ok(b) => b,
+        Err(crate::util::net::CappedError::Net(e)) => return Err(NbError::Network(e.to_string())),
+        Err(crate::util::net::CappedError::TooLarge) if (200..300).contains(&status) => {
+            return Err(NbError::Status(status, "resposta inválida do Nightbot".into()))
+        }
+        Err(crate::util::net::CappedError::TooLarge) => Vec::new(),
+    };
     let parsed = if bytes.iter().all(u8::is_ascii_whitespace) { Ok(Value::Null) } else { serde_json::from_slice::<Value>(&bytes) };
     let body = match parsed {
         Ok(v) => v,

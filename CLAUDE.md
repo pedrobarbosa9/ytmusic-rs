@@ -1,6 +1,6 @@
 # ytmusic-rs — guia rápido
 
-Cliente desktop nativo do YouTube Music em Rust, só para **Windows** (x64, CRT estático). InnerTube `WEB_REMIX` + egui 0.37/glow + symphonia/libopus + cpal (saída escolhida com pausa se desconectar, reamostragem Hermite, EQ de 10 bandas, crossfade até 12 s, velocidade 0,5–2,0× no passo do reamostrador, visualizador opcional pós-EQ, arquivos locais do PC) + yt-dlp/deno + integração do Windows (SMTC, botões/progresso na barra de tarefas, impedir suspensão, bandeja, atalhos globais, autostart; auxiliares do pacote em `bin/`) + Nightbot Song Request (atrás do trait `SongRequestProvider`; ativo por contexto, sem interruptor) + arquivos para o OBS + estatísticas locais, offline AAC/Opus, diagnóstico e atualizador assistido (`update/`: `.zip` + `.sha256` da release, troca `.exe`→`.old`) + v1.6: tela Tocando agora/karaokê (`ui/now_playing.rs`), paleta Ctrl+K (`ui/palette.rs`), tema Claro e "Seguir tema do Windows" (`os/appearance.rs`), aba Envios e retomada de faixas longas + v1.7: servidor local opcional do OBS só em `127.0.0.1` (`ext/obs_server.rs`), moderação do Song Request (`nightbot/moderation.rs`, tabela `nightbot_blacklist`), downloads offline em paralelo/conversão/exportação com tags (`offline/{tags,export}.rs`) e importação de lista por texto/CSV (`api/import.rs`). **v1.7.0** em `github.com/pedrobarbosa9/ytmusic-rs`, branch `main`. **UI, mensagens, comentários e commits em pt-BR.**
+Cliente desktop nativo do YouTube Music em Rust, só para **Windows** (x64, CRT estático). InnerTube `WEB_REMIX` + egui 0.37/glow + symphonia/libopus + cpal (saída escolhida com pausa se desconectar, reamostragem Hermite, EQ de 10 bandas, crossfade até 12 s, velocidade 0,5–2,0× no passo do reamostrador, visualizador opcional pós-EQ, arquivos locais do PC) + yt-dlp/deno + integração do Windows (SMTC, botões/progresso na barra de tarefas, impedir suspensão, bandeja, atalhos globais, autostart; auxiliares do pacote em `bin/`) + Nightbot Song Request (atrás do trait `SongRequestProvider`; ativo por contexto, sem interruptor) + arquivos para o OBS + estatísticas locais, offline AAC/Opus, diagnóstico e atualizador assistido (`update/`: `.zip` + `.sha256` da release, troca `.exe`→`.old`) + v1.6: tela Tocando agora/karaokê (`ui/now_playing.rs`), paleta Ctrl+K (`ui/palette.rs`), tema Claro e "Seguir tema do Windows" (`os/appearance.rs`), aba Envios e retomada de faixas longas + v1.7: servidor local opcional do OBS só em `127.0.0.1` (`ext/obs_server.rs`), moderação do Song Request (`nightbot/moderation.rs`, tabela `nightbot_blacklist`), downloads offline em paralelo/conversão/exportação com tags (`offline/{tags,export}.rs`) e importação de lista por texto/CSV (`api/import.rs`). **v1.7.1** em `github.com/pedrobarbosa9/ytmusic-rs`, branch `main`. **UI, mensagens, comentários e commits em pt-BR.**
 
 ## Contexto sob demanda
 
@@ -50,14 +50,14 @@ Regras por caminho (carregadas sozinhas ao tocar nos arquivos): `.claude/rules/{
 ## Comandos principais
 
 ```powershell
-cargo test                                           # 417 offline; os 52 #[ignore] exigem rede, yt-dlp, dispositivo de áudio, a área de transferência real ou CONTA REAL (Google ou Nightbot)
+cargo test                                           # 431 offline; os 52 #[ignore] exigem rede, yt-dlp, dispositivo de áudio, a área de transferência real ou CONTA REAL (Google ou Nightbot)
 cargo clippy --all-targets -- -D warnings            # obrigatório limpo
 cargo build --release                                # com Opus (precisa do cmake do VS Build Tools 2022)
 cargo build --release --no-default-features          # sem libopus/cmake (Economia volta ao AAC-LC)
 ```
 
 - Testes ao vivo: `cargo test <nome> -- --ignored --nocapture` (lista completa no §1). Os `live_auth*` e o `live_nightbot_v16_current_song_on_the_real_api` mexem na conta real do usuário (desfazem as mutações): só rode quando pedido.
-- Filtros úteis: `qa_`, `nightbot`, `layout_`, `v12_`, `v13_`, `v131_`, `v132_`, `v133_`, `v134_`, `v135_`, `v14_`, `v141_`, `v15_`, `v16_`, `v17_`, `update`, `chaos`, `retry`, `local_stats`, `offline`.
+- Filtros úteis: `qa_`, `nightbot`, `layout_`, `v12_`, `v13_`, `v131_`, `v132_`, `v133_`, `v134_`, `v135_`, `v14_`, `v141_`, `v15_`, `v16_`, `v17_`, `v171_` (auditoria de 02/12: pânico do decodificador, Stop, acessibilidade, contraste), `update`, `chaos`, `retry`, `local_stats`, `offline`.
 - Release: skill `release-windows` (sempre com `YTMUSIC_DISCORD_APP_ID=1576937265693855836` no ambiente).
 - Shell desta máquina: heredoc com crases quebra o wrapper do Bash — para edições por script, grave um `.py` com Write; `.ps1` com acentos precisa de BOM UTF-8; nunca compile dentro do scratchpad (caminho > 260 quebra o cmake).
 

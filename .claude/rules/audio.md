@@ -30,6 +30,10 @@ Detalhes: `docs/ai/technical-map.md` §2 (`audio/`), §3 (`PlayerCmd`, `PlayerEv
 - Reamostragem só pela `resample::Hermite` (saída e faixa que sai do crossfade); estado contínuo entre blocos/faixas; a faixa que sai começa com `Hermite::primed` (nunca do silêncio). Não volte para a linear.
 - O `Consumer` bate `Shared.out_beat` em todo frame pedido pelo cpal (inclusive pausado); o supervisor (`Watchdog`, `STALL` 1,5 s) depende disso. Decisão de dispositivo sumido só por `device_action`/`handle_stall`: com `pause_on_device_loss` e o escolhido ausente → `pause_for_lost_device` (+ `AudioEvent::DeviceLost`, que **não** é `Finished` nem `Error`); senão reabre.
 
+## Arquivos hostis (v1.7.1)
+- Toda chamada ao symphonia (sondagem, `next_packet`, `decode`, `seek`, remux da exportação, sondagem de arquivos do PC) passa por `decoder::guarded`: o 0.5.5 entra em pânico com arquivo malformado mesmo em release (`mkv/ebml.rs`, `esds.rs`…) e um pânico na `ytm-decoder` matava o motor até reiniciar. Pânico = erro da faixa (`UNSUPPORTED_FORMAT: arquivo malformado`) e a faixa é descartada.
+- `decode_chunk` entrega só amostras finitas (`sanitize`); recursão sobre estrutura de arquivo sempre com teto (`tags::MAX_DEPTH`): estouro de pilha encerra o processo.
+
 ## Memória
 - `stream.rs`: `Range` de 10 MB, um único `Vec` de 128 KB reutilizado (`Writer`), gravação a cada 64 KB (16 KB no começo). Não volte a alocar/notificar por pedaço da rede.
 - `sysinfo::compact_heap()` (`HeapCompact`) só em momentos ociosos: troca de faixa (thread `ytm-os`) e ida para a bandeja; nunca no caminho de áudio em tempo real.

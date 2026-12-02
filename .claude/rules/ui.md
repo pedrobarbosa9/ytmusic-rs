@@ -25,6 +25,7 @@ Detalhes: `docs/ai/technical-map.md` §2 (`ui/`), §3 (`Action`, `DialogAction`,
 - Texto/ícone sobre o destaque: `theme::on_accent()`, nunca `on_dark()` fixo.
 - Todo texto visível em pt-BR. Widgets desenhados à mão expõem rótulo via `widget_info` (no egui 0.37 quem não tem `WidgetInfo` nem entra na árvore de acessibilidade); barras fixas novas chamam `a11y_group(ui, nome)` dentro do painel e entram em `layout_tests::audit`.
 - Entradas (combo, slider, campo) sempre com nome acessível: `dialogs::labeled_row`, `.labelled_by(rótulo.id)` ou `ui.name_inputs(nome, …)` — o kittest 0.37 reprova entrada sem nome.
+- Campo com `hint_text`: `name_inputs`/`label_inputs_by`/`labeled_row` **não** o nomeiam (o egui conta o placeholder como nome; o AccessKit não o expõe como rótulo) — use `.labelled_by(rótulo.id)` ou `.accessible_name(nome)`. Botão de ícone: nome em palavras (`widget_info`/`icon_name`), nunca o emoji. `v171_every_interactive_control_has_an_accessible_name` acusa nome vazio ou só de símbolos.
 
 ## Padrões de código
 - Interação nova = variante em `Action` (`actions.rs`) + braço em `YtmApp::handle_action`; diálogo novo = `Dialog`/`DialogAction` + `handle_dialog`.

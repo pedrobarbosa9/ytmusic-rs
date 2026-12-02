@@ -430,7 +430,11 @@ pub fn show(
                 action = Some(PlayerAction::Volume(st.effective_volume()));
             }
             let vol_icon = if st.muted || st.volume <= 0.001 { "🔇" } else if st.volume < 0.5 { "🔉" } else { "🔊" };
-            if icon_button(ui, vol_icon, 18.0, true).on_hover_text("Silenciar").clicked() {
+            // v1.7.1: nome acessível (era o emoji "🔊") e dica coerentes com o estado.
+            let name = if st.muted { "Ativar som" } else { "Silenciar" };
+            let mute = icon_button(ui, vol_icon, 18.0, true).on_hover_text(name);
+            mute.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+            if mute.clicked() {
                 st.muted = !st.muted;
                 action = Some(PlayerAction::Volume(st.effective_volume()));
             }

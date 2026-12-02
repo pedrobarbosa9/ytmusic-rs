@@ -1083,14 +1083,18 @@ fn integrations_tab(ui: &mut egui::Ui, draft: &mut Settings, nb: &mut NightbotPa
     section(ui, "Discord");
     ui.checkbox(&mut draft.discord_rpc, "Mostrar o que estou ouvindo no Discord (Rich Presence)");
     ui.add_enabled_ui(draft.discord_rpc, |ui| {
-        labeled_row(ui, "Application ID (opcional)", |ui| {
+        // v1.7.1: `labeled_row` não nomeia campo com `hint_text` (o egui usaria o
+        // placeholder "padrão do ytmusic-rs" como nome): o rótulo vai explícito.
+        ui.horizontal(|ui| {
+            let l = ui.label("Application ID (opcional)");
             ui.add(
                 egui::TextEdit::singleline(&mut draft.discord_app_id)
                     .id(egui::Id::unique("discord_app_id"))
                     .hint_text("padrão do ytmusic-rs")
                     .desired_width(200.0)
                     .char_limit(20),
-            );
+            )
+            .labelled_by(l.id);
         });
         hint(
             ui,
@@ -1976,9 +1980,9 @@ pub fn show(ctx: &egui::Context, dialog: &mut Dialog, playlists: &[(String, Stri
                 header(ui, "Adicionar à playlist");
                 ui.label(egui::RichText::new(label.as_str()).color(theme::text_dim()));
                 ui.add_space(6.0);
-                let search = ui.add(
-                    egui::TextEdit::singleline(filter).hint_text(ADD_FILTER_HINT).desired_width(f32::INFINITY).char_limit(80),
-                );
+                let search = ui
+                    .add(egui::TextEdit::singleline(filter).hint_text(ADD_FILTER_HINT).desired_width(f32::INFINITY).char_limit(80))
+                    .accessible_name("Filtrar playlists"); // v1.7.1: só a dica não nomeia o campo
                 if !ui.memory(|m| m.focused().is_some()) {
                     search.request_focus();
                 }

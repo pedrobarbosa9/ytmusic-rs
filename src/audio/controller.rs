@@ -827,9 +827,21 @@ impl Ctl {
             PlayerCmd::Stop => {
                 self.end_telemetry(self.engine.status().position.as_secs_f64(), false);
                 self.reset_preload();
+                // A faixa escolhida ainda resolvendo também para (antes, a resolução em
+                // voo terminava e ela começava — ou, se falhava, o `fail` seguia para a
+                // próxima). O índice fica nela: o próximo play a retoma.
+                if let Some(t) = self.resolve_task.take() {
+                    t.abort();
+                }
+                self.loading = None;
+                self.pending_seek = None;
                 self.engine.stop();
                 self.current = None;
-                self.view().resume_at = None;
+                {
+                    let mut v = self.view();
+                    v.resume_at = None;
+                    v.loading = false;
+                }
                 let _ = self.events.send(PlayerEvent::Stopped);
             }
             PlayerCmd::SeekBy(ms) => {
@@ -1162,6 +1174,10 @@ impl Ctl {
                 {
                     let mut v = self.view();
                     v.chips = wq.chips;
+                    // O que toca/carrega agora: o usuário pode já ter avançado (Próxima,
+                    // duplo clique na fila) para uma faixa que adicionou enquanto o rádio
+                    // carregava. A fila nova continua apontando para ela.
+                    let playing = v.current().map(|t| t.video_id.clone()).filter(|p| *p != vid);
                     let idx = match list.iter().position(|t| t.video_id == vid) {
                         Some(p) => p,
                         None => {
@@ -1177,8 +1193,15 @@ impl Ctl {
                     let shuffled = v.queue.shuffled();
                     let repeat = v.queue.repeat;
                     v.queue.set(list, Some(idx));
-                    for t in extra {
+                    // `insert_next` põe cada uma logo depois da atual: de trás para a
+                    // frente, elas ficam na ordem em que foram adicionadas.
+                    for t in extra.into_iter().rev() {
                         v.queue.insert_next(t);
+                    }
+                    if let Some(p) = playing {
+                        if let Some(at) = v.queue.items.iter().position(|t| t.video_id == p) {
+                            v.queue.index = Some(at);
+                        }
                     }
                     v.queue.repeat = repeat;
                     if shuffled {
@@ -3015,6 +3038,70 @@ mod tests {
         assert_eq!(played[..3], album[..], "o álbum inteiro primeiro");
         assert_eq!(played[3], more[0], "depois a recomendação");
         assert_eq!(&r.ctl.fetches[..2], ["AutomixProbe", "Automix"]);
+    }
+
+    /// Auditoria v1.7.1: Stop (tecla de mídia/SMTC) com a faixa ainda resolvendo
+    /// cancelava só o motor — a resolução em voo terminava e a faixa começava (ou,
+    /// se falhava, o `fail` seguia para a próxima): o Stop não valia.
+    #[test]
+    fn v171_stop_while_loading_cancels_the_pending_track() {
+        let rt = rt();
+        let _g = rt.enter();
+        let mut r = rig(&rt, true, "stop-loading");
+        let cat = ids('a', 3);
+        r.ctl.on_cmd(PlayerCmd::PlayTracks { tracks: cat.iter().map(|i| t(i)).collect(), start: 0, shuffle: false, playlist_id: None });
+        let l = r.ctl.loading.expect("carregando a 1ª");
+        r.ctl.on_cmd(PlayerCmd::Stop);
+        assert!(r.ctl.loading.is_none(), "o Stop esquece a faixa em resolução");
+        assert!(!r.ctl.view().loading, "a UI não fica em \"carregando\"");
+        // A resolução que já estava em voo chega depois (erro): nada mais toca.
+        r.ctl.on_resolved(l.id, l.idx, false, cat[0].clone(), Err(anyhow::anyhow!("error sending request for url: dns error")));
+        assert!(r.ctl.loading.is_none() && r.ctl.current.is_none(), "parado continua parado: {:?}", r.loading_video());
+        assert_eq!(r.events(), ["Stopped"]);
+        // Play depois do Stop retoma a mesma faixa.
+        r.ctl.on_cmd(PlayerCmd::Play);
+        assert_eq!(r.loading_video().as_deref(), Some(cat[0].as_str()));
+    }
+
+    /// Auditoria v1.7.1: o rádio de uma música avulsa chega depois que o usuário já
+    /// avançou para uma faixa que ele adicionou (Adicionar à fila + Próxima). A fila
+    /// nova era ancorada na música do clique: a UI mostrava a faixa errada como
+    /// atual e, ao terminar, a que tocava repetia.
+    #[test]
+    fn v171_radio_arriving_after_next_keeps_the_playing_track_current() {
+        let rt = rt();
+        let _g = rt.enter();
+        let mut r = rig(&rt, true, "radio-late");
+        let song = "s0000000000".to_owned();
+        let extra = "e0000000000".to_owned();
+        let play = PlayTarget { video_id: Some(song.clone()), playlist_id: Some(format!("RDAMVM{song}")), params: None };
+        r.ctl.on_cmd(PlayerCmd::PlayItem(Box::new(item(ItemKind::Song, Some(&song), play))));
+        let epoch = r.ctl.queue_epoch;
+        r.start();
+        let later = "f0000000000".to_owned();
+        r.ctl.on_cmd(PlayerCmd::Enqueue(Box::new(t(&extra))));
+        r.ctl.on_cmd(PlayerCmd::Enqueue(Box::new(t(&later))));
+        r.ctl.on_cmd(PlayerCmd::Next);
+        let playing = r.start();
+        assert_eq!(r.ctl.view().current().map(|t| t.video_id.clone()), Some(extra.clone()));
+        // O rádio da música do clique chega agora.
+        let mut radio = vec![song.clone()];
+        radio.extend(ids('r', 4));
+        r.ctl.on_queue(epoch, Some(song.clone()), Ok(wq(&radio, &format!("RDAMVM{song}"))));
+        // (Valores lidos antes do assert: a mensagem relê a fila e a trava da `view`
+        // não pode estar presa nesse momento.)
+        let (q, now) = (r.queue(), r.ctl.view().current().map(|t| t.video_id.clone()));
+        assert_eq!(now, Some(extra.clone()), "a atual é a que está tocando: {q:?}");
+        let cur = r.ctl.current.expect("slot atual");
+        assert_eq!(q[cur.idx], extra, "slot e fila apontam para a mesma faixa: {q:?}");
+        assert_eq!(q[..3], [song.clone(), extra.clone(), later.clone()], "adicionadas na ordem em que entraram: {q:?}");
+        // Ao terminar, segue para o rádio — sem repetir a que acabou.
+        r.events();
+        r.ctl.on_audio(AudioEvent::Finished(playing));
+        let (next, q) = (r.loading_video().expect("seguiu"), r.queue());
+        assert_ne!(next, extra, "a que terminou não repete: {q:?}");
+        assert_eq!(next, later, "segue para a outra adicionada: {q:?}");
+        assert_eq!(q.iter().filter(|v| **v == extra).count(), 1, "{q:?}");
     }
 
     #[test]
