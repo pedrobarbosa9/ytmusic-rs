@@ -213,8 +213,11 @@ impl Store {
         let conn = self.conn();
         if conn.execute("DELETE FROM covers", []).is_ok() {
             self.covers_bytes.store(0, Ordering::Relaxed);
-            // Devolve o espaço ao disco (o WAL encolhe no checkpoint).
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;");
+            // Devolve o espaço ao disco. v1.8.0: em modo WAL o `VACUUM` escreve o banco
+            // novo no WAL e o arquivo principal só encolhe no checkpoint **seguinte** —
+            // sem ele o library.db ficava com o tamanho antigo (medido: 211,8 MB depois
+            // de "210 MB liberados") até o app fechar. Medido: ~0,12 s com o cache cheio.
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
             freed
         } else {
             0
@@ -1391,4 +1394,78 @@ mod tests {
         store.url_put("dQw4w9WgXcQ", &CachedStream { expires_at: now_unix() + 100, ..s });
         assert!(store.url_get("dQw4w9WgXcQ").is_some());
     }
+
+    /// v1.8.0: "Limpar cache de capas" devolve o espaço ao disco na hora (antes o
+    /// `VACUUM` sem checkpoint depois deixava o arquivo do tamanho antigo).
+    #[test]
+    fn v18_clearing_covers_returns_the_disk_space() {
+        let dir = std::env::temp_dir().join(format!("ytm-v18-covers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("library.db");
+        let store = Store::open(&path).unwrap();
+        let blob = vec![0x5Au8; 20 * 1024];
+        for i in 0..300 {
+            store.cover_put(&format!("k{i}"), &blob).unwrap();
+        }
+        store.conn().execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        let before = std::fs::metadata(&path).unwrap().len();
+        assert!(before > 5_000_000, "fixture: {before}");
+        assert!(store.covers_clear() >= 6_000_000);
+        let after = std::fs::metadata(&path).unwrap().len();
+        assert!(after < 1_000_000, "o arquivo encolheu: {before} → {after}");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// v1.8.0 (seção 9.1): mede quanto "Limpar cache de capas" (`DELETE`, checkpoint
+    /// e `VACUUM`) segura a conexão — a UI chama na própria thread. Cache cheio
+    /// (210 MB de capas de 60 KB) num `library.db` em disco.
+    /// `cargo test measure_v18_covers_clear -- --ignored --nocapture`
+    #[test]
+    #[ignore = "medição: grava ~250 MB numa pasta temporária"]
+    fn measure_v18_covers_clear() {
+        let dir = std::env::temp_dir().join(format!("ytm-vacuum-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("library.db");
+        let store = Store::open(&path).unwrap();
+        let blob = vec![0x5Au8; 60 * 1024];
+        let t0 = std::time::Instant::now();
+        let n = (super::COVERS_TARGET_BYTES / blob.len() as u64) as usize;
+        for i in 0..n {
+            store.cover_put(&format!("https://i.ytimg.com/vi/x{i:07}/hq.jpg"), &blob).unwrap();
+        }
+        let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        let wal = dir.join("library.db-wal");
+        println!("{n} capas em {:.1} s; banco {:.0} MB + WAL {:.0} MB", t0.elapsed().as_secs_f32(), size(&path) as f64 / 1e6, size(&wal) as f64 / 1e6);
+        // Outra thread tenta usar o banco durante a limpeza (como a de capas/o controlador).
+        let store = std::sync::Arc::new(store);
+        let s2 = store.clone();
+        let t1 = std::time::Instant::now();
+        let waiter = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let t = std::time::Instant::now();
+            let _ = s2.covers_bytes();
+            let _ = s2.cover_get("https://i.ytimg.com/vi/x0000001/hq.jpg");
+            t.elapsed()
+        });
+        let freed = store.covers_clear();
+        let clear = t1.elapsed();
+        let blocked = waiter.join().unwrap();
+        println!(
+            "covers_clear: {:.0} ms ({:.0} MB liberados); outra thread esperou {:.0} ms; banco depois {:.1} MB",
+            clear.as_secs_f64() * 1000.0,
+            freed as f64 / 1e6,
+            blocked.as_secs_f64() * 1000.0,
+            size(&path) as f64 / 1e6
+        );
+        println!("WAL depois: {:.1} MB", size(&wal) as f64 / 1e6);
+        let t2 = std::time::Instant::now();
+        let r = store.conn().execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        println!("checkpoint depois do VACUUM: {:?} em {:.0} ms; banco {:.1} MB, WAL {:.1} MB", r.is_ok(), t2.elapsed().as_secs_f64() * 1000.0, size(&path) as f64 / 1e6, size(&wal) as f64 / 1e6);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
+

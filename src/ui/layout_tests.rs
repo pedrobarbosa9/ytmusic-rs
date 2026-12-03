@@ -272,6 +272,30 @@ fn layout_full_app_all_resolutions() {
     assert!(problems.is_empty(), "problemas de layout:\n{}", problems.join("\n"));
 }
 
+/// v1.8.0 (seção 3.1, medição): área útil **lógica** de notebooks comuns com escala
+/// alta, abaixo do mínimo atual da janela (900×560): o que quebra se o mínimo
+/// acompanhasse a tela. Hoje o Windows impõe 900×560 e a barra do player fica sob a
+/// barra de tarefas nesses casos. `cargo test measure_v18_small -- --ignored --nocapture`
+#[test]
+#[ignore = "medição para o relatório (não é meta atual)"]
+fn measure_v18_small_logical_work_areas() {
+    for (label, size, ppp) in [
+        ("1366×768 a 150%", [910.0, 456.0], 1.5),
+        ("1280×800 a 150%", [853.0, 478.0], 1.5),
+        ("1920×1080 a 200%", [960.0, 493.0], 2.0),
+        ("1280×720 a 150%", [853.0, 425.0], 1.5),
+    ] {
+        for panel in [false, true] {
+            let h = app_harness(Variant { size, ppp, panel, deps_banner: false });
+            let p = audit(&h, &format!("{label} {size:?} painel={panel}"), false);
+            println!("{label} {size:?} painel={panel}: {} problema(s)", p.len());
+            for x in p.iter().take(6) {
+                println!("    {x}");
+            }
+        }
+    }
+}
+
 /// Banner de dependências (sem yt-dlp) em janela estreita e larga: o texto quebra
 /// linha e nunca passa por baixo dos botões.
 #[test]

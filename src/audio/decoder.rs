@@ -346,9 +346,26 @@ impl DecoderThread {
         let finished = self.active.take().expect("faixa ativa");
         if let Some(p) = self.pending.take() {
             // Gapless: a próxima faixa entra no mesmo fluxo, sem trocar a geração.
-            self.activate(p);
-            if self.active.is_some() {
-                return;
+            let (id, epoch) = (p.id, p.epoch);
+            match open_track(id, p.stream, epoch, p.duration_hint, p.gain, &self.ctx.shared) {
+                Ok(t) => {
+                    if t.dur_ms > 0 && self.ctx.shared.track.load(Acquire) == id {
+                        self.ctx.shared.duration_ms.store(t.dur_ms, Release);
+                    }
+                    self.active = Some(t);
+                    return;
+                }
+                // v1.8.0: a pré-carga não abriu, mas a faixa que termina ainda tem
+                // blocos na fila da saída (até ~3 s). Antes, `report` marcava `Stopped`
+                // já aqui: a UI/SMTC mostravam "parado" com o som tocando e um play
+                // nessa janela recomeçava a faixa. Só avisa o controlador (ele
+                // descarta a pré-carga); quem marca `Stopped` é a saída, ao consumir o
+                // bloco de fim enviado abaixo.
+                Err(e) if self.ctx.shared.epoch.load(Acquire) == epoch => {
+                    tracing::warn!("faixa {id}: a pré-carga não abriu no fim da anterior: {e:#}");
+                    let _ = self.ctx.events.send(AudioEvent::Error(id, format!("{e:#}")));
+                }
+                Err(_) => {}
             }
         }
         let end = Chunk {
@@ -731,6 +748,63 @@ pub(crate) mod tests {
         let p = dir.join(name);
         std::fs::write(&p, bytes).unwrap();
         p
+    }
+
+    /// v1.8.0 (hipótese 2.9 confirmada): a pré-carga que não abre no EOF da faixa
+    /// atual não marca `Stopped` enquanto os últimos blocos dela ainda estão na fila
+    /// da saída. Antes, `report` mudava o estado já no decodificador: UI, SMTC e
+    /// barra de tarefas mostravam "parado" com o som tocando (até ~3 s) e um play
+    /// nessa janela recomeçava a faixa. O controlador ainda recebe o erro da
+    /// pré-carga, e o bloco de fim da faixa 1 chega depois dele.
+    #[test]
+    fn v18_failed_preload_at_eof_keeps_playing_state_until_the_tail_is_consumed() {
+        use crate::audio::engine::PlaybackState;
+        let good = temp_file("eof-bom.webm", &synthetic_webm(false));
+        let bad = temp_file("eof-ruim.webm", &b"isto nao e audio ".repeat(64));
+        let shared = Arc::new(Shared::for_tests());
+        let (cmd_tx, cmd_rx) = unbounded();
+        // Canal pequeno: o decodificador espera a "saída" (o teste) e atende comandos.
+        let (chunk_tx, chunk_rx) = bounded(2);
+        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        spawn(DecoderCtx {
+            cmd_rx,
+            chunk_tx,
+            shared: shared.clone(),
+            events: ev_tx,
+            rt: rt.handle().clone(),
+            http: reqwest::Client::new(),
+            tmp_dir: std::env::temp_dir(),
+        });
+        let epoch = shared.epoch.fetch_add(1, AcqRel) + 1;
+        let gen = shared.gen.fetch_add(1, AcqRel) + 1;
+        cmd_tx.send(DecoderCmd::Load { id: 1, src: MediaSource::File(good.clone()), gen, epoch, duration_hint: None, gain: 1.0 }).unwrap();
+        let t0 = std::time::Instant::now();
+        while !chunk_rx.is_full() {
+            assert!(t0.elapsed() < Duration::from_secs(10), "a faixa 1 não começou");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        shared.set_state(PlaybackState::Playing); // o que a saída faz ao receber o 1º bloco
+        cmd_tx
+            .send(DecoderCmd::Preload { id: 2, src: MediaSource::File(bad.clone()), epoch, duration_hint: None, gain: 1.0, crossfade: Duration::ZERO })
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(200)); // atendida dentro do `send_chunk`
+        let end = loop {
+            let c = chunk_rx.recv_timeout(Duration::from_secs(10)).expect("blocos da faixa 1");
+            if c.end {
+                break c;
+            }
+            assert_eq!(c.track, 1);
+        };
+        assert_eq!(end.track, 1, "bloco de fim da faixa que terminou");
+        assert_eq!(shared.state(), PlaybackState::Playing, "o fim da faixa 1 ainda não foi tocado: nada de Stopped antes dele");
+        match ev_rx.try_recv() {
+            Ok(AudioEvent::Error(2, msg)) => assert!(!msg.is_empty()),
+            other => panic!("esperava o erro da pré-carga (faixa 2): {other:?}"),
+        }
+        drop(cmd_tx);
+        let _ = std::fs::remove_dir_all(good.parent().unwrap());
+        let _ = std::fs::remove_dir_all(bad.parent().unwrap());
     }
 
     /// Auditoria v1.7.1: arquivo malformado que faz o symphonia entrar em pânico

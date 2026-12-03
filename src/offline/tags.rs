@@ -75,15 +75,15 @@ const CONTAINERS: [&[u8; 4]; 10] = [b"moov", b"trak", b"mdia", b"minf", b"stbl",
 /// da thread — e estouro de pilha encerra o processo (não é pânico capturável).
 const MAX_DEPTH: usize = 16;
 
-/// Copia a caixa `b` corrigindo deslocamentos absolutos por `delta`; tira `udta` do `moov`.
+/// Copia a caixa `b` corrigindo deslocamentos absolutos por `delta`. Contêineres
+/// saem com cabeçalho de 32 bits (o tamanho final vem da própria cópia). v1.8.0:
+/// `udta` dentro de `trak` fica (antes saía de qualquer nível, e o tamanho previsto
+/// do `moov` só descontava o do próprio `moov`: a etiquetagem falhava).
 fn rewrite(buf: &[u8], b: BoxRef, delta: i64, out: &mut Vec<u8>, in_moov: bool) -> Result<()> {
     rewrite_at(buf, b, delta, out, in_moov, 0)
 }
 
 fn rewrite_at(buf: &[u8], b: BoxRef, delta: i64, out: &mut Vec<u8>, in_moov: bool, depth: usize) -> Result<()> {
-    if in_moov && &b.kind == b"udta" {
-        return Ok(());
-    }
     if CONTAINERS.contains(&&b.kind) {
         ensure!(depth < MAX_DEPTH, "caixas MP4 aninhadas demais");
         let mut body = Vec::with_capacity(b.end - b.body);
@@ -124,6 +124,30 @@ fn rewrite_at(buf: &[u8], b: BoxRef, delta: i64, out: &mut Vec<u8>, in_moov: boo
                     ensure!(body.len() >= 16, "tfhd truncado");
                     let v = u64::from_be_bytes(body[8..16].try_into()?).checked_add_signed(delta).context("tfhd fora da faixa")?;
                     body[8..16].copy_from_slice(&v.to_be_bytes());
+                }
+            }
+            // v1.8.0: `saio` no `stbl` (informação auxiliar, ex. criptografia comum) tem
+            // deslocamentos absolutos no arquivo; no `traf` eles são relativos à base do
+            // `tfhd` (já corrigida acima) e ficam como estão.
+            b"saio" if in_moov => {
+                ensure!(body.len() >= 8, "saio inválido");
+                let version = body[0];
+                let flags = u32::from_be_bytes([0, body[1], body[2], body[3]]);
+                let mut at = 4 + if flags & 1 != 0 { 8 } else { 0 };
+                ensure!(body.len() >= at + 4, "saio truncado");
+                let n = u32::from_be_bytes(body[at..at + 4].try_into()?) as usize;
+                at += 4;
+                let w = if version == 0 { 4 } else { 8 };
+                ensure!(body.len() >= at + w * n, "saio truncado");
+                for i in 0..n {
+                    let p = at + w * i;
+                    if w == 4 {
+                        let v = i64::from(u32::from_be_bytes(body[p..p + 4].try_into()?)) + delta;
+                        body[p..p + 4].copy_from_slice(&u32::try_from(v).context("saio fora da faixa")?.to_be_bytes());
+                    } else {
+                        let v = u64::from_be_bytes(body[p..p + 8].try_into()?).checked_add_signed(delta).context("saio fora da faixa")?;
+                        body[p..p + 8].copy_from_slice(&v.to_be_bytes());
+                    }
                 }
             }
             _ => {}
@@ -176,17 +200,32 @@ fn udta(tags: &TrackTags) -> Vec<u8> {
     out
 }
 
+/// Conteúdo novo do `moov`: os filhos copiados (deslocamentos + `delta`), sem o
+/// `udta` antigo do próprio `moov`, e o `udta` novo no fim.
+fn moov_body(src: &[u8], moov: BoxRef, delta: i64, extra: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(moov.end - moov.body + extra.len());
+    for c in boxes(src, moov.body, moov.end)? {
+        if &c.kind != b"udta" {
+            rewrite(src, c, delta, &mut out, true)?;
+        }
+    }
+    out.extend_from_slice(extra);
+    Ok(out)
+}
+
 /// M4A com os metadados embutidos (o áudio é copiado sem mudança).
 pub fn tag_mp4(src: &[u8], tags: &TrackTags) -> Result<Vec<u8>> {
     let top = boxes(src, 0, src.len())?;
-    let moov = top.iter().find(|b| &b.kind == b"moov").context("arquivo MP4 sem moov")?;
+    let moov = *top.iter().find(|b| &b.kind == b"moov").context("arquivo MP4 sem moov")?;
     ensure!(top.iter().any(|b| &b.kind == b"ftyp"), "arquivo MP4 sem ftyp");
     let extra = udta(tags);
-    // Tamanho novo do moov: os filhos menos o udta antigo, mais o novo.
-    let mut moov_body = Vec::with_capacity(moov.end - moov.body + extra.len());
-    let old_udta: usize = boxes(src, moov.body, moov.end)?.iter().filter(|b| &b.kind == b"udta").map(|b| b.end - b.start).sum();
-    let new_len = (moov.end - moov.start) - old_udta + extra.len();
-    let new_len = if moov.body - moov.start == 16 { new_len - 8 } else { new_len }; // largesize vira 32 bits
+    // v1.8.0: o tamanho novo do moov vem de uma 1ª cópia (sem corrigir nada), não de
+    // uma previsão — antes, `udta` dentro de `trak` ou um contêiner interno com
+    // cabeçalho de 64 bits faziam a previsão errar e o arquivo ia sem metadados. Os
+    // deslocamentos têm largura fixa: a 2ª cópia (com a correção) tem o mesmo tamanho.
+    let first = moov_body(src, moov, 0, &extra)?;
+    let new_len = first.len() + 8;
+    ensure!(u32::try_from(new_len).is_ok(), "moov grande demais");
     let delta = new_len as i64 - (moov.end - moov.start) as i64;
     // Dados depois do moov se deslocam junto; antes dele, ficam onde estão.
     let shift = |b: &BoxRef| if b.start > moov.start { delta } else { 0 };
@@ -194,10 +233,7 @@ pub fn tag_mp4(src: &[u8], tags: &TrackTags) -> Result<Vec<u8>> {
     let data_before = top.iter().filter(|b| &b.kind == b"mdat" || &b.kind == b"moof").all(|b| b.start < moov.start);
     ensure!(data_after || data_before, "layout MP4 não suportado (dados antes e depois do moov)");
     let moov_delta = if data_after { delta } else { 0 };
-    for c in boxes(src, moov.body, moov.end)? {
-        rewrite(src, c, moov_delta, &mut moov_body, true)?;
-    }
-    moov_body.extend_from_slice(&extra);
+    let moov_body = if moov_delta == 0 { first } else { moov_body(src, moov, moov_delta, &extra)? };
     ensure!(moov_body.len() + 8 == new_len, "tamanho do moov inconsistente");
     let mut out = Vec::with_capacity(src.len() + extra.len());
     for b in &top {
@@ -526,6 +562,161 @@ pub(crate) mod tests {
         assert!(format!("{e:#}").contains("aninhadas demais"), "{e:#}");
         // O arquivo real (5 níveis) continua sendo etiquetado.
         assert!(tag_mp4(&tiny_mp4(true, false).0, &tags()).is_ok());
+    }
+
+    /// Caixa com cabeçalho de 64 bits (`size` = 1 + `largesize`).
+    fn bx64(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut v = 1u32.to_be_bytes().to_vec();
+        v.extend_from_slice(kind);
+        v.extend_from_slice(&((body.len() + 16) as u64).to_be_bytes());
+        v.extend_from_slice(body);
+        v
+    }
+
+    /// Leitor independente do `boxes` (para não conferir o resultado com o próprio
+    /// parser): (caminho "moov/trak/…", início do conteúdo, fim) de cada caixa.
+    fn walk(buf: &[u8], from: usize, to: usize, prefix: &str, out: &mut Vec<(String, usize, usize)>) {
+        let mut p = from;
+        while p + 8 <= to {
+            let mut size = u32::from_be_bytes(buf[p..p + 4].try_into().unwrap()) as usize;
+            let kind = String::from_utf8_lossy(&buf[p + 4..p + 8]).into_owned();
+            let mut hdr = 8;
+            if size == 1 {
+                size = u64::from_be_bytes(buf[p + 8..p + 16].try_into().unwrap()) as usize;
+                hdr = 16;
+            }
+            assert!(size >= hdr && p + size <= to, "caixa {kind} fora do pai em {p}");
+            let path = if prefix.is_empty() { kind.clone() } else { format!("{prefix}/{kind}") };
+            out.push((path.clone(), p + hdr, p + size));
+            if ["moov", "trak", "mdia", "minf", "stbl", "udta", "moof", "traf"].contains(&kind.as_str()) {
+                walk(buf, p + hdr, p + size, &path, out);
+            }
+            p += size;
+        }
+        assert_eq!(p, to, "sobras no fim de {prefix:?}");
+    }
+
+    fn body_of<'a>(buf: &'a [u8], path: &str) -> &'a [u8] {
+        let mut all = Vec::new();
+        walk(buf, 0, buf.len(), "", &mut all);
+        let (_, s, e) = all.into_iter().find(|(p, _, _)| p == path).unwrap_or_else(|| panic!("sem {path}"));
+        &buf[s..e]
+    }
+
+    /// v1.8.0 (hipótese 2.4, parcial): o tamanho novo do `moov` era **previsto**
+    /// (filhos − `udta` do `moov` + novo). Com `udta` dentro do `trak` (que a cópia
+    /// também tirava) ou um contêiner interno de 64 bits, a previsão errava e o
+    /// arquivo ia "sem metadados" (nunca corrompido: o `ensure!` final pegava). Agora
+    /// o tamanho vem da cópia, o `udta` da faixa fica, e `saio` do `stbl` (deslocamento
+    /// absoluto) também é corrigido. Conferido com um leitor independente.
+    #[test]
+    fn v18_mp4_nested_udta_largesize_co64_and_saio_keep_offsets() {
+        const AUDIO: &[u8] = b"AUDIO-DATA-0001";
+        const AUX: &[u8] = b"AUX-SENC-0002";
+        // (nome, trak com udta, trak de 64 bits, moov de 64 bits, co64, saio)
+        let cases = [
+            ("udta no trak", true, false, false, false, false),
+            ("trak de 64 bits", false, true, false, false, false),
+            ("moov de 64 bits", false, false, true, false, false),
+            ("co64", false, false, false, true, false),
+            ("saio no stbl", false, false, false, false, true),
+            ("tudo junto", true, true, true, true, true),
+        ];
+        for (name, trak_udta, trak64, moov64, co64, saio) in cases {
+            let build = |audio_at: u64, aux_at: u64| {
+                let mut stbl = Vec::new();
+                if co64 {
+                    let mut b = vec![0, 0, 0, 0, 0, 0, 0, 1];
+                    b.extend_from_slice(&audio_at.to_be_bytes());
+                    stbl.extend(bx(b"co64", &b));
+                } else {
+                    let mut b = vec![0, 0, 0, 0, 0, 0, 0, 1];
+                    b.extend_from_slice(&(audio_at as u32).to_be_bytes());
+                    stbl.extend(bx(b"stco", &b));
+                }
+                if saio {
+                    let mut b = vec![1, 0, 0, 0, 0, 0, 0, 1]; // versão 1 (64 bits), 1 entrada
+                    b.extend_from_slice(&aux_at.to_be_bytes());
+                    stbl.extend(bx(b"saio", &b));
+                }
+                let mdia = bx(b"mdia", &bx(b"minf", &bx(b"stbl", &stbl)));
+                let mut trak = bx(b"tkhd", &[0u8; 16]);
+                if trak_udta {
+                    trak.extend(bx(b"udta", &bx(b"name", b"faixa-1")));
+                }
+                trak.extend(mdia);
+                let trak = if trak64 { bx64(b"trak", &trak) } else { bx(b"trak", &trak) };
+                let mut moov = bx(b"mvhd", &[0u8; 20]);
+                moov.extend(trak);
+                moov.extend(bx(b"udta", b"antigo"));
+                if moov64 {
+                    bx64(b"moov", &moov)
+                } else {
+                    bx(b"moov", &moov)
+                }
+            };
+            let ftyp = bx(b"ftyp", b"M4A \0\0\0\0isomM4A ");
+            let moov_len = build(0, 0).len();
+            let mdat_body = [AUDIO, AUX].concat();
+            let audio_at = (ftyp.len() + moov_len + 8) as u64;
+            let src = [ftyp.clone(), build(audio_at, audio_at + AUDIO.len() as u64), bx(b"mdat", &mdat_body)].concat();
+            let out = tag_mp4(&src, &tags()).unwrap_or_else(|e| panic!("{name}: {e:#}"));
+            let mut all = Vec::new();
+            walk(&out, 0, out.len(), "", &mut all); // estrutura inteira consistente
+            let tbl = "moov/trak/mdia/minf/stbl";
+            let off = if co64 {
+                u64::from_be_bytes(body_of(&out, &format!("{tbl}/co64"))[8..16].try_into().unwrap()) as usize
+            } else {
+                u32::from_be_bytes(body_of(&out, &format!("{tbl}/stco"))[8..12].try_into().unwrap()) as usize
+            };
+            assert_eq!(&out[off..off + AUDIO.len()], AUDIO, "{name}: o áudio continua no deslocamento");
+            if saio {
+                let s = body_of(&out, &format!("{tbl}/saio"));
+                let aux = u64::from_be_bytes(s[8..16].try_into().unwrap()) as usize;
+                assert_eq!(&out[aux..aux + AUX.len()], AUX, "{name}: saio aponta para a informação auxiliar");
+            }
+            if trak_udta {
+                assert_eq!(body_of(&out, "moov/trak/udta/name"), b"faixa-1", "{name}: udta da faixa preservado");
+            }
+            assert!(!all.iter().any(|(p, s, e)| p == "moov/udta" && &out[*s..*e] == b"antigo"), "{name}: udta antigo do moov saiu");
+            assert_eq!(all.iter().filter(|(p, _, _)| p == "moov/udta").count(), 1, "{name}");
+            assert_eq!(body_of(&out, "mdat"), &mdat_body[..], "{name}: mdat intacto");
+        }
+    }
+
+    /// v1.8.0, conferência com leitor externo: etiqueta um M4A real (`YTM_M4A`, ex. um
+    /// arquivo offline do app) e grava em `YTM_M4A_OUT`, para abrir no Explorer/Media
+    /// Foundation (propriedades Título/Artista/Álbum/Duração) ou num player.
+    /// `$env:YTM_M4A=...; $env:YTM_M4A_OUT=...; cargo test live_v18_tag_real_m4a -- --ignored --nocapture`
+    #[test]
+    #[ignore = "precisa de um M4A real em YTM_M4A"]
+    fn live_v18_tag_real_m4a() {
+        let src = std::fs::read(std::env::var("YTM_M4A").expect("YTM_M4A")).expect("ler o M4A");
+        let tags = TrackTags { title: "Faixa de teste Ç".into(), artist: "Artista Teste".into(), album: "Álbum Teste".into(), track: Some((3, 12)), cover: None };
+        let out = tag_mp4(&src, &tags).expect("etiquetar");
+        println!("{} → {} bytes (+{})", src.len(), out.len(), out.len() - src.len());
+        // O áudio continua decodificável do começo ao fim, com os mesmos quadros.
+        let frames = |bytes: Vec<u8>| -> (u64, u64) {
+            use symphonia::core::formats::FormatOptions;
+            use symphonia::core::io::MediaSourceStream;
+            use symphonia::core::meta::MetadataOptions;
+            let mss = MediaSourceStream::new(Box::new(std::io::Cursor::new(bytes)), Default::default());
+            let mut hint = symphonia::core::probe::Hint::new();
+            hint.with_extension("m4a");
+            let mut f = symphonia::default::get_probe().format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default()).unwrap().format;
+            let track = f.default_track().unwrap().clone();
+            let mut dec = crate::audio::decoder::codecs().make(&track.codec_params, &Default::default()).unwrap();
+            let (mut n, mut packets) = (0u64, 0u64);
+            while let Ok(p) = f.next_packet() {
+                n += dec.decode(&p).map(|b| b.frames() as u64).unwrap_or(0);
+                packets += 1;
+            }
+            (packets, n)
+        };
+        let (a, b) = (frames(src.clone()), frames(out.clone()));
+        println!("original: {} pacotes / {} quadros; etiquetado: {} / {}", a.0, a.1, b.0, b.1);
+        assert_eq!(a, b, "mesmo áudio decodificado");
+        std::fs::write(std::env::var("YTM_M4A_OUT").expect("YTM_M4A_OUT"), out).unwrap();
     }
 
     #[test]

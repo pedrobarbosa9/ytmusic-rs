@@ -480,6 +480,11 @@ struct PreloadSlot {
     id: u64,
     idx: usize,
     ready: bool,
+    /// v1.8.0: a pré-carga toca do disco (download offline ou arquivo do PC). Antes
+    /// só o caminho sem pré-carga atualizava `PlayerView::local`: a transição
+    /// gapless/crossfade zerava o selo "Offline" e a "Próxima" com a pré-carga
+    /// pronta herdava o selo da faixa anterior.
+    local: bool,
 }
 
 /// Reprodução em andamento para `stats/playback` e `stats/watchtime`.
@@ -758,9 +763,20 @@ impl Ctl {
                 }
             }
             PlayerCmd::Next => {
-                let next = self.view().queue.manual_next();
-                if let Some(i) = next {
-                    self.play_index(i);
+                let (next, request_last) = {
+                    let v = self.view();
+                    (v.queue.manual_next(), v.current().is_some_and(|t| t.request.is_some()))
+                };
+                match next {
+                    Some(i) => self.play_index(i),
+                    // v1.8.0: "Pular", "Pular e remover do pool", "Bloquear…" e a
+                    // tecla de mídia no **último** item de Song Request (pedido, pool
+                    // ou reserva) não faziam nada: a música seguia até o fim e, sendo
+                    // pedido do chat, entrava no pool pelo fim natural. Agora é o fim
+                    // da fila sem `Finished` (`Stopped` conclui o pedido no serviço) e
+                    // o próximo pedido/sorteado entregue começa sozinho (`ended`).
+                    None if request_last => self.end_queue(),
+                    None => {}
                 }
             }
             PlayerCmd::Prev => {
@@ -1117,6 +1133,28 @@ impl Ctl {
         }
     }
 
+    /// "Próxima" sem próxima num item de Song Request: para como o fim da fila
+    /// (sem [`PlayerEvent::Finished`]: não foi fim natural) e deixa o player
+    /// ocioso, para o próximo pedido/sorteado entregue começar sozinho.
+    fn end_queue(&mut self) {
+        self.end_telemetry(self.engine.status().position.as_secs_f64(), false);
+        self.reset_preload();
+        if let Some(t) = self.resolve_task.take() {
+            t.abort();
+        }
+        self.loading = None;
+        self.pending_seek = None;
+        self.engine.stop();
+        self.current = None;
+        self.ended = true;
+        {
+            let mut v = self.view();
+            v.resume_at = None;
+            v.loading = false;
+        }
+        let _ = self.events.send(PlayerEvent::Stopped);
+    }
+
     /// A faixa `idx` terminou sozinha (ver [`PlayerEvent::Finished`]).
     fn announce_finished(&self, idx: usize) {
         if let Some(t) = self.view().queue.items.get(idx).cloned() {
@@ -1444,6 +1482,16 @@ impl Ctl {
                     self.automix = wq.automix;
                 }
                 tracing::debug!("fila estendida ({kind:?}): +{added}");
+                // v1.8.0: a fila já tinha terminado esperando o rádio (último pedido
+                // pulado logo depois de começar, rede lenta): segue tocando, como o
+                // resto de uma coleção em `after_collection_page`.
+                if added > 0 && self.ended && self.current.is_none() && self.loading.is_none() {
+                    let next = self.view().queue.auto_next();
+                    if let Some(i) = next {
+                        self.play_index(i);
+                        return;
+                    }
+                }
             }
             MoreKind::AutomixProbe => {
                 self.automix = wq.automix;
@@ -1506,7 +1554,7 @@ impl Ctl {
         // Caminho rápido: a faixa já está pré-carregada (download em andamento).
         if let Some(p) = &self.preload {
             if p.idx == idx && p.ready {
-                let id = p.id;
+                let (id, local) = (p.id, p.local);
                 self.preload = None;
                 self.engine.play_preloaded(id);
                 self.current = Some(Slot { id, idx });
@@ -1515,6 +1563,7 @@ impl Ctl {
                     let mut v = self.view();
                     v.queue.index = Some(idx);
                     v.loading = false;
+                    v.local = local;
                 }
                 self.announce(idx);
                 self.preload_next();
@@ -1564,7 +1613,9 @@ impl Ctl {
                 return;
             }
             // 1) Arquivo offline: toca sem rede; metadados (telemetria) chegam depois.
-            if let Some((path, lufs)) = offline.local_file(&video_id) {
+            // v1.8.0: no plano B (o arquivo baixado não abriu) vai direto ao stream
+            // AAC-LC — antes o "plano B" abria o mesmo arquivo de novo.
+            if let Some((path, lufs)) = offline.local_file(&video_id).filter(|_| !fallback) {
                 let result = Ok(Prepared {
                     source: MediaSource::File(path),
                     duration: track.duration,
@@ -1632,6 +1683,7 @@ impl Ctl {
                     let hint = r.duration.or_else(|| self.view.lock().ok()?.queue.items.get(idx).and_then(|t| t.duration));
                     self.engine.preload(id, r.source, hint, r.gain, crossfade);
                     p.ready = true;
+                    p.local = r.local;
                     if let Some(m) = r.meta {
                         self.metas.insert(id, m);
                     }
@@ -1670,8 +1722,11 @@ impl Ctl {
             Err(e) => {
                 let msg = redact::error(&e);
                 // Formato da qualidade escolhida indisponível/inválido: uma tentativa com
-                // AAC-LC antes de desistir (sem yt-dlp ou sem login, o plano B não ajuda).
-                let hopeless = msg.contains(crate::audio::resolver::YTDLP_MISSING) || msg.contains("faça login") || is_gone_error(&msg);
+                // AAC-LC antes de desistir (sem yt-dlp ou sem login, o plano B não ajuda;
+                // v1.8.0: arquivo do PC não tem stream alternativo).
+                let pc_file = self.view().queue.items.get(idx).is_some_and(|t| t.local_path.is_some());
+                let hopeless =
+                    pc_file || msg.contains(crate::audio::resolver::YTDLP_MISSING) || msg.contains("faça login") || is_gone_error(&msg);
                 if !hopeless && self.aac_fallback.as_deref() != Some(video_id.as_str()) {
                     tracing::info!("{video_id}: resolução falhou ({msg}); tentando AAC-LC");
                     self.aac_fallback = Some(video_id);
@@ -1704,7 +1759,7 @@ impl Ctl {
             return;
         }
         let id = self.new_id();
-        self.preload = Some(PreloadSlot { id, idx: next, ready: false });
+        self.preload = Some(PreloadSlot { id, idx: next, ready: false, local: false });
         self.spawn_resolve(id, next, true, track);
     }
 
@@ -1720,7 +1775,7 @@ impl Ctl {
             AudioEvent::Started(id) => {
                 if let Some(p) = self.preload.as_ref().filter(|p| p.id == id) {
                     // Transição gapless concluída: a anterior tocou até o fim.
-                    let idx = p.idx;
+                    let (idx, local) = (p.idx, p.local);
                     let prev_secs = self.engine.status().duration.map_or(0.0, |d| d.as_secs_f64());
                     self.end_telemetry(prev_secs, true);
                     if let Some(old) = self.current {
@@ -1732,7 +1787,7 @@ impl Ctl {
                     {
                         let mut v = self.view();
                         v.queue.index = Some(idx);
-                        v.local = false;
+                        v.local = local;
                     }
                     self.fail_streak = 0;
                     self.start_telemetry(id);
@@ -1792,12 +1847,22 @@ impl Ctl {
                 let was_current = self.current.is_some_and(|c| c.id == id);
                 let slot = self.current.filter(|c| c.id == id).or(self.loading.filter(|l| l.id == id));
                 if let Some(s) = slot {
-                    let video_id = self.view().queue.items.get(s.idx).map(|t| t.video_id.clone());
+                    let (video_id, pc_file) = {
+                        let v = self.view();
+                        let t = v.queue.items.get(s.idx);
+                        (t.map(|t| t.video_id.clone()), t.is_some_and(|t| t.local_path.is_some()))
+                    };
+                    self.current = None;
+                    if pc_file {
+                        // v1.8.0: arquivo do PC corrompido/ilegível não tem plano B AAC nem
+                        // "resolver de novo" (antes eram mais 2 aberturas do mesmo arquivo).
+                        self.fail(s.idx, msg);
+                        return;
+                    }
                     if let Some(v) = &video_id {
                         // URL possivelmente expirada/bloqueada: força nova resolução.
                         self.resolver.invalidate(v);
                     }
-                    self.current = None;
                     // Queda no meio da faixa (URL do googlevideo expirou durante uma
                     // pausa longa, troca de rede): resolve de novo e retoma da posição,
                     // uma vez por faixa a cada minuto; senão segue para a próxima.
@@ -1925,6 +1990,84 @@ impl Ctl {
 /// Sem duração conhecida, pré-carrega já (comportamento seguro).
 fn in_preload_window(is_current: bool, position: Duration, duration: Option<Duration>) -> bool {
     is_current && duration.is_none_or(|d| d.saturating_sub(position) <= PRELOAD_LEAD)
+}
+
+/// v1.8.0: controlador **real** conduzido à mão pelos testes de outros módulos (o Song
+/// Request de ponta a ponta com o mock do Nightbot): fila, slots, `set_requests`,
+/// "Próxima" e a ordem de `TrackChanged`/`Finished`/`Stopped` são os de verdade; só
+/// o áudio é simulado (a faixa em carregamento "começa" com [`Driver::start`] e
+/// termina com [`Driver::finish`]). Chame dentro de `rt.enter()`.
+#[cfg(test)]
+pub(crate) mod driver {
+    use super::*;
+
+    pub(crate) struct Driver {
+        ctl: Ctl,
+        handle: PlayerHandle,
+        _rx: UnboundedReceiver<Msg>,
+        _ev_rx: UnboundedReceiver<AudioEvent>,
+        dir: std::path::PathBuf,
+    }
+
+    impl Drop for Driver {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl Driver {
+        pub(crate) fn new(rt: &tokio::runtime::Runtime, autoplay: bool, tag: &str) -> Self {
+            let store = Arc::new(crate::cache::store::Store::in_memory(1).unwrap());
+            let api = Arc::new(InnerTube::new(crate::api::build_http_client().unwrap(), "pt", "BR"));
+            let resolver = Arc::new(Resolver::with_tools(store.clone(), crate::audio::resolver::Tools::default()));
+            let dir = std::env::temp_dir().join(format!("ytm-driver-{tag}-{}", std::process::id()));
+            let offline = Offline::new(store, dir.clone(), api.clone(), resolver.clone(), rt.handle().clone(), Arc::new(|| {}));
+            let settings = Settings { normalize: false, report_history: false, autoplay, ..Default::default() };
+            let (handle, ctl, rx, ev_rx) = PlayerHandle::build(rt.handle(), api, resolver, offline, settings, Arc::new(|| {}));
+            Self { ctl, handle, _rx: rx, _ev_rx: ev_rx, dir }
+        }
+
+        pub(crate) fn subscribe(&self) -> broadcast::Receiver<PlayerEvent> {
+            self.handle.subscribe()
+        }
+
+        pub(crate) fn cmd(&mut self, c: PlayerCmd) {
+            self.ctl.on_cmd(c);
+        }
+
+        /// A faixa em carregamento resolveu e começou a soar (`TrackChanged`).
+        pub(crate) fn start(&mut self) -> bool {
+            let Some(l) = self.ctl.loading.take() else { return false };
+            self.ctl.view().loading = false;
+            self.ctl.current = Some(Slot { id: l.id, idx: l.idx });
+            self.ctl.announce(l.idx);
+            true
+        }
+
+        /// A faixa atual tocou até o fim sozinha (sem pré-carga: a seguinte carrega).
+        pub(crate) fn finish(&mut self) {
+            if let Some(c) = self.ctl.current {
+                self.ctl.on_audio(AudioEvent::Finished(c.id));
+            }
+        }
+
+        pub(crate) fn current(&self) -> Option<Track> {
+            self.ctl.current.and_then(|c| self.ctl.view().queue.items.get(c.idx).cloned())
+        }
+
+        pub(crate) fn loading_video(&self) -> Option<String> {
+            let l = self.ctl.loading?;
+            self.ctl.view().queue.items.get(l.idx).map(|t| t.video_id.clone())
+        }
+
+        pub(crate) fn ended(&self) -> bool {
+            self.ctl.ended
+        }
+
+        pub(crate) fn queue(&self) -> Vec<String> {
+            self.ctl.view().queue.items.iter().map(|t| t.video_id.clone()).collect()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3102,6 +3245,151 @@ mod tests {
         assert_ne!(next, extra, "a que terminou não repete: {q:?}");
         assert_eq!(next, later, "segue para a outra adicionada: {q:?}");
         assert_eq!(q.iter().filter(|v| **v == extra).count(), 1, "{q:?}");
+    }
+
+    /// v1.8.0 (hipótese 2.1 confirmada): o selo "Offline" (`PlayerView::local`)
+    /// acompanha a faixa que de fato toca. Antes, a transição gapless/crossfade para
+    /// uma faixa baixada zerava o selo (`local = false` fixo no `Started` da
+    /// pré-carga) e a "Próxima" com a pré-carga pronta herdava o da anterior.
+    #[test]
+    fn v18_offline_badge_follows_gapless_and_preloaded_next() {
+        let rt = rt();
+        let _g = rt.enter();
+        let mut r = rig(&rt, false, "local-badge");
+        let v = ids('o', 3);
+        r.ctl.on_cmd(PlayerCmd::PlayTracks { tracks: v.iter().map(|i| t(i)).collect(), start: 0, shuffle: false, playlist_id: None });
+        r.start();
+        r.ctl.view().local = false; // a 1ª veio da rede
+        // Pré-carga da 2ª: arquivo baixado (o caminho não existe; o motor só registra a falha).
+        let prepared = |local: bool| Prepared {
+            source: MediaSource::File(std::env::temp_dir().join("ytm-nao-existe.m4a")),
+            duration: None,
+            gain: 1.0,
+            meta: None,
+            local,
+        };
+        r.ctl.preload = Some(PreloadSlot { id: 900, idx: 1, ready: false, local: false });
+        r.ctl.on_resolved(900, 1, true, v[1].clone(), Ok(prepared(true)));
+        r.ctl.on_audio(AudioEvent::Started(900)); // transição gapless concluída
+        assert_eq!(r.ctl.view().queue.index, Some(1));
+        assert!(r.ctl.view().local, "gapless para a faixa baixada mantém o selo Offline");
+        // A 3ª vem da rede e já está pré-carregada: "Próxima" pelo caminho rápido.
+        r.ctl.preload = Some(PreloadSlot { id: 901, idx: 2, ready: false, local: false });
+        r.ctl.on_resolved(901, 2, true, v[2].clone(), Ok(prepared(false)));
+        r.ctl.on_cmd(PlayerCmd::Next);
+        assert_eq!(r.ctl.view().queue.index, Some(2));
+        assert!(!r.ctl.view().local, "a faixa da rede não herda o selo da anterior");
+    }
+
+    /// v1.8.0 (hipótese 2.2 confirmada): "Pular"/"Bloquear…"/"Pular e remover do
+    /// pool" (todos `PlayerCmd::Next`) no **último** item de Song Request não faziam
+    /// nada: o pedido seguia até o fim e o `Finished` o punha no pool. Agora é o fim
+    /// da fila **sem** `Finished` (só `Stopped`), e o próximo pedido entregue começa
+    /// sozinho. Faixa comum na última posição continua como antes (nada acontece).
+    #[test]
+    fn v18_skip_on_the_last_request_ends_the_queue_without_finished() {
+        use crate::models::RequestSource::{Playlist, Queue};
+        let rt = rt();
+        let _g = rt.enter();
+        let mut r = rig(&rt, false, "skip-last");
+        let (r1, r2) = (request("q1", "req00000001", Queue), request("q2", "req00000002", Queue));
+        r.ctl.on_cmd(PlayerCmd::Requests(vec![r1.clone()]));
+        r.start();
+        assert_eq!(r.events(), ["TrackChanged:req00000001"]);
+        r.ctl.on_cmd(PlayerCmd::Next);
+        assert_eq!(r.events(), ["Stopped"], "pulado: nunca Finished (não entra no pool)");
+        assert!(r.ctl.ended && r.ctl.current.is_none() && r.ctl.loading.is_none());
+        // O ciclo seguinte do Nightbot (o pulado já saiu de lá) entrega o próximo: começa sozinho.
+        r.ctl.on_cmd(PlayerCmd::Requests(vec![r2.clone()]));
+        assert_eq!(r.loading_video().as_deref(), Some("req00000002"));
+        r.start();
+        r.events();
+        // Item da playlist reserva também é Song Request.
+        let reserve = request("pl.x.1", "res00000001", Playlist);
+        r.ctl.on_cmd(PlayerCmd::Requests(vec![reserve]));
+        r.ctl.on_cmd(PlayerCmd::Next);
+        r.start();
+        assert_eq!(r.events(), ["TrackChanged:res00000001"]);
+        r.ctl.on_cmd(PlayerCmd::Next);
+        assert_eq!(r.events(), ["Stopped"]);
+        // Faixa comum (catálogo) na última posição: "Próxima" segue sem efeito.
+        let mut c = rig(&rt, false, "skip-last-cat");
+        c.ctl.on_cmd(PlayerCmd::PlayTracks { tracks: vec![t("cat00000001")], start: 0, shuffle: false, playlist_id: None });
+        c.start();
+        c.events();
+        c.ctl.on_cmd(PlayerCmd::Next);
+        assert!(c.events().is_empty() && c.ctl.current.is_some() && !c.ctl.ended, "catálogo: comportamento de antes");
+    }
+
+    /// v1.8.0: a fila terminou (pedido pulado no fim) antes de o rádio chegar: quando
+    /// ele chega, a reprodução segue (antes ficava em silêncio até o usuário dar play).
+    #[test]
+    fn v18_radio_arriving_after_the_end_resumes() {
+        use crate::models::RequestSource::Queue;
+        let rt = rt();
+        let _g = rt.enter();
+        let mut r = rig(&rt, true, "radio-after-end");
+        r.ctl.on_cmd(PlayerCmd::Requests(vec![request("q1", "req00000001", Queue)]));
+        r.start();
+        r.ctl.on_cmd(PlayerCmd::Next);
+        assert!(r.ctl.ended);
+        let radio = ids('r', 3);
+        let epoch = r.ctl.more_epoch;
+        r.ctl.on_more(epoch, MoreKind::Automix, Ok(wq(&radio, "RDAMVMreq00000001")));
+        assert_eq!(r.loading_video(), Some(radio[0].clone()), "o rádio começa sozinho");
+    }
+
+    /// v1.8.0 (hipótese 2.6 confirmada): arquivo do PC que não abre não passa pelo
+    /// "plano B AAC-LC" (não existe stream alternativo) nem pela "recuperação": antes
+    /// eram 2–3 aberturas do mesmo arquivo com mensagens de AAC enganosas.
+    #[test]
+    fn v18_pc_file_failure_skips_aac_fallback_and_recovery() {
+        let rt = rt();
+        let _g = rt.enter();
+        let mut r = rig(&rt, false, "pc-file");
+        let pc = |n: &str| Track { local_path: Some(format!("C:\\Musicas\\{n}.mp3")), ..t(&format!("local:{n}")) };
+        r.ctl.on_cmd(PlayerCmd::PlayTracks { tracks: vec![pc("a"), pc("b")], start: 0, shuffle: false, playlist_id: None });
+        let l = r.ctl.loading.expect("carregando a 1ª");
+        r.ctl.on_resolved(l.id, l.idx, false, "local:a".into(), Err(anyhow::anyhow!("formato de áudio não suportado: sondagem recusou")));
+        assert_eq!(r.loading_video().as_deref(), Some("local:b"), "uma tentativa só (sem plano B AAC): segue para a próxima");
+        // Erro do motor logo no começo (decodificação): também vai direto para a falha.
+        let id = r.start();
+        r.events();
+        r.ctl.on_audio(AudioEvent::Error(id, "erro de decodificação".into()));
+        assert!(r.ctl.loading.is_none() && r.ctl.ended, "sem nova abertura do mesmo arquivo");
+        // Erro da própria faixa = `Unavailable` (nenhum provedor usa faixa local) + fim da fila.
+        assert_eq!(r.events(), ["Unavailable:local:b", "Stopped"]);
+    }
+
+    /// v1.8.0: o plano B de uma faixa **baixada** que não abriu vai ao stream AAC-LC
+    /// (antes abria o mesmo arquivo offline de novo).
+    #[test]
+    fn v18_offline_file_fallback_goes_to_the_stream() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _g = rt.enter();
+        let store = Arc::new(crate::cache::store::Store::in_memory(1).unwrap());
+        let api = Arc::new(InnerTube::new(crate::api::build_http_client().unwrap(), "pt", "BR"));
+        let resolver = Arc::new(Resolver::with_tools(store.clone(), crate::audio::resolver::Tools::default()));
+        let dir = std::env::temp_dir().join(format!("ytm-v18-offfb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let offline = Offline::new(store.clone(), dir.clone(), api.clone(), resolver.clone(), rt.handle().clone(), Arc::new(|| {}));
+        let vid = "dQw4w9WgXcQ";
+        std::fs::write(dir.join(format!("{vid}.m4a")), [7u8; 32]).unwrap();
+        store.offline_put_ext(&t(vid), 32, None, true, "m4a").unwrap();
+        let settings = Settings { normalize: false, report_history: false, ..Default::default() };
+        let (_h, mut ctl, mut rx, _ev) = PlayerHandle::build(rt.handle(), api, resolver, offline, settings, Arc::new(|| {}));
+        let resolve = |ctl: &mut Ctl, rx: &mut UnboundedReceiver<Msg>| -> anyhow::Result<bool> {
+            ctl.spawn_resolve(77, 0, false, t(vid));
+            match rt.block_on(rx.recv()) {
+                Some(Msg::Resolved { result, .. }) => result.map(|p| p.local),
+                _ => panic!("sem resposta"),
+            }
+        };
+        assert!(resolve(&mut ctl, &mut rx).unwrap(), "primeiro: o arquivo baixado");
+        ctl.aac_fallback = Some(vid.into());
+        let fb = resolve(&mut ctl, &mut rx);
+        assert!(fb.is_err(), "plano B vai ao stream (aqui sem yt-dlp: erro), nunca ao mesmo arquivo: {fb:?}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -26,6 +26,13 @@ Detalhes: `docs/ai/technical-map.md` §2 (`nightbot/`), §3 (`SongRequestProvide
 - Sorteio sem repetição (`draw_from_pool`); pedido novo do chat fura o sorteado pendente; pool e playlist reserva não chamam a API ao concluir; `NbCmd::Remove(Box<Track>)` de um sorteado/reserva/AutoDJ bloqueia o **vídeo** na sessão (`blocked_videos`; com id novo ele voltaria) — de um pedido do chat, conclui no servidor (o mesmo vídeo pedido de novo por alguém é pedido novo).
 - Conclusão (`complete`) sempre chega ao servidor ou fica visível: id em `done` antes da chamada; sem conta pronta/rede/429/5xx = `defer` (refeito no início do ciclo); recusa definitiva = `NbStatus.notice`. Nunca deixe um `Err` só no log.
 
+## Música atual (`claim`, v1.6/v1.8.0)
+- Só pedido do chat com origem `Queue`; nunca pula a atual de outra pessoa (`Busy`). Depois de `promote`+`skip`, confira por `claim_verify` (até `CLAIM_VERIFY_POLLS` ciclos) e **nunca** repita o `skip` para "tentar de novo": com leitura atrasada ele tira o próprio pedido.
+- Se o `skip` que concluiu o anterior (`Finish::Skipped{head}`) já tinha o pedido novo como `head`, não há `claim`: só conferência. 404 no `promote` = pedido removido (sem `claim_off`).
+- Servidor real (medido em 02/12/2026 com o player do Nightbot fechado): pedido não vira a atual sozinho, `skip` sem atual = 400 "no song currently playing", `play` = 200 sem efeito. Sem o player aberto a API **não tem como** definir a música atual.
+- Serviço sem atual = `Claim::Idle`: nenhum `promote`/`skip`, um aviso por sessão (`idle_noticed`) e **nunca** `claim_off` (com o player aberto depois, volta a funcionar). 400 no `skip` = `claim_idle`. O mock responde 400 como o real; player aberto nos testes = `player_open` (AutoDJ como atual).
+- Diagnóstico ao vivo: `live_nightbot_v18_current_song_diagnostics` (conta real, só com autorização; exige fila vazia ou `YTM_NB_PARK_FILE` para estacionar e devolver pedidos do próprio dono; limpa os itens de teste mesmo se falhar). Leitura sem mudar nada: `live_nightbot_v18_queue_snapshot`.
+
 ## Song Request por contexto (v1.4)
 - `NbCmd::Activate(bool)` é o único liga/desliga: estado de sessão (a tarefa começa inativa), nunca preferência salva. Inativa = sem polling, `clear_player` (pendentes saem; a faixa atual termina) e `pool_rescue` zerado — nada de pedido/pool entra num álbum do catálogo.
 - A UI desativa em `YtmApp::sr_leave_for_catalog` **antes** de mandar o `PlayerCmd` do catálogo; `Activate(true)` vai antes de `PoolPlay*` no mesmo canal.

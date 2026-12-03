@@ -17,6 +17,18 @@ use zeroize::Zeroizing;
 use super::api::{NbError, NightbotApi, QueueItem, QueueState};
 use super::token::NightbotAuth;
 
+/// v1.8.0: o que [`SongRequestProvider::finish`] fez no serviço.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Finish {
+    /// Era a música atual: `skip`. `head` = o 1º da fila na leitura que decidiu o
+    /// `skip` (o serviço o faz de música atual, como o "Next Song" do painel).
+    Skipped { head: Option<String> },
+    /// Estava na fila: `DELETE`.
+    Deleted,
+    /// Já tinha saído (painel, moderador): nada feito.
+    Gone,
+}
+
 pub trait SongRequestProvider: Send + 'static {
     /// Credencial entregue ao conectar (Nightbot: tokens OAuth).
     type Auth: Send + 'static;
@@ -38,15 +50,17 @@ pub trait SongRequestProvider: Send + 'static {
     /// Fila atual (`current` + `queue`, na ordem do serviço).
     fn queue(&mut self) -> impl Future<Output = Result<QueueState, NbError>> + Send;
     /// Pedido tocado/pulado/removido no app: tira do serviço (pula se é o atual,
-    /// remove se ainda está na fila, nada se já saiu).
-    fn finish(&mut self, id: &str) -> impl Future<Output = Result<(), NbError>> + Send;
+    /// remove se ainda está na fila, nada se já saiu) e diz o que fez.
+    fn finish(&mut self, id: &str) -> impl Future<Output = Result<Finish, NbError>> + Send;
     /// Leva o pedido para o topo da fila do serviço.
     fn promote(&mut self, id: &str) -> impl Future<Output = Result<(), NbError>> + Send;
-    /// Pedido da fila começou a tocar no app e o serviço está sem música atual
-    /// (ou com uma que o app não vai tocar): faz dele a música atual do serviço
+    /// Pedido da fila começou a tocar no app e a música atual do serviço é uma que
+    /// o app não vai tocar (AutoDJ ou pedido já concluído aqui): faz dele a atual
     /// (Nightbot: `promote` se ainda não é o 1º da fila, depois `skip` — o mesmo
-    /// "Next Song" do painel, que começa o próximo da fila). Quem chama confere
-    /// o resultado com [`SongRequestProvider::queue`].
+    /// "Next Song" do painel). Sem música atual o Nightbot recusa o `skip` (400 "no
+    /// song currently playing", medido em 02/12/2026): quem chama não usa isto nesse
+    /// caso ([`super::sync::Claim::Idle`]) e confere o resultado com
+    /// [`SongRequestProvider::queue`].
     fn make_current(&mut self, id: &str, promote: bool) -> impl Future<Output = Result<(), NbError>> + Send;
     /// Alguns itens aleatórios da playlist reserva do serviço.
     fn reserve_random(&mut self) -> impl Future<Output = Result<Vec<QueueItem>, NbError>> + Send;
@@ -137,6 +151,21 @@ impl NightbotProvider {
         })
         .await
     }
+
+    /// Diagnóstico ao vivo da v1.8.0: `POST /queue/play`.
+    pub(crate) async fn play_for_test(&mut self) -> Result<(), NbError> {
+        self.with_token(|api, t| async move { api.play_for_test(&t).await }).await
+    }
+
+    /// Diagnóstico ao vivo da v1.8.0: `DELETE /queue/:id` direto (mesmo na atual).
+    pub(crate) async fn delete_for_test(&mut self, id: &str) -> Result<(), NbError> {
+        let id = id.to_owned();
+        self.with_token(|api, t| {
+            let id = id.clone();
+            async move { api.delete_item(&t, &id).await }
+        })
+        .await
+    }
 }
 
 impl SongRequestProvider for NightbotProvider {
@@ -172,15 +201,18 @@ impl SongRequestProvider for NightbotProvider {
         self.with_token(|api, t| async move { api.queue(&t).await }).await
     }
 
-    async fn finish(&mut self, id: &str) -> Result<(), NbError> {
+    async fn finish(&mut self, id: &str) -> Result<Finish, NbError> {
         let id = id.to_owned();
         self.with_token(|api, t| {
             let id = id.clone();
             async move {
                 match api.queue(&t).await? {
-                    st if st.current.as_ref().is_some_and(|c| c.id == id) => api.skip(&t).await,
-                    st if st.queue.iter().any(|q| q.id == id) => api.delete_item(&t, &id).await,
-                    _ => Ok(()), // já saiu (pulado no painel do Nightbot / por um moderador)
+                    st if st.current.as_ref().is_some_and(|c| c.id == id) => {
+                        api.skip(&t).await?;
+                        Ok(Finish::Skipped { head: st.queue.first().map(|q| q.id.clone()) })
+                    }
+                    st if st.queue.iter().any(|q| q.id == id) => api.delete_item(&t, &id).await.map(|()| Finish::Deleted),
+                    _ => Ok(Finish::Gone), // já saiu (pulado no painel do Nightbot / por um moderador)
                 }
             }
         })

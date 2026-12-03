@@ -60,14 +60,21 @@ struct Mock {
     queue_delay: Duration,
     /// Próximo `skip`/`DELETE` recusado com este status (v1.5).
     fail_finish: Option<u16>,
-    /// v1.6.0: `skip` sem música atual não faz nada (servidor que não deixa um
-    /// cliente externo começar a fila).
-    skip_needs_current: bool,
     authorize: Authorize,
     /// Query recebida em /oauth2/authorize.
     authorize_queries: Vec<String>,
     /// v1.7: escopos devolvidos em `GET /1/me` (`authorization.scopes`).
     scopes: Vec<&'static str>,
+    /// v1.8.0: leitura atrasada — depois de cada mutação (`skip`/`promote`/`DELETE`),
+    /// as próximas `lag_reads` leituras da fila devolvem o estado de antes dela.
+    lag_reads: u32,
+    stale: Option<(Option<Value>, Vec<Value>, u32)>,
+    /// v1.8.0: `skip` com a fila vazia põe um item da playlist como atual (AutoDJ, sem `user`).
+    autodj_on_empty: bool,
+    /// v1.8.0: próximo `promote` recusado com este status.
+    fail_promote: Option<u16>,
+    /// v1.8.0: próximo `promote`/`skip` responde erro (status) sem mexer na fila.
+    fail_claim_skip: Option<u16>,
 }
 
 impl Mock {
@@ -86,10 +93,29 @@ impl Mock {
             token_bodies: Vec::new(),
             queue_delay: Duration::ZERO,
             fail_finish: None,
-            skip_needs_current: false,
             authorize: Authorize::Grant,
             authorize_queries: Vec::new(),
             scopes: vec!["song_requests", "song_requests_queue", "song_requests_playlist"],
+            lag_reads: 0,
+            stale: None,
+            autodj_on_empty: false,
+            fail_promote: None,
+            fail_claim_skip: None,
+        }
+    }
+
+    /// Mutação: com `lag_reads`, as próximas leituras veem o estado de antes.
+    fn mutating(&mut self) {
+        if self.lag_reads == 0 {
+            return;
+        }
+        let keep = self.stale.as_ref().is_some_and(|s| s.2 > 0);
+        if keep {
+            if let Some(s) = self.stale.as_mut() {
+                s.2 = self.lag_reads;
+            }
+        } else {
+            self.stale = Some((self.current.clone(), self.queue.clone(), self.lag_reads));
         }
     }
 }
@@ -228,23 +254,53 @@ fn route(m: &mut Mock, method: &str, path: &str, auth: &str, body: &str) -> Repl
             Some(Fail::Status(code)) => Reply::Json(code, json!({"status": code, "message": "falha simulada"})),
             Some(Fail::Malformed) => Reply::Raw(200, "{\"_total\": 2, \"queue\": [{\"_id\": "),
             Some(Fail::Drop) => Reply::Drop,
-            None => Reply::Json(
-                200,
-                json!({"_total": m.queue.len(), "_currentSong": m.current, "_requestsEnabled": true, "status": 200, "queue": m.queue}),
-            ),
+            None => {
+                let (current, queue) = match m.stale.as_mut().filter(|s| s.2 > 0) {
+                    Some(s) => {
+                        s.2 -= 1; // leitura atrasada: estado de antes da última mutação
+                        (s.0.clone(), s.1.clone())
+                    }
+                    None => (m.current.clone(), m.queue.clone()),
+                };
+                Reply::Json(200, json!({"_total": queue.len(), "_currentSong": current, "_requestsEnabled": true, "status": 200, "queue": queue}))
+            }
         },
         ("DELETE", _) | ("POST", "/1/song_requests/queue/skip") if m.fail_finish.is_some() => {
             let code = m.fail_finish.take().unwrap_or(403);
             Reply::Json(code, json!({"status": code, "message": "Recusado"}))
         }
-        ("POST", "/1/song_requests/queue/skip") if m.skip_needs_current && m.current.is_none() => {
-            Reply::Json(200, json!({"status": 200, "item": null}))
+        ("POST", "/1/song_requests/queue/skip") if m.fail_claim_skip.is_some() => {
+            let code = m.fail_claim_skip.take().unwrap_or(500);
+            Reply::Json(code, json!({"status": code, "message": "falha simulada"}))
+        }
+        // Como o servidor real (medido em 02/12/2026 com o player do Nightbot fechado):
+        // `skip` sem música atual é recusado e a fila não começa.
+        ("POST", "/1/song_requests/queue/skip") if m.current.is_none() => {
+            Reply::Json(400, json!({"status": 400, "message": "no song currently playing"}))
         }
         ("POST", "/1/song_requests/queue/skip") => {
-            m.current = if m.queue.is_empty() { None } else { Some(m.queue.remove(0)) };
+            m.mutating();
+            m.current = if !m.queue.is_empty() {
+                Some(m.queue.remove(0))
+            } else if m.autodj_on_empty && !m.playlist.is_empty() {
+                Some(m.playlist[0].clone()) // AutoDJ: item da playlist, sem `user`
+            } else {
+                None
+            };
             Reply::Json(200, json!({"status": 200, "item": m.current}))
         }
+        ("POST", p) if p.ends_with("/promote") && m.fail_promote.is_some() => {
+            let code = m.fail_promote.take().unwrap_or(404);
+            if code == 404 {
+                // Corrida com um moderador: o item saiu da fila logo antes do promote.
+                let id = p["/1/song_requests/queue/".len()..p.len() - "/promote".len()].to_owned();
+                m.mutating();
+                m.queue.retain(|i| i["_id"] != id.as_str());
+            }
+            Reply::Json(code, json!({"status": code, "message": "falha simulada"}))
+        }
         ("POST", p) if p.starts_with("/1/song_requests/queue/") && p.ends_with("/promote") => {
+            m.mutating();
             let id = &p["/1/song_requests/queue/".len()..p.len() - "/promote".len()];
             match m.queue.iter().position(|i| i["_id"] == id) {
                 Some(pos) => {
@@ -256,6 +312,7 @@ fn route(m: &mut Mock, method: &str, path: &str, auth: &str, body: &str) -> Repl
             }
         }
         ("DELETE", p) if p.starts_with("/1/song_requests/queue/") => {
+            m.mutating();
             let id = &p["/1/song_requests/queue/".len()..];
             let before = m.queue.len();
             m.queue.retain(|i| i["_id"] != id);
@@ -616,13 +673,16 @@ fn nightbot_pool_finished_vs_skipped_and_live_priority() {
     // Desligar o pool com a fila vazia: nada de sorteio.
     let live = r.last_tracks().remove(0);
     r.play(live.clone());
-    // v1.6.0: o pedido da fila vira a música atual do Nightbot ao começar (3º skip).
-    r.wait("c3 é a música atual no Nightbot", |r| current_id(r).as_deref() == Some("c3"));
+    // v1.8.0: depois dos 2 skips o Nightbot ficou sem atual (player fechado, sem
+    // AutoDJ): a API não começa a fila, então c3 toca aqui e sai por DELETE (antes o
+    // app tentava promote+skip, levava 400 e desligava a música atual na sessão).
+    r.wait("aviso: Nightbot sem atual", |r| r.handle.status().notice_text(Instant::now()).is_some_and(|n| n.contains("sem música atual")));
     r.finish(&live);
     r.handle.send(NbCmd::Settings(Box::new(settings(NightbotFallback::Radio, false))));
     r.play(plain("pMt0tVdInfc"));
-    r.wait("c3 concluído", |r| r.count("/skip") == 4 && current_id(r).is_none());
-    assert!(!r.log_has("DELETE /1/song_requests/queue/c3"), "era a atual: concluído por skip");
+    r.wait("c3 concluído por DELETE", |r| r.log_has("DELETE /1/song_requests/queue/c3"));
+    assert_eq!(r.count("/skip"), 2, "nenhum skip com o Nightbot sem atual");
+    assert_eq!(current_id(&r), None);
     r.wait("pool desligado: fila vazia", |r| r.last_sent() == Some(Vec::new()));
     assert_eq!(r.pool.pool_count(), 2, "c3 terminou sozinho: entra mesmo com o sorteio desligado");
 
@@ -1173,22 +1233,23 @@ fn queue_ids(r: &Rig) -> Vec<String> {
     r.mock.lock().unwrap().queue.iter().filter_map(|i| i["_id"].as_str().map(str::to_owned)).collect()
 }
 
-/// v1.6.0 (causa-raiz do "nada tocando" no painel e no `!songs current`): sem o
-/// player do Nightbot aberto, os pedidos ficam na `queue` com o `_currentSong`
-/// vazio; o app tocava cada um e só o apagava (`DELETE`) no fim. Agora o pedido
-/// que começa a tocar vira a música atual (`skip` = "Next Song", sem `promote`
+/// v1.6.0, revisto na v1.8.0 com o servidor real: com o player do Nightbot
+/// **aberto** tocando um item do AutoDJ (playlist, sem quem pediu), o pedido que
+/// começa a tocar no app vira a música atual (`skip` = "Next Song", sem `promote`
 /// porque já é o 1º), e terminar/pular avança o Nightbot pelo `skip` (o próximo
 /// pedido vira o atual). Nenhum `DELETE`: a fila do Nightbot anda como com o
-/// player dele.
+/// player dele. (Com o player fechado não há atual e a API não começa a fila:
+/// `nightbot_v18_closed_player_*`.)
 #[test]
 fn nightbot_v16_queue_request_becomes_the_current_song() {
     let mut mock = Mock::new();
+    mock.current = Some(item("p0", "OPf0YbXqDm0", None)); // AutoDJ tocando no player do Nightbot
     mock.queue = vec![item("a1", "dQw4w9WgXcQ", Some("Fulano")), item("b2", "fJ9rUzIMcZQ", Some("Ciclano"))];
     let r = rig(mock, auth("tok1", "ref1"), settings(NightbotFallback::Radio, false));
     r.wait("pedidos entregues", |r| r.last_sent() == Some(vec!["dQw4w9WgXcQ".into(), "fJ9rUzIMcZQ".into()]));
     let reqs = r.last_tracks();
     assert!(reqs.iter().all(|t| t.request.as_ref().unwrap().source == RequestSource::Queue));
-    assert_eq!(current_id(&r), None, "Nightbot sem música atual (player dele fechado)");
+    assert_eq!(current_id(&r).as_deref(), Some("p0"), "Nightbot tocando o AutoDJ");
 
     r.play(reqs[0].clone());
     r.wait("a1 é a música atual no Nightbot", |r| current_id(r).as_deref() == Some("a1"));
@@ -1210,11 +1271,13 @@ fn nightbot_v16_queue_request_becomes_the_current_song() {
 }
 
 /// v1.6.0: pedido tocado fora de ordem (duplo clique na tela Song Request) é
-/// promovido antes do `skip`, sem tirar os outros da fila; com a atual sendo o
-/// pedido de outra pessoa que ainda vai tocar, nada é pulado nem promovido.
+/// promovido antes do `skip`, sem tirar os outros da fila (atual = AutoDJ, player do
+/// Nightbot aberto); com a atual sendo o pedido de outra pessoa que ainda vai tocar,
+/// nada é pulado nem promovido.
 #[test]
 fn nightbot_v16_out_of_order_request_is_promoted_and_someone_elses_current_is_kept() {
     let mut mock = Mock::new();
+    mock.current = Some(item("p0", "OPf0YbXqDm0", None));
     mock.queue = vec![
         item("a1", "dQw4w9WgXcQ", Some("Fulano")),
         item("b2", "fJ9rUzIMcZQ", Some("Ciclano")),
@@ -1245,38 +1308,265 @@ fn nightbot_v16_out_of_order_request_is_promoted_and_someone_elses_current_is_ke
     assert!(!r.mock.lock().unwrap().log.iter().any(|l| l.ends_with("/promote")));
 }
 
-/// v1.6.0: servidor que não deixa o cliente começar a fila (o `_currentSong` não é
-/// documentado na API v1): o app tenta uma vez, avisa, desliga a tentativa na
-/// sessão e conclui os pedidos como antes (`DELETE` de quem ficou na fila).
+/// v1.8.0 — causa-raiz do "o Nightbot não recebe a música atual", medida na conta
+/// real em 02/12/2026: com o player do Nightbot fechado não há `_currentSong` e a API
+/// v1 não começa a fila (`skip` = 400 "no song currently playing"). Antes o app
+/// mandava `promote`+`skip`, recebia o 400 e desligava a música atual na sessão
+/// inteira, sem aviso — nem abrindo o player depois ela voltava. Agora: nenhum
+/// `promote`/`skip`, um aviso só, conclusão por `DELETE`, e quando o player abre
+/// (há uma atual, do AutoDJ) o pedido seguinte vira a atual.
 #[test]
-fn nightbot_v16_claim_gives_up_when_the_server_ignores_it() {
+fn nightbot_v18_closed_player_no_current_song_calls_and_recovers_when_it_opens() {
     let mut mock = Mock::new();
-    mock.skip_needs_current = true;
     mock.queue = vec![item("a1", "dQw4w9WgXcQ", Some("Fulano")), item("b2", "fJ9rUzIMcZQ", Some("Ciclano"))];
     let r = rig(mock, auth("tok1", "ref1"), settings(NightbotFallback::Radio, false));
     r.wait("pedidos entregues", |r| r.last_sent().is_some_and(|v| v.len() == 2));
     let reqs = r.last_tracks();
     r.play(reqs[0].clone());
-    r.wait("aviso na tela", |r| r.handle.status().notice_text(Instant::now()).is_some_and(|n| n.contains("música atual")));
-    assert_eq!(r.count("/skip"), 1);
+    r.wait("aviso na tela", |r| r.handle.status().notice_text(Instant::now()).is_some_and(|n| n.contains("sem música atual")));
     r.play(reqs[1].clone());
     r.wait("a1 concluído por DELETE", |r| r.log_has("DELETE /1/song_requests/queue/a1"));
     std::thread::sleep(Duration::from_millis(400));
-    assert_eq!(r.count("/skip"), 1, "não insiste na sessão");
+    {
+        let log = r.mock.lock().unwrap().log.clone();
+        assert!(!log.iter().any(|l| l.ends_with("/skip") || l.ends_with("/promote")), "nenhum skip/promote inútil: {log:?}");
+    }
     assert_eq!(queue_ids(&r), ["b2"]);
+
+    // O streamer abre o player do Nightbot (AutoDJ tocando) e chega um pedido novo:
+    // a tentativa não ficou desligada na sessão.
+    {
+        let mut m = r.mock.lock().unwrap();
+        m.current = Some(item("p0", "OPf0YbXqDm0", None));
+        m.queue.push(item("c3", "9bZkp7q19f0", Some("Beltrano")));
+    }
+    r.wait("c3 entregue", |r| r.last_sent().is_some_and(|v| v.iter().any(|x| x == "9bZkp7q19f0")));
+    let c3 = r.last_tracks().into_iter().find(|t| t.video_id == "9bZkp7q19f0").unwrap();
+    r.play(c3);
+    r.wait("c3 é a música atual", |r| current_id(r).as_deref() == Some("c3"));
+    assert!(r.log_has("DELETE /1/song_requests/queue/b2"), "b2 (fila de lá) concluído por DELETE");
+    assert_eq!(r.count("/skip"), 1, "um skip só: o que trocou o AutoDJ por c3");
 }
 
-/// v1.6.0, AO VIVO na conta do Nightbot conectada no app (`nightbot.dat`): confere
-/// no servidor real o que a API v1 não documenta — se o pedido da fila vira o
-/// `_currentSong` com `promote` + `skip` e se concluir com `skip` avança para o
-/// próximo. Só roda com a fila do canal vazia (nunca mexe em pedidos reais), pede 2
-/// músicas como o dono do canal e as remove no fim. Tokens renovados são salvos.
-/// `cargo test live_nightbot_v16_current_song -- --ignored --nocapture`
+/// v1.8.0, DIAGNÓSTICO AO VIVO na conta do Nightbot conectada no app (`nightbot.dat`):
+/// mede o que a API v1 não documenta e o que os mocks supõem — se um pedido vira a
+/// música atual sozinho (Q1), com `skip` e em quanto tempo a leitura reflete (Q2), com
+/// `play` (Q3); se o `_id` da fila é o mesmo na atual (Q5, os itens são reconhecidos);
+/// o que `DELETE` faz com a atual (Q8); e o que fica como atual depois do último
+/// `skip` com a fila vazia: nada ou AutoDJ (Q7). Só roda com a fila do canal vazia e
+/// sem pedido real como atual; pede 2 músicas como o dono do canal e as tira no fim.
+/// **Feche o player do Nightbot (navegador/OBS) antes**: aberto, ele tocaria as
+/// músicas de teste. Tokens renovados são salvos (feche o app antes também).
+/// Com `YTM_NB_PARK_FILE=<arquivo>` (só com autorização do dono), pedidos **do próprio
+/// dono do canal** que estiverem na fila são anotados no arquivo, tirados antes e
+/// pedidos de novo no fim, na mesma ordem (mesmo se o diagnóstico falhar); pedido de
+/// outra pessoa ou uma atual real continuam recusando o teste.
+/// `cargo test live_nightbot_v18_current_song_diagnostics -- --ignored --nocapture`
 #[test]
 #[ignore = "mexe na fila real de pedidos do canal do Nightbot conectado"]
-fn live_nightbot_v16_current_song_on_the_real_api() {
+fn live_nightbot_v18_current_song_diagnostics() {
+    use super::api::QueueState;
+    use super::provider::{Finish, NightbotProvider, SongRequestProvider};
+
+    /// Tira da fila os pedidos do dono do canal (anotados antes em `YTM_NB_PARK_FILE`);
+    /// `parked` recebe o videoId de cada um que saiu de fato, em ordem.
+    async fn park(nb: &mut NightbotProvider, parked: &mut Vec<String>) {
+        let Ok(file) = std::env::var("YTM_NB_PARK_FILE") else { return };
+        let st = nb.queue().await.expect("ler a fila");
+        if st.queue.is_empty() {
+            return;
+        }
+        let channel = nb.verify().await.expect("ler o canal (GET /1/me)");
+        assert!(st.current.as_ref().is_none_or(|c| c.user.is_none()), "há um pedido como atual: não estaciono");
+        let videos: Vec<String> = st
+            .queue
+            .iter()
+            .map(|i| {
+                assert!(i.user.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(&channel)), "só estaciono pedidos do dono do canal");
+                i.video_id.clone().expect("só estaciono pedidos do YouTube")
+            })
+            .collect();
+        std::fs::write(&file, videos.join("\n")).expect("anotar os pedidos estacionados");
+        for (i, v) in st.queue.iter().zip(&videos) {
+            assert_eq!(nb.finish(&i.id).await.expect("tirar o pedido estacionado"), Finish::Deleted);
+            parked.push(v.clone());
+        }
+        println!("estacionados: {} pedido(s) do dono do canal", parked.len());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+
+    /// Pede de novo, na ordem, o que [`park`] tirou. `true` = todos voltaram.
+    async fn unpark(nb: &mut NightbotProvider, parked: &[String]) -> bool {
+        if parked.is_empty() {
+            return true;
+        }
+        let mut ok = true;
+        for v in parked {
+            if let Err(e) = nb.add_for_test(&format!("https://youtu.be/{v}")).await {
+                println!("devolver {v}: recusado ({e})");
+                ok = false;
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        match nb.queue().await {
+            Ok(st) => {
+                let back: Vec<&str> = st.queue.iter().filter_map(|i| i.video_id.as_deref()).collect();
+                let cur = st.current.as_ref().and_then(|c| c.video_id.as_deref());
+                println!("devolvidos: atual = {cur:?}, fila = {back:?} (antes: {parked:?})");
+            }
+            Err(e) => println!("devolvidos: não consegui reler a fila ({e})"),
+        }
+        if ok {
+            if let Ok(file) = std::env::var("YTM_NB_PARK_FILE") {
+                let _ = std::fs::remove_file(file);
+            }
+        }
+        ok
+    }
+
+    async fn snap(nb: &mut NightbotProvider, label: &str, ours: &[String]) -> QueueState {
+        let st = nb.queue().await.expect("ler a fila");
+        let tag = |id: &str| ours.iter().position(|x| x == id).map(|i| ["A", "B"][i].to_owned()).unwrap_or_else(|| "outro".into());
+        let cur = match &st.current {
+            None => "nenhuma".to_owned(),
+            Some(c) => format!("{} ({})", tag(&c.id), if c.user.is_some() { "com quem pediu" } else { "sem user/AutoDJ" }),
+        };
+        let q: Vec<String> = st.queue.iter().map(|i| tag(&i.id)).collect();
+        println!("{label:<42} atual = {cur:<26} fila = {q:?}");
+        st
+    }
+
+    let auth = super::token::load().expect("conecte o Nightbot no app antes (Configurações > Integrações)");
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let http = crate::api::build_http_client().expect("cliente HTTP");
+    let save: super::provider::TokenSaver = Box::new(|a| {
+        super::token::save(a).expect("salvar o token renovado");
+    });
+    let mut nb = NightbotProvider::new(NightbotApi::new(http, super::api::API_BASE), save, Some(auth));
+    let mut parked = Vec::new();
+    let mut added: Vec<String> = Vec::new(); // ids de A e B: saem no fim mesmo se o diagnóstico falhar
+    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.block_on(async {
+        park(&mut nb, &mut parked).await;
+        let wait = |s: u64| tokio::time::sleep(Duration::from_secs(s));
+        let st = snap(&mut nb, "antes", &[]).await;
+        assert!(st.requests_enabled, "ligue os pedidos de música no painel do Nightbot");
+        assert!(st.queue.is_empty(), "a fila do canal precisa estar vazia (o teste não mexe em pedidos reais)");
+        assert!(st.current.as_ref().is_none_or(|c| c.user.is_none()), "há um pedido real como atual: rode com a fila parada");
+
+        // Q1: pedido com a fila parada vira a atual sozinho?
+        let a = nb.add_for_test("https://youtu.be/dQw4w9WgXcQ").await.expect("pedir a 1ª música");
+        added.push(a.id.clone());
+        let b = nb.add_for_test("https://youtu.be/fJ9rUzIMcZQ").await.expect("pedir a 2ª música");
+        added.push(b.id.clone());
+        let ours = vec![a.id.clone(), b.id.clone()];
+        snap(&mut nb, "Q1 logo depois de pedir A e B", &ours).await;
+        wait(2).await;
+        let st = snap(&mut nb, "Q1 +2 s", &ours).await;
+        let mut via = "sozinho";
+        let mut a_current = st.current.as_ref().is_some_and(|c| c.id == a.id);
+
+        // Q2: `skip` com a atual vazia (ou AutoDJ) começa a fila? Em quanto tempo aparece?
+        // (02/12/2026: com a atual vazia o Nightbot recusa — 400 "no song currently playing".)
+        let mut skip_err = "nenhum".to_owned();
+        if !a_current && st.current.as_ref().is_none_or(|c| c.user.is_none()) {
+            via = "skip";
+            if let Err(e) = nb.make_current(&a.id, st.queue.first().is_some_and(|q| q.id != a.id)).await {
+                println!("Q2 promote+skip: recusado ({e})");
+                skip_err = e.to_string();
+            }
+            snap(&mut nb, "Q2 skip: leitura imediata", &ours).await;
+            wait(1).await;
+            snap(&mut nb, "Q2 skip: +1 s", &ours).await;
+            wait(2).await;
+            let st = snap(&mut nb, "Q2 skip: +3 s", &ours).await;
+            a_current = st.current.as_ref().is_some_and(|c| c.id == a.id);
+        }
+        // Q3: o skip não começou a fila — `play` começa?
+        if !a_current {
+            via = "play";
+            match nb.play_for_test().await {
+                Ok(()) => println!("Q3 play: aceito (200)"),
+                Err(e) => println!("Q3 play: recusado ({e})"),
+            }
+            wait(2).await;
+            let st = snap(&mut nb, "Q3 play: +2 s", &ours).await;
+            a_current = st.current.as_ref().is_some_and(|c| c.id == a.id);
+        }
+
+        // Q8: `DELETE` na atual: esvazia a atual sem avançar, avança para B, ou recusa?
+        let mut delete_on_current = "não medido".to_owned();
+        if a_current {
+            let r = nb.delete_for_test(&a.id).await;
+            wait(1).await;
+            let st = snap(&mut nb, "Q8 depois do DELETE na atual", &ours).await;
+            delete_on_current = match (&r, &st.current) {
+                (Err(e), _) => format!("recusado ({e})"),
+                (Ok(()), None) => "esvazia a atual (não avança)".into(),
+                (Ok(()), Some(c)) if c.id == b.id => "avança para o próximo".into(),
+                (Ok(()), Some(c)) if c.id == a.id => "não muda nada".into(),
+                (Ok(()), Some(_)) => "outra atual".into(),
+            };
+        }
+
+        // Q6/Q7: B como atual e o último `skip` (fila vazia): sobra nada ou o AutoDJ?
+        let st = nb.queue().await.unwrap();
+        let free = st.current.as_ref().is_none_or(|c| c.user.is_none() || ours.contains(&c.id));
+        if st.queue.iter().any(|q| q.id == b.id) && free {
+            if let Err(e) = nb.make_current(&b.id, st.queue.first().is_some_and(|q| q.id != b.id)).await {
+                println!("Q6 promote+skip de B: recusado ({e})");
+            }
+            wait(1).await;
+            snap(&mut nb, "Q6 B depois de promote+skip", &ours).await;
+        }
+        let st = nb.queue().await.unwrap();
+        let mut after_last = "não medido".to_owned();
+        if st.current.as_ref().is_some_and(|c| c.id == b.id) && st.queue.is_empty() {
+            if let Err(e) = nb.finish(&b.id).await {
+                println!("Q7 skip de B com a fila vazia: recusado ({e})");
+            }
+            wait(1).await;
+            let st = snap(&mut nb, "Q7 depois do último skip", &ours).await;
+            after_last = match &st.current {
+                None => "nenhuma".into(),
+                Some(c) if c.user.is_none() => "item do AutoDJ (playlist)".into(),
+                Some(_) => "outro pedido".into(),
+            };
+        }
+
+        println!(
+            "RESULTADO: A virou a atual = {a_current} (via {via}; erro do skip = {skip_err}); DELETE na atual = {delete_on_current}; depois do último skip = {after_last}"
+        );
+    })));
+    // Limpeza sempre (mesmo com o diagnóstico falhando no meio): tira A e B (skip se
+    // atual, DELETE se na fila) ANTES de devolver os estacionados, que voltam na frente.
+    let clean = rt.block_on(async {
+        for id in &added {
+            if let Err(e) = nb.finish(id).await {
+                println!("limpeza: tirar item de teste falhou ({e})");
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let st = snap(&mut nb, "limpo", &added).await;
+        !st.queue.iter().any(|q| added.contains(&q.id)) && !st.current.as_ref().is_some_and(|c| added.contains(&c.id))
+    });
+    let restored = rt.block_on(unpark(&mut nb, &parked));
+    if let Err(p) = run {
+        std::panic::resume_unwind(p);
+    }
+    assert!(clean, "item de teste ficou na fila ou como atual");
+    assert!(restored, "algum pedido estacionado não voltou: veja YTM_NB_PARK_FILE");
+}
+
+/// v1.8.0, LEITURA AO VIVO (não muda nada): o estado da fila de pedidos do canal
+/// conectado — atual, itens na fila, quem pediu (dono do canal ou outra pessoa) e o
+/// provedor. Serve para ver por que o diagnóstico acima se recusou a rodar.
+/// `cargo test live_nightbot_v18_queue_snapshot -- --ignored --nocapture`
+#[test]
+#[ignore = "lê a fila real de pedidos do canal do Nightbot conectado"]
+fn live_nightbot_v18_queue_snapshot() {
+    use super::api::QueueItem;
     use super::provider::{NightbotProvider, SongRequestProvider};
-    use super::sync::{claim_plan, Claim};
+
     let auth = super::token::load().expect("conecte o Nightbot no app antes (Configurações > Integrações)");
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let http = crate::api::build_http_client().expect("cliente HTTP");
@@ -1285,44 +1575,22 @@ fn live_nightbot_v16_current_song_on_the_real_api() {
     });
     let mut nb = NightbotProvider::new(NightbotApi::new(http, super::api::API_BASE), save, Some(auth));
     rt.block_on(async {
-        let current = |s: &super::api::QueueState| s.current.as_ref().map(|c| (c.id.clone(), c.user.clone()));
-        let st = nb.queue().await.expect("fila do canal");
-        println!("antes: atual = {:?}, fila = {}, pedidos ligados = {}", current(&st), st.queue.len(), st.requests_enabled);
-        assert!(st.requests_enabled, "ligue os pedidos de música no painel do Nightbot");
-        assert!(st.queue.is_empty(), "a fila do canal precisa estar vazia (o teste não mexe em pedidos reais)");
-        assert!(st.current.as_ref().is_none_or(|c| c.user.is_none()), "há um pedido real como atual: rode com a fila parada");
-
-        let a = nb.add_for_test("https://youtu.be/dQw4w9WgXcQ").await.expect("pedir a 1ª música");
-        let b = nb.add_for_test("https://youtu.be/fJ9rUzIMcZQ").await.expect("pedir a 2ª música");
-        let st = nb.queue().await.unwrap();
-        println!("depois de pedir 2: atual = {:?}, fila = {:?}", current(&st), st.queue.iter().map(|q| &q.id).collect::<Vec<_>>());
-        let auto_current = st.current.as_ref().is_some_and(|c| c.id == a.id);
-
-        // O app toca a 2ª primeiro (fora de ordem): promote + skip.
-        let claim = claim_plan(&st, &b.id, &|_| false);
-        println!("decisão para a 2ª: {claim:?}");
-        if let Claim::Take { promote } = claim {
-            nb.make_current(&b.id, promote).await.expect("promote + skip");
+        let channel = nb.verify().await.expect("ler o canal (GET /1/me)");
+        let st = nb.queue().await.expect("ler a fila");
+        let who = |i: &QueueItem| match i.user.as_deref() {
+            None => "sem quem pediu (playlist/AutoDJ)",
+            Some(u) if u.eq_ignore_ascii_case(&channel) => "dono do canal",
+            Some(_) => "outra pessoa",
+        };
+        let line = |i: &QueueItem| {
+            let secs = i.duration.map(|d| d.as_secs()).unwrap_or(0);
+            format!("{} — {} [{}, {}:{:02}, {}]", i.title, i.artist, i.provider, secs / 60, secs % 60, who(i))
+        };
+        println!("pedidos ligados = {}", st.requests_enabled);
+        println!("atual = {}", st.current.as_ref().map(line).unwrap_or_else(|| "nenhuma".into()));
+        for (n, i) in st.queue.iter().enumerate() {
+            println!("fila {}: {}", n + 1, line(i));
         }
-        let st = nb.queue().await.unwrap();
-        let claimed = st.current.as_ref().is_some_and(|c| c.id == b.id);
-        println!("depois do claim: atual = {:?}, fila = {:?}", current(&st), st.queue.iter().map(|q| &q.id).collect::<Vec<_>>());
-
-        // Concluir a 2ª (como o app faz no fim): o skip avança para a 1ª?
-        nb.finish(&b.id).await.expect("concluir a 2ª");
-        let st = nb.queue().await.unwrap();
-        let advanced = st.current.as_ref().is_some_and(|c| c.id == a.id);
-        println!("depois de concluir a 2ª: atual = {:?}, fila = {}", current(&st), st.queue.len());
-
-        // Limpeza: tira as duas (skip se atual, DELETE se na fila).
-        for id in [&a.id, &b.id] {
-            nb.finish(id).await.expect("limpar");
-        }
-        let st = nb.queue().await.unwrap();
-        println!("limpo: atual = {:?}, fila = {}", current(&st), st.queue.len());
-        println!("RESULTADO: 1º pedido virou atual sozinho = {auto_current}; claim = {claimed}; skip avança = {advanced}");
-        assert!(!st.queue.iter().any(|q| q.id == a.id || q.id == b.id), "itens de teste ficaram na fila");
-        assert!(claimed, "o Nightbot não fez do pedido a música atual com promote + skip");
     });
 }
 
@@ -1462,5 +1730,445 @@ fn nightbot_v17_test_connection() {
     for secret in ["tok1", "tok-novo", "outro", "ref1", "ref2", "x-nada", "segredo"] {
         assert!(!st.contains(secret), "nada de token no estado: {st}");
     }
+}
+
+// ---------------------------------------------------------------------------------
+// v1.8.0: "música atual" do Nightbot de ponta a ponta com o controlador REAL
+// ---------------------------------------------------------------------------------
+
+use std::collections::VecDeque;
+
+use crate::audio::controller::driver::Driver;
+use crate::audio::controller::PlayerCmd;
+
+/// Tarefa do Song Request + mock do Nightbot + **controlador real** (fila, slots,
+/// `set_requests`, "Próxima" e a ordem `Finished`/`TrackChanged`/`Stopped` de
+/// verdade; só o áudio é simulado pelo [`Driver`]). O que a tarefa manda ao player
+/// (`Requests`/`PlayRequest`) é entregue ao controlador por [`Duo::pump`].
+struct Duo {
+    mock: Arc<Mutex<Mock>>,
+    nb: NightbotHandle,
+    ctl: Driver,
+    cmds: Arc<Mutex<VecDeque<PlayerCmd>>>,
+    pool: Arc<Store>,
+    _rt: tokio::runtime::Runtime,
+}
+
+/// Runtime do controlador (as tarefas dele nunca rodam: sem yt-dlp nem rede).
+fn ctl_rt() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+}
+
+fn duo(ctl_rt: &tokio::runtime::Runtime, mock: Mock, s: Settings, tag: &str) -> Duo {
+    let mock = Arc::new(Mutex::new(mock));
+    let base = serve(mock.clone());
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let ctl = Driver::new(ctl_rt, false, tag);
+    let cmds: Arc<Mutex<VecDeque<PlayerCmd>>> = Arc::default();
+    let (c1, c2) = (cmds.clone(), cmds.clone());
+    let pool = Arc::new(Store::in_memory(1).unwrap());
+    let nb = NightbotHandle::spawn(
+        rt.handle(),
+        NightbotApi::new(reqwest::Client::new(), base),
+        ctl.subscribe(),
+        Box::new(move |reqs| c1.lock().unwrap().push_back(PlayerCmd::Requests(reqs))),
+        Box::new(move |t| c2.lock().unwrap().push_back(PlayerCmd::PlayRequest(Box::new(t)))),
+        Box::new(|_| {}),
+        &s,
+        Some(auth("tok1", "ref1")),
+        pool.clone(),
+        Arc::new(|| {}),
+    );
+    nb.send(NbCmd::Activate(true));
+    Duo { mock, nb, ctl, cmds, pool, _rt: rt }
+}
+
+impl Duo {
+    fn pump(&mut self) {
+        loop {
+            let next = self.cmds.lock().unwrap().pop_front();
+            match next {
+                Some(c) => self.ctl.cmd(c),
+                None => return,
+            }
+        }
+    }
+
+    fn wait(&mut self, what: &str, cond: impl Fn(&Duo) -> bool) {
+        let t0 = Instant::now();
+        loop {
+            self.pump();
+            if cond(self) {
+                return;
+            }
+            if t0.elapsed() < Duration::from_secs(12) {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            // Cada leitura do mock trava o `Mutex` sozinha (o `assert!` com a trava do
+            // log viva enquanto `current()` trava de novo era um deadlock na falha).
+            let log = self.mock.lock().unwrap().log.clone();
+            panic!(
+                "{what}; log = {:?}; fila do app = {:?}; atual no mock = {:?}; fila no mock = {:?}; status = {:?}",
+                log,
+                self.ctl.queue(),
+                self.current(),
+                self.queue_ids(),
+                self.nb.status()
+            );
+        }
+    }
+
+    /// Espera sem condição, mas continua entregando os comandos ao controlador.
+    fn settle(&mut self, d: Duration) {
+        let t0 = Instant::now();
+        while t0.elapsed() < d {
+            self.pump();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn current(&self) -> Option<String> {
+        self.mock.lock().unwrap().current.as_ref().and_then(|c| c["_id"].as_str().map(str::to_owned))
+    }
+
+    fn queue_ids(&self) -> Vec<String> {
+        self.mock.lock().unwrap().queue.iter().filter_map(|i| i["_id"].as_str().map(str::to_owned)).collect()
+    }
+
+    fn count(&self, suffix: &str) -> usize {
+        self.mock.lock().unwrap().log.iter().filter(|l| l.ends_with(suffix)).count()
+    }
+
+    fn loading(&self) -> Option<String> {
+        self.ctl.loading_video()
+    }
+
+    /// A faixa em carregamento começa a tocar (`TrackChanged`).
+    fn start(&mut self) {
+        assert!(self.ctl.start(), "nada carregando; fila = {:?}", self.ctl.queue());
+    }
+
+    fn notice(&self) -> Option<String> {
+        self.nb.status().notice_text(Instant::now()).map(str::to_owned)
+    }
+}
+
+const VA: &str = "dQw4w9WgXcQ";
+const VB: &str = "fJ9rUzIMcZQ";
+const VC: &str = "9bZkp7q19f0";
+const VD: &str = "kJQP7kiw5Fk";
+
+fn three() -> Vec<Value> {
+    vec![item("a1", VA, Some("Fulano")), item("b2", VB, Some("Ciclano")), item("c3", VC, Some("Beltrano"))]
+}
+
+/// Player do Nightbot **aberto** com a playlist (AutoDJ) tocando: sempre há uma
+/// atual sem quem pediu, que o pedido do chat pode substituir (`promote`+`skip`), e
+/// o último `skip` devolve a vez ao AutoDJ. Com o player fechado não há atual e a
+/// API não começa a fila (`skip` = 400, medido em 02/12/2026): `Claim::Idle`.
+fn player_open(mut m: Mock) -> Mock {
+    m.current = Some(item("p0", "OPf0YbXqDm0", None));
+    if m.playlist.is_empty() {
+        m.playlist = vec![item("p1", "OPf0YbXqDm0", None)];
+    }
+    m.autodj_on_empty = true;
+    m
+}
+
+/// v1.8.0 — o caso real medido na conta (player do Nightbot fechado, sem atual) de
+/// ponta a ponta com o controlador real: cada pedido toca aqui, nenhum `promote`/
+/// `skip` (seriam 400), um aviso só, e cada pedido sai do Nightbot por `DELETE` —
+/// no fim natural, no "Pular" e no "Pular" do último. O pool recebe só o que
+/// terminou sozinho.
+#[test]
+fn nightbot_v18_e2e_closed_player_requests_play_and_leave_by_delete() {
+    let crt = ctl_rt();
+    let _g = crt.enter();
+    let mut mock = Mock::new();
+    mock.queue = three();
+    let mut d = duo(&crt, mock, settings(NightbotFallback::Radio, false), "closed");
+    d.wait("1º pedido começa sozinho", |d| d.loading().as_deref() == Some(VA));
+    d.start();
+    d.wait("aviso: Nightbot sem atual", |d| d.notice().is_some_and(|n| n.contains("sem música atual")));
+    d.ctl.finish();
+    d.start();
+    d.wait("a1 (fim natural) sai por DELETE", |d| d.mock.lock().unwrap().log.iter().any(|l| l == "DELETE /1/song_requests/queue/a1"));
+    d.ctl.cmd(PlayerCmd::Next);
+    d.start();
+    d.wait("b2 (pulado) sai por DELETE", |d| d.mock.lock().unwrap().log.iter().any(|l| l == "DELETE /1/song_requests/queue/b2"));
+    d.ctl.cmd(PlayerCmd::Next); // último pedido: fim da fila
+    assert!(d.ctl.ended());
+    d.wait("c3 (pulado no fim) sai por DELETE", |d| d.queue_ids().is_empty());
+    d.settle(Duration::from_millis(400));
+    let log = d.mock.lock().unwrap().log.clone();
+    assert!(!log.iter().any(|l| l.ends_with("/skip") || l.ends_with("/promote")), "nenhum skip/promote: {log:?}");
+    assert_eq!(d.current(), None);
+    let pool: Vec<String> = d.pool.pool_list().into_iter().map(|e| e.video_id).collect();
+    assert_eq!(pool, [VA], "só a1 terminou sozinho");
+}
+
+/// v1.8.0 — caminho feliz de ponta a ponta com o controlador real e o player do
+/// Nightbot aberto (AutoDJ): 1º pedido substitui o AutoDJ (`skip`), fim natural (o
+/// `skip` da conclusão já faz do próximo a atual, sem 2º `skip`), "Pular" no meio,
+/// "Pular" no **último** pedido (antes não fazia nada e o pedido entrava no pool; o
+/// AutoDJ volta lá) e pedido novo depois disso. Um `skip` por transição, nenhum
+/// `DELETE`.
+#[test]
+fn nightbot_v18_e2e_current_song_follows_the_real_player() {
+    let crt = ctl_rt();
+    let _g = crt.enter();
+    let mut mock = Mock::new();
+    mock.queue = three();
+    let mut d = duo(&crt, player_open(mock),settings(NightbotFallback::Radio, false), "e2e");
+    d.wait("1º pedido começa sozinho", |d| d.loading().as_deref() == Some(VA));
+    d.start();
+    d.wait("a1 é a música atual no Nightbot", |d| d.current().as_deref() == Some("a1"));
+    assert_eq!(d.queue_ids(), ["b2", "c3"]);
+    // Fim natural de a1.
+    d.ctl.finish();
+    assert_eq!(d.loading().as_deref(), Some(VB));
+    d.start();
+    d.wait("b2 é a atual", |d| d.current().as_deref() == Some("b2"));
+    d.wait("a1 (fim natural) no pool", |d| d.pool.pool_list().iter().any(|e| e.video_id == VA));
+    // "Pular" no meio de b2.
+    d.ctl.cmd(PlayerCmd::Next);
+    d.start();
+    d.wait("c3 é a atual", |d| d.current().as_deref() == Some("c3"));
+    // "Pular" no último pedido: fim da fila sem `Finished`; o AutoDJ volta lá.
+    d.ctl.cmd(PlayerCmd::Next);
+    assert!(d.ctl.ended(), "o controlador parou");
+    d.wait("AutoDJ volta como atual", |d| d.current().as_deref() == Some("p1") && d.count("/skip") == 4);
+    d.settle(Duration::from_millis(400));
+    let pool: Vec<String> = d.pool.pool_list().into_iter().map(|e| e.video_id).collect();
+    assert_eq!(pool, [VA], "pulados (b2 no meio, c3 no fim) nunca entram no pool");
+    // Pedido novo com o player do app parado: começa sozinho e substitui o AutoDJ.
+    d.mock.lock().unwrap().queue.push(item("d4", VD, Some("Dora")));
+    d.wait("d4 começa sozinho", |d| d.loading().as_deref() == Some(VD));
+    d.start();
+    d.wait("d4 é a atual", |d| d.current().as_deref() == Some("d4"));
+    let log = d.mock.lock().unwrap().log.clone();
+    assert!(!log.iter().any(|l| l.starts_with("DELETE")), "nada apagado: {log:?}");
+    assert_eq!(d.count("/skip"), 5, "um skip por transição: {log:?}");
+    assert!(d.notice().is_none());
+}
+
+/// v1.8.0 — leitura atrasada da fila (o mock devolve o estado de antes da última
+/// mutação na leitura seguinte). Antes: (1) a conferência logo depois do `skip`
+/// desligava a música atual na sessão inteira; (2) o `claim` do pedido seguinte relia
+/// a fila velha e mandava um **segundo** `skip`, que tirava do Nightbot o pedido que
+/// acabara de virar o atual (o seguinte virava "atual" sem tocar).
+#[test]
+fn nightbot_v18_lagged_reads_never_skip_the_request_that_just_became_current() {
+    let crt = ctl_rt();
+    let _g = crt.enter();
+    let mut mock = Mock::new();
+    mock.queue = three();
+    mock.lag_reads = 1;
+    let mut d = duo(&crt, player_open(mock),settings(NightbotFallback::Radio, false), "lag");
+    d.wait("1º pedido", |d| d.loading().as_deref() == Some(VA));
+    d.start();
+    d.wait("a1 é a atual lá", |d| d.current().as_deref() == Some("a1"));
+    d.settle(Duration::from_millis(1500)); // a conferência atrasada passa por um ciclo
+    assert!(d.notice().is_none(), "uma leitura atrasada não desliga a música atual: {:?}", d.notice());
+    d.ctl.finish();
+    d.start();
+    d.wait("b2 é a atual", |d| d.current().as_deref() == Some("b2"));
+    d.settle(Duration::from_millis(1500));
+    assert_eq!(d.current().as_deref(), Some("b2"), "nenhum skip a mais tirou b2");
+    assert_eq!(d.queue_ids(), ["c3"], "c3 continua esperando a vez");
+    assert_eq!(d.count("/skip"), 2);
+    // A música atual continua ligada: c3 também vira a atual.
+    d.ctl.finish();
+    d.start();
+    d.wait("c3 é a atual", |d| d.current().as_deref() == Some("c3"));
+    d.settle(Duration::from_millis(1500));
+    assert_eq!(d.count("/skip"), 3);
+    assert!(d.notice().is_none(), "nenhum aviso de falha: {:?}", d.notice());
+}
+
+/// v1.8.0 — falhas no caminho da música atual: 500 e 429 no `skip`, conexão
+/// derrubada na leitura e token expirado (401 → renova uma vez). Em todas o pedido
+/// acaba como a atual, sem aviso e sem desligar a tentativa.
+#[test]
+fn nightbot_v18_current_song_survives_500_429_dropped_connection_and_401() {
+    let crt = ctl_rt();
+    let _g = crt.enter();
+    for case in ["500", "429", "queda", "401"] {
+        let mut mock = Mock::new();
+        mock.queue = vec![item("a1", VA, Some("Fulano"))];
+        let mut d = duo(&crt, player_open(mock),settings(NightbotFallback::Radio, false), &format!("fail-{case}"));
+        d.wait("1º pedido", |d| d.loading().as_deref() == Some(VA));
+        {
+            let mut m = d.mock.lock().unwrap();
+            match case {
+                "500" => m.fail_claim_skip = Some(500),
+                "429" => m.fail_claim_skip = Some(429),
+                "queda" => m.fail_queue = vec![Fail::Drop],
+                _ => m.valid_token = "tok-novo".into(),
+            }
+        }
+        d.start();
+        d.wait(&format!("{case}: a1 vira a atual"), |d| d.current().as_deref() == Some("a1"));
+        assert!(d.notice().is_none(), "{case}: {:?}", d.notice());
+        if case == "401" {
+            assert_eq!(d.mock.lock().unwrap().rotations, 1, "uma renovação só");
+        }
+    }
+}
+
+/// v1.8.0 — pedido removido por um moderador entre a leitura e o `promote` (404):
+/// antes desligava a música atual na sessão; agora só é ignorado e o pedido
+/// seguinte ainda vira a atual. Pedido tocado fora de ordem ("Tocar" na lista).
+#[test]
+fn nightbot_v18_request_removed_before_promote_does_not_disable_current_song() {
+    let crt = ctl_rt();
+    let _g = crt.enter();
+    let mut mock = Mock::new();
+    mock.queue = three();
+    let mut d = duo(&crt, player_open(mock),settings(NightbotFallback::Radio, false), "promote404");
+    d.wait("pedidos entregues", |d| d.ctl.queue().len() == 3);
+    d.ctl.cmd(PlayerCmd::Stop);
+    d.mock.lock().unwrap().fail_promote = Some(404);
+    d.ctl.cmd(PlayerCmd::PlayIndex(2)); // c3 fora de ordem: precisa de promote
+    d.start();
+    d.wait("promote recusado (c3 removido lá)", |d| d.count("/promote") == 1 && !d.queue_ids().contains(&"c3".to_owned()));
+    d.settle(Duration::from_millis(600));
+    assert_eq!(d.count("/skip"), 0, "sem skip depois do 404");
+    assert!(d.notice().is_none(), "sem aviso: {:?}", d.notice());
+    // O próximo pedido tocado ainda vira a atual (a tentativa não foi desligada).
+    d.ctl.cmd(PlayerCmd::PlayIndex(0));
+    d.start();
+    d.wait("a1 é a atual", |d| d.current().as_deref() == Some("a1"));
+}
+
+/// v1.8.0 — a atual (AutoDJ) acaba entre a leitura e o `skip` (400 "no song
+/// currently playing"): vale como "sem atual" (aviso, sem desligar a tentativa na
+/// sessão) e o pedido seguinte ainda substitui o AutoDJ.
+#[test]
+fn nightbot_v18_skip_400_race_does_not_disable_current_song() {
+    let crt = ctl_rt();
+    let _g = crt.enter();
+    let mut mock = Mock::new();
+    mock.queue = vec![item("a1", VA, Some("Fulano")), item("b2", VB, Some("Ciclano"))];
+    let mut d = duo(&crt, player_open(mock), settings(NightbotFallback::Radio, false), "skip400");
+    d.wait("1º pedido", |d| d.loading().as_deref() == Some(VA));
+    d.mock.lock().unwrap().fail_claim_skip = Some(400);
+    d.start();
+    d.wait("aviso: sem atual", |d| d.notice().is_some_and(|n| n.contains("sem música atual")));
+    assert_eq!(d.current().as_deref(), Some("p0"));
+    d.ctl.cmd(PlayerCmd::Next);
+    d.start();
+    d.wait("b2 substitui o AutoDJ", |d| d.current().as_deref() == Some("b2"));
+    assert!(d.mock.lock().unwrap().log.iter().any(|l| l == "DELETE /1/song_requests/queue/a1"), "a1 saiu da fila de lá");
+}
+
+/// v1.8.0 — transições rápidas com respostas lentas (300 ms por leitura): o pedido
+/// deixa de tocar antes de a API confirmar que ele virou a atual. No fim o Nightbot
+/// mostra o que toca, cada pedido saiu uma vez só e nenhum foi apagado por engano.
+#[test]
+fn nightbot_v18_fast_transitions_with_slow_responses_end_consistent() {
+    let crt = ctl_rt();
+    let _g = crt.enter();
+    let mut mock = Mock::new();
+    mock.queue = vec![
+        item("a1", VA, Some("Fulano")),
+        item("b2", VB, Some("Ciclano")),
+        item("c3", VC, Some("Beltrano")),
+        item("d4", VD, Some("Dora")),
+    ];
+    mock.queue_delay = Duration::from_millis(300);
+    let mut d = duo(&crt, player_open(mock),settings(NightbotFallback::Radio, false), "fast");
+    d.wait("1º pedido", |d| d.loading().as_deref() == Some(VA));
+    d.start();
+    d.ctl.cmd(PlayerCmd::Next);
+    d.start();
+    d.ctl.cmd(PlayerCmd::Next);
+    d.start();
+    assert_eq!(d.ctl.current().map(|t| t.video_id).as_deref(), Some(VC));
+    d.wait("c3 é a atual", |d| d.current().as_deref() == Some("c3"));
+    d.settle(Duration::from_millis(1500));
+    assert_eq!(d.current().as_deref(), Some("c3"));
+    assert_eq!(d.queue_ids(), ["d4"], "d4 intacto");
+    assert_eq!(d.count("/skip"), 3, "claim de a1 + conclusão de a1 e b2");
+    assert!(!d.mock.lock().unwrap().log.iter().any(|l| l.starts_with("DELETE")));
+}
+
+/// v1.8.0 — conta desconectada no meio da reprodução: a conclusão e a música atual
+/// esperam; ao reconectar, o Nightbot alcança o que o app toca.
+#[test]
+fn nightbot_v18_disconnect_during_playback_catches_up_on_reconnect() {
+    let crt = ctl_rt();
+    let _g = crt.enter();
+    let mut mock = Mock::new();
+    mock.queue = vec![item("a1", VA, Some("Fulano")), item("b2", VB, Some("Ciclano"))];
+    let mut d = duo(&crt, player_open(mock),settings(NightbotFallback::Radio, false), "disc");
+    d.wait("1º pedido", |d| d.loading().as_deref() == Some(VA));
+    d.start();
+    d.wait("a1 é a atual", |d| d.current().as_deref() == Some("a1"));
+    d.nb.send(NbCmd::Disconnect);
+    d.wait("desconectado", |d| d.nb.status().user.is_none());
+    // Sem conta, os pedidos pendentes saem do player; "Pular" no a1 (agora o último).
+    d.ctl.cmd(PlayerCmd::Next);
+    d.settle(Duration::from_millis(500));
+    assert_eq!(d.current().as_deref(), Some("a1"), "sem conta: nada muda lá");
+    d.nb.send(NbCmd::Connected(Box::new(auth("tok1", "ref1"))));
+    d.wait("a1 concluído ao reconectar; b2 começa", |d| d.loading().as_deref() == Some(VB));
+    d.start();
+    d.wait("b2 é a atual", |d| d.current().as_deref() == Some("b2"));
+    assert!(d.queue_ids().is_empty());
+}
+
+/// v1.8.0 (hipótese 2.7 confirmada): baixar `nightbot_max_minutes` com um pedido
+/// longo **tocando** não o pula no Nightbot (antes o `skip` avançava lá para o
+/// próximo com este ainda tocando aqui); o pendente acima do limite sai (`DELETE`).
+#[test]
+fn nightbot_v18_lowering_max_minutes_keeps_the_playing_request() {
+    let crt = ctl_rt();
+    let _g = crt.enter();
+    let mut mock = Mock::new();
+    let long = |id: &str, v: &str| {
+        let mut i = item(id, v, Some("Longo"));
+        i["track"]["duration"] = json!(1200); // 20 min
+        i
+    };
+    mock.queue = vec![long("l1", VA), long("l2", VB)];
+    let mut s = settings(NightbotFallback::Radio, false);
+    let mut d = duo(&crt, player_open(mock),s.clone(), "maxlen");
+    d.wait("1º pedido", |d| d.loading().as_deref() == Some(VA));
+    d.start();
+    d.wait("l1 é a atual", |d| d.current().as_deref() == Some("l1"));
+    s.nightbot_max_minutes = 10;
+    d.nb.send(NbCmd::Settings(Box::new(s)));
+    d.wait("l2 (pendente) removido", |d| d.mock.lock().unwrap().log.iter().any(|l| l == "DELETE /1/song_requests/queue/l2"));
+    d.settle(Duration::from_millis(1200));
+    assert_eq!(d.current().as_deref(), Some("l1"), "o que toca termina");
+    assert_eq!(d.count("/skip"), 1, "só o skip que fez de l1 a atual");
+    assert_eq!(d.ctl.current().map(|t| t.video_id).as_deref(), Some(VA));
+}
+
+/// v1.8.0 — player do Nightbot aberto com AutoDJ (o `skip` com a fila vazia põe um
+/// item da playlist como atual): o app nunca toca esse item (playlist reserva
+/// desligada) e o próximo pedido do chat o substitui como música atual.
+#[test]
+fn nightbot_v18_autodj_current_is_replaced_by_the_next_request() {
+    let crt = ctl_rt();
+    let _g = crt.enter();
+    let mut mock = Mock::new();
+    mock.queue = vec![item("a1", VA, Some("Fulano"))];
+    mock.playlist = vec![item("p1", "OPf0YbXqDm0", None)];
+    mock.autodj_on_empty = true;
+    let mut d = duo(&crt, player_open(mock),settings(NightbotFallback::Radio, false), "autodj");
+    d.wait("1º pedido", |d| d.loading().as_deref() == Some(VA));
+    d.start();
+    d.wait("a1 é a atual", |d| d.current().as_deref() == Some("a1"));
+    d.ctl.finish();
+    d.wait("AutoDJ como atual lá", |d| d.current().as_deref() == Some("p1"));
+    d.settle(Duration::from_millis(600));
+    assert!(d.ctl.loading_video().is_none() && d.ctl.current().is_none(), "o app não toca o AutoDJ: {:?}", d.ctl.queue());
+    d.mock.lock().unwrap().queue.push(item("d4", VD, Some("Dora")));
+    d.wait("d4 começa", |d| d.loading().as_deref() == Some(VD));
+    d.start();
+    d.wait("d4 substitui o AutoDJ", |d| d.current().as_deref() == Some("d4"));
 }
 

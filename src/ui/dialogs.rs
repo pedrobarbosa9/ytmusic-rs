@@ -866,7 +866,7 @@ pub fn update_flow(ui: &mut egui::Ui, package: Option<u64>, flow: &UpdateFlow) -
     let mut action = None;
     let primary = |ui: &mut egui::Ui, text: &str| {
         let btn = egui::Button::new(egui::RichText::new(text).font(theme::font_bold(13.0)).color(theme::on_accent()))
-            .fill(theme::accent())
+            .fill(theme::accent_fill())
             .min_size(vec2(0.0, 30.0));
         ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
     };
@@ -1771,7 +1771,7 @@ fn import_dialog(ui: &mut egui::Ui, p: &mut ImportPanel) -> Option<DialogAction>
     let list_h = (ui.ctx().content_rect().height() - 330.0).clamp(120.0, 340.0);
     let primary = |ui: &mut egui::Ui, text: &str, enabled: bool| {
         let btn = egui::Button::new(egui::RichText::new(text).font(theme::font_bold(13.0)).color(theme::on_accent()))
-            .fill(theme::accent())
+            .fill(theme::accent_fill())
             .min_size(vec2(0.0, 32.0));
         ui.add_enabled(enabled, btn).clicked()
     };

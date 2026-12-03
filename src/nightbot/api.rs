@@ -298,6 +298,13 @@ impl NightbotApi {
         v.get("item").and_then(parse_item).ok_or_else(|| NbError::Status(200, "resposta sem item".into()))
     }
 
+    /// Só no diagnóstico ao vivo da v1.8.0: `POST /1/song_requests/queue/play`
+    /// ("Resumes the current playing queue item") — começa a fila sem o player?
+    #[cfg(test)]
+    pub async fn play_for_test(&self, token: &str) -> Result<(), NbError> {
+        self.call(reqwest::Method::POST, "/1/song_requests/queue/play", token).await.map(drop)
+    }
+
     /// Itens aleatórios da playlist reserva (só os tocáveis, do YouTube).
     pub async fn playlist_random(&self, token: &str) -> Result<Vec<QueueItem>, NbError> {
         let v = self.call(reqwest::Method::GET, "/1/song_requests/playlist?sort_by=random&limit=10", token).await?;

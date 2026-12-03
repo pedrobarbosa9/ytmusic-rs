@@ -173,6 +173,41 @@ pub fn on_accent() -> Color32 {
     on_accent_for(&current())
 }
 
+/// v1.8.0 (WCAG AA): fundo dos **botões com texto** pintados com o destaque. O
+/// texto deles (13–15 px) é "texto normal" e pede 4,5:1; o destaque puro com texto
+/// branco dava 3,5–4,2:1 em 22 de 45 combinações de preset × amostra (inclusive o
+/// vermelho padrão, 3,96:1). Aqui o destaque escurece (texto claro) ou clareia
+/// (texto escuro) **o mínimo** para chegar a 4,5:1 — #ff0033 vira ≈ #ec002f, quase
+/// igual ao olho. Ícones, barras e indicadores seguem com [`accent`] (3:1 de componente).
+pub fn accent_fill_for(p: &Palette) -> Color32 {
+    let fg = on_accent_for(p);
+    let a = p.accent;
+    if contrast_ratio(fg, a) >= 4.5 {
+        return a;
+    }
+    let target = if luminance(fg) >= luminance(a) { Color32::BLACK } else { Color32::WHITE };
+    let mix = |t: f32| {
+        let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8;
+        Color32::from_rgb(m(a.r(), target.r()), m(a.g(), target.g()), m(a.b(), target.b()))
+    };
+    // Busca binária do menor passo em direção ao preto/branco que chega a 4,5:1.
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    for _ in 0..16 {
+        let mid = (lo + hi) / 2.0;
+        if contrast_ratio(fg, mix(mid)) >= 4.5 {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    mix(hi)
+}
+
+/// [`accent_fill_for`] da paleta ativa.
+pub fn accent_fill() -> Color32 {
+    accent_fill_for(&current())
+}
+
 // ---- presets ----------------------------------------------------------------------
 
 pub const DEFAULT_THEME: &str = "ytm-dark";
@@ -935,6 +970,51 @@ mod tests {
                 assert!(c >= 3.0, "{id}: texto sobre o destaque {swatch} = {c:.2}");
             }
         }
+    }
+
+    /// v1.8.0 (seção 3.2): botão com texto no destaque chega a 4,5:1 (AA, texto
+    /// normal) em todo preset × amostra, mudando a cor o mínimo (mesmo matiz,
+    /// nenhum canal a mais de 40 níveis do original); destaque que já passava fica igual.
+    #[test]
+    fn v18_text_on_accent_buttons_reaches_aa() {
+        for (id, _, p) in presets() {
+            for (swatch, hex) in std::iter::once(("do preset".to_owned(), to_hex_rgb(p.accent))).chain(ACCENT_SWATCHES.iter().map(|(n, h)| ((*n).to_owned(), h.to_string()))) {
+                let q = with_accent(p, &hex);
+                let (fg, fill) = (on_accent_for(&q), accent_fill_for(&q));
+                let c = contrast_ratio(fg, fill);
+                assert!(c >= 4.5, "{id} {swatch}: {c:.2}:1");
+                let d = [fill.r().abs_diff(q.accent.r()), fill.g().abs_diff(q.accent.g()), fill.b().abs_diff(q.accent.b())];
+                assert!(d.iter().all(|x| *x <= 40), "{id} {swatch}: {} → {} muda demais", to_hex_rgb(q.accent), to_hex_rgb(fill));
+                if contrast_ratio(fg, q.accent) >= 4.5 {
+                    assert_eq!(fill, q.accent, "{id} {swatch}: já passava, fica igual");
+                }
+            }
+        }
+        let red = with_accent(preset(DEFAULT_THEME).unwrap(), "#ff0033");
+        println!("vermelho padrão: #ff0033 → {}", to_hex_rgb(accent_fill_for(&red)));
+    }
+
+    /// v1.8.0 (seção 3.2, medição): texto sobre o destaque (botões primários de
+    /// 13–15 px = "texto normal" no WCAG, que pede 4,5:1) em cada preset × amostra.
+    /// `cargo test measure_v18_accent_text -- --ignored --nocapture`
+    #[test]
+    #[ignore = "medição para o relatório"]
+    fn measure_v18_accent_text_contrast() {
+        let mut below = 0;
+        let mut total = 0;
+        for (id, _, p) in presets() {
+            for (swatch, hex) in std::iter::once(("do preset".to_owned(), to_hex_rgb(p.accent))).chain(ACCENT_SWATCHES.iter().map(|(n, h)| ((*n).to_owned(), h.to_string()))) {
+                let q = with_accent(p, &hex);
+                let fg = on_accent_for(&q);
+                let c = contrast_ratio(fg, q.accent);
+                total += 1;
+                if c < 4.5 {
+                    below += 1;
+                    println!("{id:>16} {swatch:>12} {hex}: texto {} = {c:.2}:1", to_hex_rgb(fg));
+                }
+            }
+        }
+        println!("{below} de {total} combinações abaixo de 4,5:1");
     }
 
     /// v1.6: o tema Claro usa os visuais claros do egui nos dois estilos e fixa a

@@ -17,9 +17,9 @@
 //! (DPAPI). Buffers com o código são zerados.
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use zeroize::Zeroize;
@@ -52,14 +52,25 @@ pub fn authorize_allowed(url: &str) -> bool {
     same_endpoint(&u, &reqwest::Url::parse(AUTHORIZE_URL).expect("URL fixa"))
 }
 
+/// Host do Redirect URI (define em que endereço o listener escuta).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopHost {
+    /// `127.0.0.1`: só IPv4.
+    V4,
+    /// `localhost`: IPv4 obrigatório e `[::1]` se houver (o navegador pode tentar IPv6 antes).
+    Localhost,
+    /// `[::1]` (v1.8.0): só IPv6. Antes era aceito no Redirect URI, mas o listener
+    /// abria só `127.0.0.1` e o retorno do navegador nunca chegava (prazo esgotado).
+    V6,
+}
+
 /// Destino de loopback de um Redirect URI válido.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Loopback {
     pub port: u16,
     /// Caminho sem a barra final (`/callback`).
     pub path: String,
-    /// `localhost` (o navegador pode tentar `::1` antes de `127.0.0.1`).
-    pub localhost: bool,
+    pub host: LoopHost,
 }
 
 /// Redirect URI aceito: `http://127.0.0.1:<porta>/<caminho>` (ou `localhost`/`[::1]`),
@@ -76,11 +87,15 @@ pub fn loopback_of(s: &str) -> Result<Loopback> {
         bail!("{HELP}");
     }
     let u = reqwest::Url::parse(s).map_err(|_| anyhow!("{HELP}"))?;
-    let localhost = u.host_str() == Some("localhost");
-    let loopback = localhost || matches!(u.host_str(), Some("127.0.0.1") | Some("[::1]"));
+    let host = match u.host_str() {
+        Some("127.0.0.1") => Some(LoopHost::V4),
+        Some("localhost") => Some(LoopHost::Localhost),
+        Some("[::1]") => Some(LoopHost::V6),
+        _ => None,
+    };
     let port = u.port().filter(|&p| p >= 1024);
     if u.scheme() != "http"
-        || !loopback
+        || host.is_none()
         || port.is_none()
         || !u.username().is_empty()
         || u.password().is_some()
@@ -91,7 +106,7 @@ pub fn loopback_of(s: &str) -> Result<Loopback> {
     }
     let path = u.path().trim_end_matches('/');
     let path = if path.is_empty() { "/".to_owned() } else { path.to_owned() };
-    Ok(Loopback { port: port.unwrap_or_default(), path, localhost })
+    Ok(Loopback { port: port.unwrap_or_default(), path, host: host.unwrap_or(LoopHost::V4) })
 }
 
 pub fn validate_client(client_id: &str, client_secret: &str) -> Result<()> {
@@ -105,8 +120,14 @@ pub fn validate_client(client_id: &str, client_secret: &str) -> Result<()> {
     Ok(())
 }
 
-/// `state` anti-CSRF: 16 bytes aleatórios do sistema em hex.
-pub fn random_state() -> String {
+/// `state` anti-CSRF: 16 bytes aleatórios do gerador criptográfico do sistema, em hex.
+///
+/// v1.8.0: sem "fonte alternativa". Antes, se o `BCryptGenRandom` falhasse (e sempre
+/// fora do Windows), o `state` vinha de SHA-1(hora + PID + contador) — previsível
+/// para quem roda no mesmo computador. Agora a falha do gerador do sistema é erro e
+/// a conexão não começa (falhar fechado); fora do Windows o gerador é o
+/// `/dev/urandom` do sistema (nenhuma construção criptográfica própria).
+pub fn random_state() -> Result<String> {
     let mut buf = [0u8; 16];
     #[cfg(windows)]
     {
@@ -114,22 +135,17 @@ pub fn random_state() -> String {
         // SAFETY: buffer válido de 16 bytes; sem handle de algoritmo (RNG preferido do sistema).
         let st = unsafe { BCryptGenRandom(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
         if st != 0 {
-            tracing::warn!("BCryptGenRandom falhou ({st:#x}); usando fonte alternativa");
-            fallback_random(&mut buf);
+            bail!("o gerador aleatório do Windows falhou ({st:#x}); tente conectar de novo");
         }
     }
     #[cfg(not(windows))]
-    fallback_random(&mut buf);
-    buf.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn fallback_random(buf: &mut [u8; 16]) {
-    use sha1::{Digest, Sha1};
-    let mut h = Sha1::new();
-    h.update(crate::api::innertube::client::new_cpn());
-    h.update(format!("{:?}", Instant::now()));
-    h.update(std::process::id().to_le_bytes());
-    buf.copy_from_slice(&h.finalize()[..16]);
+    {
+        use std::io::Read;
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut buf))
+            .context("gerador aleatório do sistema indisponível")?;
+    }
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// O que fazer com uma requisição recebida no listener.
@@ -277,28 +293,44 @@ async fn handle(mut stream: TcpStream, lb: &Loopback, state: &str) -> Callback {
     verdict
 }
 
-/// Abre o(s) socket(s) do loopback. `localhost` tenta também `[::1]` (o navegador
-/// pode preferir IPv6); `127.0.0.1` é obrigatório.
-async fn bind(lb: &Loopback) -> Result<(TcpListener, Option<TcpListener>)> {
-    let v4 = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, lb.port))).await.map_err(|e| {
+/// Abre o(s) socket(s) do loopback no endereço do Redirect URI: `127.0.0.1` (só
+/// IPv4), `[::1]` (só IPv6, v1.8.0) ou `localhost` (IPv4 obrigatório + `[::1]` se
+/// houver, porque o navegador pode preferir IPv6). Sempre só loopback.
+async fn bind(lb: &Loopback) -> Result<(Option<TcpListener>, Option<TcpListener>)> {
+    let port = lb.port;
+    let fail = move |e: std::io::Error, addr: &str| {
         if e.kind() == std::io::ErrorKind::AddrInUse {
-            anyhow!("a porta {} já está em uso por outro programa; feche-o ou troque a porta do Redirect URI (aqui e no app do Nightbot)", lb.port)
+            anyhow!("a porta {port} já está em uso por outro programa; feche-o ou troque a porta do Redirect URI (aqui e no app do Nightbot)")
         } else {
-            anyhow!("não foi possível escutar em 127.0.0.1:{}: {e}", lb.port)
+            anyhow!("não foi possível escutar em {addr}:{port}: {e}")
         }
-    })?;
-    let v6 = if lb.localhost { TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, lb.port))).await.ok() } else { None };
-    Ok((v4, v6))
+    };
+    let v4 = || TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+    let v6 = || TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, port)));
+    match lb.host {
+        LoopHost::V4 => Ok((Some(v4().await.map_err(|e| fail(e, "127.0.0.1"))?), None)),
+        LoopHost::Localhost => Ok((Some(v4().await.map_err(|e| fail(e, "127.0.0.1"))?), v6().await.ok())),
+        LoopHost::V6 => {
+            let l = v6().await.map_err(|e| match e.kind() {
+                std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::Unsupported => anyhow!(
+                    "IPv6 indisponível neste computador: use o Redirect URI http://127.0.0.1:{port}/callback (aqui e no app do Nightbot)"
+                ),
+                _ => fail(e, "[::1]"),
+            })?;
+            Ok((None, Some(l)))
+        }
+    }
 }
 
 /// Espera o retorno válido no loopback (o socket fecha ao sair, com sucesso ou não).
-async fn wait_callback(v4: TcpListener, v6: Option<TcpListener>, lb: &Loopback, state: &str, timeout: Duration) -> Result<String> {
+async fn wait_callback(v4: Option<TcpListener>, v6: Option<TcpListener>, lb: &Loopback, state: &str, timeout: Duration) -> Result<String> {
+    ensure!(v4.is_some() || v6.is_some(), "nenhum endereço de loopback aberto");
     let deadline = tokio::time::sleep(timeout);
     tokio::pin!(deadline);
     loop {
         let accepted = tokio::select! {
             _ = &mut deadline => bail!("tempo esgotado esperando a autorização no navegador"),
-            r = v4.accept() => r,
+            r = async { v4.as_ref().expect("checado").accept().await }, if v4.is_some() => r,
             r = async { v6.as_ref().expect("checado").accept().await }, if v6.is_some() => r,
         };
         let Ok((stream, peer)) = accepted else { continue };
@@ -341,13 +373,13 @@ pub(crate) async fn connect_via(
     let redirect = validate_redirect(redirect_uri)?;
     let lb = loopback_of(&redirect)?;
     let client_id = client_id.trim();
-    let state = random_state();
+    let state = random_state()?;
     let url = authorize_url(authorize, client_id, &redirect, &state);
 
     // Socket aberto antes do navegador: o retorno nunca encontra a porta fechada.
     let (v4, v6) = bind(&lb).await?;
     open(&url).context("abrindo a autorização do Nightbot")?;
-    tracing::info!("autorização do Nightbot aberta no navegador; esperando o retorno em 127.0.0.1:{}", lb.port);
+    tracing::info!("autorização do Nightbot aberta no navegador; esperando o retorno na porta {} ({:?})", lb.port, lb.host);
     let mut code = wait_callback(v4, v6, &lb, &state, timeout).await?;
 
     let mut auth = NightbotAuth {
@@ -372,14 +404,16 @@ pub(crate) async fn connect_via(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn redirect_rules() {
         assert_eq!(
             loopback_of("http://127.0.0.1:48912/callback").unwrap(),
-            Loopback { port: 48912, path: "/callback".into(), localhost: false }
+            Loopback { port: 48912, path: "/callback".into(), host: LoopHost::V4 }
         );
-        assert!(loopback_of("http://localhost:53682/callback/").unwrap().localhost);
+        assert_eq!(loopback_of("http://localhost:53682/callback/").unwrap().host, LoopHost::Localhost);
+        assert_eq!(loopback_of("http://[::1]:53682/callback").unwrap().host, LoopHost::V6);
         assert_eq!(loopback_of("http://127.0.0.1:8080/").unwrap().path, "/");
         assert!(validate_redirect(crate::models::NIGHTBOT_REDIRECT).is_ok());
         for bad in [
@@ -478,7 +512,7 @@ mod tests {
 
     #[test]
     fn state_is_random_hex() {
-        let (a, b) = (random_state(), random_state());
+        let (a, b) = (random_state().unwrap(), random_state().unwrap());
         assert_eq!(a.len(), 32);
         assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(a, b);
@@ -509,5 +543,39 @@ mod tests {
         let e = rt.block_on(connect_via(&api, &open, AUTHORIZE_URL, Duration::from_millis(300), "cid", "s", &redirect)).unwrap_err();
         assert!(e.to_string().contains("tempo esgotado") && t0.elapsed() < Duration::from_secs(3), "{e}");
         std::net::TcpListener::bind(("127.0.0.1", port)).expect("porta liberada depois do prazo");
+    }
+
+    /// v1.8.0 (hipótese 2.3 confirmada): Redirect URI `http://[::1]:<porta>/…` era
+    /// aceito, mas o listener abria só `127.0.0.1` — o navegador voltava para `::1`,
+    /// encontrava a porta fechada e a conexão só terminava no prazo de 5 min. Agora
+    /// `[::1]` escuta em IPv6 (e nada em IPv4); `127.0.0.1` continua só IPv4.
+    #[test]
+    fn v18_ipv6_redirect_listens_where_the_browser_returns() {
+        let Ok(probe) = std::net::TcpListener::bind("[::1]:0") else {
+            println!("IPv6 de loopback indisponível nesta máquina: teste ignorado");
+            return;
+        };
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let lb = loopback_of(&format!("http://[::1]:{port}/callback")).unwrap();
+        let (v4, v6) = rt.block_on(bind(&lb)).expect("escuta em [::1]");
+        assert!(v4.is_none() && v6.is_some(), "só IPv6");
+        assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err(), "nada em IPv4 para um Redirect [::1]");
+        let browser = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let mut s = std::net::TcpStream::connect(("::1", port)).expect("o navegador alcança [::1]");
+            write!(s, "GET /callback?code=C6&state=s1 HTTP/1.1\r\nHost: [::1]:{port}\r\n\r\n").unwrap();
+            let mut out = String::new();
+            let _ = s.read_to_string(&mut out);
+            out
+        });
+        let code = rt.block_on(wait_callback(v4, v6, &lb, "s1", Duration::from_secs(5))).expect("retorno recebido");
+        assert_eq!(code, "C6");
+        assert!(browser.join().unwrap().starts_with("HTTP/1.1 200"));
+        // 127.0.0.1 continua só IPv4.
+        let lb4 = loopback_of(&format!("http://127.0.0.1:{port}/callback")).unwrap();
+        let (v4, v6) = rt.block_on(bind(&lb4)).unwrap();
+        assert!(v4.is_some() && v6.is_none());
     }
 }

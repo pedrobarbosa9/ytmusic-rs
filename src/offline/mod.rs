@@ -134,6 +134,48 @@ pub struct Offline {
     sem: Mutex<(u8, Arc<Semaphore>)>,
     state: Mutex<State>,
     repaint: Repaint,
+    /// v1.8.0: bytes reservados pelos downloads em andamento (ver [`Reservation`]).
+    reserved: Mutex<u64>,
+}
+
+/// v1.8.0: espaço do modo offline reservado por um download em andamento. Antes cada
+/// download conferia só o espaço já ocupado pelos arquivos **concluídos**: com 2–3
+/// downloads em paralelo perto do limite, todos passavam e o total estourava o teto.
+/// A reserva cresce até o tamanho anunciado (ou o que já chegou, sem
+/// `Content-Length`) e é devolvida ao sair — sucesso, erro ou cancelamento (`Drop`),
+/// depois de o arquivo concluído entrar no índice (nunca conta a menos).
+pub(crate) struct Reservation<'a> {
+    pool: &'a Mutex<u64>,
+    held: u64,
+}
+
+impl<'a> Reservation<'a> {
+    pub(crate) fn new(pool: &'a Mutex<u64>) -> Self {
+        Self { pool, held: 0 }
+    }
+
+    /// Garante `bytes` reservados se couberem em `free` (livre agora pelos arquivos
+    /// concluídos, sem contar as reservas). `false` = não cabe (nada muda).
+    pub(crate) fn grow(&mut self, bytes: u64, free: u64) -> bool {
+        if bytes <= self.held {
+            return true;
+        }
+        let mut r = self.pool.lock().unwrap_or_else(|p| p.into_inner());
+        let others = r.saturating_sub(self.held);
+        if others.saturating_add(bytes) > free {
+            return false;
+        }
+        *r = others + bytes;
+        self.held = bytes;
+        true
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        let mut r = self.pool.lock().unwrap_or_else(|p| p.into_inner());
+        *r = r.saturating_sub(self.held);
+    }
 }
 
 impl Offline {
@@ -159,6 +201,7 @@ impl Offline {
             sem: Mutex::new((n, Arc::new(Semaphore::new(usize::from(n))))),
             state: Mutex::new(State { settings, ..Default::default() }),
             repaint,
+            reserved: Mutex::new(0),
         })
     }
 
@@ -409,8 +452,12 @@ impl Offline {
         if let (Some(f), Some((_, _, ext))) = (convert, &old) {
             ensure!(ext != format_ext(f), "a faixa já está nesse formato");
         }
-        let room = (limit + old.as_ref().map_or(0, |o| o.0)).saturating_sub(self.store.offline_bytes());
-        ensure!(room > 0, "limite do modo offline atingido (ajuste em Configurações)");
+        // Livre pelos arquivos concluídos (na conversão, o antigo conta como livre);
+        // a reserva desconta os downloads em andamento (v1.8.0).
+        let old_size = old.as_ref().map_or(0, |o| o.0);
+        let free = || (limit + old_size).saturating_sub(self.store.offline_bytes());
+        let mut reservation = Reservation::new(&self.reserved);
+        ensure!(reservation.grow(1, free()), "limite do modo offline atingido (ajuste em Configurações)");
         let session = self.api.session();
         // AAC/M4A (Alta = 141/140, Média/Economia = 140) ou Opus/WebM (251/250/249).
         let opus = format == OfflineFormat::Opus;
@@ -427,7 +474,7 @@ impl Offline {
             _ => None,
         };
         let part = path.with_extension(format!("{ext}.part"));
-        let size = match download_file(self.api.http(), &resolved.url, &part, room, progress).await {
+        let size = match download_file(self.api.http(), &resolved.url, &part, &mut |bytes| reservation.grow(bytes, free()), progress).await {
             Ok(n) => n,
             Err(e) => {
                 let _ = std::fs::remove_file(&part);
@@ -562,12 +609,13 @@ fn clean_parts(dir: &std::path::Path) {
     }
 }
 
-/// Download por faixas `Range` para `path`; recusa se o total passar de `max_bytes`.
+/// Download por faixas `Range` para `path`. `room(n)` reserva espaço para `n` bytes
+/// (o total anunciado, ou o que já chegou sem `Content-Length`); `false` = recusa.
 async fn download_file(
     http: &reqwest::Client,
     url: &str,
     path: &std::path::Path,
-    max_bytes: u64,
+    room: &mut (dyn FnMut(u64) -> bool + Send),
     progress: &(AtomicU64, AtomicU64),
 ) -> Result<u64> {
     let mut file = std::fs::File::create(path).context("não foi possível criar o arquivo offline")?;
@@ -612,7 +660,7 @@ async fn download_file(
                 resp.content_length()
             };
             if let Some(t) = total {
-                ensure!(t <= max_bytes, "a faixa ({} MB) excede o espaço livre do modo offline", t / 1_048_576);
+                ensure!(room(t), "a faixa ({} MB) excede o espaço livre do modo offline", t / 1_048_576);
                 progress.1.store(t, Ordering::Relaxed);
             }
         }
@@ -631,7 +679,7 @@ async fn download_file(
         offset += bytes.len() as u64;
         progress.0.store(offset, Ordering::Relaxed);
         retries = 0;
-        ensure!(offset <= max_bytes, "a faixa excede o espaço livre do modo offline");
+        ensure!(total.is_some_and(|t| offset <= t) || room(offset), "a faixa excede o espaço livre do modo offline");
         if !partial {
             break;
         }
@@ -796,5 +844,69 @@ mod tests {
         let api = Arc::new(InnerTube::new(reqwest::Client::new(), "pt", "BR"));
         let _off = Offline::new(store.clone(), dir.0.clone(), api, Arc::new(Resolver::new(store)), rt.handle().clone(), Arc::new(|| {}));
         assert!(!dir.0.join("x.m4a.part").exists());
+    }
+
+    /// v1.8.0 (hipótese 2.8 confirmada): 3 downloads em paralelo perto do limite.
+    /// Antes cada um conferia só os arquivos concluídos (o espaço livre era o mesmo
+    /// para os três) e os três passavam: 9 KB num teto de 7 KB. Agora a reserva dos
+    /// que estão em andamento conta: dois cabem, o terceiro é recusado, a reserva
+    /// volta a zero e nada passa do teto. Servidor local com `Content-Range`.
+    #[test]
+    fn v18_parallel_downloads_respect_the_storage_limit() {
+        use std::io::{BufRead, BufReader, Write};
+        const SIZE: usize = 3000;
+        const LIMIT: u64 = 7000;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/a.m4a", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for s in listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut r = BufReader::new(s.try_clone().unwrap());
+                    loop {
+                        let mut l = String::new();
+                        if r.read_line(&mut l).unwrap_or(0) == 0 || l == "\r\n" {
+                            break;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(300)); // os três em andamento juntos
+                    let mut s = s;
+                    let _ = write!(s, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{SIZE}\r\nContent-Length: {SIZE}\r\nConnection: close\r\n\r\n", SIZE - 1);
+                    let _ = s.write_all(&[7u8; SIZE]);
+                });
+            }
+        });
+        let dir = tempdir::Dir::new();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(3).enable_all().build().unwrap();
+        let pool = Arc::new(Mutex::new(0u64));
+        let committed = Arc::new(AtomicU64::new(0));
+        let tasks: Vec<_> = (0..3)
+            .map(|i| {
+                let (pool, committed, url) = (pool.clone(), committed.clone(), url.clone());
+                let path = dir.0.join(format!("f{i}.m4a.part"));
+                rt.spawn(async move {
+                    let http = reqwest::Client::new();
+                    let progress = (AtomicU64::new(0), AtomicU64::new(0));
+                    let mut res = Reservation::new(&pool);
+                    let free = || LIMIT.saturating_sub(committed.load(Ordering::SeqCst));
+                    let r = download_file(&http, &url, &path, &mut |b| res.grow(b, free()), &progress).await;
+                    if let Ok(n) = &r {
+                        committed.fetch_add(*n, Ordering::SeqCst); // entra no índice antes de devolver a reserva
+                    }
+                    drop(res);
+                    r.map_err(|e| e.to_string())
+                })
+            })
+            .collect();
+        let results: Vec<Result<u64, String>> = tasks.into_iter().map(|t| rt.block_on(t).unwrap()).collect();
+        let ok = results.iter().filter(|r| r.is_ok()).count();
+        assert_eq!(ok, 2, "dois cabem, o terceiro é recusado: {results:?}");
+        assert!(results.iter().any(|r| r.as_ref().is_err_and(|e| e.contains("excede"))), "{results:?}");
+        assert!(committed.load(Ordering::SeqCst) <= LIMIT, "nunca passa do teto");
+        assert_eq!(*pool.lock().unwrap(), 0, "reservas devolvidas (sucesso e recusa)");
+        // Sem `Content-Length`/`Content-Range`, a reserva cresce com o que chega.
+        let mut res = Reservation::new(&pool);
+        assert!(res.grow(4000, 5000) && !res.grow(6000, 5000) && res.grow(3000, 5000));
+        drop(res);
+        assert_eq!(*pool.lock().unwrap(), 0);
     }
 }

@@ -134,7 +134,7 @@ fn nav_item(ui: &mut Ui, icon: &str, label: &str, open: bool, selected: bool, nb
             let bw = (galley.size().x + 10.0).max(20.0);
             let center = if open { pos2(rect.right() - 12.0 - bw / 2.0, rect.center().y) } else { icon_c + vec2(14.0, -10.0) };
             let r = egui::Rect::from_center_size(center, vec2(bw, 18.0));
-            p.rect_filled(r, 9, theme::accent());
+            p.rect_filled(r, 9, theme::accent_fill());
             p.galley(r.center() - galley.size() / 2.0, galley, theme::on_accent());
         }
     }

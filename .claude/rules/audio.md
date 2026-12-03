@@ -14,6 +14,8 @@ Detalhes: `docs/ai/technical-map.md` §2 (`audio/`), §3 (`PlayerCmd`, `PlayerEv
 - Extensões que fazem `match` em `PlayerEvent` precisam do braço `Finished`.
 - `PlayerEvent::Unavailable` (v1.5) só em `fail` e só para erro da faixa (`is_unavailable_error`), antes do `TrackChanged`/`Stopped` seguinte; nunca para rede/yt-dlp ausente. Falhas lembradas em `failed` não voltam por `Requests`/`PlayRequest`; `MAX_FAIL_STREAK` (3) falhas seguidas param com aviso (nada de rajada de yt-dlp).
 
+- v1.8.0: `PlayerCmd::Next` sem próxima **num item de Song Request** (`request`) = `end_queue` (para sem `Finished`, `ended`, `Stopped`); em faixa comum continua no-op. Nunca deixe "Pular"/"Bloquear" sem efeito no último pedido (ele entraria no pool pelo fim natural).
+
 ## Transições e pré-carga
 - Pré-carga da próxima faixa a ~20 s do fim (`PRELOAD_LEAD`); `warm_next` após 5 s; pré-resolução especulativa (`Prewarm`, até 2 ids, espera de 600 ms, a nova cancela a anterior) e `Resolver::dedup` (um yt-dlp por chave em voo).
 - Álbuns (`OLAK5uy_…`) tocam **gapless** sempre (fora do aleatório); playlists em ordem também, a menos que `crossfade_playlists` esteja ligado (v1.5). Crossfade só quando `crossfade_secs_for` pede: `crossfade_secs` > 0 (máx. 12) **e** (aleatório ligado, `playlist_id` `RD…` ou playlist com a opção), nunca com repetir faixa nem na fila avulsa sem origem. No decodificador, crossfade sem pedido na pré-carga não existe, e a janela é limitada à metade da faixa que sai (`crossfade_window_ms`).
@@ -23,6 +25,7 @@ Detalhes: `docs/ai/technical-map.md` §2 (`audio/`), §3 (`PlayerCmd`, `PlayerEv
 ## Formatos e plano B
 - Perfis de `format_for` (§7): Alta `774/141/251/140`, Média `251/140`, Economia `250/249/…`; só formatos progressivos e `DECODABLE`; nunca HE-AAC (itag 139); offline sempre AAC/M4A.
 - Fallback AAC-LC (`FALLBACK_FORMAT` 140, `aac_fallback`) **no máximo 1× por faixa**, só quando o stream escolhido falha na resolução, no download ou antes de 1 s de áudio decodificado.
+- v1.8.0: arquivo do PC (`local_path`) nunca passa por plano B AAC nem pela recuperação "resolver de novo"; o plano B de um arquivo **baixado** pula o offline e vai ao stream. `PreloadSlot.local` acompanha a faixa (selo Offline no gapless/crossfade e na "Próxima" pré-carregada).
 - Download quebrado nunca vira "formato não suportado": 3xx recusado, `Content-Type` HTML/texto ou tamanho 0 = erro do download; `open_track` devolve o erro do download.
 - yt-dlp sem cookies sempre com `--no-js-runtimes` (deno ao lado do exe troca o cliente para TVHTML → 403). Bugs de "funciona aqui" = reproduzir com os binários do pacote (`YTMUSIC_TEST_YTDLP`/`YTMUSIC_TEST_DENO`).
 

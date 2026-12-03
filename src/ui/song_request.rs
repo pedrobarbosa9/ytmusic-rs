@@ -264,7 +264,7 @@ pub fn queue_card(ui: &mut Ui, s: &Summary, out: &mut Vec<Action>) {
         });
         ui.add_space(6.0);
         let btn = egui::Button::new(egui::RichText::new(OPEN_SCREEN).font(theme::font(13.0)).color(theme::on_accent()))
-            .fill(theme::accent())
+            .fill(theme::accent_fill())
             .corner_radius(14)
             .min_size(vec2(0.0, 28.0));
         if ui.add(btn).on_hover_cursor(CursorIcon::PointingHand).clicked() {
@@ -336,7 +336,7 @@ fn disconnected(ui: &mut Ui, out: &mut Vec<Action>) {
         );
         ui.add_space(14.0);
         let btn = egui::Button::new(egui::RichText::new(CONNECT_CTA).font(theme::font(15.0)).color(theme::on_accent()))
-            .fill(theme::accent())
+            .fill(theme::accent_fill())
             .corner_radius(18)
             .min_size(vec2(0.0, 36.0));
         if ui.add(btn).on_hover_cursor(CursorIcon::PointingHand).clicked() {
@@ -433,7 +433,7 @@ fn controls(ui: &mut Ui, view: &PlayerView, nb: &NbStatus, catalog: bool, out: &
                 if !nb.active {
                     ui.add_space(6.0);
                     let btn = egui::Button::new(egui::RichText::new(RESUME).font(theme::font_bold(13.0)).color(theme::on_accent()))
-                        .fill(theme::accent())
+                        .fill(theme::accent_fill())
                         .corner_radius(14)
                         .min_size(vec2(0.0, 28.0));
                     let r = ui
@@ -490,7 +490,7 @@ pub fn badge_for(t: &Track) -> Option<&'static str> {
 }
 
 fn badge(ui: &mut Ui, text: &str, chat: bool) {
-    let (fill, color) = if chat { (theme::accent(), theme::on_accent()) } else { (theme::hover(), theme::text()) };
+    let (fill, color) = if chat { (theme::accent_fill(), theme::on_accent()) } else { (theme::hover(), theme::text()) };
     egui::Frame::new().fill(fill).corner_radius(4).inner_margin(egui::Margin::symmetric(6, 2)).show(ui, |ui| {
         ui.label(egui::RichText::new(text).font(theme::font_bold(12.0)).color(color));
     });
@@ -697,7 +697,7 @@ pub fn play_chat_action(view: &PlayerView, chat: &[usize], sr_on: bool) -> Optio
 
 fn play_chat_button(ui: &mut Ui, action: Action, out: &mut Vec<Action>) {
     let btn = egui::Button::new(egui::RichText::new(PLAY_CHAT).font(theme::font_bold(13.0)).color(theme::on_accent()))
-        .fill(theme::accent())
+        .fill(theme::accent_fill())
         .corner_radius(14)
         .min_size(vec2(0.0, 28.0));
     let resp = ui.add(btn).on_hover_text("Começa já pelo 1º pedido; os seguintes tocam em ordem").on_hover_cursor(CursorIcon::PointingHand);
@@ -924,3 +924,138 @@ fn pool_section(ui: &mut Ui, st: &mut SongRequestUi, thumbs: &mut ThumbCache, ti
         }
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::SongRequest;
+    use egui_kittest::Harness;
+
+    struct State {
+        view: PlayerView,
+        thumbs: ThumbCache,
+        width: f32,
+        themed: bool,
+        actions: Vec<Action>,
+    }
+
+    fn texts(shape: &egui::Shape, out: &mut Vec<(Rect, String)>) {
+        match shape {
+            egui::Shape::Text(t) => out.push((t.visual_bounding_rect(), t.galley.text().to_owned())),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+            _ => {}
+        }
+    }
+
+    /// Retângulo e rótulo/texto de um elemento desenhado.
+    type Rects = Vec<(Rect, String)>;
+
+    /// (botões de ação, textos do cartão) desenhados com a área central em `width` pontos.
+    fn measure(h: &mut Harness<'_, State>, width: f32) -> (Rects, Rects) {
+        h.state_mut().width = width;
+        h.run_steps(2);
+        fn buttons(node: egui_kittest::Node<'_>, out: &mut Vec<(Rect, String)>) {
+            use egui_kittest::kittest::NodeT;
+            let ak = node.accesskit_node();
+            if ak.role() == egui::accesskit::Role::Button && !ak.is_hidden() {
+                if let Some(b) = ak.bounding_box() {
+                    out.push((Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)), ak.label().unwrap_or_default()));
+                }
+            }
+            for c in node.children() {
+                buttons(c, out);
+            }
+        }
+        let mut ctrls = Vec::new();
+        buttons(h.root(), &mut ctrls);
+        let ppp = h.ctx.pixels_per_point();
+        let ctrls = ctrls
+            .into_iter()
+            .map(|(r, n)| (Rect::from_min_max((r.min.to_vec2() / ppp).to_pos2(), (r.max.to_vec2() / ppp).to_pos2()), n))
+            .filter(|(_, n)| [SKIP, SKIP_UNPOOL, BLOCK, LYRICS].contains(&n.as_str()))
+            .collect();
+        let mut t = Vec::new();
+        for cs in &h.output().shapes {
+            texts(&cs.shape, &mut t);
+        }
+        (ctrls, t)
+    }
+
+    fn harness(ppp: f32) -> Harness<'static, State> {
+        let rt = Box::leak(Box::new(tokio::runtime::Builder::new_current_thread().build().unwrap()));
+        let store = std::sync::Arc::new(crate::cache::store::Store::in_memory(1).unwrap());
+        let thumbs = ThumbCache::new(reqwest::Client::new(), rt.handle().clone(), store);
+        let track = Track {
+            video_id: "dQw4w9WgXcQ".into(),
+            title: "Um título de música bem comprido para ocupar a linha inteira do cartão".into(),
+            artist: "Artista com um nome razoavelmente longo".into(),
+            request: Some(SongRequest { id: "r1".into(), user: Some("espectador_com_nome_longo".into()), source: RequestSource::Queue }),
+            ..Default::default()
+        };
+        let mut view = PlayerView::default();
+        view.queue.set(vec![track], Some(0));
+        let state = State { view, thumbs, width: 900.0, themed: false, actions: Vec::new() };
+        Harness::builder().with_size(vec2(1700.0, 400.0)).with_pixels_per_point(ppp).build_ui_state(
+            |ui, s: &mut State| {
+                if !s.themed {
+                    crate::ui::theme::install(ui.ctx());
+                    s.themed = true;
+                    return;
+                }
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+                    let w = s.width;
+                    ui.allocate_ui(vec2(w, 300.0), |ui| {
+                        ui.set_width(w);
+                        now_playing(ui, &s.view, &mut s.thumbs, &mut s.actions);
+                    });
+                });
+            },
+            state,
+        )
+    }
+
+    /// v1.8.0 (hipótese 2.5 confirmada e medida): o cartão "Tocando agora" do Song
+    /// Request trocava para a linha única a partir de 700 pt reservando 470 pt para os
+    /// 4 botões, que medem mais que isso. Varre 420–1600 pt (passo 10) em 100%, 150%
+    /// e 200%: nenhum botão sobrepõe outro, o título/quem pediu, nem sai do cartão.
+    #[test]
+    fn v18_now_playing_card_never_overlaps_at_any_width() {
+        let mut problems = Vec::new();
+        for ppp in [1.0, 1.5, 2.0] {
+            let mut h = harness(ppp);
+            h.run_steps(2);
+            for w in (420..=1600).step_by(10).map(|w| w as f32) {
+                let (ctrls, texts) = measure(&mut h, w);
+                if std::env::var_os("YTM_LAYOUT_DEBUG").is_some() && [700.0, 900.0, 1200.0].contains(&w) {
+                    println!("{ppp}x {w}: botões {:?}", ctrls.iter().map(|(r, n)| format!("{n}@{:.0}-{:.0}", r.left(), r.right())).collect::<Vec<_>>());
+                    println!("    textos {:?}", texts.iter().map(|(r, t)| format!("{}@{:.0}-{:.0}", t.chars().take(14).collect::<String>(), r.left(), r.right())).collect::<Vec<_>>());
+                }
+                if ctrls.len() != 4 {
+                    problems.push(format!("{ppp}x {w}: {} botões visíveis", ctrls.len()));
+                    continue;
+                }
+                for (i, (a, na)) in ctrls.iter().enumerate() {
+                    if a.left() < -0.5 || a.right() > w + 0.5 {
+                        problems.push(format!("{ppp}x {w}: {na:?} fora do cartão ({:.0}..{:.0})", a.left(), a.right()));
+                    }
+                    for (b, nb) in &ctrls[i + 1..] {
+                        if a.intersect(*b).area() > 1.0 {
+                            problems.push(format!("{ppp}x {w}: {na:?} sobre {nb:?}"));
+                        }
+                    }
+                    for (t, s) in &texts {
+                        let own = s == na || [SKIP, SKIP_UNPOOL, BLOCK, LYRICS].contains(&s.as_str());
+                        if !own && a.intersect(*t).area() > 1.0 {
+                            problems.push(format!("{ppp}x {w}: {na:?} sobre o texto {:?}", s.chars().take(24).collect::<String>()));
+                        }
+                    }
+                }
+            }
+        }
+        if !problems.is_empty() {
+            println!("{} problemas; primeiros: {:#?}", problems.len(), &problems[..problems.len().min(12)]);
+        }
+        assert!(problems.is_empty(), "{} problemas (ex.: {:?})", problems.len(), problems.first());
+    }
+}
+

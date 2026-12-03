@@ -80,7 +80,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use super::api::{NbError, NightbotApi, QueueState};
 use super::moderation::{self, Rules};
 pub use super::provider::TokenSaver;
-use super::provider::{NightbotProvider, SongRequestProvider};
+use super::provider::{Finish, NightbotProvider, SongRequestProvider};
 use super::token::NightbotAuth;
 use crate::audio::controller::{PlayerEvent, Repaint};
 use crate::cache::store::Store;
@@ -101,6 +101,10 @@ pub const IGNORED_MAX: usize = 5;
 pub const IGNORED_TTL: Duration = Duration::from_secs(180);
 /// v1.7: pessoas lembradas pelo cooldown.
 const COOLDOWN_USERS_MAX: usize = 500;
+/// v1.8.0: ciclos de consulta em que o app ainda espera ver o pedido como música
+/// atual depois do `promote`+`skip` antes de concluir que o serviço não aceita.
+/// Nunca repete o `skip` nesse meio tempo (pularia o próprio pedido).
+const CLAIM_VERIFY_POLLS: u8 = 2;
 
 /// Comandos da UI. `A` = credencial do provedor (Nightbot: tokens OAuth).
 pub enum NbCmd<A = NightbotAuth> {
@@ -261,6 +265,8 @@ impl NightbotHandle {
             cleared: true,
             claim_pending: None,
             claim_off: false,
+            claim_verify: None,
+            idle_noticed: false,
             rules: Rules::from_settings(settings),
             accepted: VecDeque::new(),
             user_last: HashMap::new(),
@@ -321,13 +327,18 @@ pub enum Claim {
     Gone,
     /// A atual é o pedido de outra pessoa que ainda vai tocar aqui: não pula.
     Busy,
+    /// v1.8.0: o serviço está sem música atual (Nightbot: o player dele está fechado).
+    /// A API v1 não começa a fila — medido na conta real em 02/12/2026: `skip` sem
+    /// atual = 400 "no song currently playing", `play` = 200 sem efeito, pedido novo
+    /// não vira a atual sozinho. Nada a fazer: o pedido toca aqui e sai por `DELETE`.
+    Idle,
     /// Faz dele a atual: `promote` (se não é o 1º da fila) + `skip`.
     Take { promote: bool },
 }
 
-/// Decisão pura de [`Claim`]: a atual do serviço pode ser trocada quando está
-/// vazia, é do AutoDJ/playlist (sem quem pediu) ou já foi concluída pelo app
-/// (`done`, conclusão ainda não refletida no servidor).
+/// Decisão pura de [`Claim`]: a atual do serviço pode ser trocada quando é do
+/// AutoDJ/playlist (sem quem pediu) ou já foi concluída pelo app (`done`, conclusão
+/// ainda não refletida no servidor). Sem atual não há o que trocar ([`Claim::Idle`]).
 pub fn claim_plan(state: &QueueState, id: &str, done: &dyn Fn(&str) -> bool) -> Claim {
     if state.current.as_ref().is_some_and(|c| c.id == id) {
         return Claim::Already;
@@ -336,9 +347,26 @@ pub fn claim_plan(state: &QueueState, id: &str, done: &dyn Fn(&str) -> bool) -> 
         return Claim::Gone;
     };
     match &state.current {
+        None => Claim::Idle,
         Some(c) if c.user.is_some() && !done(&c.id) => Claim::Busy,
-        _ => Claim::Take { promote: pos != 0 },
+        Some(_) => Claim::Take { promote: pos != 0 },
     }
+}
+
+/// v1.8.0: resumo do estado do serviço para o log do "música atual" (sem nomes de
+/// quem pediu nem títulos): diagnostica o que o servidor fez com `promote`+`skip`.
+pub fn describe(state: &QueueState, id: &str) -> String {
+    let current = match &state.current {
+        None => "nenhuma".to_owned(),
+        Some(c) if c.id == id => "o pedido que toca aqui".to_owned(),
+        Some(c) if c.user.is_none() => "item do AutoDJ/playlist (sem quem pediu)".to_owned(),
+        Some(_) => "outro pedido do chat".to_owned(),
+    };
+    let place = match state.queue.iter().position(|q| q.id == id) {
+        Some(p) => format!("na fila em {}º de {}", p + 1, state.queue.len()),
+        None => format!("fora da fila ({} na fila)", state.queue.len()),
+    };
+    format!("atual = {current}; pedido {place}")
 }
 
 /// Sorteio do pool sem repetição: escolhe entre as músicas ainda não sorteadas
@@ -423,6 +451,13 @@ struct SyncTask<P: SongRequestProvider> {
     /// O serviço não aceitou marcar um pedido como atual nesta sessão: não tenta
     /// de novo (evita `promote`/`skip` inúteis a cada faixa).
     claim_off: bool,
+    /// v1.8.0: `promote`+`skip` feitos e a leitura logo depois ainda não mostrou o
+    /// pedido como atual: os próximos ciclos conferem (até [`CLAIM_VERIFY_POLLS`])
+    /// antes de desistir na sessão. Antes uma única leitura atrasada bastava para
+    /// desligar a música atual até reiniciar o app.
+    claim_verify: Option<(SongRequest, u8)>,
+    /// v1.8.0: aviso "serviço sem música atual" já mostrado nesta sessão (um só).
+    idle_noticed: bool,
     /// v1.7: cooldown por pessoa e anti-repetição.
     rules: Rules,
     /// v1.7: pedidos do chat já aprovados pela moderação (não são reavaliados).
@@ -512,6 +547,9 @@ impl<P: SongRequestProvider> SyncTask<P> {
         }
         if self.claim_pending.as_ref().is_some_and(|p| p.id == r.id) {
             self.claim_pending = None;
+        }
+        if self.claim_verify.as_ref().is_some_and(|(p, _)| p.id == r.id) {
+            self.claim_verify = None;
         }
         if self.reserve.as_ref().and_then(|x| x.request.as_ref()).is_some_and(|x| x.id == r.id) {
             self.reserve = None;
@@ -639,6 +677,7 @@ impl<P: SongRequestProvider> SyncTask<P> {
                 self.provider.disconnect().await;
                 self.pending_done.clear();
                 self.claim_pending = None;
+                self.claim_verify = None;
                 self.claim_off = false;
                 self.clear_player();
                 self.set_status(|st| {
@@ -662,6 +701,9 @@ impl<P: SongRequestProvider> SyncTask<P> {
                 }
                 if self.claim_pending.as_ref().is_some_and(|p| p.id == r.id) {
                     self.claim_pending = None;
+                }
+                if self.claim_verify.as_ref().is_some_and(|(p, _)| p.id == r.id) {
+                    self.claim_verify = None;
                 }
                 self.mark_done(&r.id);
                 self.complete(r).await;
@@ -925,14 +967,22 @@ impl<P: SongRequestProvider> SyncTask<P> {
                         return;
                     }
                 }
+                // O `skip` que concluiu o anterior já fez o 1º da fila de lá virar a
+                // música atual (o "Next Song"): guardado para o pedido novo não levar
+                // um segundo `skip` (com uma leitura atrasada da fila, ele pularia o
+                // próprio pedido que acabou de virar a atual).
+                let mut advanced_to = None;
                 if let Some(prev) = self.playing.take() {
                     if new.as_ref().is_some_and(|n| n.id == prev.id) {
                         self.playing = Some(prev); // mesma faixa (repetir/Música↔Vídeo)
                         return;
                     }
-                    self.complete(prev).await;
+                    if let Some(Finish::Skipped { head }) = self.complete(prev).await {
+                        advanced_to = head;
+                    }
                 }
                 self.claim_pending = None;
+                self.claim_verify = None;
                 if let Some(n) = &new {
                     if is_local_reserve(n) {
                         // Reserva/pool consumido ao começar: o próximo ciclo escolhe outra.
@@ -947,7 +997,15 @@ impl<P: SongRequestProvider> SyncTask<P> {
                 // Pedido da fila do chat começou aqui: vira a música atual do Nightbot
                 // (painel e `!songs current`), depois de concluir o anterior.
                 if let Some(n) = new.filter(|n| n.source == RequestSource::Queue && is_chat_request(n)) {
-                    self.claim(n).await;
+                    if advanced_to.as_deref() == Some(n.id.as_str()) {
+                        if !self.claim_off && self.active {
+                            tracing::info!("o skip do pedido anterior já fez deste a música atual no {}: só confiro", self.provider.name());
+                            self.claim_verify = Some((n, 0));
+                            self.poll_soon();
+                        }
+                    } else {
+                        self.claim(n).await;
+                    }
                 }
             }
             PlayerEvent::Unavailable(t) => self.on_unavailable(*t).await,
@@ -956,6 +1014,7 @@ impl<P: SongRequestProvider> SyncTask<P> {
                 // começa) ou timer "fim da faixa" (parar é o que o usuário quer).
                 self.pool_rescue = None;
                 self.claim_pending = None;
+                self.claim_verify = None;
                 if let Some(prev) = self.playing.take() {
                     self.complete(prev).await;
                 }
@@ -999,11 +1058,17 @@ impl<P: SongRequestProvider> SyncTask<P> {
                 self.backoff = Duration::ZERO;
                 self.rate_until = None;
                 self.next_poll = Instant::now() + self.poll;
-                // Pedidos acima do limite de duração: pulados também no serviço.
+                self.verify_claim(&state);
+                // Pedidos acima do limite de duração: pulados também no serviço. v1.8.0:
+                // o que **já toca** aqui termina (como na blacklist): baixar o limite no
+                // meio dele fazia o `skip` avançar o Nightbot para o próximo pedido com
+                // este ainda tocando no app.
+                let playing = self.playing.as_ref().map(|p| p.id.clone());
                 let long: Vec<SongRequest> = plan(&state, self.fallback, &|id| self.is_done(id))
                     .into_iter()
                     .filter(|t| too_long(t.duration, self.max_len))
                     .filter_map(|t| t.request)
+                    .filter(|r| playing.as_ref() != Some(&r.id))
                     .collect();
                 for r in long {
                     tracing::info!("pedido acima do limite de duração pulado");
@@ -1162,8 +1227,10 @@ impl<P: SongRequestProvider> SyncTask<P> {
             Claim::Already => return,
             Claim::Gone => return tracing::debug!("pedido tocando já saiu da fila do {name}"),
             Claim::Busy => return tracing::info!("{name} tem outro pedido como atual: o que toca aqui fica na fila de lá"),
+            Claim::Idle => return self.claim_idle(),
             Claim::Take { promote } => promote,
         };
+        tracing::info!("{name} antes de marcar o pedido como atual: {}", describe(&state, &r.id));
         if let Err(e) = self.provider.make_current(&r.id, promote).await {
             return self.claim_failed(r, e);
         }
@@ -1171,22 +1238,75 @@ impl<P: SongRequestProvider> SyncTask<P> {
             Ok(s) if s.current.as_ref().is_some_and(|c| c.id == r.id) => {
                 tracing::info!("pedido marcado como música atual no {name}");
             }
-            Ok(_) => {
-                // O servidor não fez dele a atual (comportamento não documentado na
-                // API v1): não insiste nesta sessão. O pedido segue tocando aqui e é
-                // concluído no fim como antes.
-                self.claim_off = true;
-                tracing::warn!("{name} não marcou o pedido como música atual; tentativa desligada nesta sessão");
-                self.notice(format!("O {name} não aceitou mostrar o pedido como música atual (o !songs current pode não mostrar a faixa)"));
+            Ok(s) => {
+                // v1.8.0: ainda não aparece como atual. Antes isto desligava a tentativa
+                // na sessão na hora — uma leitura atrasada bastava. Agora os próximos
+                // ciclos conferem (sem repetir o `skip`) antes de desistir.
+                tracing::info!("{name} logo depois de promote+skip: {} (confiro nos próximos ciclos)", describe(&s, &r.id));
+                self.claim_verify = Some((r, 0));
             }
-            Err(e) => tracing::debug!("conferir a música atual no {name}: {e}"),
+            Err(e) => {
+                tracing::debug!("conferir a música atual no {name}: {e}");
+                self.claim_verify = Some((r, 0));
+            }
         }
         let soon = Instant::now() + Duration::from_secs(1);
         self.next_poll = self.rate_until.map_or(soon, |t| t.max(soon));
     }
 
+    /// v1.8.0: confere no ciclo de consulta se o pedido que toca virou a música
+    /// atual do serviço depois do `promote`+`skip`. Só desiste (aviso + tentativa
+    /// desligada na sessão) quando o serviço continua sem mostrá-lo em
+    /// [`CLAIM_VERIFY_POLLS`] ciclos seguidos.
+    fn verify_claim(&mut self, state: &QueueState) {
+        let Some((r, n)) = self.claim_verify.take() else { return };
+        if !self.playing.as_ref().is_some_and(|p| p.id == r.id) {
+            return;
+        }
+        let name = self.provider.name();
+        if state.current.as_ref().is_some_and(|c| c.id == r.id) {
+            tracing::info!("pedido confirmado como música atual no {name} (no {}º ciclo depois do skip)", n + 1);
+            return;
+        }
+        if !state.queue.iter().any(|q| q.id == r.id) {
+            // Saiu da fila de lá (moderador, painel): nada a afirmar sobre o serviço.
+            tracing::info!("pedido que toca saiu da fila do {name} antes de virar a atual: {}", describe(state, &r.id));
+            return;
+        }
+        if n + 1 < CLAIM_VERIFY_POLLS {
+            self.claim_verify = Some((r, n + 1));
+            return;
+        }
+        // O serviço não fez dele a atual (comportamento não documentado na API v1):
+        // não insiste nesta sessão. O pedido segue tocando aqui e é concluído no fim
+        // como antes (`DELETE`, por ainda estar na fila de lá).
+        self.claim_off = true;
+        tracing::warn!("{name} não marcou o pedido como música atual ({}); tentativa desligada nesta sessão", describe(state, &r.id));
+        self.notice(format!("O {name} não aceitou mostrar o pedido como música atual (o !songs current pode não mostrar a faixa)"));
+    }
+
+    /// v1.8.0: serviço sem música atual ([`Claim::Idle`]; Nightbot com o player
+    /// fechado). A causa-raiz do "o Nightbot não recebe a música atual": antes o app
+    /// mandava `promote`+`skip`, o `skip` voltava 400 e a tentativa era desligada na
+    /// sessão inteira sem aviso — nem abrindo o player depois ela voltava. Agora:
+    /// nenhuma chamada, um aviso por sessão e **sem** `claim_off` (com o player aberto,
+    /// há uma atual e o próximo pedido volta a ser marcado).
+    fn claim_idle(&mut self) {
+        let name = self.provider.name();
+        tracing::info!("{name} sem música atual (player dele fechado): a API não deixa marcar o pedido como atual");
+        if !self.idle_noticed {
+            self.idle_noticed = true;
+            self.notice(format!(
+                "{name} sem música atual: com o player dele fechado, a API não deixa o app definir uma (o !songs current não mostra esta faixa)"
+            ));
+        }
+    }
+
     /// Falha ao marcar o pedido como atual: rede/429/5xx = de novo no próximo
-    /// ciclo (enquanto ele tocar); token = conta quebrada; recusa 4xx = desliga na sessão.
+    /// ciclo (enquanto ele tocar); token = conta quebrada; 404 = o pedido saiu da fila
+    /// entre a leitura e o `promote` (nada a fazer); 400 = a atual acabou entre a
+    /// leitura e o `skip` ("no song currently playing": como [`Claim::Idle`]); outra
+    /// recusa 4xx = desliga na sessão.
     fn claim_failed(&mut self, r: SongRequest, e: NbError) {
         let name = self.provider.name();
         match e {
@@ -1202,6 +1322,13 @@ impl<P: SongRequestProvider> SyncTask<P> {
                 tracing::debug!("marcar o pedido como atual no {name}: {e}; tento no próximo ciclo");
                 self.claim_pending = Some(r);
             }
+            // v1.8.0: antes desligava a música atual na sessão inteira por uma corrida
+            // com um moderador que removeu o pedido no painel.
+            NbError::Status(404, _) => tracing::info!("pedido saiu da fila do {name} antes de virar a atual ({e})"),
+            NbError::Status(400, _) => {
+                tracing::info!("marcar o pedido como atual no {name}: {e}");
+                self.claim_idle();
+            }
             NbError::Status(..) => {
                 self.claim_off = true;
                 tracing::warn!("marcar o pedido como atual no {name}: {e}; tentativa desligada nesta sessão");
@@ -1216,20 +1343,24 @@ impl<P: SongRequestProvider> SyncTask<P> {
     /// silêncio — sem conta pronta, sem conexão, 429 ou 5xx = conclusão adiada (refeita
     /// no início de cada ciclo, com aviso); recusa definitiva = aviso para remover no
     /// painel do Nightbot.
-    async fn complete(&mut self, r: SongRequest) {
+    async fn complete(&mut self, r: SongRequest) -> Option<Finish> {
         self.mark_done(&r.id);
         if is_local_reserve(&r) {
-            return;
+            return None;
         }
         if self.rate_limited() || !self.provider.ready() {
             self.defer(r);
-            return;
+            return None;
         }
         // Token recusado no meio do caminho: o provedor renova uma vez e refaz.
         let result = self.provider.finish(&r.id).await;
         let name = self.provider.name();
+        let done = match &result {
+            Ok(f) => Some(f.clone()),
+            Err(_) => None,
+        };
         match result {
-            Ok(()) => tracing::info!("pedido do {name} concluído"),
+            Ok(f) => tracing::info!("pedido do {name} concluído ({f:?})"),
             Err(NbError::Unauthorized) => {
                 self.mark_broken();
                 self.defer(r);
@@ -1257,6 +1388,7 @@ impl<P: SongRequestProvider> SyncTask<P> {
         // A fila mudou: atualiza logo (respeitando um 429).
         let soon = Instant::now() + Duration::from_secs(1);
         self.next_poll = self.rate_until.map_or(soon, |t| t.max(soon));
+        done
     }
 
     fn defer(&mut self, r: SongRequest) {
@@ -1289,15 +1421,18 @@ mod tests {
         assert_eq!(claim_plan(&st, &b2, &never), Claim::Busy, "nunca pula a atual de outra pessoa");
         assert_eq!(claim_plan(&st, &b2, &|id| id == a1), Claim::Take { promote: false }, "atual já concluída aqui");
         assert_eq!(claim_plan(&st, "sumiu", &never), Claim::Gone);
+        // v1.8.0: sem atual (player do Nightbot fechado) a API não começa a fila: nada a fazer.
         st.current = None;
-        assert_eq!(claim_plan(&st, &b2, &never), Claim::Take { promote: false });
-        assert_eq!(claim_plan(&st, &other, &never), Claim::Take { promote: true }, "fora do topo: promove antes");
+        assert_eq!(claim_plan(&st, &b2, &never), Claim::Idle);
+        assert_eq!(claim_plan(&st, &other, &never), Claim::Idle);
+        assert_eq!(claim_plan(&st, "sumiu", &never), Claim::Gone);
         // AutoDJ (sem quem pediu) não é pedido de ninguém: pode ser trocado.
         let mut autodj = st.queue[0].clone();
         autodj.id = "autodj".into();
         autodj.user = None;
         st.current = Some(autodj);
         assert_eq!(claim_plan(&st, &b2, &never), Claim::Take { promote: false });
+        assert_eq!(claim_plan(&st, &other, &never), Claim::Take { promote: true }, "fora do topo: promove antes");
     }
 
     #[test]
