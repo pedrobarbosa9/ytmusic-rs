@@ -762,6 +762,56 @@ pub fn icon_button(ui: &mut Ui, icon: &str, size: f32, enabled: bool) -> Respons
     }
     let color = if enabled { theme::text() } else { theme::disabled() };
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon, theme::font(size), color);
+    focus_ring(ui, &resp, rect.center(), side / 2.0);
+    if enabled {
+        hover_cursor(resp)
+    } else {
+        resp
+    }
+}
+
+/// v1.8.1: anel de foco do teclado (Tab) nos botões redondos desenhados à mão —
+/// o egui só desenha foco nos widgets dele. Cor do texto: visível em todo tema.
+pub fn focus_ring(ui: &Ui, resp: &Response, center: Pos2, radius: f32) {
+    if resp.has_focus() {
+        ui.painter().circle_stroke(center, radius - 1.0, egui::Stroke::new(2.0_f32, theme::text()));
+    }
+}
+
+/// v1.8.1: Reproduzir/Pausar em destaque — círculo preenchido com a cor do texto
+/// e o símbolo em `on_light` (a linguagem do [`pill`] principal: branco no escuro,
+/// quase preto no Claro, branco com preto no Alto Contraste). Símbolos vetoriais
+/// (centralizados de verdade, sem depender do glifo da fonte). O mouse por cima
+/// cresce o círculo ~6% (animação de ~0,08 s do egui, só enquanto muda); pressionado
+/// escurece. Nome acessível segue o estado ("Pausar"/"Reproduzir").
+pub fn play_button(ui: &mut Ui, playing: bool, diameter: f32, enabled: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(diameter, diameter), if enabled { Sense::click() } else { Sense::hover() });
+    let name = if playing { "Pausar" } else { "Reproduzir" };
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, name));
+    let grow = ui.ctx().animate_bool_responsive(resp.id.with("grow"), enabled && resp.hovered());
+    let r = diameter / 2.0 * (0.94 + 0.06 * grow);
+    let fill = match (enabled, resp.is_pointer_button_down_on()) {
+        (false, _) => theme::disabled(),
+        (true, true) => theme::text().gamma_multiply(0.8),
+        (true, false) => theme::text(),
+    };
+    let c = rect.center();
+    let p = ui.painter();
+    p.circle_filled(c, r, fill);
+    let glyph = theme::on_light();
+    let s = diameter * 0.2;
+    if playing {
+        for dx in [-0.45, 0.45] {
+            let bar = Rect::from_center_size(pos2(c.x + dx * s, c.y), vec2(s * 0.5, s * 1.9));
+            p.rect_filled(bar, 1, glyph);
+        }
+    } else {
+        // Triângulo levemente à direita: o centro óptico de um "play" fica no baricentro.
+        let x = c.x + s * 0.18;
+        let tri = vec![pos2(x - s * 0.75, c.y - s), pos2(x + s, c.y), pos2(x - s * 0.75, c.y + s)];
+        p.add(egui::Shape::convex_polygon(tri, glyph, egui::Stroke::NONE));
+    }
+    focus_ring(ui, &resp, c, diameter / 2.0 + 3.0);
     if enabled {
         hover_cursor(resp)
     } else {

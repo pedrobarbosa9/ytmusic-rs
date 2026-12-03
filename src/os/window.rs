@@ -124,6 +124,54 @@ pub fn show_window(ctx: &egui::Context, activate: bool) {
     ctx.request_repaint();
 }
 
+/// Tamanho do mini-player (pontos lógicos).
+pub const MINI_SIZE: [f32; 2] = [420.0, 132.0];
+/// Mínimo do mini-player (pontos lógicos).
+pub const MINI_MIN: [f32; 2] = [320.0, 112.0];
+/// Mínimo da janela completa (pontos lógicos).
+pub const FULL_MIN: [f32; 2] = [900.0, 560.0];
+/// Janela completa quando o tamanho anterior não é conhecido (ou era o maximizado).
+pub const FULL_DEFAULT: [f32; 2] = [1200.0, 740.0];
+
+/// Comandos da troca janela completa ↔ mini-player, na ordem em que o egui os aplica.
+///
+/// v1.8.1 (causa-raiz do "mini-player com a barra de título mais larga que o
+/// conteúdo"): `InnerSize`/`MinInnerSize` viram só `SetWindowPos` no winit 0.30, que
+/// **não restaura** uma janela maximizada — e o `pending_rect` do app também é um
+/// `SetWindowPos`. A janela ficava com `WS_MAXIMIZE` e o tamanho do mini-player: o
+/// Windows desenha a moldura de janela maximizada (sem cantos arredondados, com as
+/// bordas de 8 px de cada lado e embaixo, que na maximizada ficam fora da tela),
+/// então a barra de título ocupava 616 px e o conteúdo 600 px (medido a 100%,
+/// `live_window_mini_from_maximized`); sem geometria salva do mini, ele abria do
+/// tamanho da tela. Só acontecia quando a janela completa estava maximizada (ou
+/// o mini-player tinha sido maximizado pela moldura), por isso parecia aleatório.
+/// Correção: `maximized` = estado do Windows agora → restaura **antes** de mudar
+/// o tamanho; `maximize_after` maximiza de novo ao voltar (o app só manda quando
+/// não há geometria salva para aplicar antes; com ela, maximiza depois do
+/// `SetWindowPos`, senão o mesmo problema voltaria).
+pub fn mini_transition(on: bool, maximized: bool, on_top: bool, full: egui::Vec2, maximize_after: bool) -> Vec<egui::ViewportCommand> {
+    use egui::{ViewportCommand as Cmd, WindowLevel};
+    let mut cmds = Vec::new();
+    if maximized {
+        cmds.push(Cmd::Maximized(false));
+    }
+    if on {
+        cmds.push(Cmd::MinInnerSize(MINI_MIN.into()));
+        cmds.push(Cmd::InnerSize(MINI_SIZE.into()));
+        if on_top {
+            cmds.push(Cmd::WindowLevel(WindowLevel::AlwaysOnTop));
+        }
+    } else {
+        cmds.push(Cmd::WindowLevel(WindowLevel::Normal));
+        cmds.push(Cmd::MinInnerSize(FULL_MIN.into()));
+        cmds.push(Cmd::InnerSize(full.max(FULL_MIN.into())));
+        if maximize_after {
+            cmds.push(Cmd::Maximized(true));
+        }
+    }
+    cmds
+}
+
 /// Mini-player ativo (a geometria salva no "Sair" da bandeja vai para a chave certa).
 static MINI: AtomicBool = AtomicBool::new(false);
 /// Opacidade aplicada (255 = opaca, sem `WS_EX_LAYERED`).
@@ -264,6 +312,48 @@ pub fn set_opacity(alpha: u8) {
     }
 }
 
+/// Maximizada agora, pelo Win32 (`IsZoomed`); `None` sem janela (testes headless).
+/// v1.8.1: o estado do Windows, não o do egui (que só chega no frame seguinte).
+pub fn is_maximized() -> Option<bool> {
+    #[cfg(windows)]
+    if let Some(h) = hwnd() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::IsZoomed;
+        // SAFETY: HWND da nossa janela; chamada sem ponteiros.
+        return Some(unsafe { IsZoomed(h as _) != 0 });
+    }
+    None
+}
+
+/// v1.8.1 (diagnóstico do `--shots`): retângulo da janela, tamanho do cliente
+/// (pixels físicos), `IsZoomed` e o bit `WS_MAXIMIZE` do estilo. Numa janela normal
+/// do Windows 11 a janela é 16 px mais larga que o cliente (bordas invisíveis de
+/// redimensionamento); isso é a moldura, não defeito.
+pub fn frame_report() -> Option<String> {
+    #[cfg(windows)]
+    if let Some(h) = hwnd() {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowLongPtrW, GetWindowRect, IsIconic, IsZoomed, GWL_STYLE, WS_MAXIMIZE};
+        let (mut w, mut c) = (RECT { left: 0, top: 0, right: 0, bottom: 0 }, RECT { left: 0, top: 0, right: 0, bottom: 0 });
+        // SAFETY: HWND da nossa janela; RECTs locais graváveis.
+        let (zoomed, iconic, style) = unsafe {
+            GetWindowRect(h as _, &mut w);
+            GetClientRect(h as _, &mut c);
+            (IsZoomed(h as _) != 0, IsIconic(h as _) != 0, GetWindowLongPtrW(h as _, GWL_STYLE))
+        };
+        let max_style = style & WS_MAXIMIZE as isize != 0;
+        return Some(format!(
+            "janela ({},{}) {}x{} | cliente {}x{} | zoomed={zoomed} WS_MAXIMIZE={max_style} iconic={iconic}",
+            w.left,
+            w.top,
+            w.right - w.left,
+            w.bottom - w.top,
+            c.right,
+            c.bottom
+        ));
+    }
+    None
+}
+
 /// Minimizada (ícone na barra de tarefas)?
 pub fn is_minimized() -> bool {
     #[cfg(windows)]
@@ -338,6 +428,240 @@ mod tests {
         // Monitor à esquerda do principal (coordenadas negativas).
         assert_eq!(fit_rect([-1900, 0, 1216, 1200], [-1920, 0, 1920, 1040]), [-1900, 0, 1216, 1040]);
         assert_eq!(fit_rect([1, 2, 3, 4], [0, 0, 0, 0]), [1, 2, 3, 4], "área inválida: não mexe");
+    }
+
+    /// v1.8.1: com a janela maximizada, restaurar vem ANTES de qualquer mudança de
+    /// tamanho (ida e volta); maximizar de novo vem por último, depois do tamanho.
+    #[test]
+    fn v181_mini_transition_restores_before_resizing() {
+        use egui::{ViewportCommand as Cmd, WindowLevel};
+        let full = egui::vec2(1500.0, 900.0);
+        let normal = mini_transition(true, false, true, full, false);
+        assert_eq!(
+            normal,
+            vec![Cmd::MinInnerSize(MINI_MIN.into()), Cmd::InnerSize(MINI_SIZE.into()), Cmd::WindowLevel(WindowLevel::AlwaysOnTop)],
+            "janela normal: como antes da v1.8.1"
+        );
+        let from_max = mini_transition(true, true, false, full, false);
+        assert_eq!(from_max.first(), Some(&Cmd::Maximized(false)), "restaura primeiro: {from_max:?}");
+        assert!(!from_max.contains(&Cmd::WindowLevel(WindowLevel::AlwaysOnTop)), "sem 'sempre no topo' se desligado");
+        let back = mini_transition(false, false, true, full, true);
+        assert_eq!(
+            back,
+            vec![Cmd::WindowLevel(WindowLevel::Normal), Cmd::MinInnerSize(FULL_MIN.into()), Cmd::InnerSize(full), Cmd::Maximized(true)],
+            "volta: tamanho normal e só então maximiza"
+        );
+        // Mini-player maximizado pela moldura e volta à completa: restaura antes também.
+        let back_max = mini_transition(false, true, true, egui::vec2(100.0, 100.0), false);
+        assert_eq!(back_max.first(), Some(&Cmd::Maximized(false)));
+        assert!(back_max.contains(&Cmd::InnerSize(FULL_MIN.into())), "nunca menor que o mínimo da janela completa");
+        assert!(!back_max.contains(&Cmd::Maximized(true)));
+    }
+
+    /// v1.8.1, janela REAL (eframe + glow como o app, mas oculta pelo DWM: nada
+    /// aparece na tela). Reproduz o mini-player aberto com a janela maximizada pelo
+    /// caminho antigo (só tamanho + `SetWindowPos` da geometria salva) e pelo novo
+    /// ([`mini_transition`]), e a volta para a janela maximizada. Mede janela,
+    /// cliente, moldura composta pelo DWM (`DWMWA_EXTENDED_FRAME_BOUNDS`) e o estado.
+    /// `cargo test live_window_mini_from_maximized -- --ignored --nocapture`
+    /// (cria um event loop do winit: rode sozinho, nunca junto de outro teste de janela).
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "janela real do Windows"]
+    fn live_window_mini_from_maximized() {
+        use eframe::egui::ViewportCommand as Cmd;
+        use egui_winit::winit::platform::windows::EventLoopBuilderExtWindows;
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+        #[link(name = "dwmapi")]
+        extern "system" {
+            fn DwmGetWindowAttribute(h: isize, attr: u32, out: *mut core::ffi::c_void, size: u32) -> i32;
+            fn DwmSetWindowAttribute(h: isize, attr: u32, v: *const core::ffi::c_void, size: u32) -> i32;
+        }
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetDpiForWindow(h: isize) -> u32;
+        }
+        const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
+        const DWMWA_CLOAK: u32 = 13;
+
+        #[derive(Debug, Clone, Copy, Default)]
+        struct M {
+            win: [i32; 4],
+            frame: [i32; 4],
+            client: [i32; 2],
+            zoomed: bool,
+            max_style: bool,
+            normal: [i32; 4],
+        }
+        fn measure(h: isize) -> M {
+            let r = |r: RECT| [r.left, r.top, r.right - r.left, r.bottom - r.top];
+            // SAFETY: HWND da janela do teste; estruturas locais com tamanho correto.
+            unsafe {
+                let (mut w, mut c, mut f) = (std::mem::zeroed::<RECT>(), std::mem::zeroed::<RECT>(), std::mem::zeroed::<RECT>());
+                GetWindowRect(h as _, &mut w);
+                GetClientRect(h as _, &mut c);
+                DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut f as *mut _ as _, 16);
+                let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
+                wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+                GetWindowPlacement(h as _, &mut wp);
+                M {
+                    win: r(w),
+                    frame: r(f),
+                    client: [c.right, c.bottom],
+                    zoomed: IsZoomed(h as _) != 0,
+                    max_style: GetWindowLongPtrW(h as _, GWL_STYLE) & WS_MAXIMIZE as isize != 0,
+                    normal: r(wp.rcNormalPosition),
+                }
+            }
+        }
+
+        const TITLE: &str = "ytm-geom-v181";
+        // Geometrias "salvas" em pixels físicos, derivadas da escala da janela (o
+        // teste vale a 100%, 125%, 150%… sem depender do monitor desta máquina):
+        // mini = 600 × ~130 pt de cliente (acima do mínimo do mini-player); completa =
+        // o próprio retângulo normal inicial deslocado (sempre dentro do monitor).
+        #[derive(Clone, Copy)]
+        struct Saved {
+            mini: [i32; 4],
+            main: [i32; 4],
+            dpi: u32,
+        }
+        struct Probe {
+            hwnd: isize,
+            step: usize,
+            at: Instant,
+            out: Arc<Mutex<Vec<(&'static str, M)>>>,
+            saved: Arc<Mutex<Saved>>,
+        }
+        impl eframe::App for Probe {
+            fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+                let ctx = ui.ctx().clone();
+                egui::CentralPanel::default().show(ui, |ui| ui.label("geometria"));
+                ctx.request_repaint_after(Duration::from_millis(30));
+                if self.hwnd == 0 {
+                    let t: Vec<u16> = TITLE.encode_utf16().chain([0]).collect();
+                    // SAFETY: título terminado em zero; o cloak só esconde a janela do teste.
+                    unsafe {
+                        self.hwnd = FindWindowW(std::ptr::null(), t.as_ptr()) as isize;
+                        let on: i32 = 1;
+                        DwmSetWindowAttribute(self.hwnd, DWMWA_CLOAK, &on as *const _ as _, 4);
+                    }
+                    self.at = Instant::now();
+                    return;
+                }
+                if self.at.elapsed() < Duration::from_millis(400) {
+                    return;
+                }
+                self.at = Instant::now();
+                let h = self.hwnd;
+                let zoomed = || unsafe { IsZoomed(h as _) != 0 };
+                let rec = |label| self.out.lock().unwrap().push((label, measure(h)));
+                let (saved_mini, saved_main) = {
+                    let s = self.saved.lock().unwrap();
+                    (s.mini, s.main)
+                };
+                match self.step {
+                    0 => {
+                        // SAFETY: HWND da janela do teste; chamada sem ponteiros.
+                        let dpi = unsafe { GetDpiForWindow(h) }.max(96);
+                        let k = dpi as f32 / 96.0;
+                        let n = measure(h).win;
+                        *self.saved.lock().unwrap() = Saved {
+                            mini: [n[0] + 40, n[1] + 60, (616.0 * k).round() as i32, (172.0 * k).round() as i32],
+                            main: [n[0] + 20, n[1] + 20, n[2], n[3]],
+                            dpi,
+                        };
+                        ctx.send_viewport_cmd(Cmd::Maximized(true));
+                    }
+                    1 => rec("completa maximizada"),
+                    // Caminho antigo (v1.8.0): só os comandos de tamanho.
+                    2 => {
+                        for c in mini_transition(true, false, true, egui::Vec2::ZERO, false) {
+                            ctx.send_viewport_cmd(c);
+                        }
+                    }
+                    3 => set(h, saved_mini),
+                    4 => rec("ANTIGO mini + geometria salva"),
+                    5 => {
+                        ctx.send_viewport_cmd(Cmd::Maximized(false));
+                        for c in mini_transition(false, false, true, FULL_DEFAULT.into(), false) {
+                            ctx.send_viewport_cmd(c);
+                        }
+                    }
+                    6 => ctx.send_viewport_cmd(Cmd::Maximized(true)),
+                    7 => rec("completa maximizada de novo"),
+                    // Caminho novo (v1.8.1), com o estado real do Windows.
+                    8 => {
+                        for c in mini_transition(true, zoomed(), true, egui::Vec2::ZERO, false) {
+                            ctx.send_viewport_cmd(c);
+                        }
+                    }
+                    9 => set(h, saved_mini),
+                    10 => rec("NOVO mini + geometria salva"),
+                    // Volta: tamanho, geometria salva da completa e só então maximiza.
+                    11 => {
+                        for c in mini_transition(false, zoomed(), true, FULL_DEFAULT.into(), false) {
+                            ctx.send_viewport_cmd(c);
+                        }
+                    }
+                    12 => {
+                        set(h, saved_main);
+                        ctx.send_viewport_cmd(Cmd::Maximized(true));
+                    }
+                    13 => rec("NOVO volta maximizada"),
+                    _ => ctx.send_viewport_cmd(Cmd::Close),
+                }
+                self.step += 1;
+            }
+        }
+        fn set(h: isize, r: [i32; 4]) {
+            // SAFETY: HWND da janela do teste; sem ponteiros.
+            unsafe { SetWindowPos(h as _, std::ptr::null_mut(), r[0], r[1], r[2], r[3], SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER) };
+        }
+
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let saved = Arc::new(Mutex::new(Saved { mini: [0; 4], main: [0; 4], dpi: 96 }));
+        let probe = Probe { hwnd: 0, step: 0, at: Instant::now(), out: out.clone(), saved: saved.clone() };
+        let viewport = egui::ViewportBuilder::default().with_title(TITLE).with_inner_size(FULL_DEFAULT).with_min_inner_size(FULL_MIN).with_active(false);
+        let opts = eframe::NativeOptions {
+            viewport,
+            renderer: eframe::Renderer::Glow,
+            event_loop_builder: Some(Box::new(|b| {
+                b.with_any_thread(true);
+            })),
+            ..Default::default()
+        };
+        eframe::run_native(TITLE, opts, Box::new(move |_| Ok(Box::new(probe)))).expect("janela");
+
+        let out = out.lock().unwrap();
+        let Saved { mini: saved_mini, main: saved_main, dpi } = *saved.lock().unwrap();
+        println!("DPI da janela: {dpi} ({}%)", dpi * 100 / 96);
+        for (label, m) in out.iter() {
+            println!(
+                "{label:<32} zoomed={} WS_MAXIMIZE={} janela {:?} | moldura DWM {:?} | cliente {}x{} | normal {:?}",
+                m.zoomed, m.max_style, m.win, m.frame, m.client[0], m.client[1], m.normal
+            );
+        }
+        let get = |l: &str| out.iter().find(|(x, _)| *x == l).map(|(_, m)| *m).unwrap_or_else(|| panic!("sem medida {l}"));
+        let old = get("ANTIGO mini + geometria salva");
+        assert!(old.zoomed && old.max_style, "o defeito antigo se reproduz: {old:?}");
+        // Na maximizada as bordas (8 px de cada lado a 100%) são desenhadas: a barra
+        // de título fica mais larga que o conteúdo (a 100%: 616 × 600).
+        assert!(old.win[2] - old.client[0] >= 8, "barra de título mais larga que o conteúdo: {old:?}");
+        let new = get("NOVO mini + geometria salva");
+        assert!(!new.zoomed && !new.max_style, "mini-player nunca maximizado: {new:?}");
+        assert_eq!(new.win, saved_mini, "geometria salva aplicada exatamente");
+        // Moldura normal: o DWM compõe só a borda fina (1 px) de cada lado; as bordas
+        // de redimensionamento são invisíveis — barra de título alinhada ao conteúdo.
+        assert!(new.frame[2] - new.client[0] <= 4, "moldura alinhada ao conteúdo: {new:?}");
+        assert!(new.win[2] > new.frame[2], "bordas de redimensionamento invisíveis (janela normal): {new:?}");
+        let back = get("NOVO volta maximizada");
+        assert!(back.zoomed && back.max_style, "volta maximizada: {back:?}");
+        assert_eq!(back.normal[2..], saved_main[2..], "tamanho normal = geometria salva da janela completa: {back:?}");
     }
 
     #[test]

@@ -71,7 +71,9 @@ fn main() -> anyhow::Result<()> {
         Some("--shots") => {
             isolate_automated_run("shots");
             let dir = args.next().map(PathBuf::from).ok_or_else(|| anyhow::anyhow!("pasta das capturas ausente"))?;
-            run_app(ui::StartOptions { shots_dir: Some(dir), ..Default::default() })
+            // v1.8.1: `--shots <pasta> foco` = roteiro curto (mini-player, Tocando agora, geometria).
+            let shots_focus = args.next().as_deref() == Some("foco");
+            run_app(ui::StartOptions { shots_dir: Some(dir), shots_focus, ..Default::default() })
         }
         // Inicialização com o Windows (valor em HKCU\...\Run): abre escondido na bandeja.
         Some(os::shell::TRAY_ARG) => run_app(ui::StartOptions { start_in_tray: true, ..Default::default() }),

@@ -1,6 +1,6 @@
 [package]
 name = "ytmusic-rs"
-version = "1.8.0"
+version = "1.8.1"
 edition = "2021"
 description = "Cliente desktop nativo e leve para o YouTube Music (InnerTube WEB_REMIX)"
 license = "Apache-2.0"

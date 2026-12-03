@@ -168,6 +168,18 @@ pub fn is_light(p: &Palette) -> bool {
     luminance(p.bg) > 0.5
 }
 
+/// Paleta de alto contraste: o texto secundário quase não se distingue do
+/// principal (Alto Contraste: 255 × 225). v1.8.1: decide o que nunca recebe
+/// tom da capa (mini-player) e a cor do verso atual da letra.
+pub fn high_contrast_for(p: &Palette) -> bool {
+    contrast_ratio(p.text, p.text_dim) < 1.6
+}
+
+/// [`high_contrast_for`] da paleta ativa.
+pub fn high_contrast() -> bool {
+    high_contrast_for(&current())
+}
+
 /// [`on_accent_for`] da paleta ativa.
 pub fn on_accent() -> Color32 {
     on_accent_for(&current())

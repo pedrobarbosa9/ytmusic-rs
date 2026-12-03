@@ -168,8 +168,10 @@ pub(super) fn audit(h: &Harness<'_, YtmApp>, label: &str, whole_screen: bool) ->
         println!("  faixas: topo<{top:.0} rodapé>{bottom:.0}; na faixa: {:?}", ctrls.iter().map(|(r, n)| format!("{n}@{:.0},{:.0}", r.center().x, r.center().y)).collect::<Vec<_>>());
         println!("  todos: {:?}", every.iter().map(|(r, n)| format!("{n}@{:.0},{:.0}", r.center().x, r.center().y)).collect::<Vec<_>>());
     }
-    // (O Gostei do mini-player é vetorial desde a v1.2: um texto a menos na faixa.)
-    assert!(band_texts >= 7 && ctrls.len() >= 6, "{label}: auditoria vazia");
+    // (O Gostei do mini-player é vetorial desde a v1.2 e o Reproduzir/Pausar desde a
+    // v1.8.1; no mínimo de 320 px o tempo não cabe: o mini-player inteiro tem menos textos.)
+    let min_texts = if whole_screen { 5 } else { 7 };
+    assert!(band_texts >= min_texts && ctrls.len() >= 6, "{label}: auditoria vazia ({band_texts} textos, {} controles)", ctrls.len());
     for (r, name) in &ctrls {
         if !screen.expand(tol).contains_rect(*r) {
             problems.push(format!("{label}: controle fora da tela {name:?} {r:?}"));

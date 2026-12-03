@@ -8,7 +8,7 @@ use eframe::egui::{self, pos2, vec2, Align2, CursorIcon, Rect, Response, Sense, 
 use super::actions::Action;
 use super::theme;
 use super::thumbs::ThumbCache;
-use super::widgets::{close_menus, icon_button, kebab, song_menu_items, text_line, thumb, RowExtra};
+use super::widgets::{close_menus, focus_ring, icon_button, kebab, play_button, song_menu_items, text_line, thumb, RowExtra};
 use crate::audio::controller::SleepTimer;
 use crate::audio::engine::Status;
 use crate::audio::queue::Repeat;
@@ -137,6 +137,8 @@ pub const SOURCE_OFFLINE: &str = "⬇ Offline";
 pub const SOURCE_STREAM: &str = "📶 Streaming";
 
 pub const BAR_HEIGHT: f32 = 76.0;
+/// v1.8.1: diâmetro do Reproduzir/Pausar da barra.
+pub const PLAY_D: f32 = 42.0;
 
 fn toggle_button(ui: &mut Ui, icon: &str, size: f32, on: bool) -> Response {
     let side = size + 16.0;
@@ -148,6 +150,7 @@ fn toggle_button(ui: &mut Ui, icon: &str, size: f32, on: bool) -> Response {
     }
     let color = if on { theme::text() } else { theme::text_dim() };
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon, theme::font(size), color);
+    focus_ring(ui, &resp, rect.center(), side / 2.0);
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
@@ -242,13 +245,11 @@ pub fn show(
             }
             let playing = matches!(status.state, PlaybackState::Playing | PlaybackState::Buffering | PlaybackState::Loading);
             if bar.loading || matches!(status.state, PlaybackState::Loading | PlaybackState::Buffering) {
-                let (r, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
+                let (r, _) = ui.allocate_exact_size(vec2(PLAY_D, PLAY_D), Sense::hover());
                 ui.put(r, egui::Spinner::new().size(26.0).color(theme::text()));
-            } else {
-                let icon = if playing { "⏸" } else { "▶" };
-                if icon_button(ui, icon, 30.0, track.is_some()).on_hover_text("Reproduzir/pausar (espaço)").clicked() {
-                    action = Some(PlayerAction::TogglePause);
-                }
+            } else if play_button(ui, playing, PLAY_D, track.is_some()).on_hover_text("Reproduzir/pausar (espaço)").clicked() {
+                // v1.8.1: botão principal em destaque (o mesmo do mini-player).
+                action = Some(PlayerAction::TogglePause);
             }
             if icon_button(ui, "⏭", 22.0, track.is_some()).on_hover_text("Próxima").clicked() {
                 action = Some(PlayerAction::Next);

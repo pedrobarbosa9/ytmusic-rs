@@ -5,6 +5,7 @@ mod app;
 mod dialogs;
 mod likes;
 mod login;
+mod mini;
 mod now_playing;
 mod pages;
 mod palette;

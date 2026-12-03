@@ -5,7 +5,9 @@
 //! Song Request (com pedidos, aba do pool, fila vazia, inativa com o catálogo
 //! tocando e desconectada), Configurações, o atualizador assistido, Estatísticas,
 //! Downloads em lote e mini-player) e, a cada tela estável, grava `<pasta>\ready.txt`
-//! com o nome da captura. Um script externo tira a captura só da janela
+//! com o nome da captura (v1.8.1: `--shots <pasta> foco` = roteiro curto do
+//! mini-player, da Tocando agora e da geometria da janela, ver [`focus_script`]).
+//! Um script externo tira a captura só da janela
 //! (`PrintWindow` com `PW_RENDERFULLCONTENT`), salva `<nome>.png` e apaga o
 //! `ready.txt`; o app então segue. No fim grava `done.txt` e fecha.
 //! Como no `--soak`: sem sessão, sem token do Nightbot (o status do Nightbot é
@@ -84,6 +86,14 @@ pub enum ShotStep {
     NowPlaying(bool),
     /// v1.6: paleta de comandos aberta com o texto (`None` fecha).
     Palette(Option<&'static str>),
+    /// v1.8.1 (geometria): maximiza/restaura a janela pelo egui (como o botão da moldura).
+    Maximize(bool),
+    /// v1.8.1 (geometria): minimiza e restaura sozinha 1,5 s depois (minimizada,
+    /// o eframe não chama `App::ui`: quem restaura é uma thread, pelo Win32).
+    Minimize,
+    /// v1.8.1 (geometria): oculta na bandeja e reaparece sozinha 1,5 s depois
+    /// (o egui não roda com a janela oculta, então quem reabre é uma thread).
+    Tray,
     Capture(String),
 }
 
@@ -217,6 +227,75 @@ pub fn script() -> Vec<ShotStep> {
     s
 }
 
+/// v1.8.1: roteiro curto (`--shots <pasta> foco`) para comparar antes/depois o
+/// mini-player, a Tocando agora e a barra do player, mais a geometria da janela
+/// nativa (normal, maximizada, minimizada, bandeja) com o mini-player. O script
+/// externo grava as medidas da janela (`geometria.txt`) em toda captura.
+pub fn focus_script() -> Vec<ShotStep> {
+    use ShotStep::*;
+    let mut s = vec![Size(1280.0, 720.0), Theme(0), Search("queen bohemian rhapsody"), PlayFirstAndPark(62), Panel(None)];
+    for (w, h) in [(900.0, 560.0), (1366.0, 768.0), (1920.0, 1080.0)] {
+        let tag = format!("{}x{}", w as u32, h as u32);
+        s.extend([Size(w, h), Home, Capture(format!("{tag}-inicio")), NowPlaying(true), Capture(format!("{tag}-tocando-agora")), NowPlaying(false)]);
+    }
+    s.push(Size(1280.0, 720.0));
+    for (t, name) in THEME_NAMES.iter().enumerate() {
+        s.extend([Theme(t), Mini(true), Capture(format!("mini-{name}")), Mini(false)]);
+    }
+    s.push(Theme(0));
+    // Mini-player redimensionado: mínimo, largo e baixo, e alto.
+    s.extend([
+        Mini(true),
+        Size(320.0, 112.0),
+        Capture("mini-320x112".into()),
+        Size(600.0, 112.0),
+        Capture("mini-600x112".into()),
+        Size(420.0, 220.0),
+        Capture("mini-420x220".into()),
+        Mini(false),
+    ]);
+    // Geometria: janela normal → mini → completa; maximizada → mini → completa;
+    // minimizar/restaurar e bandeja com o mini aberto.
+    s.extend([
+        Size(1280.0, 720.0),
+        Capture("geo-1-completa-normal".into()),
+        Mini(true),
+        Capture("geo-2-mini-da-normal".into()),
+        Mini(false),
+        Capture("geo-3-completa-de-volta".into()),
+        Maximize(true),
+        Capture("geo-4-completa-maximizada".into()),
+        Mini(true),
+        Capture("geo-5-mini-da-maximizada".into()),
+        Capture("moldura-mini-da-maximizada".into()),
+        Mini(false),
+        Capture("geo-6-completa-de-volta-da-maximizada".into()),
+        Maximize(false),
+        Size(1280.0, 720.0),
+        Mini(true),
+        Minimize,
+        Capture("geo-7-mini-minimizado-e-restaurado".into()),
+        Tray,
+        Capture("geo-8-mini-depois-da-bandeja".into()),
+        Capture("moldura-mini-normal".into()),
+        Mini(false),
+        Capture("geo-9-completa-final".into()),
+    ]);
+    // Tom da capa no mini-player com uma capa colorida (a da Queen é quase branca:
+    // sem saturação, o fundo do tema não muda), no escuro e no Claro.
+    s.extend([
+        Search("the weeknd blinding lights"),
+        PlayFirstAndPark(40),
+        Mini(true),
+        Capture("mini-capa-colorida".into()),
+        Theme(4),
+        Capture("mini-capa-colorida-claro".into()),
+        Theme(0),
+        Mini(false),
+    ]);
+    s
+}
+
 /// Espera mínima com a tela pronta antes da captura (capas e animações).
 const SETTLE: Duration = Duration::from_millis(2000);
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -238,13 +317,14 @@ pub struct Shots {
 }
 
 impl Shots {
-    pub fn new(dir: PathBuf) -> Self {
+    /// `focus` = roteiro curto ([`focus_script`]) em vez do completo.
+    pub fn new(dir: PathBuf, focus: bool) -> Self {
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::remove_file(dir.join("ready.txt"));
         let _ = std::fs::remove_file(dir.join("done.txt"));
         Self {
             dir,
-            steps: script(),
+            steps: if focus { focus_script() } else { script() },
             next: 0,
             last_step: Instant::now(),
             waiting: None,
@@ -361,6 +441,27 @@ mod tests {
         for t in THEME_NAMES {
             assert!(caps.contains(&format!("mini-{t}")));
         }
+        let mut uniq = caps.clone();
+        uniq.sort();
+        uniq.dedup();
+        assert_eq!(uniq.len(), caps.len(), "nomes repetidos");
+    }
+
+    /// v1.8.1: o roteiro curto cobre o mini-player nos 5 temas e 3 tamanhos, a
+    /// Tocando agora em 3 tamanhos e a troca mini ↔ completa a partir da maximizada.
+    #[test]
+    fn focus_script_covers_mini_now_playing_and_geometry() {
+        let s = focus_script();
+        let caps: Vec<String> = s.iter().filter_map(|s| if let ShotStep::Capture(n) = s { Some(n.clone()) } else { None }).collect();
+        for t in THEME_NAMES {
+            assert!(caps.contains(&format!("mini-{t}")), "{t}");
+        }
+        for n in ["mini-320x112", "mini-600x112", "mini-420x220", "900x560-tocando-agora", "1920x1080-tocando-agora", "geo-5-mini-da-maximizada"] {
+            assert!(caps.iter().any(|c| c == n), "{n}");
+        }
+        let max = s.iter().position(|x| *x == ShotStep::Maximize(true)).expect("maximiza");
+        let geo5 = s.iter().position(|x| *x == ShotStep::Capture("geo-5-mini-da-maximizada".into())).unwrap();
+        assert!(s[max..geo5].contains(&ShotStep::Mini(true)), "mini aberto a partir da janela maximizada");
         let mut uniq = caps.clone();
         uniq.sort();
         uniq.dedup();

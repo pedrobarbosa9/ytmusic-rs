@@ -83,6 +83,32 @@ fn tint_over(cover: Color32, bg: Color32, text: Color32, dim: Color32) -> Color3
     c
 }
 
+/// v1.8.1: tom discreto da capa sobre uma superfície pequena (`base`, o fundo do
+/// mini-player). Colore, não clareia: a força é proporcional à saturação da cor
+/// da capa (até 30%; capa branca, preta ou cinza = `base`, então o escuro/OLED
+/// continua escuro). Recua para `base` até o texto ter ≥ 7:1, o secundário
+/// ≥ 4,5:1 e o destaque (barra de progresso, 3:1 de componente) não perder
+/// contraste em relação à própria `base`. Sem combinação boa = `base`.
+pub fn subtle_tint(cover: Color32, base: Color32, p: &theme::Palette) -> Color32 {
+    let accent_min = theme::contrast_ratio(p.accent, base).min(3.0);
+    let ok =
+        |c: Color32| theme::contrast_ratio(p.text, c) >= 7.0 && theme::contrast_ratio(p.text_dim, c) >= 4.5 && theme::contrast_ratio(p.accent, c) >= accent_min;
+    let (hi, lo) = (cover.r().max(cover.g()).max(cover.b()), cover.r().min(cover.g()).min(cover.b()));
+    let chroma = (hi - lo) as f32 / 255.0;
+    let strength = (0.40 * chroma).min(0.30);
+    if strength < 0.03 {
+        return base;
+    }
+    let mut c = mix(base, cover, strength);
+    for _ in 0..10 {
+        if ok(c) {
+            return c;
+        }
+        c = mix(c, base, 0.35);
+    }
+    base
+}
+
 /// Degradê vertical de 3 paradas (topo → meio → fundo do tema).
 fn backdrop(ui: &Ui, rect: Rect, colors: Option<[Color32; 2]>) {
     let bg = theme::bg();
@@ -121,13 +147,14 @@ pub fn chevron_button(ui: &mut Ui, up: bool, on: bool, label: &str) -> egui::Res
     ui.painter().line_segment([pos2(c.x, c.y + dy), pos2(c.x + dx, c.y - dy)], stroke);
     let name = label.to_owned();
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+    widgets::focus_ring(ui, &resp, rect.center(), side / 2.0);
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 /// Cor do verso atual: o texto principal; nos temas em que ele quase não se
 /// distingue do secundário (Alto Contraste: 255 × 225), o destaque.
 pub fn active_line_color() -> Color32 {
-    if theme::contrast_ratio(theme::text(), theme::text_dim()) < 1.6 {
+    if theme::high_contrast() {
         theme::accent()
     } else {
         theme::text()
@@ -161,9 +188,12 @@ pub fn show(ui: &mut Ui, st: &mut NowPlayingUi, v: View<'_>, thumbs: &mut ThumbC
     let ppp = ui.ctx().pixels_per_point();
     let viz_h = if v.viz.is_some() { VIZ_H } else { 0.0 };
     let body = Rect::from_min_max(pos2(full.left() + 24.0, full.top() + 60.0), pos2(full.right() - 24.0, full.bottom() - 12.0 - viz_h));
+    // Altura do bloco de texto sob a capa (larga): título, artista, tags e, com
+    // álbum (v1.8.1), a linha dele.
+    let info_h = if v.track.and_then(|t| t.album.as_deref()).is_some_and(|a| !a.is_empty()) { 112.0 } else { 96.0 };
     // Capa: grande à esquerda (larga) ou pequena no topo (estreita).
     let cover_side = if wide {
-        (body.width() * 0.40).min(body.height() - 96.0).clamp(160.0, 620.0)
+        (body.width() * 0.40).min(body.height() - info_h).clamp(160.0, 620.0)
     } else {
         (body.height() * 0.28).clamp(72.0, 140.0)
     };
@@ -193,7 +223,7 @@ pub fn show(ui: &mut Ui, st: &mut NowPlayingUi, v: View<'_>, thumbs: &mut ThumbC
 
     let (cover, info_pos, lyrics_rect) = if wide {
         let col_w = cover_side + 24.0;
-        let top = body.top() + ((body.height() - cover_side - 96.0) / 2.0).max(0.0);
+        let top = body.top() + ((body.height() - cover_side - info_h) / 2.0).max(0.0);
         let cover = Rect::from_min_size(pos2(body.left() + 24.0, top), vec2(cover_side, cover_side));
         let lyr = Rect::from_min_max(pos2(body.left() + col_w + 48.0, body.top()), body.max);
         (cover, pos2(cover.left(), cover.bottom() + 16.0), lyr)
@@ -210,8 +240,13 @@ pub fn show(ui: &mut Ui, st: &mut NowPlayingUi, v: View<'_>, thumbs: &mut ThumbC
     let title_font = theme::font_bold(if wide { 24.0 } else { 20.0 });
     let r = text_line(ui, info_pos, &track.title, title_font, theme::text(), info_w);
     label_rect(ui, r, "np-title", &track.title);
-    let mut sub = if track.artist.is_empty() { String::new() } else { track.artist.clone() };
-    if let Some(a) = track.album.as_deref().filter(|a| !a.is_empty()) {
+    let album = track.album.as_deref().filter(|a| !a.is_empty());
+    // v1.8.1 (hierarquia): larga = artista (15) e álbum (13, mais discreto) em
+    // linhas próprias, como título › artista › álbum; estreita (capa pequena ao
+    // lado) = uma linha "artista • álbum", que cabe na altura da capa.
+    let split = wide && album.is_some();
+    let mut sub = track.artist.clone();
+    if let Some(a) = album.filter(|_| !split) {
         if !sub.is_empty() {
             sub.push_str("  •  ");
         }
@@ -219,6 +254,12 @@ pub fn show(ui: &mut Ui, st: &mut NowPlayingUi, v: View<'_>, thumbs: &mut ThumbC
     }
     let r = text_line(ui, info_pos + vec2(0.0, 34.0), &sub, theme::font(15.0), theme::text_dim(), info_w);
     label_rect(ui, r, "np-sub", &sub);
+    let mut tags_y = 58.0;
+    if let Some(a) = album.filter(|_| split) {
+        let r = text_line(ui, info_pos + vec2(0.0, 56.0), a, theme::font(13.0), theme::text_dim(), info_w);
+        label_rect(ui, r, "np-album", a);
+        tags_y = 76.0;
+    }
     let mut tags = Vec::new();
     if (v.speed - 1.0).abs() > 0.01 {
         tags.push(format!("Velocidade {}", speed_label(v.speed)));
@@ -228,7 +269,7 @@ pub fn show(ui: &mut Ui, st: &mut NowPlayingUi, v: View<'_>, thumbs: &mut ThumbC
     }
     if !tags.is_empty() {
         let text = tags.join("  •  ");
-        let r = text_line(ui, info_pos + vec2(0.0, 58.0), &text, theme::font(13.0), theme::text_dim(), info_w);
+        let r = text_line(ui, info_pos + vec2(0.0, tags_y), &text, theme::font(13.0), theme::text_dim(), info_w);
         label_rect(ui, r, "np-tags", &text);
     }
 
@@ -351,6 +392,47 @@ fn lyrics(ui: &mut Ui, st: &mut NowPlayingUi, v: &View<'_>, wide: bool, out: &mu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// v1.8.1: o tom do mini-player, em todos os presets e com capas extremas,
+    /// mantém texto ≥ 7:1, secundário ≥ 4,5:1 e o destaque da barra ≥ 3:1 (ou o
+    /// contraste que o próprio fundo do tema já tinha); senão fica no fundo do tema.
+    #[test]
+    fn v181_subtle_tint_keeps_text_and_accent_contrast() {
+        let covers = [
+            Color32::WHITE,
+            Color32::BLACK,
+            Color32::from_rgb(255, 230, 0),
+            Color32::from_rgb(200, 0, 30),
+            Color32::from_rgb(255, 0, 51),
+            Color32::from_rgb(30, 60, 220),
+            Color32::from_rgb(20, 160, 90),
+        ];
+        let mut tinted = 0;
+        for (id, _, p) in theme::presets() {
+            for accent in ["", "#22c55e", "#1e3a8a", "#ffd600"] {
+                let p = theme::with_accent(p, accent);
+                for cover in covers {
+                    let c = subtle_tint(cover, p.player, &p);
+                    if c == p.player {
+                        continue;
+                    }
+                    tinted += 1;
+                    let tag = format!("{id} {accent} {cover:?} → {c:?}");
+                    assert!(theme::contrast_ratio(p.text, c) >= 7.0, "{tag}");
+                    assert!(theme::contrast_ratio(p.text_dim, c) >= 4.5, "{tag}");
+                    assert!(theme::contrast_ratio(p.accent, c) >= theme::contrast_ratio(p.accent, p.player).min(3.0), "{tag}");
+                }
+            }
+        }
+        assert!(tinted > 40, "o tom aparece na maioria das combinações ({tinted})");
+        // Capa sem cor (branca, preta, cinza): o fundo do tema não muda — o escuro
+        // continua escuro (o tom colore, não clareia).
+        for (_, _, p) in theme::presets() {
+            for gray in [Color32::WHITE, Color32::BLACK, Color32::from_gray(128), Color32::from_rgb(230, 228, 225)] {
+                assert_eq!(subtle_tint(gray, p.player, &p), p.player);
+            }
+        }
+    }
 
     #[test]
     fn v16_readable_tint_keeps_text_contrast_on_any_cover() {

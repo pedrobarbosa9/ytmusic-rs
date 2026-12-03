@@ -163,16 +163,14 @@ pub(crate) fn link_action(link: &crate::util::validate::MusicLink) -> Option<Act
     })
 }
 
-/// Tamanho do mini-player (pontos lógicos).
-const MINI_SIZE: [f32; 2] = [420.0, 132.0];
-const FULL_MIN: [f32; 2] = [900.0, 560.0];
-
 /// Opções de inicialização (linha de comando).
 #[derive(Default)]
 pub struct StartOptions {
     pub soak_cycles: Option<u32>,
     /// `--shots <pasta>`: auditoria visual (capturas da janela por script externo).
     pub shots_dir: Option<std::path::PathBuf>,
+    /// v1.8.1: `--shots <pasta> foco` (roteiro curto: mini-player, Tocando agora, geometria).
+    pub shots_focus: bool,
     /// `--tray` (inicialização com o Windows): abre escondido na bandeja.
     pub start_in_tray: bool,
 }
@@ -231,6 +229,9 @@ mod v16_app_tests;
 #[cfg(test)]
 #[path = "v17_app_tests.rs"]
 mod v17_app_tests;
+#[cfg(test)]
+#[path = "v181_app_tests.rs"]
+mod v181_app_tests;
 
 pub struct YtmApp {
     rt: Option<tokio::runtime::Runtime>,
@@ -315,6 +316,10 @@ pub struct YtmApp {
     pending_rect: Option<[i32; 4]>,
     /// v1.7.1: sem geometria salva, o 1º frame encaixa a janela padrão na área útil.
     fit_first_frame: bool,
+    /// v1.8.1: o mini-player foi aberto com a janela completa maximizada (volta maximizada).
+    mini_from_maximized: bool,
+    /// v1.8.1: maximizar logo depois de aplicar o `pending_rect` (volta do mini-player).
+    maximize_after_rect: bool,
     /// `--tray`: esconder no 1º frame.
     start_hidden: bool,
     /// Ctrl+Shift+F neste frame.
@@ -510,7 +515,7 @@ impl YtmApp {
             was_minimized: false,
             soak: opts.soak_cycles.map(Soak::new),
             soak_seen: soak::Seen::default(),
-            shots: opts.shots_dir.clone().map(Shots::new),
+            shots: opts.shots_dir.clone().map(|d| Shots::new(d, opts.shots_focus)),
             shots_park: None,
             os: os_handle,
             notices,
@@ -544,6 +549,8 @@ impl YtmApp {
             exiting: false,
             pending_rect: None,
             fit_first_frame: false,
+            mini_from_maximized: false,
+            maximize_after_rect: false,
             start_hidden: opts.start_in_tray && !opts.automated(),
             focus_filter: false,
             hover: Default::default(),
@@ -1050,25 +1057,31 @@ impl YtmApp {
         if on == self.mini.is_some() {
             return;
         }
+        // v1.8.1: estado do Windows agora (o do egui chega um frame depois); sem
+        // janela (testes headless), o do egui. Ver `window::mini_transition`.
+        let maximized = window::is_maximized().unwrap_or_else(|| ctx.input(|i| i.viewport().maximized.unwrap_or(false)));
         self.save_geometry();
         window::set_mini_flag(on);
         window::set_opacity(255);
         // Posição salva do modo novo, aplicada depois do redimensionamento do egui.
         self.pending_rect = if self.persist { self.saved_rect(if on { "window_mini" } else { "window_main" }) } else { None };
+        // Tamanho da janela completa na volta (na ida não é usado).
+        let mut full = egui::Vec2::from(window::FULL_DEFAULT);
         if on {
-            let full = ctx.input(|i| i.viewport().inner_rect.map(|r| r.size()));
-            self.mini = Some(full);
-            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(vec2(320.0, 112.0)));
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(MINI_SIZE.into()));
-            if self.mini_on_top {
-                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
-            }
+            // Maximizada, o tamanho atual é o da tela: a volta usa a geometria salva
+            // ou o tamanho padrão como "normal" e maximiza de novo.
+            self.mini_from_maximized = maximized;
+            self.mini = Some(if maximized { None } else { ctx.input(|i| i.viewport().inner_rect.map(|r| r.size())) });
             self.thumbs.cancel_pending();
-        } else {
-            let full = self.mini.take().flatten().unwrap_or(vec2(1200.0, 740.0));
-            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
-            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(FULL_MIN.into()));
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(full.max(FULL_MIN.into())));
+        } else if let Some(size) = self.mini.take().flatten() {
+            full = size;
+        }
+        let remaximize = !on && std::mem::take(&mut self.mini_from_maximized);
+        // Com geometria salva, maximiza só depois de aplicá-la (próximo frame).
+        self.maximize_after_rect = remaximize && self.pending_rect.is_some();
+        let now = remaximize && self.pending_rect.is_none();
+        for cmd in window::mini_transition(on, maximized, self.mini_on_top, full, now) {
+            ctx.send_viewport_cmd(cmd);
         }
     }
 
@@ -3382,110 +3395,36 @@ impl YtmApp {
         }
     }
 
-    /// Janela compacta: capa, título, artista, controles, curtir e "sempre no topo".
+    /// Janela compacta (v1.8.1: desenhada por `mini::show`; ver o módulo).
     fn mini_ui(&mut self, root: &mut egui::Ui, current: Option<&Track>, status: &crate::audio::engine::Status, loading: bool) {
         let ctx = root.ctx().clone();
         let ctx = &ctx;
-        let mut player_action = None;
-        let mut toggle_top = false;
-        let mut expand = false;
+        let fill = super::mini::fill(ctx, &self.thumbs, current);
+        let view = super::mini::View {
+            track: current,
+            status,
+            loading,
+            like: self.current_like(),
+            // `--shots`: desenha o polegar mesmo sem conta (auditoria do layout).
+            can_like: self.logged_in || self.shots.is_some(),
+            on_top: self.mini_on_top,
+        };
+        let mut out = None;
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::player()).inner_margin(egui::Margin::same(10)))
+            .frame(egui::Frame::new().fill(fill).inner_margin(egui::Margin::same(super::mini::MARGIN)))
             .show(root, |ui| {
                 a11y_group(ui, "mini-player");
-                let full = ui.max_rect();
-                let img = egui::Rect::from_min_size(full.min, vec2(full.height() - 6.0, full.height() - 6.0));
-                widgets::thumb(ui, &mut self.thumbs, current.and_then(|t| t.thumbnail.as_deref()), img, 4);
-                let x = img.right() + 12.0;
-                let w = full.right() - x;
-                if let Some(t) = current {
-                    widgets::text_line(ui, pos2(x, full.top() + 2.0), &t.title, theme::font_bold(15.0), theme::text(), w);
-                    widgets::text_line(ui, pos2(x, full.top() + 22.0), &t.artist, theme::font(13.0), theme::text_dim(), w);
-                } else {
-                    widgets::text_line(ui, pos2(x, full.top() + 10.0), "Nada tocando", theme::font(14.0), theme::text_dim(), w);
-                }
-                let controls = egui::Rect::from_min_max(pos2(x - 4.0, full.top() + 44.0), pos2(full.right(), full.bottom() - 8.0));
-                ui.scope_builder(egui::UiBuilder::new().max_rect(controls), |ui| {
-                    ui.horizontal_centered(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        let has = current.is_some();
-                        if widgets::icon_button(ui, "⏮", 18.0, has).on_hover_text("Anterior").clicked() {
-                            player_action = Some(PlayerAction::Prev);
-                        }
-                        let playing = matches!(status.state, PlaybackState::Playing | PlaybackState::Buffering);
-                        if loading || status.state == PlaybackState::Loading {
-                            ui.add(egui::Spinner::new().size(22.0).color(theme::text()));
-                        } else {
-                            let r = widgets::icon_button(ui, if playing { "⏸" } else { "▶" }, 22.0, has);
-                            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Reproduzir/pausar"));
-                            if r.clicked() {
-                                player_action = Some(PlayerAction::TogglePause);
-                            }
-                        }
-                        if widgets::icon_button(ui, "⏭", 18.0, has).on_hover_text("Próxima").clicked() {
-                            player_action = Some(PlayerAction::Next);
-                        }
-                        // Gostei rápido: o mesmo polegar vetorial das listas (cheio = curtida).
-                        let (r, _) = ui.allocate_exact_size(vec2(super::likes::BUTTON_W + 6.0, 28.0), Sense::hover());
-                        if has {
-                            let status = self.current_like();
-                            // `--shots`: desenha o polegar mesmo sem conta (auditoria do layout).
-                            let logged = self.logged_in || self.shots.is_some();
-                            if let Some(s) = super::likes::row_button(ui, r.center(), ui.scope_id().with("mini-like"), status, true, logged) {
-                                player_action = Some(PlayerAction::SetLike(s));
-                            }
-                        }
-                        let pin = if self.mini_on_top { "📌" } else { "📍" };
-                        let r = widgets::icon_button(ui, pin, 15.0, true).on_hover_text(if self.mini_on_top {
-                            "Sempre no topo: ligado"
-                        } else {
-                            "Sempre no topo: desligado"
-                        });
-                        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Sempre no topo"));
-                        toggle_top = r.clicked();
-                        let r = widgets::icon_button(ui, "🗖", 15.0, true).on_hover_text("Voltar à janela completa (Ctrl+M)");
-                        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Janela completa"));
-                        expand = r.clicked();
-                    });
-                });
-                // Progresso fino no rodapé: clique ou arraste para pular (engrossa sob o mouse).
-                let dur = status.duration.or(current.and_then(|t| t.duration)).unwrap_or_default();
-                let hit_rect = egui::Rect::from_min_size(pos2(x, full.bottom() - 10.0), vec2(w, 12.0));
-                let hit = ui.interact(hit_rect, ui.scope_id().with("mini-seek"), Sense::click_and_drag());
-                let hot = (hit.hovered() || hit.dragged()) && !dur.is_zero();
-                let thick = if hot { 5.0 } else { 3.0 };
-                let bar = egui::Rect::from_min_size(pos2(x, full.bottom() - 2.0 - thick), vec2(w, thick));
-                let pointer_frac = hit.interact_pointer_pos().map(|p| ((p.x - bar.left()) / bar.width()).clamp(0.0, 1.0));
-                let played = if dur.is_zero() { 0.0 } else { (status.position.as_secs_f32() / dur.as_secs_f32()).clamp(0.0, 1.0) };
-                let frac = if hit.dragged() { pointer_frac.unwrap_or(played) } else { played };
-                ui.painter().rect_filled(bar, 2, theme::progress_track());
-                ui.painter().rect_filled(egui::Rect::from_min_size(bar.min, vec2(w * frac, thick)), 2, theme::accent());
-                if hot {
-                    ui.painter().circle_filled(pos2(bar.left() + w * frac, bar.center().y), 6.0, theme::accent());
-                    if let Some(f) = pointer_frac.or_else(|| hit.hover_pos().map(|p| ((p.x - bar.left()) / bar.width()).clamp(0.0, 1.0))) {
-                        hit.clone().on_hover_text_at_pointer(crate::models::fmt_duration(dur.mul_f32(f)));
-                    }
-                }
-                hit.widget_info(|| egui::WidgetInfo::slider(!dur.is_zero(), status.position.as_secs_f64(), "Posição"));
-                if (hit.clicked() || hit.drag_stopped()) && !dur.is_zero() {
-                    if let Some(f) = pointer_frac {
-                        player_action = Some(PlayerAction::Seek(dur.mul_f32(f)));
-                    }
-                }
-                if hit.dragged() {
-                    ui.ctx().request_repaint();
-                }
+                out = super::mini::show(ui, &view, &mut self.thumbs);
             });
-        if let Some(a) = player_action {
-            self.on_player_action(a);
-        }
-        if toggle_top {
-            self.mini_on_top = !self.mini_on_top;
-            let level = if self.mini_on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
-            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
-        }
-        if expand {
-            self.set_mini(ctx, false);
+        match out {
+            Some(super::mini::Out::Player(a)) => self.on_player_action(a),
+            Some(super::mini::Out::ToggleTop) => {
+                self.mini_on_top = !self.mini_on_top;
+                let level = if self.mini_on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
+                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
+            }
+            Some(super::mini::Out::Expand) => self.set_mini(ctx, false),
+            None => {}
         }
     }
 
@@ -3528,7 +3467,30 @@ impl YtmApp {
         let page_ready = st.settled();
         let lyrics_ready = !(self.panel.open && self.panel.tab == PanelTab::Lyrics) || self.panel.lyrics.ready().is_some();
         let stable = page_ready && lyrics_ready && self.thumbs.stats().pending == 0 && !self.player.view().loading;
-        let step = self.shots.as_mut()?.tick(stable)?;
+        let taken = self.shots.as_ref().map_or(0, |s| s.taken.len());
+        let step = self.shots.as_mut()?.tick(stable);
+        // v1.8.1: medidas do lado do egui e do Win32 a cada captura (`viewport.txt`).
+        if let Some(s) = self.shots.as_ref().filter(|s| s.taken.len() > taken) {
+            let vp = ctx.input(|i| i.viewport().clone());
+            let size = ctx.content_rect().size();
+            let ppp = ctx.pixels_per_point();
+            let line = format!(
+                "{:<40} egui {:.0}x{:.0} pt × {ppp} = {:.0}x{:.0} px | maximized={:?} mini={} | {}\n",
+                s.taken.last().map(String::as_str).unwrap_or_default(),
+                size.x,
+                size.y,
+                size.x * ppp,
+                size.y * ppp,
+                vp.maximized,
+                self.mini.is_some(),
+                window::frame_report().unwrap_or_default(),
+            );
+            use std::io::Write as _;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(s.dir.join("viewport.txt")) {
+                let _ = f.write_all(line.as_bytes());
+            }
+        }
+        let step = step?;
         match step {
             ShotStep::Size(w, h) => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(0.0, 0.0)));
@@ -3760,6 +3722,25 @@ impl YtmApp {
             }
             ShotStep::Mini(on) => (on != self.mini.is_some()).then_some(Action::ToggleMini),
             ShotStep::NowPlaying(on) => Some(Action::NowPlaying(Some(on))),
+            ShotStep::Maximize(on) => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(on));
+                None
+            }
+            ShotStep::Minimize | ShotStep::Tray => {
+                if step == ShotStep::Tray {
+                    self.hide_to_tray();
+                } else {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+                // Oculta ou minimizada, o egui não roda: quem reabre é o Win32 (como a
+                // bandeja/SMTC), numa thread, sem tirar o foco de outro programa.
+                let ctx = ctx.clone();
+                let _ = std::thread::Builder::new().name("ytm-shots-reabrir".into()).spawn(move || {
+                    std::thread::sleep(Duration::from_millis(1500));
+                    window::show_window(&ctx, false);
+                });
+                None
+            }
             ShotStep::Palette(text) => {
                 match text {
                     Some(q) => {
@@ -4310,6 +4291,11 @@ impl eframe::App for YtmApp {
         if let Some(r) = self.pending_rect.take() {
             // Salva num monitor maior (dock desligada): cabe na área útil deste.
             window::set_outer_rect(window::fit_to_work_area(r));
+            // v1.8.1: volta do mini-player para a janela que estava maximizada: só
+            // depois do `SetWindowPos` (que numa maximizada deixaria a moldura errada).
+            if std::mem::take(&mut self.maximize_after_rect) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            }
         } else if std::mem::take(&mut self.fit_first_frame) {
             if let Some(r) = window::outer_rect() {
                 let fit = window::fit_to_work_area(r);

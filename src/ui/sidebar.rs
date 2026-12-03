@@ -114,13 +114,19 @@ fn nav_item(ui: &mut Ui, icon: &str, label: &str, open: bool, selected: bool, nb
         p.rect_filled(rect.shrink2(vec2(2.0, 2.0)), 8, if selected { theme::nav_selected() } else { theme::nav_hover() });
     }
     let icon_c = if open { pos2(rect.left() + 28.0, rect.center().y) } else { rect.center() - vec2(0.0, 10.0) };
+    // v1.8.1: a tela ativa também se distingue sem depender da cor do fundo
+    // (WCAG 1.4.1): rótulo em negrito.
+    let font = |size: f32| if selected { theme::font_bold(size) } else { theme::font(size) };
     if open {
         p.text(icon_c, Align2::CENTER_CENTER, icon, theme::font(20.0), theme::text());
-        p.text(pos2(rect.left() + 58.0, rect.center().y), Align2::LEFT_CENTER, label, theme::font(15.0), theme::text());
+        p.text(pos2(rect.left() + 58.0, rect.center().y), Align2::LEFT_CENTER, label, font(15.0), theme::text());
     } else {
         let short = if nb.is_some() { song_request::TITLE_SHORT } else { label };
         p.text(icon_c, Align2::CENTER_CENTER, icon, theme::font(22.0), theme::text());
-        p.text(rect.center() + vec2(0.0, 16.0), Align2::CENTER_CENTER, short, theme::font(10.5), theme::text());
+        p.text(rect.center() + vec2(0.0, 16.0), Align2::CENTER_CENTER, short, font(12.0), theme::text());
+    }
+    if resp.has_focus() {
+        p.rect_stroke(rect.shrink2(vec2(2.0, 2.0)), 8, egui::Stroke::new(2.0_f32, theme::text()), egui::StrokeKind::Inside);
     }
     if let Some(nb) = nb {
         // Ponto de estado (verde = Song Request ativo) junto do ícone; contador à direita
