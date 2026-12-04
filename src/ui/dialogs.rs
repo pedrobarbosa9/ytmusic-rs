@@ -37,8 +37,9 @@ pub enum Dialog {
     /// Músicas que já estão na playlist de destino: adicionar mesmo assim?
     Duplicates { playlist_id: String, playlist: String, video_ids: Vec<String>, dups: Vec<String>, busy: bool, error: Option<String> },
     /// Aviso ⬆ vX.Y.Z (v1.4): atualizador assistido. `package` = tamanho do `.zip`
-    /// (`None` = a release não trouxe o pacote); `flow` é renovado a cada frame.
-    AppUpdate { version: String, package: Option<u64>, flow: UpdateFlow },
+    /// (`None` = a release não trouxe o pacote; `Some(None)` = versão lida pela
+    /// página, tamanho só no download, v2.0.1); `flow` é renovado a cada frame.
+    AppUpdate { version: String, package: Option<Option<u64>>, flow: UpdateFlow },
     /// v1.7: "Importar lista de músicas" (texto/CSV → busca → playlist nova).
     Import(Box<ImportPanel>),
 }
@@ -213,8 +214,9 @@ pub struct AboutPanel {
     pub js_origin: Option<String>,
     pub libopus: Option<String>,
     pub update: UpdateState,
-    /// Tamanho do pacote Windows x64 da versão disponível (`None` = sem pacote).
-    pub package: Option<u64>,
+    /// Pacote Windows x64 da versão disponível (`None` = sem pacote; `Some(None)`
+    /// = tamanho só no download, v2.0.1).
+    pub package: Option<Option<u64>>,
     /// Atualizador assistido (renovado a cada frame).
     pub flow: UpdateFlow,
 }
@@ -901,6 +903,10 @@ fn update_section(ui: &mut egui::Ui, draft: &mut Settings, about: &AboutPanel) -
     });
     if let UpdateState::Failed(e) = &about.update {
         ui.add(egui::Label::new(egui::RichText::new(e).font(theme::font(12.0)).color(theme::error())).wrap());
+        // v2.0.1: a consulta falhou (ex.: limite da API do GitHub): a página da versão a um clique.
+        if ui.button(OPEN_RELEASES).clicked() {
+            action = Some(DialogAction::OpenReleasesPage);
+        }
     }
     if let UpdateState::Available(_) = &about.update {
         ui.add_space(4.0);
@@ -911,14 +917,14 @@ fn update_section(ui: &mut egui::Ui, draft: &mut Settings, about: &AboutPanel) -
     ui.checkbox(&mut draft.update_check, UPDATE_TOGGLE);
     hint(
         ui,
-        "Só consulta api.github.com/repos/pedrobarbosa9/ytmusic-rs/releases/latest (sem dados da conta) e mostra um aviso. Nada é baixado sozinho: \"Baixar e instalar\" baixa o pacote oficial do GitHub e confere o SHA-256 antes de trocar os arquivos.",
+        "Consulta api.github.com/repos/pedrobarbosa9/ytmusic-rs/releases/latest (sem dados da conta) — ou, se a API do GitHub limitar a sua rede, a página github.com/pedrobarbosa9/ytmusic-rs/releases/latest — e mostra um aviso. Nada é baixado sozinho: \"Baixar e instalar\" baixa o pacote oficial do GitHub e confere o SHA-256 antes de trocar os arquivos.",
     );
     action
 }
 
 /// Atualizador assistido (modal do aviso ⬆ e Sistema & Diagnóstico): instalar,
 /// progresso com cancelar, reiniciar, ou o caminho manual.
-pub fn update_flow(ui: &mut egui::Ui, package: Option<u64>, flow: &UpdateFlow) -> Option<DialogAction> {
+pub fn update_flow(ui: &mut egui::Ui, package: Option<Option<u64>>, flow: &UpdateFlow) -> Option<DialogAction> {
     let mut action = None;
     let primary = |ui: &mut egui::Ui, text: &str| {
         let btn = egui::Button::new(egui::RichText::new(text).font(theme::font_bold(13.0)).color(theme::on_accent()))
@@ -947,7 +953,11 @@ pub fn update_flow(ui: &mut egui::Ui, package: Option<u64>, flow: &UpdateFlow) -
                         if primary(ui, UPDATE_INSTALL) {
                             action = Some(DialogAction::StartAppUpdate);
                         }
-                        ui.label(egui::RichText::new(format!("pacote Windows x64, {}", mb_label(size))).font(theme::font(12.0)).color(theme::text_dim()));
+                        let what = match size {
+                            Some(size) => format!("pacote Windows x64, {}", mb_label(size)),
+                            None => "pacote Windows x64 (tamanho conferido no download)".to_owned(),
+                        };
+                        ui.label(egui::RichText::new(what).font(theme::font(12.0)).color(theme::text_dim()));
                     }
                     None => hint(ui, "Esta versão não publicou o pacote Windows x64: baixe pela página da versão."),
                 }

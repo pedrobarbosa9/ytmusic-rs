@@ -77,11 +77,30 @@ pub fn is_allowed_update_url(url: &str) -> bool {
     })
 }
 
+/// Página `releases/latest` do próprio repositório (v2.0.1): consulta do
+/// verificador quando a API limita (403/429). HTTPS, host exato `github.com`,
+/// esse caminho, sem query/fragmento/credenciais/porta.
+pub fn is_allowed_update_page_url(url: &str) -> bool {
+    if https_host(url).as_deref() != Some("github.com") {
+        return false;
+    }
+    reqwest::Url::parse(url)
+        .is_ok_and(|u| u.path() == "/pedrobarbosa9/ytmusic-rs/releases/latest" && u.query().is_none() && u.fragment().is_none())
+}
+
 /// Caminho dos assets das releases do próprio repositório (atualizador, v1.4).
 pub const UPDATE_ASSET_PREFIX: &str = "/pedrobarbosa9/ytmusic-rs/releases/download/";
 /// CDNs para onde o GitHub redireciona o download de um asset de release (URL
-/// assinada e de vida curta). Desde 2025 é `release-assets…`; `objects…` é o antigo.
-pub const UPDATE_CDN_HOSTS: &[&str] = &["release-assets.githubusercontent.com", "objects.githubusercontent.com"];
+/// assinada e de vida curta). Desde 2025 é `release-assets…`; `objects…` é o
+/// anterior. v2.0.1: `objects-origin…` e `github-releases…` (já usado em 2021)
+/// também estão na lista oficial de domínios de download do GitHub
+/// (`api.github.com/meta`, conferida em 04/12/2026) — hosts exatos, nunca sufixo.
+pub const UPDATE_CDN_HOSTS: &[&str] = &[
+    "release-assets.githubusercontent.com",
+    "objects.githubusercontent.com",
+    "objects-origin.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+];
 
 /// Segmento de caminho de tag/arquivo de release: `[A-Za-z0-9._-]`, sem `.`/`..`.
 fn is_asset_segment(s: &str) -> bool {
@@ -286,6 +305,23 @@ mod tests {
         }
         // Redirecionamentos nunca levam ao GitHub (a API não redireciona; um 3xx é erro).
         assert!(!is_allowed_redirect(&reqwest::Url::parse("https://api.github.com/x").unwrap()));
+        // v2.0.1: a página `releases/latest` (consulta sem a cota da API), exata.
+        assert!(is_allowed_update_page_url(crate::api::github::RELEASES_PAGE));
+        for bad in [
+            "http://github.com/pedrobarbosa9/ytmusic-rs/releases/latest",
+            "https://github.com/pedrobarbosa9/ytmusic-rs/releases/latest?x=1",
+            "https://github.com/pedrobarbosa9/ytmusic-rs/releases/latest#a",
+            "https://github.com/outro/ytmusic-rs/releases/latest",
+            "https://github.com/pedrobarbosa9/ytmusic-rs/releases",
+            "https://github.com.evil.com/pedrobarbosa9/ytmusic-rs/releases/latest",
+            "https://evil.com\\github.com/pedrobarbosa9/ytmusic-rs/releases/latest",
+            "https://u:p@github.com/pedrobarbosa9/ytmusic-rs/releases/latest",
+            "https://github.com:8443/pedrobarbosa9/ytmusic-rs/releases/latest",
+            "https://api.github.com/pedrobarbosa9/ytmusic-rs/releases/latest",
+            UPDATE_URL,
+        ] {
+            assert!(!is_allowed_update_page_url(bad), "{bad}");
+        }
     }
 
     /// v1.4: o atualizador só baixa assets do próprio repositório em github.com e
@@ -299,6 +335,9 @@ mod tests {
         for cdn in [
             "https://release-assets.githubusercontent.com/github-production-release-asset/1476723634/c7fd?sp=r&sv=2018&sig=abc",
             "https://objects.githubusercontent.com/github-production-release-asset-2e65be/1/2?X-Amz-Signature=x",
+            // v2.0.1: os outros hosts de download de release da lista oficial (`api.github.com/meta`).
+            "https://objects-origin.githubusercontent.com/github-production-release-asset-2e65be/1/2?X-Amz-Signature=x",
+            "https://github-releases.githubusercontent.com/1476723634/abc?X-Amz-Signature=x",
         ] {
             assert!(is_allowed_update_download(cdn), "{cdn}");
             assert!(!is_allowed_update_asset_url(cdn), "CDN nunca é a URL inicial: {cdn}");
@@ -324,6 +363,11 @@ mod tests {
             "http://release-assets.githubusercontent.com/x",
             "https://release-assets.githubusercontent.com:444/x",
             "https://u:p@objects.githubusercontent.com/x",
+            "https://objects-origin.githubusercontent.com.evil.com/x",
+            "http://github-releases.githubusercontent.com/x",
+            "https://github-releases.githubusercontent.com:8443/x",
+            "https://github-registry-files.githubusercontent.com/x",
+            "https://pkg-containers.githubusercontent.com/x",
             "https://api.github.com/repos/pedrobarbosa9/ytmusic-rs/releases/latest",
             "file:///C:/x.zip",
             "",

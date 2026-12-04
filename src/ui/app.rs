@@ -245,6 +245,9 @@ mod v20_app_tests;
 #[cfg(test)]
 #[path = "v200_tests.rs"]
 mod v200_tests;
+#[cfg(test)]
+#[path = "v201_app_tests.rs"]
+mod v201_app_tests;
 
 pub struct YtmApp {
     rt: Option<tokio::runtime::Runtime>,
@@ -629,10 +632,9 @@ impl YtmApp {
         if now.saturating_sub(last) < crate::api::github::PASSIVE_INTERVAL_SECS {
             return;
         }
-        let http = self.api.http().clone();
         self.spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-            AppMsg::AppUpdate { manual: false, result: crate::api::github::latest(&http).await }
+            AppMsg::AppUpdate { manual: false, result: crate::api::github::latest().await }
         });
     }
 
@@ -640,8 +642,7 @@ impl YtmApp {
         if let Some(Dialog::Settings { about, .. }) = &mut self.dialog {
             about.update = dialogs::UpdateState::Checking;
         }
-        let http = self.api.http().clone();
-        self.spawn(async move { AppMsg::AppUpdate { manual: true, result: crate::api::github::latest(&http).await } });
+        self.spawn(async move { AppMsg::AppUpdate { manual: true, result: crate::api::github::latest().await } });
     }
 
     fn on_app_update(&mut self, manual: bool, result: anyhow::Result<Option<crate::api::github::Release>>) {
@@ -651,10 +652,15 @@ impl YtmApp {
         let state = match &result {
             Ok(Some(r)) if r.is_newer() => dialogs::UpdateState::Available(r.version_label()),
             Ok(_) => dialogs::UpdateState::UpToDate,
-            Err(e) => dialogs::UpdateState::Failed(format!("Não foi possível consultar: {}", crate::util::net::friendly_err(e))),
+            // v2.0.1: etapa, motivo e host (ex.: limite da API do GitHub para o IP).
+            Err(e) => dialogs::UpdateState::Failed(format!(
+                "Não foi possível consultar a versão mais recente: {}. Tente mais tarde ou use \"{}\".",
+                crate::api::github::user_message(e),
+                dialogs::OPEN_RELEASES
+            )),
         };
         if let Err(e) = &result {
-            tracing::info!("verificação de atualização: {}", redact::error(e));
+            tracing::warn!("atualizador: verificação falhou: {}", redact::error(e));
         }
         if let Some(Dialog::Settings { about, .. }) = &mut self.dialog {
             about.update = state.clone();
@@ -691,8 +697,9 @@ impl YtmApp {
         self.update_state.clone()
     }
 
-    /// Tamanho do pacote Windows x64 da versão disponível.
-    fn update_package_size(&self) -> Option<u64> {
+    /// Pacote Windows x64 da versão disponível: `None` = não publicado;
+    /// `Some(None)` = tamanho só no download (versão lida pela página, v2.0.1).
+    fn update_package_size(&self) -> Option<Option<u64>> {
         self.app_update.as_ref().and_then(|r| r.package.as_ref()).map(|p| p.zip.size)
     }
 
@@ -757,9 +764,13 @@ impl YtmApp {
                 self.toast("Download da atualização cancelado (arquivos apagados)");
             }
             Err(e) => {
-                let msg = crate::util::net::friendly_err(&e);
-                tracing::warn!("atualizador: {}", redact::error(&e));
-                self.update_state = dialogs::UpdateFlow::Failed(format!("Atualização não concluída: {msg}"));
+                // v2.0.1: a etapa (.sha256/.zip) e o host que respondeu, com o caminho manual ao lado.
+                let msg = crate::api::github::user_message(&e);
+                tracing::warn!("atualizador: download falhou: {}", redact::error(&e));
+                self.update_state = dialogs::UpdateFlow::Failed(format!(
+                    "Atualização não concluída: {msg}. Tente de novo ou use \"{}\".",
+                    dialogs::OPEN_RELEASES
+                ));
             }
         }
     }

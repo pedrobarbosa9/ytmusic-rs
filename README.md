@@ -18,7 +18,7 @@ próprio e se integra ao Windows — sem navegador embutido, sem Electron.
 — um `.zip` portátil para Windows 10/11 x64, com o `.sha256` ao lado.
 
 **Estado do projeto:** em desenvolvimento ativo. Este documento descreve a versão
-2.0.0; o histórico de cada versão está nas
+2.0.1; o histórico de cada versão está nas
 [Releases](https://github.com/pedrobarbosa9/ytmusic-rs/releases).
 
 ## Sumário
@@ -335,8 +335,9 @@ Rich Presence com música, artista, capa e tempo, num clique.
 - **Nightbot** (`api.nightbot.tv`), só se conectado: as operações da fila de
   pedidos e, se você ligar a música atual no chat, o título, o artista, o álbum,
   quem pediu e o link do YouTube da música atual.
-- **GitHub** (`api.github.com` e o CDN de releases), só para checar e baixar
-  atualizações (checagem automática opcional).
+- **GitHub** (`api.github.com`; se a API limitar a sua rede, a página
+  `github.com/pedrobarbosa9/ytmusic-rs/releases/latest`; e o CDN de releases),
+  só para checar e baixar atualizações (checagem automática opcional).
 - **Discord**: só pelo cliente do Discord instalado, se você ligar o Rich Presence.
 
 **Proteções**
@@ -356,6 +357,8 @@ Rich Presence com música, artista, capa e tempo, num clique.
 | "yt-dlp não encontrado" | Extraia o pacote de novo (o antivírus pode ter bloqueado `bin\yt-dlp.exe`) e clique em **Verificar de novo** |
 | Faixa "exige conta" | Faça login |
 | Erro de gateway / conexão segura recusada | VPN, proxy ou antivírus interceptando: troque de servidor ou de rede |
+| Atualizador: "HTTP 403 em api.github.com" | A API do GitHub aceita 60 consultas por hora **por IP**; em rede compartilhada (operadora com CGNAT, empresa, VPN) o limite acaba rápido. Desde a 2.0.1 o app consulta a página de releases sozinho; se ela também falhar, espere o tempo indicado na mensagem ou use **Abrir página da versão** |
+| Atualizador: "HTTP 403 em release-assets.githubusercontent.com" (ou outro host) | O download do pacote foi recusado (link assinado vencido, proxy ou antivírus): **Baixar e instalar** de novo ou **Abrir página da versão** e baixe o `.zip` |
 | "A porta 48912 já está em uso" (Nightbot) | Troque a porta no Redirect URI das Configurações **e** no app do Nightbot |
 | "Servidor do OBS não iniciou" | Outra coisa usa a porta 48913: troque a porta em Integrações e use o endereço novo |
 | Pedido do chat não tocou | Veja o aviso no topo da tela Song Request (bloqueio, cooldown, repetição ou outro serviço) |

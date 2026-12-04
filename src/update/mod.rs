@@ -18,6 +18,11 @@
 //! Progresso e cancelamento por [`Progress`] (atômicos lidos pela UI a cada
 //! frame). Nada é executado do pacote além do novo `ytmusic-rs.exe`, por caminho
 //! absoluto, depois da troca.
+//!
+//! v2.0.1: cada falha diz a etapa (`.sha256` ou `.zip`) e o host que respondeu
+//! (`api::github::HttpFailure`, texto da UI por `api::github::user_message`); um
+//! redirecionamento recusado diz para onde ia. Release lida pela página (API do
+//! GitHub limitada) não traz tamanho: vale o `Content-Length`, com o teto.
 
 pub mod apply;
 pub mod zip;
@@ -32,7 +37,7 @@ use std::time::Duration;
 use anyhow::{bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
 
-use crate::api::github::{Asset, Release, CURRENT, MAX_SUM_BYTES};
+use crate::api::github::{Asset, HttpFailure, Release, Stage, CURRENT, MAX_PACKAGE_BYTES, MAX_SUM_BYTES};
 
 /// `ytmusic-rs.exe --after-update <pid>`: a nova versão espera a antiga sair.
 pub const AFTER_UPDATE_ARG: &str = "--after-update";
@@ -102,8 +107,10 @@ pub struct Staged {
 }
 
 /// Cliente HTTP só do download do pacote: HTTPS, ≤ 5 redirecionamentos e cada
-/// salto em `validate::is_allowed_update_download` (fora disso = erro, nunca a
-/// resposta 3xx). Sem cookies; `User-Agent` `ytmusic-rs/<versão>`.
+/// salto em `validate::is_allowed_update_download` (fora disso = erro com o host
+/// recusado, nunca a resposta 3xx). Sem cookies nem `Referer`; `User-Agent`
+/// `ytmusic-rs/<versão>`; sem descompressão automática (os bytes contados e o
+/// `Content-Length` são os do arquivo publicado).
 pub fn client() -> Result<reqwest::Client> {
     client_with(crate::util::validate::is_allowed_update_download, true)
 }
@@ -115,13 +122,19 @@ pub(crate) fn client_with(hop: fn(&str) -> bool, https_only: bool) -> Result<req
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(30))
         .https_only(https_only)
+        .referer(false)
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
         .redirect(reqwest::redirect::Policy::custom(move |attempt| {
             if attempt.previous().len() >= 5 {
-                attempt.error("redirecionamentos demais")
+                attempt.error("o GitHub redirecionou vezes demais")
             } else if hop(attempt.url().as_str()) {
                 attempt.follow()
             } else {
-                attempt.error("redirecionamento fora da allowlist de atualização")
+                let to = crate::api::github::host_label(attempt.url());
+                let plain = if attempt.url().scheme() == "https" { "" } else { " sem HTTPS" };
+                attempt.error(format!("o GitHub redirecionou para {to}{plain}, fora da allowlist de atualização (nada foi baixado de lá)"))
             }
         }))
         .build()?)
@@ -196,16 +209,17 @@ async fn prepare_inner(client: &reqwest::Client, release: &Release, work: &Path,
     }
     fs::create_dir_all(work)?;
     progress.set_phase(Phase::Download);
-    progress.total.store(pkg.zip.size + pkg.sum.size, Ordering::Relaxed);
+    // Sem a API (release lida pela página) o tamanho entra com o `Content-Length`.
+    progress.total.store(pkg.zip.size.unwrap_or(0) + pkg.sum.size.unwrap_or(0), Ordering::Relaxed);
 
-    let sum = download(client, &pkg.sum, hop, None, &progress).await?;
+    let sum = download(client, &pkg.sum, Stage::Sum, hop, None, &progress).await?;
     let text = std::str::from_utf8(&sum).context("arquivo .sha256 não é texto")?;
     let expected = parse_sum(text, &pkg.zip.name)?;
     if let Some(api) = pkg.zip.sha256.as_deref().and_then(hex_decode) {
         ensure!(ct_eq(&api, &expected), "o SHA-256 informado pela API do GitHub não bate com o .sha256 da release");
     }
     let zip_path = work.join(&pkg.zip.name);
-    download(client, &pkg.zip, hop, Some(&zip_path), &progress).await?;
+    download(client, &pkg.zip, Stage::Package, hop, Some(&zip_path), &progress).await?;
 
     progress.set_phase(Phase::Verify);
     let (path, p) = (zip_path.clone(), progress.clone());
@@ -234,23 +248,42 @@ async fn prepare_inner(client: &reqwest::Client, release: &Release, work: &Path,
 
 /// GET de um asset: `dest = None` → na memória (só o `.sha256`); senão grava em
 /// `<dest>.part` (`create_new`) e renomeia no fim. O tamanho tem de ser
-/// exatamente o anunciado pela API.
-async fn download(client: &reqwest::Client, asset: &Asset, hop: fn(&str) -> bool, dest: Option<&Path>, progress: &Progress) -> Result<Vec<u8>> {
-    ensure!(hop(&asset.url), "URL de download fora da allowlist");
-    let max = if dest.is_some() { asset.size } else { asset.size.min(MAX_SUM_BYTES) };
+/// exatamente o anunciado pela API; sem ele (release lida pela página), o
+/// `Content-Length`, dentro do teto.
+async fn download(
+    client: &reqwest::Client,
+    asset: &Asset,
+    stage: Stage,
+    hop: fn(&str) -> bool,
+    dest: Option<&Path>,
+    progress: &Progress,
+) -> Result<Vec<u8>> {
+    ensure!(hop(&asset.url), "{}: URL fora da allowlist", stage.describe());
+    let cap = if dest.is_some() { MAX_PACKAGE_BYTES } else { MAX_SUM_BYTES };
+    let max = asset.size.map_or(cap, |s| s.min(cap));
     let mut resp = client
         .get(&asset.url)
         .header(reqwest::header::ACCEPT, "application/octet-stream")
         .send()
         .await
-        .map_err(|e| e.without_url())
-        .with_context(|| format!("sem resposta ao baixar {}", asset.name))?;
-    ensure!(hop(resp.url().as_str()), "download terminou fora da allowlist");
-    let status = resp.status();
-    ensure!(status == reqwest::StatusCode::OK, "GitHub respondeu HTTP {} para {}", status.as_u16(), asset.name);
-    if let Some(len) = resp.content_length() {
-        ensure!(len == asset.size, "{}: tamanho ({len} bytes) diferente do anunciado ({})", asset.name, asset.size);
+        .map_err(|e| send_error(e, stage))?;
+    ensure!(hop(resp.url().as_str()), "{}: download terminou fora da allowlist", stage.describe());
+    if resp.status() != reqwest::StatusCode::OK {
+        return Err(HttpFailure::from_response(stage, &resp).into());
     }
+    let expected = match (asset.size, resp.content_length()) {
+        (Some(size), Some(len)) => {
+            ensure!(len == size, "{}: tamanho ({len} bytes) diferente do anunciado ({size})", asset.name);
+            Some(size)
+        }
+        (Some(size), None) => Some(size),
+        (None, Some(len)) => {
+            ensure!(len > 0 && len <= max, "{}: tamanho fora do permitido ({len} bytes)", asset.name);
+            progress.total.fetch_add(len, Ordering::Relaxed);
+            Some(len)
+        }
+        (None, None) => None,
+    };
     let mut mem = Vec::new();
     let mut file = match dest {
         Some(d) => {
@@ -282,7 +315,7 @@ async fn download(client: &reqwest::Client, asset: &Asset, hop: fn(&str) -> bool
         n += chunk.len() as u64;
         if n > max {
             fail(file);
-            bail!("{}: maior que o anunciado ({} bytes)", asset.name, asset.size);
+            bail!("{}: maior que o anunciado ({max} bytes)", asset.name);
         }
         match &mut file {
             Some((f, _)) => {
@@ -295,9 +328,19 @@ async fn download(client: &reqwest::Client, asset: &Asset, hop: fn(&str) -> bool
         }
         progress.done.fetch_add(chunk.len() as u64, Ordering::Relaxed);
     }
-    if n != asset.size {
-        fail(file);
-        bail!("{}: download incompleto ({n} de {} bytes)", asset.name, asset.size);
+    match expected {
+        Some(size) if n != size => {
+            fail(file);
+            bail!("{}: download incompleto ({n} de {size} bytes)", asset.name);
+        }
+        None if n == 0 => {
+            fail(file);
+            bail!("{}: arquivo vazio", asset.name);
+        }
+        None => {
+            progress.total.fetch_add(n, Ordering::Relaxed);
+        }
+        Some(_) => {}
     }
     if let (Some((f, part)), Some(d)) = (file, dest) {
         f.sync_all()?;
@@ -305,6 +348,17 @@ async fn download(client: &reqwest::Client, asset: &Asset, hop: fn(&str) -> bool
         fs::rename(&part, d).context("finalizar o download")?;
     }
     Ok(mem)
+}
+
+/// Erro de envio → texto com a etapa (sem URL: a query do CDN é assinada). O
+/// redirecionamento recusado pela allowlist vira a explicação da política.
+fn send_error(e: reqwest::Error, stage: Stage) -> anyhow::Error {
+    let e = e.without_url();
+    if e.is_redirect() {
+        let why = std::error::Error::source(&e).map_or_else(|| "redirecionamento recusado".to_owned(), |s| s.to_string());
+        return anyhow::anyhow!("{}: {why}", stage.describe());
+    }
+    anyhow::Error::new(e).context(stage.describe())
 }
 
 /// Na inicialização (instância principal): apaga `.old`/`.new` da instalação e

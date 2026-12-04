@@ -320,7 +320,7 @@ fn v14_update_notice_opens_assisted_updater_with_progress_and_cancel() {
     h.run_steps(2);
     h.get_by_label("⬆ v9.9.9").click_accesskit();
     h.run_steps(3);
-    assert!(matches!(&h.state().dialog, Some(Dialog::AppUpdate { version, package: Some(74_935_123), .. }) if version == "9.9.9"));
+    assert!(matches!(&h.state().dialog, Some(Dialog::AppUpdate { version, package: Some(Some(74_935_123)), .. }) if version == "9.9.9"));
     h.get_by_label(dialogs::UPDATE_TITLE);
     h.get_by_label_contains("→ 9.9.9");
     h.get_by_label_contains("pacote Windows x64, 71,5 MB");
