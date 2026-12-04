@@ -82,6 +82,8 @@ pub fn previous_rows(view: &PlayerView) -> Vec<usize> {
 pub const AUTOPLAY: &str = "Reprodução automática";
 
 pub const SAVE_QUEUE: &str = "💾  Salvar fila como playlist";
+/// v2.0: link "Exportar" ao lado do "Salvar fila".
+pub const EXPORT_QUEUE: &str = "Exportar…";
 /// v1.6: abre arquivos de áudio do PC (também Ctrl+O, a paleta e arrastar).
 pub const OPEN_FILES: &str = "📂  Abrir arquivos do PC…";
 
@@ -187,6 +189,11 @@ pub fn show(
         let save = egui::Button::new(egui::RichText::new(SAVE_QUEUE).font(theme::font(12.0)).color(theme::text_dim())).frame(false);
         if ui.add(save).on_hover_text("Cria uma playlist na sua conta com as músicas da fila (sem repetidas)").on_hover_cursor(CursorIcon::PointingHand).clicked() {
             out.push(Action::SaveQueueAsPlaylist);
+        }
+        // v2.0: a fila também vai para um arquivo (M3U8/CSV/TXT), sem conta.
+        let export = egui::Button::new(egui::RichText::new(EXPORT_QUEUE).font(theme::font(12.0)).color(theme::text_dim())).frame(false);
+        if ui.add(export).on_hover_text("Salva a fila num arquivo M3U8, CSV ou TXT").on_hover_cursor(CursorIcon::PointingHand).clicked() {
+            out.push(Action::ExportQueue);
         }
         if !previous.is_empty() {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

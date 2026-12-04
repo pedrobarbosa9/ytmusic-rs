@@ -18,7 +18,7 @@
 //!   player parado = pedido concluído: `queue/skip` se ele é o `_currentSong`,
 //!   `DELETE queue/:id` se ainda está na fila (confere o estado antes, para não
 //!   pular a música de outro).
-//! - **Música atual no Nightbot** (`_currentSong`, painel e `!songs current`):
+//! - **Música atual no Nightbot** (`_currentSong`, painel e o comando nativo `!currentsong`):
 //!   quem preenche é o avanço da fila (`skip`, o "Next Song" do player do
 //!   Nightbot). Sem o player do Nightbot aberto, um pedido que chega com a fila
 //!   parada fica na `queue` e o `_currentSong` vazio. Até a v1.5 o app tocava
@@ -64,6 +64,14 @@
 //!   pedido nunca virava `TrackChanged`, nunca era concluído e cada ciclo o
 //!   devolvia ao player — loop infinito de tentativas na mesma faixa.
 //!
+//! - **Música atual no chat (v2.0)**: [`super::now_command`]. A cada troca de faixa
+//!   (de qualquer origem, com o Song Request ativo ou não) o app reescreve o comando
+//!   configurado (`!musica`) e, se ligado, anuncia no chat depois de 10 s tocando.
+//!   As chamadas saem desta mesma tarefa, em sequência: uma resposta atrasada nunca
+//!   sobrescreve uma faixa mais nova (o texto desejado é conferido de novo depois de
+//!   cada `PUT`). Escopos `commands`/`channel_send` só com reautorização; 403 nesses
+//!   endpoints = "falta permissão" (não derruba a conexão dos pedidos).
+//!
 //! Tudo que é específico do serviço passa pelo [`SongRequestProvider`]
 //! (`NightbotProvider` hoje). Renovação de token: o refresh do Nightbot é de uso
 //! único (o antigo deixa de valer). Toda chamada à API sai desta tarefa, que
@@ -79,6 +87,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 use super::api::{NbError, NightbotApi, QueueState};
 use super::moderation::{self, Rules};
+use super::now_command::{self, NowState, NowStatus, NowSync, CHANNEL_SEND_SCOPE, COMMANDS_SCOPE};
 pub use super::provider::TokenSaver;
 use super::provider::{Finish, NightbotProvider, SongRequestProvider};
 use super::token::NightbotAuth;
@@ -132,6 +141,11 @@ pub enum NbCmd<A = NightbotAuth> {
     BlacklistChanged,
     /// v1.7: "Testar conexão" — confere o token atual no serviço.
     Test,
+    /// v2.0: "Testar" da música atual — confere permissões e o comando (só leitura).
+    NowTest,
+    /// v2.0: "Usar este comando" — o comando já existente com o nome configurado
+    /// passa a ser atualizado pelo app (escolha explícita do usuário).
+    NowAdopt,
 }
 
 /// v1.7: resultado do "Testar conexão".
@@ -166,6 +180,8 @@ pub struct NbStatus {
     pub ignored: Vec<(String, Instant)>,
     /// v1.7: último "Testar conexão".
     pub test: Option<ConnTest>,
+    /// v2.0: música atual no chat (comando e anúncio).
+    pub now: NowStatus,
 }
 
 impl NbStatus {
@@ -229,6 +245,12 @@ impl NightbotHandle {
             user: auth.as_ref().map(|a| a.user.clone()),
             pool: pool.pool_count(),
             pool_on: settings.nightbot_pool,
+            now: NowStatus {
+                command: if settings.nightbot_now_command { NowState::Waiting } else { NowState::Off },
+                announce: if settings.nightbot_announce { NowState::Waiting } else { NowState::Off },
+                command_id: Some(settings.nightbot_now_command_id.clone()).filter(|i| !i.is_empty()),
+                test: None,
+            },
             ..Default::default()
         }));
         let seed = std::time::SystemTime::now()
@@ -272,6 +294,7 @@ impl NightbotHandle {
             user_last: HashMap::new(),
             foreign_seen: VecDeque::new(),
             rescreen: false,
+            now: NowSync::from_settings(settings),
         };
         rt.spawn(task.run(rx, events));
         Self { tx, status }
@@ -283,6 +306,12 @@ impl NightbotHandle {
 
     pub fn status(&self) -> NbStatus {
         self.status.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// v2.0: id do comando da música atual (a UI grava nas preferências; barato
+    /// para ler a cada frame, sem clonar o resto do estado).
+    pub fn now_command_id(&self) -> Option<String> {
+        self.status.lock().unwrap_or_else(|p| p.into_inner()).now.command_id.clone()
     }
 }
 
@@ -468,6 +497,8 @@ struct SyncTask<P: SongRequestProvider> {
     foreign_seen: VecDeque<String>,
     /// Blacklist mudou: pedidos já aceitos (fora o que toca) passam por ela de novo.
     rescreen: bool,
+    /// v2.0: música atual no chat (comando e anúncio).
+    now: NowSync,
 }
 
 impl<P: SongRequestProvider> SyncTask<P> {
@@ -475,6 +506,9 @@ impl<P: SongRequestProvider> SyncTask<P> {
         loop {
             let polling = self.active && self.provider.ready();
             let wake = tokio::time::sleep_until(self.next_poll.into());
+            // v2.0: comando/anúncio da música atual (independe do Song Request ativo).
+            let now_at = self.now.wake(self.rate_until, Instant::now());
+            let now_wake = tokio::time::sleep_until(now_at.unwrap_or_else(|| Instant::now() + Duration::from_secs(3600)).into());
             tokio::select! {
                 cmd = rx.recv() => match cmd {
                     Some(c) => self.on_cmd(c).await,
@@ -486,6 +520,7 @@ impl<P: SongRequestProvider> SyncTask<P> {
                     Err(RecvError::Closed) => break,
                 },
                 _ = wake, if polling => self.poll().await,
+                _ = now_wake, if now_at.is_some() => self.now_tick().await,
             }
         }
     }
@@ -621,6 +656,10 @@ impl<P: SongRequestProvider> SyncTask<P> {
         match cmd {
             NbCmd::Settings(s) => {
                 self.poll = poll_interval(&s);
+                if self.now.apply(&s) {
+                    self.set_now(|n| n.command_id = None);
+                }
+                self.now_reset_states();
                 if self.max_len != max_len(&s) {
                     self.max_len = max_len(&s);
                     if self.reserve.as_ref().is_some_and(|t| too_long(t.duration, self.max_len)) {
@@ -666,7 +705,20 @@ impl<P: SongRequestProvider> SyncTask<P> {
                 self.set_status(|st| st.active = on);
             }
             NbCmd::Connected(auth) => {
+                let before = self.provider.user();
                 let user = self.provider.connect(*auth);
+                // 2.0.0: outra conta (ex.: "Reconectar autorizando" com outro login no
+                // navegador): o comando e o histórico de envios eram da anterior.
+                if before.is_some_and(|b| b != user) {
+                    self.now_forget();
+                }
+                // Nova autorização (talvez com os escopos da música atual): tenta de novo
+                // já (sem a espera de 30 s marcada enquanto estava desconectado).
+                self.now.halted = false;
+                self.now.announce_halted = false;
+                self.now.retry_at = None;
+                self.now.fails = 0;
+                self.now_reset_states();
                 self.next_poll = Instant::now();
                 self.set_status(|st| {
                     st.user = Some(user);
@@ -680,6 +732,11 @@ impl<P: SongRequestProvider> SyncTask<P> {
                 self.claim_verify = None;
                 self.claim_off = false;
                 self.clear_player();
+                // 2.0.0: nada da música atual sobrevive à conta: id do comando (as
+                // preferências o esquecem junto), "Sincronizado", resultado do Testar e
+                // memória de anúncios. Ao conectar de novo, um comando já existente com o
+                // nome vira "Usar este comando" — nunca é alterado por suposição.
+                self.now_forget();
                 self.set_status(|st| {
                     st.user = None;
                     st.error = None;
@@ -763,6 +820,12 @@ impl<P: SongRequestProvider> SyncTask<P> {
                 self.poll_soon();
             }
             NbCmd::Test => self.test_connection().await,
+            NbCmd::NowTest => {
+                self.set_now(|n| n.test = Some("Testando…".into()));
+                let text = self.now_test().await;
+                self.set_now(|n| n.test = Some(text));
+            }
+            NbCmd::NowAdopt => self.now_adopt().await,
             NbCmd::PoolPlay(video_id) => {
                 self.pool_rescue = None;
                 let Some(e) = self.pool.pool_list().into_iter().find(|e| e.video_id == video_id) else {
@@ -939,6 +1002,11 @@ impl<P: SongRequestProvider> SyncTask<P> {
     }
 
     async fn on_event(&mut self, ev: PlayerEvent) {
+        match &ev {
+            PlayerEvent::TrackChanged(t) => self.now.on_track(Some((**t).clone()), Instant::now()),
+            PlayerEvent::Stopped => self.now.on_track(None, Instant::now()),
+            _ => {}
+        }
         match ev {
             PlayerEvent::Finished(t) => {
                 // Tocou até o fim sozinho: o pedido do chat entra no pool.
@@ -995,7 +1063,7 @@ impl<P: SongRequestProvider> SyncTask<P> {
                 }
                 self.playing = new.clone();
                 // Pedido da fila do chat começou aqui: vira a música atual do Nightbot
-                // (painel e `!songs current`), depois de concluir o anterior.
+                // (painel e `!currentsong`), depois de concluir o anterior.
                 if let Some(n) = new.filter(|n| n.source == RequestSource::Queue && is_chat_request(n)) {
                     if advanced_to.as_deref() == Some(n.id.as_str()) {
                         if !self.claim_off && self.active {
@@ -1024,6 +1092,293 @@ impl<P: SongRequestProvider> SyncTask<P> {
 
     fn rate_limited(&self) -> bool {
         self.rate_until.is_some_and(|t| Instant::now() < t)
+    }
+
+    // ---- v2.0: música atual no chat ------------------------------------------
+
+    fn set_now(&self, f: impl FnOnce(&mut NowStatus)) {
+        self.set_status(|s| f(&mut s.now));
+    }
+
+    /// Estado mostrado conforme a configuração (desligado = `Off`; ligado sem nada
+    /// feito ainda = `Waiting`).
+    fn now_reset_states(&self) {
+        let (cmd, ann) = (self.now.command, self.now.announce);
+        self.set_now(|n| {
+            if !cmd {
+                n.command = NowState::Off;
+            } else if n.command == NowState::Off {
+                n.command = NowState::Waiting;
+            }
+            if !ann {
+                n.announce = NowState::Off;
+            } else if n.announce == NowState::Off {
+                n.announce = NowState::Waiting;
+            }
+        });
+    }
+
+    fn now_set_id(&mut self, id: Option<String>) {
+        self.now.id = id.clone();
+        self.set_now(|n| n.command_id = id);
+    }
+
+    /// 2.0.0: esquece tudo que a música atual sabia da conta (desconectar, outra
+    /// conta). A faixa do player e a configuração continuam.
+    fn now_forget(&mut self) {
+        self.now_set_id(None);
+        let n = &mut self.now;
+        n.sent = None;
+        n.last_put = None;
+        n.retry_at = None;
+        n.fails = 0;
+        n.halted = false;
+        n.announce_at = None;
+        n.announced = None;
+        n.last_announce = None;
+        n.announce_retried = false;
+        n.announce_halted = false;
+        self.set_now(|s| {
+            s.test = None;
+            s.command = NowState::Off;
+            s.announce = NowState::Off;
+        });
+        self.now_reset_states();
+    }
+
+    /// O token tem `scope`? (Lista vazia = o serviço não informou: tenta, e um 403
+    /// vira [`NbError::Scope`].)
+    async fn now_scope(&mut self, scope: &str) -> Result<bool, NbError> {
+        let g = self.provider.granted().await?;
+        Ok(g.is_empty() || g.iter().any(|s| s == scope))
+    }
+
+    async fn now_tick(&mut self) {
+        if self.rate_limited() {
+            return;
+        }
+        let now = Instant::now();
+        if self.now.command_at(now).is_some_and(|at| at <= now) {
+            self.now_push().await;
+        }
+        if self.now.announce_at.is_some_and(|at| at <= Instant::now()) {
+            self.now_announce().await;
+        }
+    }
+
+    /// Escreve o texto desejado no comando (cria se o app ainda não tem um).
+    async fn now_push(&mut self) {
+        let Some(msg) = self.now.desired.clone() else { return };
+        let now = Instant::now();
+        if let Err(e) = now_command::validate_command_name(&self.now.name) {
+            self.now.halted = true;
+            self.set_now(|n| n.command = NowState::Failed(format!("nome do comando inválido: {e}")));
+            return;
+        }
+        if !self.provider.ready() {
+            self.now.retry_at = Some(now + Duration::from_secs(30));
+            let name = self.provider.name();
+            self.set_now(|n| n.command = NowState::Failed(format!("{name} desconectado")));
+            return;
+        }
+        match self.now_scope(COMMANDS_SCOPE).await {
+            Ok(true) => {}
+            Ok(false) => {
+                self.now.halted = true;
+                self.set_now(|n| n.command = NowState::NeedsScope(COMMANDS_SCOPE));
+                return;
+            }
+            Err(e) => return self.now_command_error(e, msg),
+        }
+        self.now.last_put = Some(now);
+        let r = match self.now.id.clone() {
+            Some(id) => match self.provider.update_command(&id, &msg).await {
+                // Apagado no painel do Nightbot: o app cria de novo (se o nome estiver livre).
+                Err(NbError::Status(404, _)) => {
+                    self.now_set_id(None);
+                    self.now_create(&msg).await
+                }
+                r => r.map(|()| true),
+            },
+            None => self.now_create(&msg).await,
+        };
+        match r {
+            Ok(true) => {
+                tracing::info!("comando de música atual atualizado no {}", self.provider.name());
+                self.now.sent = Some(msg.clone());
+                self.now.fails = 0;
+                self.now.retry_at = None;
+                self.set_now(|n| n.command = NowState::Synced { text: msg, at: Instant::now() });
+            }
+            Ok(false) => {} // conflito: já avisado
+            Err(e) => self.now_command_error(e, msg),
+        }
+    }
+
+    /// Sem comando do app: cria — a menos que já exista um com o nome (de outra
+    /// pessoa ou outro bot): esse nunca é tocado sem o usuário escolher
+    /// ([`NbCmd::NowAdopt`]). `Ok(true)` = mensagem gravada.
+    async fn now_create(&mut self, msg: &str) -> Result<bool, NbError> {
+        let list = self.provider.commands().await?;
+        if list.iter().any(|c| c.name.eq_ignore_ascii_case(&self.now.name)) {
+            self.now.halted = true;
+            let name = self.now.name.clone();
+            tracing::info!("já existe um comando {name} que não foi criado pelo app: não é alterado");
+            self.set_now(|n| n.command = NowState::Conflict(name));
+            return Ok(false);
+        }
+        let name = self.now.name.clone();
+        let id = self.provider.create_command(&name, msg).await?;
+        self.now_set_id(Some(id));
+        Ok(true)
+    }
+
+    fn now_command_error(&mut self, e: NbError, msg: String) {
+        let now = Instant::now();
+        match e {
+            NbError::Unauthorized => {
+                self.mark_broken();
+                self.now.halted = true;
+                self.set_now(|n| n.command = NowState::Failed(e.to_string()));
+            }
+            NbError::Scope(s) => {
+                self.now.halted = true;
+                self.set_now(|n| n.command = NowState::NeedsScope(s));
+            }
+            NbError::RateLimited(d) => {
+                // O mesmo limite vale para a fila: ninguém chama antes do prazo.
+                self.rate_until = Some(now + d);
+                self.now.retry_at = Some(now + d);
+            }
+            NbError::Network(_) | NbError::Status(500..=599, _) => {
+                self.now.retry_later(now);
+                tracing::debug!("atualizar o comando de música atual: {e}; tento de novo");
+                self.set_now(|n| n.command = NowState::Failed(e.to_string()));
+            }
+            NbError::Status(..) => {
+                // Recusa definitiva desta mensagem (ex.: 400): não insiste nela.
+                tracing::warn!("Nightbot recusou a mensagem do comando: {e}");
+                self.now.sent = Some(msg);
+                self.set_now(|n| n.command = NowState::Failed(e.to_string()));
+            }
+        }
+    }
+
+    /// Anúncio da faixa atual (depois de tocar 10 s, respeitando o intervalo).
+    async fn now_announce(&mut self) {
+        let now = Instant::now();
+        self.now.announce_at = None;
+        let Some(t) = self.now.track.clone() else { return };
+        if !self.now.announce || self.now.announce_halted || self.now.announced.as_deref() == Some(t.video_id.as_str()) {
+            return;
+        }
+        let gap = self.now.gap.max(now_command::SEND_GAP);
+        if let Some(next) = self.now.last_announce.map(|l| l + gap).filter(|n| now < *n) {
+            self.now.announce_at = Some(next); // dentro do intervalo: só a última vai
+            return;
+        }
+        if !self.provider.ready() {
+            return;
+        }
+        match self.now_scope(CHANNEL_SEND_SCOPE).await {
+            Ok(true) => {}
+            Ok(false) => {
+                self.now.announce_halted = true;
+                self.set_now(|n| n.announce = NowState::NeedsScope(CHANNEL_SEND_SCOPE));
+                return;
+            }
+            Err(e) => {
+                self.set_now(|n| n.announce = NowState::Failed(e.to_string()));
+                return;
+            }
+        }
+        let msg = now_command::render(&self.now.announce_template, now_command::DEFAULT_ANNOUNCE, Some(&t));
+        match self.provider.send_chat(&msg).await {
+            Ok(()) => {
+                self.now.announced = Some(t.video_id.clone());
+                self.now.last_announce = Some(now);
+                self.set_now(|n| n.announce = NowState::Synced { text: msg, at: Instant::now() });
+            }
+            // Documentado: 1 mensagem a cada 5 s. Uma nova tentativa, se ainda for a atual.
+            Err(NbError::RateLimited(d)) if !self.now.announce_retried => {
+                self.now.announce_retried = true;
+                self.now.announce_at = Some(now + d.max(now_command::SEND_GAP));
+            }
+            Err(NbError::Scope(s)) => {
+                self.now.announce_halted = true;
+                self.set_now(|n| n.announce = NowState::NeedsScope(s));
+            }
+            Err(e) => {
+                if matches!(e, NbError::Unauthorized) {
+                    self.mark_broken();
+                }
+                // Anúncio perdido não é repetido (evita insistir no chat).
+                self.now.announced = Some(t.video_id.clone());
+                self.set_now(|n| n.announce = NowState::Failed(e.to_string()));
+            }
+        }
+    }
+
+    /// "Testar": permissões e situação do comando, só com leituras.
+    async fn now_test(&mut self) -> String {
+        if !self.provider.ready() {
+            return format!("Conecte o {} primeiro.", self.provider.name());
+        }
+        let granted = match self.provider.granted().await {
+            Ok(g) => g,
+            Err(e) => return format!("Falhou: {e}"),
+        };
+        let has = |s: &str| granted.is_empty() || granted.iter().any(|g| g == s);
+        let mut parts: Vec<String> = Vec::new();
+        if self.now.command {
+            if !has(COMMANDS_SCOPE) {
+                parts.push("Comando: falta autorizar a permissão \"commands\" (reconecte).".into());
+            } else {
+                match self.provider.commands().await {
+                    Err(e) => parts.push(format!("Comando: falhou ({e}).")),
+                    Ok(list) => {
+                        let found = list.iter().find(|c| c.name.eq_ignore_ascii_case(&self.now.name));
+                        parts.push(match (found, self.now.id.as_deref()) {
+                            (Some(c), Some(id)) if c.id == id => format!("Comando {}: ok, atualizado pelo app.", c.name),
+                            (Some(c), _) => format!("Comando {}: já existe e não foi criado pelo app (use \"Usar este comando\" ou outro nome).", c.name),
+                            (None, _) => format!("Comando {}: ainda não existe; o app cria na próxima música.", self.now.name),
+                        });
+                    }
+                }
+            }
+        }
+        if self.now.announce {
+            parts.push(if has(CHANNEL_SEND_SCOPE) {
+                "Anúncio: permissão ok (nada foi enviado ao chat).".into()
+            } else {
+                "Anúncio: falta autorizar a permissão \"channel_send\" (reconecte).".into()
+            });
+        }
+        if parts.is_empty() {
+            "Ligue o comando ou o anúncio para testar.".into()
+        } else {
+            parts.join(" ")
+        }
+    }
+
+    /// "Usar este comando": o já existente com o nome passa a ser do app.
+    async fn now_adopt(&mut self) {
+        if !self.provider.ready() {
+            return;
+        }
+        match self.provider.commands().await {
+            Ok(list) => {
+                if let Some(c) = list.into_iter().find(|c| c.name.eq_ignore_ascii_case(&self.now.name)) {
+                    tracing::info!("comando {} existente escolhido pelo usuário para a música atual", c.name);
+                    self.now_set_id(Some(c.id));
+                }
+                self.now.halted = false;
+                self.now.sent = None;
+                self.now.retry_at = None;
+                self.set_now(|n| n.command = NowState::Waiting);
+            }
+            Err(e) => self.set_now(|n| n.command = NowState::Failed(e.to_string())),
+        }
     }
 
     /// Credencial perdida de vez: avisa na UI (até reconectar).
@@ -1282,7 +1637,7 @@ impl<P: SongRequestProvider> SyncTask<P> {
         // como antes (`DELETE`, por ainda estar na fila de lá).
         self.claim_off = true;
         tracing::warn!("{name} não marcou o pedido como música atual ({}); tentativa desligada nesta sessão", describe(state, &r.id));
-        self.notice(format!("O {name} não aceitou mostrar o pedido como música atual (o !songs current pode não mostrar a faixa)"));
+        self.notice(format!("O {name} não aceitou mostrar o pedido como música atual (o !currentsong pode não mostrar a faixa)"));
     }
 
     /// v1.8.0: serviço sem música atual ([`Claim::Idle`]; Nightbot com o player
@@ -1297,7 +1652,7 @@ impl<P: SongRequestProvider> SyncTask<P> {
         if !self.idle_noticed {
             self.idle_noticed = true;
             self.notice(format!(
-                "{name} sem música atual: com o player dele fechado, a API não deixa o app definir uma (o !songs current não mostra esta faixa)"
+                "{name} sem música atual: com o player dele fechado, a API não deixa o app definir uma (o !currentsong não mostra esta faixa; use a Música atual no chat)"
             ));
         }
     }
@@ -1329,7 +1684,7 @@ impl<P: SongRequestProvider> SyncTask<P> {
                 tracing::info!("marcar o pedido como atual no {name}: {e}");
                 self.claim_idle();
             }
-            NbError::Status(..) => {
+            NbError::Status(..) | NbError::Scope(_) => {
                 self.claim_off = true;
                 tracing::warn!("marcar o pedido como atual no {name}: {e}; tentativa desligada nesta sessão");
             }

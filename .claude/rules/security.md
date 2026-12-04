@@ -37,6 +37,8 @@ Detalhes e histórico: `docs/ai/technical-map.md` §8 (segurança) e §7 (VPN/pr
 
 - v1.8.0: `state` do OAuth só do gerador do sistema (`BCryptGenRandom`; fora do Windows `/dev/urandom`); falhou = erro, nunca "fonte alternativa". Redirect `[::1]` escuta só em IPv6 (`LoopHost::V6`), `127.0.0.1` só IPv4, `localhost` IPv4 + `[::1]` opcional.
 
+- v2.0: escopos do Nightbot `commands`/`channel_send` só com reconexão pedida pelo usuário; 403 nesses endpoints = `NbError::Scope` (aviso), nunca `Unauthorized`.
+
 ## Segredos em disco e memória
 - Sessão e token do Nightbot só via DPAPI (`secure_store::protect_with`, entropias separadas `ytmusic-rs/session/v1` e `ytmusic-rs/nightbot/v1`); gravação só por `secure_store::write_private` (`.tmp` criado já com a ACL → `rename`).
 - v1.5: pasta ou arquivo sensível novo nasce restrito — `create_private_dir` (`CreateDirectoryW` com descritor) e `create_private_file` (`CreateFileW` + `CREATE_NEW` com descritor). Nunca `create_dir_all`/`File::create` seguido de "restringir depois" (o processo pode morrer no meio, como no `--login` antigo). `config_dir()` já cria a pasta assim; o `--login` usa `session::save_login` (endurece os antigos antes).

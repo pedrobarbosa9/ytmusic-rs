@@ -9,6 +9,7 @@
 //! - [`sync`]: tarefa tokio genérica do modo de pedidos (polling, prioridade na
 //!   fila, pool comunitário, limite de duração, conclusão).
 //! - [`moderation`] (v1.7): blacklist, cooldown por pessoa e anti-repetição (regras puras).
+//! - [`now_command`] (v2.0): música atual no chat (comando `!musica` e anúncio).
 //!
 //! O usuário cria um app em nightbot.tv/settings/connections (Redirect URI
 //! [`crate::models::NIGHTBOT_REDIRECT`]) e cola Client ID/Secret em Configurações.
@@ -19,6 +20,9 @@ pub mod oauth;
 pub mod provider;
 pub mod sync;
 pub mod token;
+/// v2.0: música atual no chat — comando personalizado e anúncio (texto, regras e
+/// estado; quem chama a API é a `SyncTask`).
+pub mod now_command;
 
 pub use sync::{ConnTest, NbCmd, NbStatus, NightbotHandle};
 

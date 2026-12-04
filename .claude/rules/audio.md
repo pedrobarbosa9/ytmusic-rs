@@ -37,6 +37,22 @@ Detalhes: `docs/ai/technical-map.md` §2 (`audio/`), §3 (`PlayerCmd`, `PlayerEv
 - Toda chamada ao symphonia (sondagem, `next_packet`, `decode`, `seek`, remux da exportação, sondagem de arquivos do PC) passa por `decoder::guarded`: o 0.5.5 entra em pânico com arquivo malformado mesmo em release (`mkv/ebml.rs`, `esds.rs`…) e um pânico na `ytm-decoder` matava o motor até reiniciar. Pânico = erro da faixa (`UNSUPPORTED_FORMAT: arquivo malformado`) e a faixa é descartada.
 - `decode_chunk` entrega só amostras finitas (`sanitize`); recursão sobre estrutura de arquivo sempre com teto (`tags::MAX_DEPTH`): estouro de pilha encerra o processo.
 
+## symphonia 0.6.1 (v2.0)
+- Sondagem/trilha só por `decoder::probe(mss, ext)` e `decoder::audio_track(format)`; etiquetas por `decoder::tags_of(rev)` (mídia + por trilha).
+- `next_packet` → `Ok(None)` no fim; **`IoError(UnexpectedEof)` = fim do áudio** (arquivo truncado toca o que tem), nunca erro da faixa.
+- Timestamps podem ser **negativos** (atraso do codificador): `i64`, e frame negativo = 0.
+- Gapless é do decodificador (`AudioDecoderOptions::gapless`, padrão ligado). O pre-skip do Opus é cortado pelo `symphonia-adapter-libopus` 0.3 (o leitor WebM do 0.6 não preenche `trim_start`). Trocar para o `symphonia-opus` exige cortar o pre-skip no app.
+- O leitor WAV 0.6.1 descarta o `LIST/INFO`: título/artista/álbum de WAV vêm de `local::riff_info` (limitado).
+
+## Tom preservado (WSOLA, v2.0)
+- **Ligado por padrão** (`preserve_pitch`); em 1× o `Consumer` não chama o WSOLA. Entrada/saída de 1× contínuas (`Wsola::reset` com janela virtual; `leave`/`drain`); fim da fila por `finish`/`pull_finishing`; posição menos `lookahead`. Correlação sempre nos dois canais (antifase).
+- Mudou o WSOLA ou o `Consumer`: `cargo test v20_` + `cargo test --release live_wsola_quality live_consumer_cost -- --ignored --nocapture`.
+
+## Clique → som (2.0.0)
+- Medido por etapa com `audio::trace::mark` (só em testes) e `live_startup_breakdown`. O caminho a frio é o yt-dlp (~2,5 s; ~0,9 s é só a inicialização do `yt-dlp.exe` de arquivo único); depois da URL, HTTP + sonda + 1º bloco levam ~20–50 ms.
+- O `player` **só** segura o som quando a normalização precisa do loudness e ele é desconhecido (nem pré-buscado nem na tabela `loudness`). Loudness novo sempre por `Resolver::remember_loudness`; `warm_next`/`prewarm` buscam o que falta. Telemetria do histórico chega por `Msg::Meta`, nunca no caminho do som.
+- "Próxima" pelo caminho rápido (`play_preloaded(id, hint)`) publica a ficha (`publish_tech`) e a duração da nova na hora.
+
 ## Memória
 - `stream.rs`: `Range` de 10 MB, um único `Vec` de 128 KB reutilizado (`Writer`), gravação a cada 64 KB (16 KB no começo). Não volte a alocar/notificar por pedaço da rede.
 - `sysinfo::compact_heap()` (`HeapCompact`) só em momentos ociosos: troca de faixa (thread `ytm-os`) e ida para a bandeja; nunca no caminho de áudio em tempo real.

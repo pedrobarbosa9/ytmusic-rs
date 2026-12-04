@@ -107,6 +107,17 @@ impl StreamFile {
         self.cv.notify_all();
     }
 
+    /// v2.0 (inspetor de áudio): bytes gravados, tamanho total (se conhecido) e se terminou.
+    pub fn progress(&self) -> (u64, Option<u64>, bool) {
+        let g = self.st.lock().unwrap_or_else(|p| p.into_inner());
+        (g.written, g.total, g.done)
+    }
+
+    /// Arquivo do disco (offline/PC), não um download.
+    pub fn is_local(&self) -> bool {
+        self.keep
+    }
+
     /// Erro do download (HTTP 403, conexão perdida...), se houve.
     pub fn download_error(&self) -> Option<String> {
         self.st.lock().unwrap().error.clone()
@@ -268,6 +279,7 @@ async fn download(http: reqwest::Client, url: String, file: File, weak: Weak<Str
         if let Some(t) = total {
             end = end.min(t - 1);
         }
+        super::trace::mark("http.pedido");
         let resp = http
             .get(&url)
             .header(RANGE, format!("bytes={offset}-{end}"))
@@ -316,6 +328,7 @@ async fn download(http: reqwest::Client, url: String, file: File, weak: Weak<Str
             fail(&weak, "download falhou: o servidor de mídia não respondeu com áudio".into());
             return;
         }
+        super::trace::mark("http.cabeçalho");
         let ignored_range = resp.status() == reqwest::StatusCode::OK;
         if total.is_none() {
             total = parse_total(&resp).filter(|&t| t > 0);
@@ -340,6 +353,7 @@ async fn download(http: reqwest::Client, url: String, file: File, weak: Weak<Str
                     }
                     match w.push(&bytes) {
                         Ok(true) => {
+                            super::trace::mark("http.16k");
                             let Some(sf) = weak.upgrade() else { return };
                             let written = w.written;
                             sf.update(|s| s.written = written);

@@ -324,6 +324,25 @@ impl Resolver {
         self.runs.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Testes: URL no cache da qualidade (como depois de um yt-dlp).
+    #[cfg(test)]
+    pub(crate) fn cache_for_test(&self, video_id: &str, quality: AudioQuality, url: &str) {
+        self.cache.put(&cache_key(video_id, quality), url, "webm", Some(Duration::from_secs(200)));
+    }
+
+    /// 2.0.0: loudness do vídeo já conhecido (`player` buscado antes, guardado no
+    /// SQLite): `Some(None)` = o YouTube não informa; `None` = nunca buscado.
+    pub fn known_loudness(&self, video_id: &str) -> Option<Option<f32>> {
+        self.cache.loudness(video_id)
+    }
+
+    /// 2.0.0: guarda o loudness que o `player` informou (ou a ausência dele).
+    pub fn remember_loudness(&self, video_id: &str, lufs: Option<f32>) {
+        if is_video_id(video_id) {
+            self.cache.remember_loudness(video_id, lufs);
+        }
+    }
+
     /// A URL já está no cache (nenhum processo seria aberto)?
     pub fn is_cached(&self, video_id: &str, quality: AudioQuality) -> bool {
         self.cache.get(&cache_key(video_id, quality)).is_some()
@@ -580,6 +599,7 @@ impl Resolver {
         };
         let authed = stdin_buf.is_some();
 
+        super::trace::mark("ytdlp.início");
         let mut cmd = tokio::process::Command::new(exe);
         // `--socket-timeout`: uma rota morta (VPN caiu, IPv6 sem rota) falha em 15 s,
         // não nos 20 s padrão por endereço tentado.

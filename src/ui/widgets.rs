@@ -126,6 +126,8 @@ pub mod labels {
     pub const PLAY_NEXT: &str = "▶  Tocar a seguir";
     pub const ENQUEUE: &str = "☰  Adicionar à fila";
     pub const ADD_TO_PLAYLIST: &str = "➕  Adicionar à playlist…";
+    /// v2.0: exportar a lista para um arquivo.
+    pub const EXPORT_LIST: &str = "💾  Exportar lista (M3U8, CSV, TXT)…";
     pub const GO_ALBUM: &str = "💿  Ir para o álbum";
     pub const GO_ARTIST: &str = "👤  Ir para o artista";
     pub const DOWNLOAD: &str = "⬇  Baixar offline";
@@ -240,6 +242,7 @@ pub fn collection_menu_items(ui: &mut Ui, item: &MediaItem, out: &mut Vec<Action
         menu_item(ui, labels::PLAY_NEXT, op(CollectionOp::PlayNext), out);
         menu_item(ui, labels::ENQUEUE, op(CollectionOp::Enqueue), out);
         menu_item(ui, labels::ADD_TO_PLAYLIST, op(CollectionOp::AddToPlaylist), out);
+        menu_item(ui, labels::EXPORT_LIST, op(CollectionOp::Export), out);
     }
     if item.kind != ItemKind::Artist && !item.artist_refs.is_empty() {
         ui.separator();
@@ -488,6 +491,60 @@ pub fn vote_widget(ui: &mut Ui, center: Pos2, id: egui::Id, v: &crate::models::V
     clicked
 }
 
+/// Início da capa (ou do texto, sem capa) a partir da borda da linha: margem + índice.
+const ROW_TEXT_X: f32 = 8.0 + 36.0;
+const ROW_THUMB_W: f32 = 52.0;
+const ROW_MENU_W: f32 = 40.0;
+const ROW_DUR_W: f32 = 56.0;
+const ROW_LIKE_W: f32 = likes::BUTTON_W + 4.0;
+/// Título nunca fica mais estreito que isto enquanto houver o que tirar da linha.
+const ROW_MIN_TITLE: f32 = 120.0;
+/// Larguras de texto a partir das quais entram a coluna do artista e a do álbum.
+const ROW_ARTIST_FROM: f32 = 200.0;
+const ROW_ALBUM_FROM: f32 = 360.0;
+
+/// Colunas de uma [`track_row`] (2.0.0). Antes as larguras eram frações fixas do que
+/// sobrava: abaixo de ~310 px (painel aberto em 900 px, playlist colaborativa com
+/// votos) ficavam **negativas** e o artista era desenhado por cima da capa. Agora, conforme
+/// a largura diminui, saem nesta ordem: o álbum, a coluna do artista (vai para baixo do
+/// título), a capa e a duração; nenhuma largura é negativa.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RowColumns {
+    pub thumb: bool,
+    /// Início do texto (a partir da borda esquerda da linha).
+    pub text_x: f32,
+    pub title_w: f32,
+    /// 0 = artista embaixo do título.
+    pub artist_w: f32,
+    /// 0 = sem coluna do álbum.
+    pub album_w: f32,
+    /// 0 = sem duração.
+    pub dur_w: f32,
+}
+
+pub fn row_columns(width: f32, show_thumb: bool, vote: bool) -> RowColumns {
+    let vote_w = if vote { VOTE_W + 8.0 } else { 0.0 };
+    let room = |thumb: bool, dur_w: f32| width - ROW_TEXT_X - if thumb { ROW_THUMB_W } else { 0.0 } - ROW_MENU_W - dur_w - ROW_LIKE_W - vote_w;
+    let mut thumb = show_thumb;
+    let mut dur_w = ROW_DUR_W;
+    if thumb && room(thumb, dur_w) < ROW_MIN_TITLE {
+        thumb = false;
+    }
+    if room(thumb, dur_w) < ROW_MIN_TITLE {
+        dur_w = 0.0;
+    }
+    let avail = room(thumb, dur_w).max(0.0);
+    let (title_w, artist_w, album_w) = if avail >= ROW_ALBUM_FROM {
+        let (t, a) = (avail * 0.42, avail * 0.30);
+        (t, a, avail - t - a)
+    } else if avail >= ROW_ARTIST_FROM {
+        (avail * 0.58, avail * 0.42, 0.0)
+    } else {
+        (avail, 0.0, 0.0)
+    };
+    RowColumns { thumb, text_x: ROW_TEXT_X + if thumb { ROW_THUMB_W } else { 0.0 }, title_w, artist_w, album_w, dur_w }
+}
+
 /// Linha de faixa (álbum/playlist/curtidas): índice, capa, título, artista, álbum, duração, menu.
 #[allow(clippy::too_many_arguments)]
 pub fn track_row(
@@ -506,37 +563,38 @@ pub fn track_row(
     if resp.hovered() || playing {
         ui.painter().rect_filled(rect, 4, if playing { theme::row_active() } else { theme::row_hover() });
     }
-    let mut x = rect.left() + 8.0;
     let cy = rect.center().y;
     let idx_label = if playing { "🔊".to_owned() } else { (idx + 1).to_string() };
-    ui.painter().text(pos2(x + 14.0, cy), Align2::CENTER_CENTER, idx_label, theme::font(13.0), theme::text_dim());
-    x += 36.0;
-    if show_thumb {
-        let img = Rect::from_center_size(pos2(x + 20.0, cy), vec2(40.0, 40.0));
+    ui.painter().text(pos2(rect.left() + 22.0, cy), Align2::CENTER_CENTER, idx_label, theme::font(13.0), theme::text_dim());
+    let c = row_columns(rect.width(), show_thumb, t.vote.is_some());
+    let x = rect.left() + c.text_x;
+    if c.thumb {
+        let img = Rect::from_center_size(pos2(rect.left() + ROW_TEXT_X + 20.0, cy), vec2(40.0, 40.0));
         thumb(ui, thumbs, t.thumbnail.as_deref(), img, 3);
-        x += 52.0;
     }
-    let menu_w = 40.0;
-    let dur_w = 56.0;
-    let like_w = likes::BUTTON_W + 4.0;
-    let vote_w = if t.vote.is_some() { VOTE_W + 8.0 } else { 0.0 };
-    let avail = rect.right() - x - menu_w - dur_w - like_w - vote_w;
-    let title_w = avail * 0.42;
-    let artist_w = avail * 0.30;
-    let album_w = avail - title_w - artist_w;
     let color = if playing { theme::accent() } else { theme::text() };
-    text_line(ui, pos2(x, cy - 9.0), &t.title, theme::font_bold(14.5), color, title_w - 12.0);
-    // Playlist colaborativa: artista na linha de cima, quem adicionou embaixo (como no site).
-    let artist_y = if t.added_by.is_some() { cy - 17.0 } else { cy - 9.0 };
-    text_line(ui, pos2(x + title_w, artist_y), &t.artist, theme::font(14.0), theme::text_dim(), artist_w - 12.0);
-    if let Some(who) = &t.added_by {
-        text_line(ui, pos2(x + title_w, cy + 2.0), &added_by_label(who), theme::font(12.0), theme::text_dim(), artist_w - 12.0);
+    // Sem coluna do artista (janela estreita): título em cima, artista embaixo.
+    let stacked = c.artist_w == 0.0;
+    let title_y = if stacked { cy - 17.0 } else { cy - 9.0 };
+    text_line(ui, pos2(x, title_y), &t.title, theme::font_bold(14.5), color, c.title_w - 12.0);
+    if stacked {
+        text_line(ui, pos2(x, cy + 2.0), &t.artist, theme::font(12.0), theme::text_dim(), c.title_w - 12.0);
+    } else {
+        // Playlist colaborativa: artista na linha de cima, quem adicionou embaixo (como no site).
+        let artist_y = if t.added_by.is_some() { cy - 17.0 } else { cy - 9.0 };
+        text_line(ui, pos2(x + c.title_w, artist_y), &t.artist, theme::font(14.0), theme::text_dim(), c.artist_w - 12.0);
+        if let Some(who) = &t.added_by {
+            text_line(ui, pos2(x + c.title_w, cy + 2.0), &added_by_label(who), theme::font(12.0), theme::text_dim(), c.artist_w - 12.0);
+        }
     }
-    if let Some(a) = &t.album {
-        text_line(ui, pos2(x + title_w + artist_w, cy - 9.0), a, theme::font(14.0), theme::text_dim(), album_w - 12.0);
+    if let Some(a) = t.album.as_ref().filter(|_| c.album_w > 0.0) {
+        text_line(ui, pos2(x + c.title_w + c.artist_w, cy - 9.0), a, theme::font(14.0), theme::text_dim(), c.album_w - 12.0);
     }
-    let dur = t.duration.map(fmt_duration).unwrap_or_default();
-    ui.painter().text(pos2(rect.right() - menu_w - 8.0, cy), Align2::RIGHT_CENTER, dur, theme::font(13.0), theme::text_dim());
+    let (menu_w, dur_w, like_w) = (ROW_MENU_W, c.dur_w, ROW_LIKE_W);
+    if dur_w > 0.0 {
+        let dur = t.duration.map(fmt_duration).unwrap_or_default();
+        ui.painter().text(pos2(rect.right() - menu_w - 8.0, cy), Align2::RIGHT_CENTER, dur, theme::font(13.0), theme::text_dim());
+    }
 
     // Polegar de "Gostei" antes da duração (cheio se curtida, vazado ao passar o mouse).
     let hovered = resp.hovered();

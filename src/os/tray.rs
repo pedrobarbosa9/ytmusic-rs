@@ -69,13 +69,15 @@ pub fn refresh_menu(track: Option<&str>, playing: bool) {
 }
 
 /// Ações do menu da bandeja, na ordem exibida (abaixo da faixa atual).
-const ITEMS: [(&str, &str); 7] = [
+const ITEMS: [(&str, &str); 8] = [
     ("toggle", "Abrir/Ocultar"),
     ("mini", "Mini-player"),
     ("play", PLAY),
     ("next", "Próxima"),
     ("prev", "Anterior"),
     ("like", "Curtir faixa atual"),
+    // v2.0: alterna (o aviso na janela diz o estado; o atalho global faz o mesmo).
+    ("duck", "Modo Falar (abaixar/voltar a música)"),
     ("quit", "Sair"),
 ];
 
@@ -88,6 +90,7 @@ pub fn menu_cmd(id: &str) -> Option<OsCmd> {
         "next" => OsCmd::Next,
         "prev" => OsCmd::Prev,
         "like" => OsCmd::Like,
+        "duck" => OsCmd::ToggleDuck,
         _ => return None,
     })
 }
@@ -101,7 +104,7 @@ pub fn install(os: OsHandle, quit: Arc<dyn Fn() + Send + Sync>, state: TrayState
     menu.append(&now)?;
     menu.append(&PredefinedMenuItem::separator())?;
     for (i, (id, label)) in ITEMS.iter().enumerate() {
-        if matches!(i, 2 | 6) {
+        if matches!(i, 2 | 7) {
             menu.append(&PredefinedMenuItem::separator())?;
         }
         let item = MenuItem::with_id(*id, *label, true, None);
@@ -170,7 +173,7 @@ pub struct GlobalHotkeys {
 
 /// Interpreta as combinações configuradas: (atalho, comando) ou erro legível.
 pub fn parse_hotkeys(cfg: &HotkeyConfig) -> Result<Vec<(HotKey, OsCmd)>, String> {
-    let cmds = [OsCmd::TogglePause, OsCmd::Next, OsCmd::Prev, OsCmd::Like, OsCmd::ToggleWindow];
+    let cmds = [OsCmd::TogglePause, OsCmd::Next, OsCmd::Prev, OsCmd::Like, OsCmd::ToggleWindow, OsCmd::ToggleDuck];
     let mut out = Vec::new();
     for ((_, label, text), cmd) in cfg.entries().into_iter().zip(cmds) {
         if text.trim().is_empty() {
@@ -240,7 +243,8 @@ mod tests {
     #[test]
     fn default_hotkeys_parse_and_map() {
         let parsed = parse_hotkeys(&HotkeyConfig::default()).unwrap();
-        assert_eq!(parsed.len(), 5);
+        assert_eq!(parsed.len(), 6);
+        assert_eq!(parsed[5].1, OsCmd::ToggleDuck, "v2.0: Modo Falar");
         assert_eq!(parsed[0].1, OsCmd::TogglePause);
         assert_eq!(parsed[3].1, OsCmd::Like);
         let bad = HotkeyConfig { next: "ctrl+banana".into(), ..Default::default() };
@@ -249,16 +253,17 @@ mod tests {
         let dup = HotkeyConfig { prev: d.next.clone(), ..d };
         assert!(parse_hotkeys(&dup).unwrap_err().contains("repetido"));
         let off = HotkeyConfig { like: String::new(), ..Default::default() };
-        assert_eq!(parse_hotkeys(&off).unwrap().len(), 4, "vazio = sem atalho");
+        assert_eq!(parse_hotkeys(&off).unwrap().len(), 5, "vazio = sem atalho");
     }
 
     #[test]
     fn tray_menu_items() {
         assert_eq!(menu_cmd("toggle"), Some(OsCmd::ToggleWindow));
         assert_eq!(menu_cmd("like"), Some(OsCmd::Like));
+        assert_eq!(menu_cmd("duck"), Some(OsCmd::ToggleDuck), "v2.0: Modo Falar na bandeja");
         assert_eq!(menu_cmd("quit"), None, "Sair é tratado na thread da UI");
         assert_eq!(menu_cmd("now"), None, "faixa atual só informa");
-        assert_eq!(ITEMS.len(), 7);
+        assert_eq!(ITEMS.len(), 8);
     }
 
     #[test]

@@ -136,6 +136,46 @@ pub struct Offline {
     repaint: Repaint,
     /// v1.8.0: bytes reservados pelos downloads em andamento (ver [`Reservation`]).
     reserved: Mutex<u64>,
+    /// 2.0.0: trava por vídeo dos arquivos (ver [`Offline::file_lock`]).
+    file_locks: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+}
+
+/// 2.0.0: `.part` de um download em andamento. No `Drop` — erro, pânico ou tarefa
+/// abortada pelo "Cancelar lote" — o arquivo é **fechado e depois apagado**, ainda
+/// dentro da trava do vídeo; [`PartFile::finish`] fecha e renomeia para o destino.
+pub(crate) struct PartFile {
+    path: PathBuf,
+    file: Option<std::fs::File>,
+}
+
+impl PartFile {
+    pub(crate) fn create(path: PathBuf) -> Result<Self> {
+        let file = std::fs::File::create(&path).context("não foi possível criar o arquivo offline")?;
+        Ok(Self { path, file: Some(file) })
+    }
+
+    fn file(&mut self) -> &mut std::fs::File {
+        self.file.as_mut().expect("arquivo aberto até o finish/drop")
+    }
+
+    /// Download completo: fecha e renomeia para `dest`.
+    pub(crate) fn finish(mut self, dest: &std::path::Path) -> Result<()> {
+        if let Some(f) = self.file.take() {
+            f.sync_all().context("erro gravando o arquivo offline")?;
+        }
+        std::fs::rename(&self.path, dest).context("não foi possível concluir o arquivo")?;
+        self.path = PathBuf::new(); // nada a apagar no Drop
+        Ok(())
+    }
+}
+
+impl Drop for PartFile {
+    fn drop(&mut self) {
+        drop(self.file.take()); // fecha antes de apagar (no Windows, apagar aberto = exclusão pendente)
+        if !self.path.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 /// v1.8.0: espaço do modo offline reservado por um download em andamento. Antes cada
@@ -202,6 +242,7 @@ impl Offline {
             state: Mutex::new(State { settings, ..Default::default() }),
             repaint,
             reserved: Mutex::new(0),
+            file_locks: Mutex::new(HashMap::new()),
         })
     }
 
@@ -232,17 +273,57 @@ impl Offline {
 
     /// Arquivo local da faixa (e o LUFS gravado), se baixada e íntegra.
     pub fn local_file(&self, video_id: &str) -> Option<(PathBuf, Option<f32>)> {
-        let (size, lufs, ext) = self.store.offline_file(video_id)?;
-        let path = self.path_for(video_id, &ext)?;
-        match std::fs::metadata(&path) {
-            Ok(m) if m.len() == size => Some((path, lufs)),
-            _ => {
-                // Arquivo apagado/corrompido por fora: o índice deixa de apontar para ele.
-                tracing::warn!("arquivo offline de {video_id} ausente ou incompleto; removido do índice");
-                self.store.offline_remove(video_id);
-                None
+        // 2.0.0: uma conversão pode trocar arquivo e índice entre a leitura do índice e
+        // a conferência do arquivo; só remove se o índice ainda aponta para o que sumiu,
+        // senão lê de novo (antes a faixa saía do índice e perdia as fixações).
+        for _ in 0..3 {
+            let (size, lufs, ext) = self.store.offline_file(video_id)?;
+            let path = self.path_for(video_id, &ext)?;
+            match std::fs::metadata(&path) {
+                Ok(m) if m.len() == size => return Some((path, lufs)),
+                _ => {
+                    if self.store.offline_remove_if(video_id, &ext, size) {
+                        // Arquivo apagado/corrompido por fora: o índice deixa de apontar para ele.
+                        tracing::warn!("arquivo offline de {video_id} ausente ou incompleto; removido do índice");
+                        return None;
+                    }
+                }
             }
         }
+        None
+    }
+
+    /// 2.0.0: trava por vídeo dos arquivos offline (`.part` e destino). Um download
+    /// cancelado só a solta depois de fechar e apagar o `.part` dele; o próximo do mesmo
+    /// vídeo espera. Antes, "Cancelar lote" apagava o `.part` ainda aberto pela tarefa
+    /// abortada (no Windows: "exclusão pendente") e um download novo do mesmo vídeo
+    /// logo em seguida falhava ao criar o arquivo.
+    fn file_lock(&self, video_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut m = self.file_locks.lock().unwrap_or_else(|p| p.into_inner());
+        m.retain(|_, w| w.strong_count() > 0);
+        if let Some(l) = m.get(video_id).and_then(std::sync::Weak::upgrade) {
+            return l;
+        }
+        let l = Arc::new(tokio::sync::Mutex::new(()));
+        m.insert(video_id.to_owned(), Arc::downgrade(&l));
+        l
+    }
+
+    /// Conclui o download: `.part` → destino; o índice passa a apontar para o arquivo
+    /// novo e **só então** sai o do outro formato (conversão). 2.0.0: antes o antigo
+    /// saía primeiro — um `local_file` nesse intervalo via o arquivo do índice sumido e
+    /// tirava a faixa do índice, com as fixações (`offline_links`); e uma queda ali
+    /// deixava o índice apontando para nada.
+    #[allow(clippy::too_many_arguments)]
+    fn commit(&self, part: PartFile, path: &std::path::Path, meta: &Track, ext: &str, size: u64, lufs: Option<f32>, manual: bool) -> Result<()> {
+        part.finish(path)?;
+        self.store.offline_put_ext(meta, size, lufs, manual, ext)?;
+        for other in OFFLINE_EXTS.iter().filter(|e| **e != ext) {
+            if let Some(old) = self.path_for(&meta.video_id, other) {
+                let _ = std::fs::remove_file(old);
+            }
+        }
+        Ok(())
     }
 
     pub fn is_downloaded(&self, video_id: &str) -> bool {
@@ -447,6 +528,10 @@ impl Offline {
             (st.settings.quality, st.settings.offline_limit_mb * 1024 * 1024, st.settings.offline_format.effective())
         };
         let format = convert.unwrap_or(format);
+        // 2.0.0: um download por vídeo mexe nos arquivos dele por vez; a trava só sai
+        // depois que o `.part` (declarado depois) foi fechado e apagado.
+        let lock = self.file_lock(&t.video_id);
+        let _files = lock.lock().await;
         // Na conversão, o arquivo antigo sai no fim: o espaço dele conta como livre.
         let old = if convert.is_some() { self.store.offline_file(&t.video_id) } else { None };
         if let (Some(f), Some((_, _, ext))) = (convert, &old) {
@@ -473,31 +558,24 @@ impl Offline {
             Ok(Ok(m)) => m.loudness_lufs,
             _ => None,
         };
-        let part = path.with_extension(format!("{ext}.part"));
-        let size = match download_file(self.api.http(), &resolved.url, &part, &mut |bytes| reservation.grow(bytes, free()), progress).await {
+        let mut part = PartFile::create(path.with_extension(format!("{ext}.part")))?;
+        let size = match download_file(self.api.http(), &resolved.url, part.file(), &mut |bytes| reservation.grow(bytes, free()), progress).await {
             Ok(n) => n,
             Err(e) => {
-                let _ = std::fs::remove_file(&part);
                 if e.to_string().contains("excede") {
                     self.resolver.invalidate(&t.video_id);
                 }
-                return Err(e);
+                return Err(e); // o `.part` é fechado e apagado no Drop
             }
         };
-        std::fs::rename(&part, &path).context("não foi possível concluir o arquivo")?;
-        // O mesmo vídeo baixado antes no outro formato: o arquivo antigo sai.
-        for other in OFFLINE_EXTS.iter().filter(|e| **e != ext) {
-            if let Some(old) = self.path_for(&t.video_id, other) {
-                let _ = std::fs::remove_file(old);
-            }
-        }
         let mut meta = t.clone();
         meta.counterpart = None;
         if meta.duration.is_none() {
             meta.duration = resolved.duration;
         }
-        // Conversão: `manual` = false mantém o que estava (o índice guarda o maior).
-        self.store.offline_put_ext(&meta, size, lufs, manual, ext)?;
+        // Conversão: `manual` = false mantém o que estava (o índice guarda o maior); o
+        // arquivo no outro formato sai depois de o índice apontar para o novo.
+        self.commit(part, &path, &meta, ext, size, lufs, manual)?;
         tracing::info!("offline: {} ({} KB, {ext})", t.video_id, size / 1024);
         // Letra junto com o áudio: o painel de letras funciona sem rede.
         crate::api::lyrics::prefetch(&self.api, &self.store, &meta).await;
@@ -572,25 +650,46 @@ impl Offline {
         let mut report = export::ExportReport { folder: folder.clone(), ..Default::default() };
         let total = ids.len();
         for (i, id) in ids.iter().enumerate() {
-            let (Some(t), Some((path, _))) = (all.iter().find(|t| &t.video_id == id), self.local_file(id)) else {
+            let (Some(t), true) = (all.iter().find(|t| &t.video_id == id), self.local_file(id).is_some()) else {
                 report.missing += 1;
                 continue;
             };
-            let src_ext = path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
             let cover = crate::ext::obs::cover_jpeg(self.api.http(), &self.store, t.thumbnail.as_deref()).await;
-            let tags = export::tags_for(t, i + 1, total, title, cover);
-            let (t2, folder2) = (t.clone(), folder.clone());
-            let written = tokio::task::spawn_blocking(move || -> Result<bool> {
-                let src = std::fs::read(&path).context("não foi possível ler o arquivo offline")?;
-                let (ext, bytes, tagged) = export::render(src, &src_ext, &tags);
-                export::write_new(&folder2, &export::file_name(i + 1, total, &t2, ext), &bytes)?;
-                Ok(tagged)
-            })
-            .await
-            .context("tarefa de exportação interrompida")??;
-            report.written += 1;
-            if !written {
-                report.untagged += 1;
+            // 2.0.0: uma conversão pode trocar o arquivo entre a consulta e a leitura
+            // (o antigo sai logo depois de o índice apontar para o novo): arquivo sumido
+            // = consulta de novo, uma vez. Antes a exportação inteira parava com "não foi
+            // possível ler o arquivo offline".
+            let mut written = None;
+            for _ in 0..2 {
+                let Some((path, _)) = self.local_file(id) else { break };
+                let src_ext = path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+                let tags = export::tags_for(t, i + 1, total, title, cover.clone());
+                let (t2, folder2) = (t.clone(), folder.clone());
+                let r = tokio::task::spawn_blocking(move || -> Result<Option<bool>> {
+                    let src = match std::fs::read(&path) {
+                        Ok(b) => b,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                        Err(e) => return Err(e).context("não foi possível ler o arquivo offline"),
+                    };
+                    let (ext, bytes, tagged) = export::render(src, &src_ext, &tags);
+                    export::write_new(&folder2, &export::file_name(i + 1, total, &t2, ext), &bytes)?;
+                    Ok(Some(tagged))
+                })
+                .await
+                .context("tarefa de exportação interrompida")??;
+                if r.is_some() {
+                    written = r;
+                    break;
+                }
+            }
+            match written {
+                Some(tagged) => {
+                    report.written += 1;
+                    if !tagged {
+                        report.untagged += 1;
+                    }
+                }
+                None => report.missing += 1,
             }
         }
         tracing::info!("exportação offline: {} faixas ({} faltando)", report.written, report.missing);
@@ -614,11 +713,10 @@ fn clean_parts(dir: &std::path::Path) {
 async fn download_file(
     http: &reqwest::Client,
     url: &str,
-    path: &std::path::Path,
+    file: &mut std::fs::File,
     room: &mut (dyn FnMut(u64) -> bool + Send),
     progress: &(AtomicU64, AtomicU64),
 ) -> Result<u64> {
-    let mut file = std::fs::File::create(path).context("não foi possível criar o arquivo offline")?;
     let mut offset = 0u64;
     let mut total: Option<u64> = None;
     let mut retries = 0u32;
@@ -888,7 +986,8 @@ mod tests {
                     let progress = (AtomicU64::new(0), AtomicU64::new(0));
                     let mut res = Reservation::new(&pool);
                     let free = || LIMIT.saturating_sub(committed.load(Ordering::SeqCst));
-                    let r = download_file(&http, &url, &path, &mut |b| res.grow(b, free()), &progress).await;
+                    let mut part = PartFile::create(path).unwrap();
+                    let r = download_file(&http, &url, part.file(), &mut |b| res.grow(b, free()), &progress).await;
                     if let Ok(n) = &r {
                         committed.fetch_add(*n, Ordering::SeqCst); // entra no índice antes de devolver a reserva
                     }
@@ -908,5 +1007,152 @@ mod tests {
         assert!(res.grow(4000, 5000) && !res.grow(6000, 5000) && res.grow(3000, 5000));
         drop(res);
         assert_eq!(*pool.lock().unwrap(), 0);
+    }
+
+    /// 2.0.0 (hipótese 4.1 confirmada): conversão de formato concorrente com
+    /// `local_file` (o player abrindo a faixa, a exportação, a tela de Downloads). Antes
+    /// o arquivo antigo saía **antes** de o índice apontar para o novo: um `local_file`
+    /// nesse intervalo achava o arquivo do índice sumido, chamava `offline_remove` e a
+    /// faixa perdia as fixações (`offline_links`). Agora o índice muda primeiro e a
+    /// remoção é condicional ao que sumiu.
+    #[test]
+    fn v200_conversion_never_drops_the_entry_or_pins_under_concurrent_reads() {
+        use std::sync::atomic::AtomicBool;
+        let (off, dir) = offline();
+        let id = "cccccccccc1";
+        let tr = Track { video_id: id.into(), title: "Convertida".into(), ..Default::default() };
+        std::fs::write(dir.0.join(format!("{id}.webm")), [1u8; 7]).unwrap();
+        off.store.offline_put_ext(&tr, 7, None, false, "webm").unwrap();
+        off.store.offline_pin("PLfixada", "Fixada", &[id.to_owned()]).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let readers: Vec<_> = (0..2)
+            .map(|_| {
+                let (off, stop) = (off.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    let (mut reads, mut misses) = (0u32, 0u32);
+                    while !stop.load(Ordering::Relaxed) {
+                        reads += 1;
+                        if off.local_file(id).is_none() {
+                            misses += 1;
+                        }
+                    }
+                    (reads, misses)
+                })
+            })
+            .collect();
+        for round in 0..200u64 {
+            let ext = if round % 2 == 0 { "m4a" } else { "webm" };
+            let size = 8 + round;
+            let path = off.path_for(id, ext).unwrap();
+            let mut part = PartFile::create(path.with_extension(format!("{ext}.part"))).unwrap();
+            part.file().write_all(&vec![2u8; size as usize]).unwrap();
+            off.commit(part, &path, &tr, ext, size, None, false).unwrap();
+            assert!(off.store.offline_playlist_tracks("PLfixada").contains(&id.to_owned()), "rodada {round}: a fixação sumiu");
+        }
+        stop.store(true, Ordering::Relaxed);
+        let (mut reads, mut misses) = (0, 0);
+        for r in readers {
+            let (a, b) = r.join().unwrap();
+            reads += a;
+            misses += b;
+        }
+        println!("200 conversões com {reads} leituras concorrentes: {misses} sem arquivo");
+        assert_eq!(misses, 0, "a faixa nunca some do índice para quem lê durante a conversão");
+        assert_eq!(off.local_file(id).map(|(p, _)| p), Some(dir.0.join(format!("{id}.webm"))), "índice no último formato");
+        assert!(!dir.0.join(format!("{id}.m4a")).exists(), "o formato antigo saiu");
+        assert_eq!(off.store.offline_playlist_tracks("PLfixada"), [id]);
+        // Apagado por fora de verdade: aí sim sai do índice (com as fixações).
+        std::fs::remove_file(dir.0.join(format!("{id}.webm"))).unwrap();
+        assert!(off.local_file(id).is_none() && !off.is_downloaded(id));
+    }
+
+    /// Servidor que manda o cabeçalho e 16 bytes de 1000 e trava (`/trava`), ou os
+    /// 1000 bytes na hora (`/ok`).
+    fn slow_server() -> String {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for s in listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut r = BufReader::new(s.try_clone().unwrap());
+                    let mut first = String::new();
+                    let _ = r.read_line(&mut first);
+                    loop {
+                        let mut l = String::new();
+                        if r.read_line(&mut l).unwrap_or(0) == 0 || l == "\r\n" {
+                            break;
+                        }
+                    }
+                    let mut s = s;
+                    let _ = write!(s, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-999/1000\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n");
+                    if first.contains("/trava") {
+                        let _ = s.write_all(&[5u8; 16]);
+                        std::thread::sleep(Duration::from_secs(30));
+                    } else {
+                        let _ = s.write_all(&[9u8; 1000]);
+                    }
+                });
+            }
+        });
+        base
+    }
+
+    /// 2.0.0 (hipótese 4.7, dependente do sistema de arquivos): "Cancelar lote"
+    /// aborta a tarefa no meio do download e, em seguida, o mesmo vídeo começa de novo.
+    /// Medido em 04/12/2026 (Windows 11, NTFS): apagar o `.part` ainda aberto libera o
+    /// nome na hora (exclusão POSIX, padrão do NTFS desde o Windows 10 1903) e a
+    /// colisão descrita não acontece; em volumes sem essa semântica (exFAT/FAT32 — o
+    /// modo portátil num pendrive —, rede) o arquivo fica em exclusão pendente e recriar
+    /// falha. A tarefa nova só cria o `.part` depois que a abortada o fechou e apagou
+    /// (trava por vídeo + `PartFile`), sem espera arbitrária, em qualquer volume; nada sobra.
+    #[test]
+    fn v200_cancel_and_restart_same_video_never_collide() {
+        let (off, dir) = offline();
+        let base = slow_server();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let id = "dddddddddd1";
+        let part_path = dir.0.join(format!("{id}.m4a.part"));
+        let dest = dir.0.join(format!("{id}.m4a"));
+        for round in 0..20 {
+            let _ = std::fs::remove_file(&dest);
+            // A: baixa da conexão que trava, segurando a trava e o `.part`.
+            let a = {
+                let (off, url, p) = (off.clone(), format!("{base}/trava"), part_path.clone());
+                rt.spawn(async move {
+                    let lock = off.file_lock(id);
+                    let _files = lock.lock().await;
+                    let mut part = PartFile::create(p).unwrap();
+                    let progress = (AtomicU64::new(0), AtomicU64::new(0));
+                    let _ = download_file(&reqwest::Client::new(), &url, part.file(), &mut |_| true, &progress).await;
+                })
+            };
+            let t0 = std::time::Instant::now();
+            while !part_path.exists() {
+                assert!(t0.elapsed() < Duration::from_secs(5), "rodada {round}: A não começou");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            std::thread::sleep(Duration::from_millis(20)); // A parado esperando a rede
+            // "Cancelar lote": aborta e apaga os `.part` na hora; B começa logo em seguida.
+            a.abort();
+            clean_parts(&dir.0);
+            let b = {
+                let (off, url, p, d) = (off.clone(), format!("{base}/ok"), part_path.clone(), dest.clone());
+                rt.spawn(async move {
+                    let lock = off.file_lock(id);
+                    let _files = lock.lock().await;
+                    let mut part = PartFile::create(p)?;
+                    let progress = (AtomicU64::new(0), AtomicU64::new(0));
+                    let n = download_file(&reqwest::Client::new(), &url, part.file(), &mut |_| true, &progress).await?;
+                    part.finish(&d)?;
+                    anyhow::Ok(n)
+                })
+            };
+            let n = rt.block_on(b).unwrap().unwrap_or_else(|e| panic!("rodada {round}: o download novo falhou: {e:#}"));
+            assert_eq!(n, 1000);
+            assert_eq!(std::fs::read(&dest).unwrap(), vec![9u8; 1000], "rodada {round}: arquivo do download novo inteiro");
+            assert!(!part_path.exists(), "rodada {round}: nenhum .part sobrou");
+        }
+        std::mem::forget(rt); // a conexão travada fica para trás (30 s)
     }
 }

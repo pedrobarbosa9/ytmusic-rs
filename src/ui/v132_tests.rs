@@ -322,3 +322,61 @@ fn v132_track_row_reports_hover() {
     h.run_steps(2);
     assert_eq!(h.state().seen.as_deref(), Some("fJ9rUzIMcZQ"));
 }
+
+/// v2.0: "Música atual no chat" (Integrações): campos com nome acessível, a
+/// reconexão pede só os escopos dos recursos ligados, "Testar" e "Usar este
+/// comando" viram ações, e nome inválido impede salvar — em 900×560 e 1280×720.
+#[test]
+fn v20_now_playing_section_validates_and_reauthorizes_with_extra_scopes() {
+    use crate::nightbot::now_command::NowState;
+    for size in [vec2(900.0, 560.0), vec2(1280.0, 720.0)] {
+        let mut h = settings(Settings::default(), size);
+        if let Dialog::Settings { nightbot, .. } = &mut h.state_mut().dialog {
+            nightbot.user = Some("MeuCanal".into());
+        }
+        h.run_steps(2);
+        open_tab(&mut h, SettingsTab::Integrations);
+        h.get_by_label(dialogs::NOW_COMMAND_TOGGLE).click_accesskit();
+        h.run();
+        h.get_by_label(dialogs::NOW_ANNOUNCE_TOGGLE).click_accesskit();
+        h.run();
+        h.get_by_role_and_label(Role::TextInput, dialogs::NOW_COMMAND_NAME);
+        h.get_by_role_and_label(Role::TextInput, dialogs::NOW_COMMAND_MESSAGE);
+        h.get_by_role_and_label(Role::TextInput, dialogs::NOW_ANNOUNCE_MESSAGE);
+        h.get_by_role_and_label(Role::Slider, dialogs::NOW_ANNOUNCE_GAP);
+        h.get_by_label(dialogs::NOW_REAUTH).click_accesskit();
+        h.run();
+        assert!(
+            matches!(&h.state().action, Some(DialogAction::NightbotReauthorize { scopes }) if *scopes == crate::nightbot::api::scopes_for(true, true)),
+            "{size:?}: reconecta pedindo commands + channel_send"
+        );
+        h.get_by_label(dialogs::NOW_TEST).click_accesskit();
+        h.run();
+        assert!(matches!(h.state().action, Some(DialogAction::NightbotNowTest)));
+        if let Dialog::Settings { nightbot, .. } = &mut h.state_mut().dialog {
+            nightbot.now.command = NowState::Conflict("!musica".into());
+        }
+        h.run();
+        h.get_by_label(dialogs::NOW_ADOPT).click_accesskit();
+        h.run();
+        assert!(matches!(h.state().action, Some(DialogAction::NightbotNowAdopt)));
+        if let Dialog::Settings { draft, .. } = &mut h.state_mut().dialog {
+            draft.nightbot_now_name = "musica".into();
+        }
+        h.state_mut().action = None;
+        h.run();
+        h.get_by_label(dialogs::SETTINGS_SAVE).click_accesskit();
+        h.run();
+        assert!(!matches!(h.state().action, Some(DialogAction::SaveSettings(_))), "{size:?}: nome inválido não salva");
+        if let Dialog::Settings { draft, .. } = &mut h.state_mut().dialog {
+            draft.nightbot_now_name = "!musica".into();
+        }
+        h.run();
+        h.get_by_label(dialogs::SETTINGS_SAVE).click_accesskit();
+        h.run();
+        assert!(
+            matches!(&h.state().action, Some(DialogAction::SaveSettings(s)) if s.nightbot_now_command && s.nightbot_announce),
+            "{size:?}: salva com os dois recursos"
+        );
+    }
+}

@@ -108,9 +108,10 @@ fn settings_nightbot_connect_requires_credentials() {
     h.get_by_label(dialogs::NIGHTBOT_CONNECT).click_accesskit();
     h.run();
     match &h.state().action {
-        Some(DialogAction::NightbotConnect { client_id, client_secret, redirect }) => {
+        Some(DialogAction::NightbotConnect { client_id, client_secret, redirect, scopes }) => {
             assert_eq!((client_id.as_str(), client_secret.as_str()), ("meu-app-0123456789abcdef", "segredo-0123456789abcdef"));
             assert_eq!(redirect, crate::models::NIGHTBOT_REDIRECT);
+            assert_eq!(scopes, crate::nightbot::api::SCOPES, "v2.0: sem a música atual ligada, só os escopos do Song Request");
         }
         _ => panic!("esperava NightbotConnect"),
     }

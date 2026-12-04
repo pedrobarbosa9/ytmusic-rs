@@ -33,6 +33,16 @@ Detalhes: `docs/ai/technical-map.md` §2 (`nightbot/`), §3 (`SongRequestProvide
 - Serviço sem atual = `Claim::Idle`: nenhum `promote`/`skip`, um aviso por sessão (`idle_noticed`) e **nunca** `claim_off` (com o player aberto depois, volta a funcionar). 400 no `skip` = `claim_idle`. O mock responde 400 como o real; player aberto nos testes = `player_open` (AutoDJ como atual).
 - Diagnóstico ao vivo: `live_nightbot_v18_current_song_diagnostics` (conta real, só com autorização; exige fila vazia ou `YTM_NB_PARK_FILE` para estacionar e devolver pedidos do próprio dono; limpa os itens de teste mesmo se falhar). Leitura sem mudar nada: `live_nightbot_v18_queue_snapshot`.
 
+## Música atual no chat (v2.0, `now_command.rs` + `SyncTask`)
+- Comando (`PUT /1/commands/:id`, escopo `commands`) e anúncio (`POST /1/channel/send`, `channel_send`, 1 a cada 5 s) saem **só** da `SyncTask` (ramo `now_wake` do `select!`), em sequência; nunca outra tarefa/timer.
+- Escopos extras só por reconexão explícita (`DialogAction::NightbotReauthorize`, `api::scopes_for`). Endpoint com escopo extra = `NightbotApi::scoped` (403 → `NbError::Scope`, sem renovar nem `broken`).
+- Só altera o comando que o app criou ou que o usuário escolheu (`NbCmd::NowAdopt`); nome já existente = `NowState::Conflict`, nada é tocado; nunca cria duplicado.
+- Texto da faixa por `now_command::render` (neutraliza `$(`, controles; não começa com `/ . !`; ≤ 400). Modelo do usuário validado (`validate_template`), nome por `validate_command_name`.
+- Testes: `cargo test nightbot_v20` (mock: 401/429/5xx/404, atrasada, escopo, conflito, desligar, anúncio). **Nunca** valide na conta real sem autorização explícita. Ao vivo (autorizado e medido em 04/12/2026): `live_nightbot_v20_now_command` — comando de teste próprio pela `SyncTask` real, apagado no fim; o limite de 400 conta caracteres (502 bytes aceitos).
+
+- 2.0.0: "já" no agendamento é o instante de quem pergunta (`command_at(now)`, `wake(rate_until, now)`); um `Instant::now()` novo dentro dele fazia o laço girar. Desconectar ou conectar outra conta = `now_forget` (id, Sincronizado, Testar, anúncios); a mesma conta reautorizada mantém o comando.
+- 2.0.0: o comando nativo é `!currentsong` (nunca use outra forma como referência em código, testes ou docs): lê o `_currentSong`, que só o player do Nightbot define. A API não tem como outro app definir a música atual — o `!musica` é a alternativa; não prometa que o nativo mostra a faixa do app.
+
 ## Song Request por contexto (v1.4)
 - `NbCmd::Activate(bool)` é o único liga/desliga: estado de sessão (a tarefa começa inativa), nunca preferência salva. Inativa = sem polling, `clear_player` (pendentes saem; a faixa atual termina) e `pool_rescue` zerado — nada de pedido/pool entra num álbum do catálogo.
 - A UI desativa em `YtmApp::sr_leave_for_catalog` **antes** de mandar o `PlayerCmd` do catálogo; `Activate(true)` vai antes de `PoolPlay*` no mesmo canal.

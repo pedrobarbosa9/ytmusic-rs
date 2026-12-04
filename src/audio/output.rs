@@ -33,6 +33,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use super::engine::{AudioEvent, Chunk, PlaybackState, Shared};
 use super::eq::Equalizer;
 use super::resample::Hermite;
+use super::stretch::Wsola;
 
 /// Tempo pausado/parado antes de fechar o dispositivo (CPU ~0%).
 const IDLE_RELEASE: Duration = Duration::from_secs(5);
@@ -141,12 +142,14 @@ fn output_loop(shared: Arc<Shared>, chunk_rx: Receiver<Chunk>, events: Unbounded
             // Outro dispositivo escolhido: fecha já; reabre abaixo se estiver tocando.
             opened_gen = gen;
             if stream.take().is_some() {
+                shared.out_rate.store(0, Release);
                 tracing::info!("saída de áudio: trocando de dispositivo");
             }
         }
         if stream.is_some() && watchdog.stalled(shared.out_beat.load(Acquire), Instant::now()) {
             // O callback parou: dispositivo removido/invalidado.
             stream = None;
+            shared.out_rate.store(0, Release);
             handle_stall(&shared, &events, |name| find_device(name).is_some());
         }
         if shared.wants_output() {
@@ -173,6 +176,7 @@ fn output_loop(shared: Arc<Shared>, chunk_rx: Receiver<Chunk>, events: Unbounded
             if since.elapsed() >= IDLE_RELEASE {
                 tracing::debug!("saída de áudio liberada (ocioso)");
                 stream = None;
+                shared.out_rate.store(0, Release);
                 idle_since = None;
             }
         }
@@ -206,6 +210,7 @@ fn open_stream(
     events: &UnboundedSender<AudioEvent>,
 ) -> anyhow::Result<Option<(OutputStream, OutputStreamHandle)>> {
     use rodio::cpal::traits::{DeviceTrait, HostTrait};
+    super::trace::mark("saída.abrir");
     let wanted = shared.device.lock().unwrap_or_else(|p| p.into_inner()).clone();
     let device = match wanted.as_str() {
         "" => None,
@@ -228,8 +233,37 @@ fn open_stream(
     let (stream, handle) = OutputStream::try_from_device(&device)?;
     handle.play_raw(Consumer::new(chunk_rx.clone(), shared.clone(), events.clone(), device_rate))?;
     tracing::debug!("saída de áudio a {device_rate} Hz");
+    // v2.0 (inspetor de áudio): o que de fato abriu (o escolhido ou o padrão do sistema).
+    *shared.out_device.lock().unwrap_or_else(|p| p.into_inner()) = device.name().unwrap_or_default();
+    shared.out_rate.store(device_rate, Release);
+    super::trace::mark("saída.aberta");
     Ok(Some((stream, handle)))
 }
+
+/// Rampa linear de um ganho (o alvo pode mudar a cada frame).
+#[derive(Clone, Copy)]
+struct Ramp {
+    cur: f32,
+}
+
+impl Ramp {
+    #[inline]
+    fn toward(&mut self, target: f32, step: f32) -> f32 {
+        if self.cur < target {
+            self.cur = (self.cur + step).min(target);
+        } else if self.cur > target {
+            self.cur = (self.cur - step).max(target);
+        }
+        self.cur
+    }
+}
+
+/// v2.0: duração do fade-out do áudio que é cortado (seek, troca manual, Stop).
+const DECLICK_SECS: f32 = 0.008;
+/// v2.0: rampa do balanço/mono (arrastar o controle não estala).
+const CHANNEL_RAMP_SECS: f32 = 0.02;
+/// v2.0: rampa do "Modo Falar" (abaixar e voltar).
+const DUCK_RAMP_SECS: f32 = 0.25;
 
 struct Consumer {
     rx: Receiver<Chunk>,
@@ -265,10 +299,49 @@ struct Consumer {
     /// v1.6: visualizador visível (lido junto da velocidade) e contador de escrita.
     viz_on: bool,
     viz_idx: usize,
+
+    /// v2.0: frames de saída que ainda faltam do fade-out do bloco cortado (seek,
+    /// troca, Stop) e o total dele. Antes o corte era seco: um estalo a cada seek.
+    declick: u32,
+    declick_total: u32,
+    /// v2.0: alvos lidos a cada ~10 ms (mono 0/1 e ganho de cada lado do balanço).
+    mono_target: f32,
+    bal_target: [f32; 2],
+    mono: Ramp,
+    bal: [Ramp; 2],
+    chan_step: f32,
+    /// v2.0: "Modo Falar" e fade do timer (ganhos à parte do volume).
+    duck: Ramp,
+    duck_step: f32,
+    fade: Ramp,
+    /// v2.0: preservação do tom (WSOLA) e a geração do áudio que está nele (seek/
+    /// troca recomeçam o processador). Alocado aqui, nunca no callback.
+    stretch: Wsola,
+    preserve: bool,
+    stretching: bool,
+    /// Voltou para 1× (ou desligou a opção): o processador ainda devolve o que
+    /// guardou antes de a entrada voltar a vir direto do bloco.
+    draining: bool,
+    /// Chegou o fim da fila: o que o processador guardou (~50 ms) ainda deve tocar
+    /// (`Wsola::finish`).
+    input_ended: bool,
+    stretch_gen: u64,
+}
+
+/// Ganho de cada lado para o balanço `b` (−1…1): o lado oposto ao balanço desce
+/// linearmente; no centro os dois ficam em 1 (nada muda de volume).
+pub(crate) fn balance_gains(b: f32) -> [f32; 2] {
+    let b = if b.is_finite() { b.clamp(-1.0, 1.0) } else { 0.0 };
+    [if b > 0.0 { 1.0 - b } else { 1.0 }, if b < 0.0 { 1.0 + b } else { 1.0 }]
 }
 
 impl Consumer {
     fn new(rx: Receiver<Chunk>, shared: Arc<Shared>, events: UnboundedSender<AudioEvent>, out_rate: u32) -> Self {
+        let rate = out_rate.max(1) as f32;
+        let mono = if shared.mono.load(Relaxed) { 1.0 } else { 0.0 };
+        let bal = balance_gains(f32::from_bits(shared.balance_bits.load(Relaxed)));
+        let duck = shared.duck();
+        let fade = shared.fade();
         Self {
             rx,
             shared,
@@ -284,7 +357,7 @@ impl Consumer {
             resampler: Hermite::new(),
             beat_frames: 0,
             gain: 0.0,
-            gain_step: 1.0 / (out_rate as f32 * 0.012), // fade de ~12 ms
+            gain_step: 1.0 / (rate * 0.012), // fade de ~12 ms
             track_gain: 1.0,
             pending_right: None,
             eq: Equalizer::default(),
@@ -293,6 +366,22 @@ impl Consumer {
             speed: 1.0,
             viz_on: false,
             viz_idx: 0,
+            declick: 0,
+            declick_total: 0,
+            mono_target: mono,
+            bal_target: bal,
+            mono: Ramp { cur: mono },
+            bal: [Ramp { cur: bal[0] }, Ramp { cur: bal[1] }],
+            chan_step: 1.0 / (rate * CHANNEL_RAMP_SECS),
+            duck: Ramp { cur: duck },
+            duck_step: 1.0 / (rate * DUCK_RAMP_SECS),
+            fade: Ramp { cur: fade },
+            stretch: Wsola::new(out_rate),
+            preserve: true,
+            stretching: false,
+            draining: false,
+            input_ended: false,
+            stretch_gen: u64::MAX,
         }
     }
 
@@ -312,6 +401,11 @@ impl Consumer {
             self.shared.viz.set_rate(self.out_rate);
         }
         self.viz_on = viz;
+        self.preserve = self.shared.preserve_pitch.load(Relaxed);
+        // v2.0: balanço e mono (mesmo ritmo; aplicados com rampa por frame).
+        self.mono_target = if self.shared.mono.load(Relaxed) { 1.0 } else { 0.0 };
+        self.shared.fade_level_bits.store(self.fade.cur.to_bits(), Relaxed);
+        self.bal_target = balance_gains(f32::from_bits(self.shared.balance_bits.load(Relaxed)));
         let gen = self.shared.eq_gen.load(Acquire);
         if gen == self.eq_gen {
             return;
@@ -322,10 +416,19 @@ impl Consumer {
         }
     }
 
+    /// Recebeu um bloco da fila: a duração dele sai da conta do buffer (inspetor).
+    #[inline]
+    fn took(&self, c: &Chunk) {
+        self.shared.queued_ms.fetch_sub(c.duration_ms() as i64, AcqRel);
+    }
+
     fn pull_input(&mut self) -> Option<[f32; 2]> {
         loop {
             if let Some(c) = &self.chunk {
-                if c.gen != self.shared.gen.load(Acquire) {
+                // v2.0: bloco de uma geração antiga (seek/troca/Stop) só toca durante o
+                // fade-out curto do corte; fora dele é descartado como antes.
+                let stale = c.gen != self.shared.gen.load(Acquire);
+                if stale && self.declick == 0 {
                     self.chunk = None;
                     continue;
                 }
@@ -334,19 +437,32 @@ impl Consumer {
                     let l = c.data[self.idx];
                     let r = if ch > 1 { c.data[self.idx + 1] } else { l };
                     self.idx += ch;
-                    self.frames_in_chunk += 1;
-                    self.frames_since_pos += 1;
-                    if self.frames_since_pos >= 1024 {
-                        self.frames_since_pos = 0;
-                        self.shared.pos_frames.store(c.start_frame + self.frames_in_chunk, Release);
+                    if !stale {
+                        self.frames_in_chunk += 1;
+                        self.frames_since_pos += 1;
+                        if self.frames_since_pos >= 1024 {
+                            self.frames_since_pos = 0;
+                            // Com o tom preservado, o que o WSOLA leu adiantado ainda
+                            // não tocou: a posição não corre à frente do que se ouve.
+                            let ahead = if self.stretching { self.stretch.lookahead() } else { 0 };
+                            let pos = (c.start_frame + self.frames_in_chunk).saturating_sub(ahead).max(c.start_frame);
+                            self.shared.pos_frames.store(pos, Release);
+                        }
                     }
                     return Some([l, r]);
                 }
                 self.chunk = None;
+                if stale {
+                    return None; // o bloco cortado acabou antes do fim do fade-out
+                }
+            }
+            if self.declick > 0 {
+                return None; // durante o fade-out do corte, nada da geração nova
             }
 
             match self.rx.try_recv() {
                 Ok(c) => {
+                    self.took(&c);
                     if c.gen != self.shared.gen.load(Acquire) {
                         continue;
                     }
@@ -355,11 +471,14 @@ impl Consumer {
                             self.shared.set_state(PlaybackState::Stopped);
                         }
                         let _ = self.events.send(AudioEvent::Finished(c.track));
+                        self.input_ended = true;
                         continue;
                     }
+                    self.input_ended = false;
                     if c.track != self.cur_track {
                         self.cur_track = c.track;
                         self.shared.track.store(c.track, Release);
+                        super::trace::mark("som");
                         let _ = self.events.send(AudioEvent::Started(c.track));
                     }
                     if c.dur_ms > 0 {
@@ -389,13 +508,106 @@ impl Consumer {
     }
 
     fn resampled_frame(&mut self) -> Option<[f32; 2]> {
-        // Velocidade ≠ 1: consome a entrada mais rápido/devagar (o tom acompanha).
-        let step = self.in_rate as f64 / self.out_rate as f64 * self.speed;
+        // v2.0: com "preservar o tom" e velocidade ≠ 1, o WSOLA muda a duração e o
+        // reamostrador só converte a taxa; senão (v1.6) a velocidade multiplica o
+        // passo e o tom acompanha.
+        // Em 1× (ou com a opção desligada) o áudio não passa pelo WSOLA: custo zero.
+        let stretch = self.preserve && (self.speed - 1.0).abs() > 1e-3;
+        if stretch != self.stretching {
+            self.stretching = stretch;
+            if !stretch {
+                // Saída sem corte: o que o processador guardou volta primeiro.
+                self.stretch.leave();
+                self.draining = true;
+            } else if !self.draining {
+                self.stretch.reset();
+            }
+        }
+        // Seek/troca: fora do fade-out do corte (que ainda toca o trecho antigo), o
+        // processador recomeça já — nada do trecho anterior sobra no buffer dele.
+        let gen = self.shared.gen.load(Acquire);
+        if gen != self.stretch_gen && self.declick == 0 {
+            self.stretch_gen = gen;
+            self.draining = false;
+            self.stretch.reset();
+        }
+        let step = self.in_rate as f64 / self.out_rate as f64 * if stretch { 1.0 } else { self.speed };
         while self.resampler.needs_input() {
-            let f = self.pull_input()?; // underrun: estado preservado
+            let f = if self.draining {
+                match self.stretch.drain() {
+                    Some(f) => f,
+                    None => {
+                        // Acabou o guardado; se a velocidade já saiu de 1× de novo,
+                        // o processador recomeça daqui (contínuo).
+                        self.draining = false;
+                        if self.stretching {
+                            self.stretch.reset();
+                        }
+                        continue;
+                    }
+                }
+            } else if stretch {
+                self.stretched_input()?
+            } else {
+                self.pull_input()?
+            }; // underrun: estado preservado
             self.resampler.push(f);
         }
         Some(self.resampler.output(step))
+    }
+
+    /// Próximo frame do WSOLA, alimentando-o com a entrada quando pede.
+    fn stretched_input(&mut self) -> Option<[f32; 2]> {
+        let speed = self.speed as f32;
+        loop {
+            if let Some(f) = self.stretch.pull(speed) {
+                return Some(f);
+            }
+            match self.pull_input() {
+                Some(f) => self.stretch.push(f),
+                None => {
+                    // Fim da fila: o final da faixa guardado no processador ainda
+                    // sai, na velocidade certa (senão os últimos ~50 ms sumiriam).
+                    if std::mem::take(&mut self.input_ended) {
+                        self.stretch.finish();
+                    }
+                    return self.stretch.pull_finishing(speed);
+                }
+            }
+        }
+    }
+
+    /// v2.0: começa o fade-out do bloco em reprodução quando a geração mudou
+    /// (seek, troca manual, Stop) e algo está soando. O fim do fade zera o ganho, e
+    /// a rampa normal de ~12 ms faz o fade-in do áudio novo.
+    #[inline]
+    fn start_declick(&mut self) {
+        if self.declick > 0 || self.gain <= 0.0 {
+            return;
+        }
+        let Some(c) = &self.chunk else { return };
+        if c.gen == self.shared.gen.load(Acquire) {
+            return;
+        }
+        let left = (c.data.len().saturating_sub(self.idx) / c.channels.max(1) as usize) as f32;
+        let ratio = (self.out_rate as f32 / self.in_rate.max(1) as f32) / self.speed as f32;
+        let frames = (self.out_rate as f32 * DECLICK_SECS).min(left * ratio).max(1.0);
+        self.declick = frames as u32;
+        self.declick_total = self.declick;
+    }
+
+    /// Silêncio (pausado e já sem volume): rampas que voltam ao normal terminam
+    /// na hora, para nada "subir" audivelmente depois do play.
+    #[inline]
+    fn settle(&mut self) {
+        let duck = self.shared.duck();
+        if duck > self.duck.cur {
+            self.duck.cur = duck;
+        }
+        let fade = self.shared.fade();
+        if fade > self.fade.cur {
+            self.fade.cur = fade;
+        }
     }
 
     fn next_frame(&mut self) -> [f32; 2] {
@@ -414,21 +626,63 @@ impl Consumer {
         } else if self.gain > target {
             self.gain = (self.gain - self.gain_step).max(target);
         }
-        if paused && self.gain <= 0.0 {
+        if paused && self.gain <= 0.0 && self.declick == 0 {
+            self.settle();
+            // Seek com o player pausado: o bloco antigo sai já, em silêncio (senão o
+            // fade-out do corte tocaria ~8 ms do trecho antigo na retomada).
+            if self.chunk.as_ref().is_some_and(|c| c.gen != self.shared.gen.load(Acquire)) {
+                self.chunk = None;
+            }
             return [0.0, 0.0]; // pausado: não consome o buffer
         }
         self.refresh_eq();
-        match self.resampled_frame() {
-            Some(f) => {
-                let [l, r] = self.eq.process(f);
-                if self.viz_on {
-                    self.shared.viz.write(self.viz_idx, (l + r) * 0.5 * self.track_gain);
-                    self.viz_idx = self.viz_idx.wrapping_add(1);
+        self.start_declick();
+        let declick = (self.declick > 0).then(|| self.declick as f32 / self.declick_total.max(1) as f32);
+        let frame = self.resampled_frame();
+        if let Some(k) = declick {
+            // Desconta depois de ler: o último frame do fade ainda é do bloco cortado.
+            self.declick = self.declick.saturating_sub(1);
+            if frame.is_none() || self.declick == 0 {
+                // Fim do fade-out: o resto do bloco cortado sai e o áudio novo entra
+                // com a rampa de ~12 ms desde o zero.
+                self.declick = 0;
+                if self.chunk.as_ref().is_some_and(|c| c.gen != self.shared.gen.load(Acquire)) {
+                    self.chunk = None;
                 }
-                [soft_limit(l * self.gain), soft_limit(r * self.gain)]
+                self.gain = 0.0;
             }
+            let Some(f) = frame else { return [0.0, 0.0] };
+            return self.finish(f, k);
+        }
+        match frame {
+            Some(f) => self.finish(f, 1.0),
             None => [0.0, 0.0],
         }
+    }
+
+    /// EQ → visualizador → mono/balanço → volume × normalização × Modo Falar ×
+    /// fade do timer → limitador.
+    #[inline]
+    fn finish(&mut self, f: [f32; 2], extra: f32) -> [f32; 2] {
+        let [mut l, mut r] = self.eq.process(f);
+        if self.viz_on {
+            self.shared.viz.write(self.viz_idx, (l + r) * 0.5 * self.track_gain);
+            self.viz_idx = self.viz_idx.wrapping_add(1);
+        }
+        let mono = self.mono.toward(self.mono_target, self.chan_step);
+        if mono > 0.0 {
+            let m = (l + r) * 0.5;
+            l += (m - l) * mono;
+            r += (m - r) * mono;
+        }
+        let bl = self.bal[0].toward(self.bal_target[0], self.chan_step);
+        let br = self.bal[1].toward(self.bal_target[1], self.chan_step);
+        let duck = self.duck.toward(self.shared.duck(), self.duck_step);
+        let fade_secs = f32::from_bits(self.shared.fade_secs_bits.load(Relaxed));
+        let fade_step = 1.0 / (self.out_rate.max(1) as f32 * if fade_secs.is_finite() { fade_secs.max(0.01) } else { 0.5 });
+        let fade = self.fade.toward(self.shared.fade(), fade_step);
+        let g = self.gain * duck * fade * extra;
+        [soft_limit(l * g * bl), soft_limit(r * g * br)]
     }
 }
 
@@ -563,6 +817,341 @@ mod tests {
         assert!(evr.try_recv().is_err());
     }
 
+    /// Consumer de teste a 48 kHz com volume 1 e um bloco DC de `level` na geração `gen`.
+    fn dc_consumer(level: f32) -> (super::Consumer, std::sync::Arc<super::super::engine::Shared>, crossbeam_channel::Sender<super::super::engine::Chunk>) {
+        use super::super::engine::{Chunk, Shared};
+        use std::sync::atomic::Ordering::*;
+        let shared = std::sync::Arc::new(Shared::for_tests());
+        shared.volume_bits.store(1.0f32.to_bits(), Relaxed);
+        shared.set_state(super::PlaybackState::Playing);
+        let (tx, rx) = crossbeam_channel::bounded(8);
+        let (ev, _evr) = tokio::sync::mpsc::unbounded_channel();
+        let c = super::Consumer::new(rx, shared.clone(), ev, 48_000);
+        tx.send(Chunk { gen: 0, track: 1, rate: 48_000, channels: 2, start_frame: 0, dur_ms: 0, end: false, gain: 1.0, data: vec![level; 768_000] })
+            .unwrap();
+        (c, shared, tx)
+    }
+
+    /// Seno de 440 Hz (0,5) em 10 s de bloco, na velocidade dada.
+    fn sine_consumer(speed: f32) -> (super::Consumer, std::sync::Arc<super::super::engine::Shared>, crossbeam_channel::Sender<super::super::engine::Chunk>) {
+        use super::super::engine::{Chunk, Shared};
+        use std::sync::atomic::Ordering::*;
+        let shared = std::sync::Arc::new(Shared::for_tests());
+        shared.volume_bits.store(1.0f32.to_bits(), Relaxed);
+        shared.speed_bits.store(speed.to_bits(), Relaxed);
+        shared.set_state(super::PlaybackState::Playing);
+        let (tx, rx) = crossbeam_channel::bounded(8);
+        let (ev, _evr) = tokio::sync::mpsc::unbounded_channel();
+        let c = super::Consumer::new(rx, shared.clone(), ev, 48_000);
+        let data: Vec<f32> =
+            (0..48_000 * 10).flat_map(|i| { let v = (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin() * 0.5; [v, v] }).collect();
+        tx.send(Chunk { gen: 0, track: 1, rate: 48_000, channels: 2, start_frame: 0, dur_ms: 0, end: false, gain: 1.0, data }).unwrap();
+        (c, shared, tx)
+    }
+
+    fn frames(c: &mut super::Consumer, n: usize) -> Vec<[f32; 2]> {
+        (0..n).map(|_| c.next_frame()).collect()
+    }
+
+    fn max_step(out: &[[f32; 2]]) -> f32 {
+        out.windows(2).map(|w| (w[1][0] - w[0][0]).abs().max((w[1][1] - w[0][1]).abs())).fold(0.0, f32::max)
+    }
+
+    /// v2.0: seek/troca/Stop não cortam o áudio a seco. O bloco cortado sai em
+    /// ~8 ms e o novo entra pela rampa de ~12 ms: de +0,5 para −0,5 (o pior caso de
+    /// um seek) nenhum passo entre amostras passa de 0,005 — antes era 1,0 (estalo).
+    #[test]
+    fn v20_seek_cut_fades_out_and_in_without_a_click() {
+        use super::super::engine::Chunk;
+        use std::sync::atomic::Ordering::*;
+        let (mut c, shared, tx) = dc_consumer(0.5);
+        let warm = frames(&mut c, 2000);
+        assert!((warm[1999][0] - 0.5).abs() < 1e-3, "rampa inicial terminou");
+        // Seek: geração nova + bloco do ponto novo.
+        let gen = shared.gen.fetch_add(1, AcqRel) + 1;
+        shared.pos_frames.store(480_000, Release);
+        tx.send(Chunk { gen, track: 1, rate: 48_000, channels: 2, start_frame: 480_000, dur_ms: 0, end: false, gain: 1.0, data: vec![-0.5; 96_000] })
+            .unwrap();
+        let mut out = vec![warm[1999]];
+        out.extend(frames(&mut c, 2400));
+        assert!(max_step(&out) < 0.005, "passo máximo {}", max_step(&out));
+        assert!((out.last().unwrap()[0] + 0.5).abs() < 1e-3, "chegou ao áudio novo: {:?}", out.last());
+        assert!(shared.pos_frames.load(Acquire) >= 480_000, "o fade do bloco antigo não reescreve a posição do seek");
+    }
+
+    /// v2.0: seek com o player pausado e depois play: nada do trecho antigo toca
+    /// (o corte já aconteceu em silêncio) e o áudio novo entra pela rampa.
+    #[test]
+    fn v20_seek_while_paused_never_replays_the_old_audio() {
+        use super::super::engine::Chunk;
+        use std::sync::atomic::Ordering::*;
+        let (mut c, shared, tx) = dc_consumer(0.5);
+        frames(&mut c, 2000);
+        shared.paused.store(true, Relaxed);
+        frames(&mut c, 2000);
+        let gen = shared.gen.fetch_add(1, AcqRel) + 1;
+        tx.send(Chunk { gen, track: 1, rate: 48_000, channels: 2, start_frame: 480_000, dur_ms: 0, end: false, gain: 1.0, data: vec![-0.5; 96_000] })
+            .unwrap();
+        frames(&mut c, 500);
+        shared.paused.store(false, Relaxed);
+        let out = frames(&mut c, 2000);
+        // Só o histórico de interpolação do Hermite (≤ 3 frames) atravessa, e dentro
+        // do começo da rampa de ganho (≈ −50 dBFS); nenhum trecho do bloco antigo toca.
+        assert!(out[..3].iter().all(|f| f[0] < 0.005), "histórico do reamostrador alto demais: {:?}", &out[..3]);
+        assert!(out[3..].iter().all(|f| f[0] <= 1e-6), "trecho antigo na retomada: {:?}", out[3..].iter().find(|f| f[0] > 1e-6));
+        assert!((out.last().unwrap()[0] + 0.5).abs() < 1e-3);
+        assert!(max_step(&out) < 0.005);
+    }
+
+    /// v2.0: com o tom preservado (WSOLA) o seek também corta sem estalo e nada do
+    /// trecho antigo sobra no buffer do processador depois do fade-out.
+    #[test]
+    fn v20_seek_with_preserved_pitch_drops_the_old_buffer() {
+        use super::super::engine::Chunk;
+        use std::sync::atomic::Ordering::*;
+        let (mut c, shared, tx) = dc_consumer(0.5);
+        shared.preserve_pitch.store(true, Relaxed);
+        shared.speed_bits.store(1.5f32.to_bits(), Relaxed);
+        let warm = frames(&mut c, 9600);
+        assert!((warm[9599][0] - 0.5).abs() < 0.02, "DC passa pelo WSOLA: {:?}", warm[9599]);
+        let gen = shared.gen.fetch_add(1, AcqRel) + 1;
+        tx.send(Chunk { gen, track: 1, rate: 48_000, channels: 2, start_frame: 480_000, dur_ms: 0, end: false, gain: 1.0, data: vec![-0.5; 96_000] })
+            .unwrap();
+        let out = frames(&mut c, 9600);
+        let cut = (48_000.0 * super::DECLICK_SECS) as usize + 2;
+        assert!(out[cut..].iter().all(|f| f[0] <= 1e-4), "trecho antigo depois do corte: {:?}", out[cut..].iter().find(|f| f[0] > 1e-4));
+        assert!((out.last().unwrap()[0] + 0.5).abs() < 0.02, "chegou ao áudio novo: {:?}", out.last());
+        let mut all = vec![warm[9599]];
+        all.extend(out);
+        assert!(max_step(&all) < 0.01, "sem degrau: {}", max_step(&all));
+    }
+
+    /// v2.0: balanço baixa só o lado oposto (centro = nada muda) e mono soma os
+    /// canais, os dois com rampa (sem degrau ao mudar no meio da música).
+    #[test]
+    fn v20_balance_and_mono_with_ramps() {
+        use std::sync::atomic::Ordering::*;
+        assert_eq!(super::balance_gains(0.0), [1.0, 1.0]);
+        assert_eq!(super::balance_gains(-1.0), [1.0, 0.0]);
+        assert_eq!(super::balance_gains(0.5), [0.5, 1.0]);
+        assert_eq!(super::balance_gains(f32::NAN), [1.0, 1.0]);
+
+        // Sinal só na esquerda (L=0,6, R=0).
+        let (mut c, shared2, tx2) = {
+            use super::super::engine::{Chunk, Shared};
+            let shared = std::sync::Arc::new(Shared::for_tests());
+            shared.volume_bits.store(1.0f32.to_bits(), Relaxed);
+            shared.set_state(super::PlaybackState::Playing);
+            let (tx, rx) = crossbeam_channel::bounded(8);
+            let (ev, _evr) = tokio::sync::mpsc::unbounded_channel();
+            let c = super::Consumer::new(rx, shared.clone(), ev, 48_000);
+            let data: Vec<f32> = (0..96_000).map(|i| if i % 2 == 0 { 0.6 } else { 0.0 }).collect();
+            tx.send(Chunk { gen: 0, track: 1, rate: 48_000, channels: 2, start_frame: 0, dur_ms: 0, end: false, gain: 1.0, data }).unwrap();
+            (c, shared, tx)
+        };
+        let before = frames(&mut c, 2000);
+        assert!((before[1999][0] - 0.6).abs() < 1e-3 && before[1999][1].abs() < 1e-6);
+        shared2.mono.store(true, Relaxed);
+        let mut out = vec![before[1999]];
+        out.extend(frames(&mut c, 3000));
+        let last = out.last().unwrap();
+        assert!((last[0] - 0.3).abs() < 1e-3 && (last[1] - 0.3).abs() < 1e-3, "mono = média nos dois lados: {last:?}");
+        assert!(max_step(&out) < 0.002, "mono entra com rampa: {}", max_step(&out));
+        shared2.balance_bits.store(1.0f32.to_bits(), Relaxed); // tudo à direita
+        let out = frames(&mut c, 3000);
+        let last = out.last().unwrap();
+        assert!(last[0].abs() < 1e-3 && (last[1] - 0.3).abs() < 1e-3, "balanço à direita cala a esquerda: {last:?}");
+        assert!(max_step(&out) < 0.002);
+        drop(tx2);
+    }
+
+    /// v2.0: Modo Falar desce em ~250 ms para o fator e volta sem degrau; o volume
+    /// do usuário não muda. O fade do timer chega a 0 no tempo pedido e, com o
+    /// player pausado (já em silêncio), a volta é imediata — o próximo play não
+    /// começa abafado nem "sobe" devagar.
+    #[test]
+    fn v20_duck_and_sleep_fade_ramps() {
+        use std::sync::atomic::Ordering::*;
+        let (mut c, shared, _tx) = dc_consumer(0.5);
+        frames(&mut c, 2000);
+        shared.duck_bits.store(0.2f32.to_bits(), Relaxed);
+        let mut out = frames(&mut c, 48_000 / 2);
+        assert!((out.last().unwrap()[0] - 0.1).abs() < 1e-3, "20% de 0,5: {:?}", out.last());
+        assert!(max_step(&out) < 0.5 / (48_000.0 * 0.25) + 1e-4, "rampa de ~250 ms");
+        assert_eq!(shared.volume(), 1.0, "volume escolhido intacto");
+        shared.duck_bits.store(1.0f32.to_bits(), Relaxed);
+        out = frames(&mut c, 48_000 / 2);
+        assert!((out.last().unwrap()[0] - 0.5).abs() < 1e-3, "voltou");
+
+        // Fade do timer: 0,1 s até o silêncio.
+        shared.fade_secs_bits.store(0.1f32.to_bits(), Relaxed);
+        shared.fade_bits.store(0.0f32.to_bits(), Relaxed);
+        out = frames(&mut c, 4800 + 10);
+        assert!(out.last().unwrap()[0].abs() < 1e-4, "fade completo em 0,1 s");
+        assert!(max_step(&out) < 0.5 / 4800.0 + 1e-4);
+        // Timer cumprido: pausa; o fade volta a 1 em silêncio.
+        shared.paused.store(true, Relaxed);
+        shared.fade_secs_bits.store(0.6f32.to_bits(), Relaxed);
+        shared.fade_bits.store(1.0f32.to_bits(), Relaxed);
+        frames(&mut c, 2000);
+        assert_eq!(c.fade.cur, 1.0, "pausado e mudo: volta imediata");
+        shared.paused.store(false, Relaxed);
+        out = frames(&mut c, 1000);
+        assert!((out.last().unwrap()[0] - 0.5).abs() < 1e-3, "play seguinte no volume normal após 12 ms");
+    }
+
+    /// v2.0: "Preservar o tom" no callback real: a 1,5× um seno de 440 Hz continua
+    /// em 440 Hz (WSOLA) e a entrada é consumida 1,5× mais rápido; desligado, sai
+    /// em 660 Hz como na v1.6. Trocar a opção no meio não gera NaN nem estouro.
+    #[test]
+    fn v20_consumer_preserves_pitch_only_when_enabled() {
+        use super::super::engine::{Chunk, Shared};
+        use std::sync::atomic::Ordering::*;
+        let run = |preserve: bool| {
+            let shared = std::sync::Arc::new(Shared::for_tests());
+            shared.volume_bits.store(1.0f32.to_bits(), Relaxed);
+            shared.speed_bits.store(1.5f32.to_bits(), Relaxed);
+            shared.preserve_pitch.store(preserve, Relaxed);
+            shared.set_state(super::PlaybackState::Playing);
+            let (tx, rx) = crossbeam_channel::bounded(8);
+            let (ev, _evr) = tokio::sync::mpsc::unbounded_channel();
+            let mut c = super::Consumer::new(rx, shared.clone(), ev, 48_000);
+            let data: Vec<f32> =
+                (0..48_000 * 4).flat_map(|i| { let v = (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin() * 0.5; [v, v] }).collect();
+            tx.send(Chunk { gen: 0, track: 1, rate: 48_000, channels: 2, start_frame: 0, dur_ms: 0, end: false, gain: 1.0, data }).unwrap();
+            let out = frames(&mut c, 48_000);
+            let s = &out[12_000..44_000];
+            let ups = s.windows(2).filter(|w| w[0][0] <= 0.0 && w[1][0] > 0.0).count();
+            assert!(out.iter().all(|f| f[0].is_finite() && f[0].abs() <= 1.0));
+            (ups as f32 * 48_000.0 / s.len() as f32, shared.pos_frames.load(Acquire))
+        };
+        let (kept, pos) = run(true);
+        assert!((kept - 440.0).abs() < 5.0, "tom preservado: {kept:.1} Hz");
+        // 1 s a 1,5× consome ~1,5 s da faixa (a 1ª meia janela sai a 1×: 960 +
+        // 47 040 × 1,5 = 71 520; o meio da emenda chega a 72 000). A posição informada
+        // desconta o que o WSOLA leu adiantado (antes: +2 400 frames, ~50 ms à
+        // frente) e fica no máximo ~1 janela atrás — a entrada vem em rajadas de uma
+        // janela e a posição é gravada a cada 1024 frames lidos.
+        assert!(pos <= 72_000 + 64 && pos + 2_048 >= 71_520, "posição = o que se ouve: {pos}");
+        let (shifted, _) = run(false);
+        assert!((shifted - 660.0).abs() < 7.0, "sem a opção o tom sobe (v1.6): {shifted:.1} Hz");
+    }
+
+    /// Fechamento da 2.0: o tom preservado é o padrão e não custa nada em 1× — o
+    /// áudio nem passa pelo WSOLA e a saída é idêntica, bit a bit, à da opção
+    /// desligada.
+    #[test]
+    fn v20_preserved_pitch_is_default_and_free_at_1x() {
+        use super::super::engine::Shared;
+        use std::sync::atomic::Ordering::*;
+        assert!(Shared::for_tests().preserve_pitch.load(Relaxed), "motor nasce com o tom preservado");
+        let run = |preserve: bool| {
+            let (mut c, shared, _tx) = sine_consumer(1.0);
+            shared.preserve_pitch.store(preserve, Relaxed);
+            let out = frames(&mut c, 24_000);
+            assert!(!c.stretching && !c.draining, "1× nunca liga o processador");
+            out
+        };
+        let (on, off) = (run(true), run(false));
+        assert!(on.iter().zip(&off).all(|(a, b)| a[0].to_bits() == b[0].to_bits() && a[1].to_bits() == b[1].to_bits()));
+    }
+
+    /// Fechamento da 2.0: mudar a velocidade com o tom preservado (1× → 1,5× → 1× →
+    /// 0,75× → 1×, inclusive no meio de uma janela) não abre buraco nem estala: o
+    /// envelope de um seno de 0,5 nunca cai abaixo de 0,45 e nenhum passo entre
+    /// amostras passa de 1,5× o passo natural do seno.
+    #[test]
+    fn v20_speed_changes_with_preserved_pitch_are_seamless() {
+        use std::sync::atomic::Ordering::*;
+        let (mut c, shared, _tx) = sine_consumer(1.0);
+        let mut out = frames(&mut c, 9_600);
+        for (speed, n) in [(1.5f32, 14_123), (1.0, 7_001), (0.75, 12_345), (1.0, 9_600), (2.0, 4_321), (1.25, 5_000), (1.0, 9_600)] {
+            shared.speed_bits.store(speed.to_bits(), Relaxed);
+            out.extend(frames(&mut c, n));
+        }
+        let s = &out[2_000..];
+        let natural = 2.0 * std::f32::consts::PI * 440.0 / 48_000.0 * 0.5;
+        assert!(max_step(s) < natural * 1.5, "degrau {} (natural {natural})", max_step(s));
+        let dip = s.as_chunks::<110>().0.iter().map(|w| w.iter().map(|f| f[0].abs()).fold(0.0, f32::max)).fold(1.0, f32::min);
+        assert!(dip > 0.45, "envelope caiu para {dip} numa troca de velocidade");
+    }
+
+    /// Fechamento da 2.0: com o tom preservado a 1,5×, a troca gapless (e o
+    /// crossfade, que chega do decodificador já mixado no mesmo fluxo) não abre
+    /// buraco nem estala e anuncia a faixa nova; pausa e retomada fazem a rampa sem
+    /// perder nem repetir áudio; Stop corta com o fade de ~8 ms e fica em silêncio.
+    #[test]
+    fn v20_preserved_pitch_survives_track_change_pause_resume_and_stop() {
+        use super::super::engine::{AudioEvent, Chunk, Shared};
+        use std::sync::atomic::Ordering::*;
+        let shared = std::sync::Arc::new(Shared::for_tests());
+        shared.volume_bits.store(1.0f32.to_bits(), Relaxed);
+        shared.speed_bits.store(1.5f32.to_bits(), Relaxed);
+        shared.set_state(super::PlaybackState::Playing);
+        let (tx, rx) = crossbeam_channel::bounded(8);
+        let (ev, mut evr) = tokio::sync::mpsc::unbounded_channel();
+        let mut c = super::Consumer::new(rx, shared.clone(), ev, 48_000);
+        let sine = |from: usize, n: usize| -> Vec<f32> {
+            (from..from + n).flat_map(|i| { let v = (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin() * 0.5; [v, v] }).collect()
+        };
+        // Faixa 1 (0,5 s) e faixa 2 (4 s) em sequência gapless, fase contínua.
+        tx.send(Chunk { gen: 0, track: 1, rate: 48_000, channels: 2, start_frame: 0, dur_ms: 0, end: false, gain: 1.0, data: sine(0, 24_000) }).unwrap();
+        tx.send(Chunk { gen: 0, track: 2, rate: 48_000, channels: 2, start_frame: 0, dur_ms: 0, end: false, gain: 1.0, data: sine(24_000, 192_000) }).unwrap();
+        let natural = 2.0 * std::f32::consts::PI * 440.0 / 48_000.0 * 0.5;
+        let mut out = frames(&mut c, 24_000);
+        assert!(max_step(&out[1_000..]) < natural * 1.5, "troca gapless sem degrau: {}", max_step(&out[1_000..]));
+        let env: Vec<f32> = out[1_000..].as_chunks::<110>().0.iter().map(|w| w.iter().map(|f| f[0].abs()).fold(0.0, f32::max)).collect();
+        let worst = env.iter().enumerate().fold((0, 1.0f32), |a, (i, v)| if *v < a.1 { (i, *v) } else { a });
+        assert!(worst.1 > 0.45, "sem buraco na troca: {worst:?} de {}", env.len());
+        let mut started = Vec::new();
+        while let Ok(e) = evr.try_recv() {
+            if let AudioEvent::Started(t) = e {
+                started.push(t);
+            }
+        }
+        assert_eq!(started, vec![1, 2], "a faixa nova é anunciada");
+        // Pausa: rampa até o silêncio, sem consumir a faixa.
+        shared.paused.store(true, Relaxed);
+        let paused = frames(&mut c, 4_800);
+        let pos = shared.pos_frames.load(Acquire);
+        assert!(paused[1_200..].iter().all(|f| f[0] == 0.0), "pausado = silêncio");
+        assert!(max_step(&paused) < natural * 1.5);
+        frames(&mut c, 4_800);
+        assert_eq!(shared.pos_frames.load(Acquire), pos, "pausado não anda");
+        // Retomada: rampa a partir do zero, o seno continua (nada pulado no WSOLA).
+        shared.paused.store(false, Relaxed);
+        out = frames(&mut c, 9_600);
+        assert!(max_step(&out) < natural * 1.5, "retomada sem degrau: {}", max_step(&out));
+        assert!(out[1_200..].as_chunks::<110>().0.iter().all(|w| w.iter().map(|f| f[0].abs()).fold(0.0, f32::max) > 0.45));
+        // Stop: nova geração sem áudio — fade curto e silêncio.
+        shared.gen.fetch_add(1, AcqRel);
+        out = frames(&mut c, 4_800);
+        assert!(max_step(&out) < natural * 1.5, "Stop sem estalo: {}", max_step(&out));
+        assert!(out[1_000..].iter().all(|f| f[0].abs() < 1e-6), "depois do Stop, nada do trecho antigo");
+        assert!(!c.draining);
+    }
+
+    /// Fechamento da 2.0: no fim da fila a 1,5× o final guardado no WSOLA ainda toca
+    /// (nada dos últimos ~50 ms some) e depois a saída fica em silêncio.
+    #[test]
+    fn v20_end_of_queue_flushes_the_stretched_tail() {
+        use super::super::engine::{Chunk, Shared};
+        use std::sync::atomic::Ordering::*;
+        let shared = std::sync::Arc::new(Shared::for_tests());
+        shared.volume_bits.store(1.0f32.to_bits(), Relaxed);
+        shared.speed_bits.store(1.5f32.to_bits(), Relaxed);
+        shared.set_state(super::PlaybackState::Playing);
+        let (tx, rx) = crossbeam_channel::bounded(8);
+        let (ev, _evr) = tokio::sync::mpsc::unbounded_channel();
+        let mut c = super::Consumer::new(rx, shared.clone(), ev, 48_000);
+        tx.send(Chunk { gen: 0, track: 1, rate: 48_000, channels: 2, start_frame: 0, dur_ms: 0, end: false, gain: 1.0, data: vec![0.5; 96_000] }).unwrap();
+        tx.send(Chunk { gen: 0, track: 1, rate: 48_000, channels: 2, start_frame: 48_000, dur_ms: 0, end: true, gain: 1.0, data: Vec::new() }).unwrap();
+        let out = frames(&mut c, 48_000);
+        let audible = out.iter().filter(|f| f[0] > 0.25).count();
+        assert!(audible.abs_diff(32_000) < 400, "1 s a 1,5× = ~0,667 s de saída: {audible} frames");
+        assert!(out[40_000..].iter().all(|f| f[0].abs() < 1e-6), "depois do fim, silêncio");
+    }
+
     #[test]
     fn limiter_is_transparent_below_knee_and_bounded() {
         assert_eq!(soft_limit(0.5), 0.5);
@@ -586,6 +1175,9 @@ mod tests {
             let shared = Arc::new(Shared::for_tests());
             shared.volume_bits.store(1.0f32.to_bits(), Relaxed);
             shared.speed_bits.store(speed.to_bits(), Relaxed);
+            // O modo da v1.6 (o tom acompanha a velocidade); o tom preservado, padrão
+            // desde a 2.0, tem a posição conferida em `v20_consumer_preserves_pitch_…`.
+            shared.preserve_pitch.store(false, Relaxed);
             shared.viz_on.store(viz, Relaxed);
             shared.set_state(super::PlaybackState::Playing);
             let (tx, rx) = crossbeam_channel::bounded(4);
@@ -612,6 +1204,73 @@ mod tests {
 }
 
 #[cfg(test)]
+mod bench {
+    /// v2.0: custo do callback de saída por segundo de áudio (estéreo, 44,1 → 48 kHz,
+    /// EQ ligado): recursos novos desligados e ligados, tom preservado em 1× (não deve
+    /// custar nada) e de 0,5× a 2×, e o modo tradicional. Em release:
+    /// `cargo test --release live_consumer_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_consumer_cost() {
+        use super::super::engine::{Chunk, Shared};
+        use super::super::eq::EqSettings;
+        use super::Consumer;
+        use std::sync::atomic::Ordering::*;
+        use std::sync::Arc;
+        let cases: &[(&str, bool, f32, bool)] = &[
+            ("1×, recursos novos e tom preservado desligados (v1.8-equivalente)", false, 1.0, false),
+            ("1×, tom preservado ligado (padrão da 2.0)", false, 1.0, true),
+            ("1×, + balanço, mono, Modo Falar e fade", true, 1.0, true),
+            ("1,5× tradicional (o tom sobe)", false, 1.5, false),
+            ("0,5× com o tom preservado", false, 0.5, true),
+            ("0,75× com o tom preservado", false, 0.75, true),
+            ("1,25× com o tom preservado", false, 1.25, true),
+            ("1,5× com o tom preservado", false, 1.5, true),
+            ("1,75× com o tom preservado", false, 1.75, true),
+            ("2× com o tom preservado", false, 2.0, true),
+        ];
+        for &(name, extras, speed, preserve) in cases {
+            let shared = Arc::new(Shared::for_tests());
+            shared.volume_bits.store(0.8f32.to_bits(), Relaxed);
+            shared.set_state(super::PlaybackState::Playing);
+            *shared.eq.lock().unwrap() = EqSettings { enabled: true, preamp: -20, bands: [30, 20, 10, 0, 0, 0, -10, 0, 20, 30] };
+            shared.eq_gen.store(1, Release);
+            if extras {
+                shared.balance_bits.store((-0.3f32).to_bits(), Relaxed);
+                shared.mono.store(true, Relaxed);
+                shared.duck_bits.store(0.2f32.to_bits(), Relaxed);
+                shared.fade_secs_bits.store(30.0f32.to_bits(), Relaxed);
+                shared.fade_bits.store(0.5f32.to_bits(), Relaxed);
+            }
+            shared.speed_bits.store(speed.to_bits(), Relaxed);
+            shared.preserve_pitch.store(preserve, Relaxed);
+            let (tx, rx) = crossbeam_channel::bounded(64);
+            let (ev, _evr) = tokio::sync::mpsc::unbounded_channel();
+            let mut c = Consumer::new(rx, shared.clone(), ev, 48_000);
+            let block: Vec<f32> = (0..4096 * 2).map(|i| ((i / 2) as f32 * 0.031).sin() * 0.4).collect();
+            let secs = 60.0;
+            let mut out = 0usize;
+            let total = (48_000.0 * secs) as usize;
+            let t0 = std::time::Instant::now();
+            let mut start = 0u64;
+            while out < total {
+                while tx.len() < 32 {
+                    tx.send(Chunk { gen: 0, track: 1, rate: 44_100, channels: 2, start_frame: start, dur_ms: 0, end: false, gain: 1.0, data: block.clone() })
+                        .unwrap();
+                    start += 4096;
+                }
+                for _ in 0..480 {
+                    std::hint::black_box(c.next_frame());
+                }
+                out += 480;
+            }
+            let el = t0.elapsed().as_secs_f64();
+            println!("{name}: {secs:.0} s de saída em {:.1} ms → {:.3}% de um núcleo", el * 1000.0, el / secs * 100.0);
+        }
+    }
+}
+
+#[cfg(test)]
 mod live_tests {
     /// Abre/fecha o dispositivo de saída repetidamente medindo a memória privada.
     /// `cargo test live_output_reopen -- --ignored --nocapture`
@@ -632,5 +1291,242 @@ mod live_tests {
             }
         }
         println!("privado a cada 10 aberturas: {:?}", samples.iter().map(|m| format!("{m:.1}")).collect::<Vec<_>>());
+    }
+}
+
+/// Fechamento da 2.0: amostras para **ouvir** (não é teste automático). Gera WAVs
+/// (48 kHz, 16 bits, estéreo) pelo código real — o `Consumer` da saída (fades,
+/// Modo Falar, timer, tom preservado × tradicional), o ganho do ReplayGain e a
+/// mixagem 5.1 do decodificador — com o "antes" (v1.8) ao lado quando há o que
+/// comparar. Roteiro: `docs/v2/roteiro-audicao.md`.
+///
+/// `cargo test --release live_v20_listening_samples -- --ignored --nocapture`
+/// (pasta: `YTMUSIC_LISTEN_DIR`, padrão `target\v20-audicao`). Com
+/// `YTMUSIC_LISTEN_INPUT=<arquivo de áudio>` também gera o WSOLA × tradicional com
+/// uma música sua (decodificada pelo app).
+#[cfg(test)]
+mod listening {
+    use super::super::engine::{Chunk, Shared};
+    use super::Consumer;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::Ordering::*;
+    use std::sync::Arc;
+
+    const RATE: u32 = 48_000;
+
+    fn write_wav(path: &Path, frames: &[[f32; 2]]) {
+        let mut b = Vec::with_capacity(44 + frames.len() * 4);
+        let data_len = (frames.len() * 4) as u32;
+        b.extend_from_slice(b"RIFF");
+        b.extend_from_slice(&(36 + data_len).to_le_bytes());
+        b.extend_from_slice(b"WAVEfmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&2u16.to_le_bytes());
+        b.extend_from_slice(&RATE.to_le_bytes());
+        b.extend_from_slice(&(RATE * 4).to_le_bytes());
+        b.extend_from_slice(&4u16.to_le_bytes());
+        b.extend_from_slice(&16u16.to_le_bytes());
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&data_len.to_le_bytes());
+        for f in frames {
+            for s in f {
+                b.extend_from_slice(&((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+            }
+        }
+        std::fs::write(path, b).unwrap();
+    }
+
+    /// "Música" sintética: acorde com graves, caixa/bumbo a cada 500 ms e uma linha
+    /// de voz (f0 com vibrato) — ataques e sustentação, onde estalos e ecos aparecem.
+    fn music(secs: f32, key: f32) -> Vec<[f32; 2]> {
+        let mut seed = 0x1234_5678u32;
+        (0..(RATE as f32 * secs) as usize)
+            .map(|i| {
+                let t = i as f32 / RATE as f32;
+                let tau = std::f32::consts::TAU;
+                let chord: f32 = [1.0, 1.26, 1.5].iter().map(|r| (tau * 220.0 * key * r * t).sin()).sum::<f32>() * 0.08;
+                let bass = (tau * 55.0 * key * t).sin() * 0.18;
+                let beat = t % 0.5;
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                let noise = seed as f32 / u32::MAX as f32 * 2.0 - 1.0;
+                let kick = (tau * 60.0 * beat).sin() * (-beat / 0.07).exp() * 0.35;
+                let snare = if (t % 1.0) >= 0.5 { noise * (-beat / 0.04).exp() * 0.15 } else { 0.0 };
+                let f0 = 160.0 * key * (1.0 + 0.01 * (tau * 5.0 * t).sin());
+                let syll = (0.5 + 0.5 * (tau * 3.0 * t).sin()).powf(1.5);
+                let voice: f32 = (1..=8).map(|h| (tau * f0 * h as f32 * t).sin() / h as f32).sum::<f32>() * syll * 0.12;
+                let l = chord + bass + kick + snare * 0.8 + voice;
+                let r = chord + bass + kick + snare + voice * 0.9;
+                [l, r]
+            })
+            .collect()
+    }
+
+    fn consumer(shared: &Arc<Shared>) -> (Consumer, crossbeam_channel::Sender<Chunk>) {
+        let (tx, rx) = crossbeam_channel::bounded(16);
+        let (ev, _evr) = tokio::sync::mpsc::unbounded_channel();
+        std::mem::forget(_evr);
+        (Consumer::new(rx, shared.clone(), ev, RATE), tx)
+    }
+
+    fn shared() -> Arc<Shared> {
+        let s = Arc::new(Shared::for_tests());
+        s.volume_bits.store(0.9f32.to_bits(), Relaxed);
+        s.set_state(super::PlaybackState::Playing);
+        s
+    }
+
+    fn chunk(gen: u64, track: u64, frames: &[[f32; 2]], gain: f32) -> Chunk {
+        Chunk { gen, track, rate: RATE, channels: 2, start_frame: 0, dur_ms: 0, end: false, gain, data: frames.iter().flat_map(|f| *f).collect() }
+    }
+
+    fn run(c: &mut Consumer, secs: f32) -> Vec<[f32; 2]> {
+        (0..(RATE as f32 * secs) as usize).map(|_| c.next_frame()).collect()
+    }
+
+    fn dir() -> PathBuf {
+        let d = std::env::var_os("YTMUSIC_LISTEN_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join("v20-audicao"));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    #[ignore]
+    fn live_v20_listening_samples() {
+        let out = dir();
+        let a = music(6.0, 1.0);
+        let b = music(6.0, 1.335); // outra "música" (tom diferente) para o corte
+        // 1–3) Seek, troca manual e Stop: antes (corte seco) × 2.0 (fade curto).
+        let cut = (RATE * 2) as usize;
+        let mut before: Vec<[f32; 2]> = a[..cut].iter().map(|f| [f[0] * 0.9, f[1] * 0.9]).collect();
+        before.extend(b[cut..].iter().map(|f| [f[0] * 0.9, f[1] * 0.9]));
+        write_wav(&out.join("01-seek-antes-corte-seco.wav"), &before);
+        for (name, track) in [("01-seek-2.0-fade.wav", 1u64), ("02-troca-manual-2.0-fade.wav", 2)] {
+            let s = shared();
+            let (mut c, tx) = consumer(&s);
+            tx.send(chunk(0, 1, &a, 1.0)).unwrap();
+            let mut o = run(&mut c, 2.0);
+            let gen = s.gen.fetch_add(1, AcqRel) + 1;
+            tx.send(chunk(gen, track, &b[cut..], 1.0)).unwrap();
+            o.extend(run(&mut c, 3.0));
+            write_wav(&out.join(name), &o);
+        }
+        let mut stop_before: Vec<[f32; 2]> = a[..cut].iter().map(|f| [f[0] * 0.9, f[1] * 0.9]).collect();
+        stop_before.extend(std::iter::repeat_n([0.0; 2], RATE as usize));
+        write_wav(&out.join("03-stop-antes-corte-seco.wav"), &stop_before);
+        {
+            let s = shared();
+            let (mut c, tx) = consumer(&s);
+            tx.send(chunk(0, 1, &a, 1.0)).unwrap();
+            let mut o = run(&mut c, 2.0);
+            s.gen.fetch_add(1, AcqRel);
+            o.extend(run(&mut c, 1.0));
+            write_wav(&out.join("03-stop-2.0-fade.wav"), &o);
+        }
+        // 4) Modo Falar: 2 s normal, 3 s abaixado (20%), volta.
+        {
+            let s = shared();
+            let (mut c, tx) = consumer(&s);
+            tx.send(chunk(0, 1, &music(8.0, 1.0), 1.0)).unwrap();
+            let mut o = run(&mut c, 2.0);
+            s.duck_bits.store(0.2f32.to_bits(), Relaxed);
+            o.extend(run(&mut c, 3.0));
+            s.duck_bits.store(1.0f32.to_bits(), Relaxed);
+            o.extend(run(&mut c, 2.5));
+            write_wav(&out.join("04-modo-falar-20pct.wav"), &o);
+        }
+        // 5) Fade do timer de desligamento (8 s até o silêncio).
+        {
+            let s = shared();
+            let (mut c, tx) = consumer(&s);
+            tx.send(chunk(0, 1, &music(12.0, 1.0), 1.0)).unwrap();
+            let mut o = run(&mut c, 1.5);
+            s.fade_secs_bits.store(8.0f32.to_bits(), Relaxed);
+            s.fade_bits.store(0.0f32.to_bits(), Relaxed);
+            o.extend(run(&mut c, 9.0));
+            write_wav(&out.join("05-timer-fade-8s.wav"), &o);
+        }
+        // 6) Velocidade: tom preservado (padrão da 2.0) × tradicional (o tom sobe).
+        let src = music(8.0, 1.0);
+        for speed in [0.5f32, 0.75, 1.25, 1.5, 2.0] {
+            for (preserve, tag) in [(true, "tom-preservado"), (false, "tradicional")] {
+                let s = shared();
+                s.speed_bits.store(speed.to_bits(), Relaxed);
+                s.preserve_pitch.store(preserve, Relaxed);
+                let (mut c, tx) = consumer(&s);
+                tx.send(chunk(0, 1, &src, 1.0)).unwrap();
+                let o = run(&mut c, (6.0 / speed).min(8.0));
+                write_wav(&out.join(format!("06-velocidade-{speed:.2}x-{tag}.wav").replace('.', ",").replace(",wav", ".wav")), &o);
+            }
+        }
+        // 7) ReplayGain: arquivo "alto" (~−8 LUFS) sem e com a tag (RG −10 dB).
+        {
+            use crate::audio::replaygain::{gain_for, FileLoudness, Scheme};
+            let loud: Vec<[f32; 2]> = music(6.0, 1.0).iter().map(|f| [f[0] * 1.6, f[1] * 1.6]).collect();
+            let g = gain_for(Some(FileLoudness { lufs: -8.0, peak: Some(0.98), scheme: Scheme::ReplayGainTrack }), true);
+            for (name, gain) in [("07-replaygain-sem-tag.wav", 1.0f32), ("07-replaygain-com-tag.wav", g)] {
+                let s = shared();
+                let (mut c, tx) = consumer(&s);
+                tx.send(chunk(0, 1, &loud, gain)).unwrap();
+                write_wav(&out.join(name), &run(&mut c, 5.0));
+            }
+            println!("ReplayGain: −8 LUFS → ganho {:.2} ({:+.1} dB)", g, 20.0 * g.log10());
+        }
+        // 8) 5.1: voz no centro, música na frente, ambiente atrás; antes só FL/FR.
+        {
+            use symphonia::core::audio::{Channels, Position as P};
+            let layout = Channels::Positioned(P::FRONT_LEFT | P::FRONT_RIGHT | P::FRONT_CENTER | P::LFE1 | P::REAR_LEFT | P::REAR_RIGHT);
+            let m = crate::audio::decoder::downmix_matrix(&layout);
+            let mus = music(6.0, 1.0);
+            let voice = music(6.0, 1.5);
+            let six: Vec<[f32; 6]> = mus
+                .iter()
+                .zip(&voice)
+                .enumerate()
+                .map(|(i, (f, v))| {
+                    let amb = ((i as f32 * 0.37).sin() * 0.05, (i as f32 * 0.41).cos() * 0.05);
+                    [f[0] * 0.5, f[1] * 0.5, (v[0] + v[1]) * 0.6, f[0] * 0.3, amb.0, amb.1]
+                })
+                .collect();
+            let front: Vec<[f32; 2]> = six.iter().map(|c| [c[0], c[1]]).collect();
+            write_wav(&out.join("08-5.1-antes-so-frente.wav"), &front);
+            let mixed: Vec<[f32; 2]> =
+                six.iter().map(|c| c.iter().zip(&m).fold([0.0f32; 2], |acc, (s, (l, r))| [acc[0] + s * l, acc[1] + s * r])).collect();
+            write_wav(&out.join("08-5.1-2.0-mixado.wav"), &mixed);
+        }
+        // 9) Opcional: uma música sua (decodificada pelo app) em 1,5× e 0,75×.
+        if let Some(input) = std::env::var_os("YTMUSIC_LISTEN_INPUT").map(PathBuf::from) {
+            let sf = crate::audio::stream::StreamFile::local(input.clone()).expect("arquivo de entrada");
+            let shared0 = shared();
+            let mut at = crate::audio::decoder::tests::open_for_listening(sf, &shared0);
+            let mut pcm: Vec<[f32; 2]> = Vec::new();
+            let mut rate = RATE;
+            while let Some(c) = crate::audio::decoder::tests::next_for_listening(&mut at) {
+                rate = c.rate;
+                let ch = c.channels as usize;
+                pcm.extend(c.data.chunks(ch).map(|f| [f[0], *f.get(1).unwrap_or(&f[0])]));
+                if pcm.len() > rate as usize * 40 {
+                    break;
+                }
+            }
+            for speed in [0.75f32, 1.5] {
+                for (preserve, tag) in [(true, "tom-preservado"), (false, "tradicional")] {
+                    let s = shared();
+                    s.speed_bits.store(speed.to_bits(), Relaxed);
+                    s.preserve_pitch.store(preserve, Relaxed);
+                    let (mut c, tx) = consumer(&s);
+                    let mut ch = chunk(0, 1, &pcm, 1.0);
+                    ch.rate = rate;
+                    tx.send(ch).unwrap();
+                    let o = run(&mut c, 30.0 / speed);
+                    write_wav(&out.join(format!("09-sua-musica-{}x-{tag}.wav", if speed > 1.0 { "1,5" } else { "0,75" })), &o);
+                }
+            }
+        }
+        println!("amostras em {}", out.display());
     }
 }

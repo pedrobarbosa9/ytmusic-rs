@@ -1,74 +1,194 @@
 # ytmusic-rs
 
-Cliente desktop **nativo** do YouTube Music para Windows, escrito em Rust.
-Fala direto com a API do YouTube Music, sem navegador embutido nem Electron.
+**Cliente desktop nativo do YouTube Music para Windows, escrito em Rust.**
+Fala direto com a API do YouTube Music (InnerTube), toca o áudio com um motor
+próprio e se integra ao Windows — sem navegador embutido, sem Electron.
 
-> Projeto independente, sem afiliação com o Google ou o YouTube. Use com a sua própria conta e respeite os Termos de Serviço do YouTube.
+[![Versão estável](https://img.shields.io/github/v/release/pedrobarbosa9/ytmusic-rs?label=vers%C3%A3o%20est%C3%A1vel)](https://github.com/pedrobarbosa9/ytmusic-rs/releases/latest)
+![Plataforma](https://img.shields.io/badge/plataforma-Windows%2010%2F11%20x64-0078d4)
+![Rust](https://img.shields.io/badge/feito%20em-Rust-b7410e)
+[![Licença](https://img.shields.io/badge/licen%C3%A7a-Apache--2.0-blue)](LICENSE)
 
-## Por que usar
+![Tela inicial do ytmusic-rs tocando uma música](docs/img/inicio.png)
 
-- **Leve de verdade**: ~100 MB de RAM com a janela aberta e CPU perto de zero tocando.
-- **0% de GPU na bandeja**: escondido, a interface não desenha nada e a música continua.
-- **Início rápido**: as faixas são preparadas em segundo plano (ao abrir um álbum, ao parar o cursor sobre uma música, a próxima da fila), e o som começa quase na hora do clique.
-- **Portátil e autossuficiente**: um `.zip` com tudo dentro; nada para instalar — e o próprio app se atualiza quando você pede.
+> Projeto independente, sem afiliação com o Google ou o YouTube. Use com a sua
+> própria conta e respeite os Termos de Serviço do YouTube.
+
+**[⬇ Baixar a versão mais recente](https://github.com/pedrobarbosa9/ytmusic-rs/releases/latest)**
+— um `.zip` portátil para Windows 10/11 x64, com o `.sha256` ao lado.
+
+**Estado do projeto:** em desenvolvimento ativo. Este documento descreve a versão
+2.0.0; o histórico de cada versão está nas
+[Releases](https://github.com/pedrobarbosa9/ytmusic-rs/releases).
+
+## Sumário
+
+- [Destaques](#destaques)
+- [Capturas](#capturas)
+- [Recursos](#recursos)
+- [Instalação](#instalação)
+- [Atalhos](#atalhos)
+- [Configurações](#configurações)
+- [Integrações para streamers](#integrações-para-streamers)
+- [Privacidade e segurança](#privacidade-e-segurança)
+- [Solução de problemas](#solução-de-problemas)
+- [Arquitetura e tecnologia](#arquitetura-e-tecnologia)
+- [Compilar a partir do código-fonte](#compilar-a-partir-do-código-fonte)
+- [Licença](#licença)
+
+## Destaques
+
+- **Nativo e leve.** Interface em egui, áudio decodificado e mixado no próprio
+  processo. Nas medições de estresse do projeto (`--soak`, release), a janela aberta
+  ficou perto de 60 MB de memória em uso e, escondida na bandeja, perto de 23 MB, sem
+  desenhar nada. Os números variam com a máquina e o uso.
+- **Motor de áudio próprio.** Gapless em álbuns, crossfade de até 12 s,
+  equalizador de 10 bandas, normalização, velocidade de 0,5× a 2× **com o tom
+  preservado**, fades curtos em seek/troca/parada, Modo Falar e mixagem de
+  arquivos 5.1 para estéreo.
+- **Feito para quem faz live.** O app vira o player do **Nightbot Song Request**
+  (fila do chat, pool da comunidade, moderação), atualiza o comando `!musica` com a
+  música atual, gera overlay para o OBS e ajuda a deixar a música fora do VOD.
+- **Integrado ao Windows.** Controles de mídia do sistema, botões e progresso na
+  barra de tarefas, bandeja, atalhos globais, impedir a suspensão e mini-player.
+- **Portátil.** Um `.zip` com tudo dentro (inclusive as ferramentas auxiliares) e
+  um atualizador assistido que confere o SHA-256 da release antes de instalar.
+
+## Capturas
+
+Capturas reais da versão 2.0.0, feitas pelo próprio app (modo `--shots`, janela de
+1280×720, sem conta logada; os pedidos do Song Request e o canal do Nightbot são
+fictícios, só para a demonstração).
+
+| | |
+|---|---|
+| ![Tocando agora com letra sincronizada](docs/img/tocando-agora.png) | ![Tela Song Request com a fila do chat e o pool](docs/img/song-request.png) |
+| **Tocando agora** — capa, cores da capa e letra karaokê | **Song Request** — fila do chat, pool da comunidade e moderação |
+| ![Configurações de áudio: canais, velocidade e Modo Falar](docs/img/configuracoes-audio.png) | ![Inspetor de áudio aberto sobre a tela inicial](docs/img/inspetor.png) |
+| **Áudio** — balanço, mono, tom preservado e Modo Falar | **Inspetor de áudio** — origem, codec, taxa, buffer e normalização |
+| ![Integrações: música atual no chat](docs/img/musica-atual.png) | ![Mini-player compacto e sempre no topo](docs/img/mini-player.png) |
+| **Música atual no chat** — comando `!musica` e anúncio | **Mini-player** — compacto, sempre no topo |
 
 ## Recursos
 
-- Início, Explorar, busca com autocomplete, artistas, álbuns, playlists e a biblioteca da sua conta (curtidas, playlists, histórico), com edição de playlists e playlists colaborativas.
-- Player completo: rádio e automix como no site, **Reprodução automática** (liga/desliga na aba **A seguir**; controla só as recomendações — álbuns, playlists e a fila que você escolheu tocam sempre até o fim), fila arrastável com as **faixas anteriores** a um clique ("Mostrar N faixas anteriores") e a avaliação de cada faixa, aleatório, repetir, Gostei/**Não gostei** (também no menu ⋮ de qualquer música, inclusive na busca e na fila), Música ↔ Vídeo.
-- **Cole um link** do YouTube Music ou `youtu.be` na busca (música, álbum, playlist ou artista) e ele abre/toca na hora.
-- **Tocando agora** (tecla **F** ou **⌃** na barra do player): tela imersiva com a capa em alta resolução, fundo em degradê com as cores da capa e a **letra sincronizada em modo karaokê** — clique num verso para ir até ele e ajuste a sincronia com **−0,5 s / +0,5 s** quando a letra do LRCLIB vier adiantada ou atrasada (o ajuste fica salvo para aquela música e vale também na aba Letras).
-- **Mini-player** (Ctrl+M ou menu ⋮): janela compacta e sempre no topo com capa, título, artista, Reproduzir/Pausar em destaque, Gostei, tempo e progresso; se adapta ao tamanho que você der a ela (mostra o álbum com altura sobrando) e ganha um tom discreto das cores da capa, sempre com o texto legível.
-- Letras sincronizadas (YouTube Music ou LRCLIB), guardadas para funcionar offline.
-- **Paleta de comandos (Ctrl+K)**: busca instantânea, sem acento, para abrir playlists da biblioteca, trocar o dispositivo de saída, aplicar presets do equalizador, trocar o tema, mudar a velocidade e disparar as ações do player — tudo pelo teclado.
-- **Velocidade de 0,5× a 2,0×** (menu ⋮ do player, Shift+. / Shift+, ou a paleta; o tom acompanha a velocidade) e **retomada de faixas longas**: sets, lives e podcasts com mais de 20 minutos lembram onde você parou e oferecem **Retomar** quando voltam a tocar.
-- **Arquivos do seu PC**: arraste MP3, FLAC, M4A/AAC, OGG/Vorbis, Opus ou WAV (ou uma pasta) para a janela — entram na fila — ou use **Abrir arquivos do PC…** (Ctrl+O) para tocar na hora, com o mesmo equalizador e a mesma saída de áudio.
-- **Envios**: as músicas que você enviou ao YouTube Music aparecem na Biblioteca, na aba **Envios**.
-- **Modo offline**: baixe faixas ou fixe álbuns e playlists em AAC/M4A ou Opus/WebM (metade do espaço), com **1 a 3 downloads ao mesmo tempo**, um botão para **converter as faixas antigas** para o formato escolhido e **Exportar para uma pasta**: cópias com título, artista, álbum e capa embutidos (M4A ou Opus), prontas para outro player ou para o celular.
-- **Importar lista de músicas**: cole "Artista - Música" (uma por linha) ou abra um `.txt`/`.csv` (inclusive o do Exportify); o app procura cada uma no YouTube Music, mostra o que achou para você revisar e cria a playlist na sua conta.
-- Áudio: escolha do dispositivo de saída (com a opção de **pausar se o fone desconectar** em vez de passar o som para os alto-falantes), **equalizador de 10 bandas** com presets, normalização de volume, reamostragem cúbica 44,1 ↔ 48 kHz, crossfade de até **12 s** (aleatório, rádio e, se quiser, playlists em ordem) e reprodução sem lacuna (gapless) em álbuns.
-- Estatísticas locais: mais tocadas, artistas mais ouvidos e histórico pesquisável, 100% no seu PC.
-- Integração com o Windows: controles de mídia do sistema, **Anterior / Reproduzir-Pausar / Próxima na miniatura da barra de tarefas** e progresso no ícone (verde tocando, amarelo pausado), opção de **impedir a suspensão** enquanto toca, bandeja, atalhos globais, iniciar com o Windows, mini-player e instância única.
-- Temas (Dark, **Claro**, OLED, Meia-Noite, Alto Contraste e temas próprios em JSON) com cor de destaque e a opção **Seguir o modo claro/escuro do Windows** (troca sozinho entre o Claro e o tema escuro escolhido).
-- **Visualizador de áudio** opcional (barras discretas do espectro na barra do player e na tela Tocando agora; desligado por padrão e sem custo nenhum quando oculto, minimizado ou na bandeja).
-- Integrações: **Nightbot Song Request** (tela própria na barra lateral, com a fila do chat e o pool da comunidade separados; liga e desliga sozinho pelo contexto; **moderação** com bloqueio de música/artista, cooldown por pessoa e anti-repetição), **overlay para o OBS** (arquivos ou um servidor local opcional com dois modelos prontos), ajuda para **separar a música do VOD** e **Discord Rich Presence**.
-- **Atualizador assistido**: o aviso **⬆ vX.Y.Z** baixa a versão nova do GitHub, confere o SHA-256 oficial, troca os arquivos e reabre o app — com progresso e cancelar.
+### Reprodução de áudio
 
-## Instalação e uso rápido
+- Streaming em **Opus** (WebM) ou **AAC** (M4A), com três qualidades e plano B
+  automático para AAC se o formato escolhido falhar.
+- **Gapless** em álbuns e **crossfade** de até 12 s (aleatório, rádio e, se você
+  quiser, playlists em ordem).
+- **Equalizador de 10 bandas** com presets, pré-amplificação e **normalização** de
+  volume (−14 LUFS).
+- **Velocidade de 0,5× a 2×** com o **tom preservado por padrão** (a voz não fica
+  "de esquilo"; ideal para podcasts, entrevistas, lives e audiobooks). Dá para
+  desligar e voltar ao modo tradicional, em que o tom acompanha a velocidade. Em 1×
+  nada é processado.
+- **Fades sem estalo** em seek, troca manual e Stop; **fade de 8 s** no timer de
+  desligamento.
+- **Modo Falar**: abaixa a música até você desligar (tecla T, atalho global,
+  bandeja, paleta ou o 🎤 da barra), sem mexer no volume escolhido.
+- **Balanço L/R e saída mono**, com prévia ao vivo.
+- **Arquivos do PC**: MP3, FLAC, M4A/AAC, OGG/Vorbis, Opus e WAV, com o mesmo
+  equalizador e a mesma saída; **ReplayGain/R128** das etiquetas, **`.lrc` ao lado
+  do arquivo** como letra e **mixagem 5.1 → estéreo** (o canal central, onde fica a
+  voz, não some mais).
+- **Escolha do dispositivo de saída**, com a opção de pausar se o fone desconectar
+  em vez de passar o som para os alto-falantes.
+- **Retomada de faixas longas** (sets, lives e podcasts com mais de 20 minutos).
 
-1. Baixe `ytmusic-rs-vX.Y.Z-windows-x64.zip` em [Releases](https://github.com/pedrobarbosa9/ytmusic-rs/releases) (o `.sha256` ao lado serve para conferir).
-2. Extraia numa pasta qualquer (ex.: `C:\Programas\ytmusic-rs`).
-3. Abra o **`ytmusic-rs.exe`**.
+### Experiência de uso
 
-Requisitos: Windows 10/11 x64. O pacote já traz o **yt-dlp** (extração do áudio) e o **deno** (runtime JS que o yt-dlp usa no modo logado) prontos em `bin\`, e o executável não precisa do Visual C++ Redistributable.
+- Início, Explorar, busca com autocomplete, artistas, álbuns e playlists; cole um
+  link do YouTube Music ou `youtu.be` na busca e ele abre na hora.
+- **Tocando agora** (tecla F): tela imersiva com a capa, as cores dela e a **letra
+  sincronizada em modo karaokê** (YouTube Music ou LRCLIB), com ajuste fino de
+  sincronia salvo por música.
+- **Mini-player** (Ctrl+M), sempre no topo, que se adapta ao tamanho que você der.
+- **Paleta de comandos** (Ctrl+K) para playlists, dispositivo de saída, presets do
+  equalizador, temas, velocidade, canais e as ações do player.
+- **Fila substituída sem susto**: trocar uma fila longa mostra "Desfazer" por 20 s
+  (ou Ctrl+Z).
+- **Inspetor de áudio** (tecla I): origem, codec, itag, taxa de bits, taxa e canais
+  do arquivo, saída, reamostragem, velocidade, buffer e normalização — sem URLs,
+  cookies ou caminhos.
+- **Temas** Dark, Claro, OLED, Meia-Noite e Alto Contraste, temas próprios em JSON,
+  cor de destaque e a opção de seguir o modo claro/escuro do Windows.
+- **Visualizador de áudio** opcional e **estatísticas locais** (mais tocadas,
+  artistas, histórico pesquisável).
 
-```
+### Biblioteca e playlists
+
+- Biblioteca da conta (curtidas, playlists, histórico, **Envios**), edição de
+  playlists e playlists colaborativas.
+- **Modo offline**: baixe faixas ou fixe álbuns e playlists em AAC/M4A ou Opus, de
+  1 a 3 downloads ao mesmo tempo, e **exporte para uma pasta** com título, artista,
+  álbum e capa embutidos.
+- **Importar lista** de texto ou CSV (inclusive o do Exportify): o app procura cada
+  música, mostra o que achou e cria a playlist.
+- **Exportar lista** (fila, álbum ou playlist) em **M3U8, CSV ou TXT**; o CSV volta
+  a ser importável pelo próprio app.
+
+### Integração com o Windows
+
+- Controles de mídia do sistema (SMTC) e teclas de mídia.
+- Anterior / Reproduzir-Pausar / Próxima na miniatura da barra de tarefas e
+  progresso no ícone.
+- Bandeja do sistema (0% de GPU escondido), atalhos globais configuráveis, iniciar
+  com o Windows, instância única e opção de impedir a suspensão enquanto toca.
+
+### Streaming e ferramentas
+
+- **Nightbot Song Request**: o app toca os pedidos do chat, com pool da comunidade
+  e moderação. Detalhes em [Integrações para streamers](#integrações-para-streamers).
+- **Música atual no chat** (2.0): comando `!musica` atualizado a cada música e
+  anúncio opcional, mesmo com o player do Nightbot fechado (o `!currentsong` do
+  Nightbot não consegue mostrar o que toca no app; veja por quê abaixo).
+- **OBS**: arquivos de texto/JSON/capa ou um servidor local opcional com overlay
+  pronto (some ao pausar e pode usar as cores da capa).
+- **Áudio separado para o VOD** e **Discord Rich Presence**.
+
+## Instalação
+
+1. **Baixe** `ytmusic-rs-v2.0.0-windows-x64.zip` na
+   [última release](https://github.com/pedrobarbosa9/ytmusic-rs/releases/latest). Para
+   conferir, compare `Get-FileHash .\ytmusic-rs-v2.0.0-windows-x64.zip` com o
+   `.sha256` publicado ao lado.
+2. **Extraia** numa pasta qualquer, por exemplo `C:\Programas\ytmusic-rs`.
+3. **Abra** o `ytmusic-rs.exe`. Não precisa instalar nada (nem o Visual C++
+   Redistributable).
+
+```text
 ytmusic-rs\
 ├── ytmusic-rs.exe
 ├── bin\
-│   ├── yt-dlp.exe
-│   └── deno.exe
+│   ├── yt-dlp.exe     ← extrai o áudio das músicas
+│   └── deno.exe       ← runtime JavaScript que o yt-dlp usa no modo logado
 ├── README.md, LICENSE
 └── THIRD_PARTY_NOTICES.txt
 ```
 
-- **Login**: "Entrar com o Google" (janela própria), importar a sessão do navegador (Firefox mesmo aberto) ou um `cookies.txt`. Sem login, a busca e a reprodução funcionam do mesmo jeito.
-- **Se as músicas pararem de tocar**: o YouTube mudou o player. Abra **Configurações › Sistema & Diagnóstico › Atualizar yt-dlp**.
-- **Versões novas**: o aviso **⬆ vX.Y.Z** na barra superior (ou **Configurações › Sistema & Diagnóstico › Atualizações do app**) abre o atualizador: **Baixar e instalar** baixa o `.zip` oficial da release com barra de progresso e **Cancelar download**, confere o SHA-256 com o `.sha256` publicado antes de extrair qualquer coisa e mostra **Reiniciar e atualizar** — o `ytmusic-rs.exe` e o `bin\` são trocados, o app reabre na versão nova e os `.old` somem na abertura seguinte. Configurações, sessão, pool e downloads (`%APPDATA%\ytmusic-rs`) não mudam. Se a pasta do app não aceitar escrita (ex.: `C:\Program Files`), o app avisa e oferece abrir a pasta e a página da versão para atualizar à mão. Nada é baixado sem o seu clique; a checagem automática (1× por dia) é opcional.
-- **Portátil com os dados junto**: `$env:YTMUSIC_DATA_DIR = "D:\ytmusic-dados"; .\ytmusic-rs.exe`
+4. **Login (opcional).** Sem login, a busca, o Explorar e a reprodução funcionam.
+   Com login ("Entrar com o Google" numa janela própria, importação da sessão do
+   Firefox ou um `cookies.txt`) você tem a biblioteca, curtidas, playlists,
+   histórico, Envios e as faixas que exigem conta.
+5. **Ferramentas auxiliares.** O yt-dlp e o deno já vêm em `bin\`. Se as músicas
+   pararem de tocar de repente, o YouTube mudou algo: use **Configurações ›
+   Sistema & Diagnóstico › Atualizar yt-dlp**.
+6. **Nightbot (opcional):** veja [Integrações para streamers](#integrações-para-streamers).
+7. **OBS (opcional):** ligue **Servidor local para o OBS** em **Configurações ›
+   Integrações** e cole o endereço mostrado num Browser Source.
 
-## Configurações
+**Atualizações.** O aviso **⬆ vX.Y.Z** na barra superior abre o atualizador:
+ele baixa o `.zip` oficial da release, confere o SHA-256 publicado antes de extrair,
+troca os arquivos e reabre o app. Nada é baixado sem o seu clique; a checagem
+diária é opcional. Configurações, sessão e downloads (`%APPDATA%\ytmusic-rs`) não
+mudam.
 
-O menu lateral organiza tudo em seis categorias:
+**Portátil com os dados junto:**
 
-| Categoria | O que tem |
-|---|---|
-| Geral & Janela | O que o X faz, minimizar na bandeja, impedir a suspensão do Windows enquanto toca, iniciar com o Windows, atalho no Menu Iniciar |
-| Reprodução & Offline | Reprodução automática, qualidade, normalização, crossfade (0–12 s; "também em playlists ordenadas"), reconexão, formato, downloads simultâneos (1–3), conversão das faixas antigas e espaço dos downloads |
-| Áudio & Equalizador | Dispositivo de saída, "pausar se o dispositivo de saída escolhido desconectar", equalizador de 10 bandas, pré-amp e presets (aplicados na hora) |
-| Aparência & Atalhos | Tema (inclusive o Claro), seguir o modo claro/escuro do Windows, cor de destaque, exportar tema em JSON, visualizador de áudio, atalhos globais e tabela de atalhos |
-| Integrações | Conexão do Nightbot (Client ID/Secret conferidos enquanto você digita, **Testar conexão**), limite de duração, pool comunitário, moderação (cooldown, anti-repetição, lista de bloqueados), arquivos e servidor local do OBS, áudio separado para o VOD e Discord |
-| Sistema & Diagnóstico | Atualizações do app (verificar, baixar e instalar), versões e origem de yt-dlp/deno/libopus, atualizar yt-dlp, logs e resumo de diagnóstico |
+```powershell
+$env:YTMUSIC_DATA_DIR = "D:\ytmusic-dados"; .\ytmusic-rs.exe
+```
 
 ## Atalhos
 
@@ -78,9 +198,12 @@ O menu lateral organiza tudo em seis categorias:
 | ← / → | Voltar/avançar 5 s |
 | ↑ / ↓ | Volume +5% / −5% |
 | Shift+N / Shift+P | Próxima/anterior |
+| Shift+. / Shift+, | Velocidade um passo acima/abaixo |
 | Ctrl+K | Paleta de comandos |
 | F / Esc | Abrir/fechar a tela Tocando agora |
-| Shift+. / Shift+, | Velocidade um passo acima/abaixo (0,5×–2,0×) |
+| T | Modo Falar (abaixar a música / voltar) |
+| I | Inspetor de áudio |
+| Ctrl+Z | Desfazer a troca de fila |
 | Ctrl+O | Abrir arquivos de áudio do PC |
 | S / R | Aleatório / repetir |
 | Q / G | Abrir a fila / ir até a faixa atual |
@@ -89,42 +212,141 @@ O menu lateral organiza tudo em seis categorias:
 | Ctrl+M | Mini-player |
 | Alt+← / Alt+→ | Navegar |
 
-Atalhos globais (opcionais, configuráveis): Ctrl+Alt+P tocar/pausar, Ctrl+Alt+N/B próxima/anterior, Ctrl+Alt+L curtir, Ctrl+Alt+Y mostrar/ocultar. As teclas de mídia do teclado funcionam sempre.
+Atalhos globais (opcionais e configuráveis): Ctrl+Alt+P tocar/pausar, Ctrl+Alt+N/B
+próxima/anterior, Ctrl+Alt+L curtir, Ctrl+Alt+Y mostrar/ocultar e Ctrl+Alt+M Modo
+Falar. As teclas de mídia do teclado funcionam sempre.
 
-## Integrações
+## Configurações
 
-**Nightbot Song Request** — o app vira o player dos pedidos do chat:
+| Categoria | O que tem |
+|---|---|
+| Geral & Janela | O que o X faz, bandeja, impedir a suspensão, iniciar com o Windows, atalho no Menu Iniciar |
+| Reprodução & Offline | Reprodução automática, qualidade, normalização, crossfade, reconexão, formato e downloads simultâneos, conversão e espaço dos downloads |
+| Áudio & Equalizador | Dispositivo de saída, pausar se o dispositivo desconectar, equalizador de 10 bandas, **canais** (balanço e mono), **velocidade** (preservar o tom, ligado por padrão) e **Modo Falar** (volume do modo) |
+| Aparência & Atalhos | Tema, seguir o modo do Windows, cor de destaque, exportar tema, visualizador, atalhos globais |
+| Integrações | Nightbot (conexão, teste, limites, pool, moderação, **música atual no chat**), OBS, áudio separado para o VOD e Discord |
+| Sistema & Diagnóstico | Atualizações do app, versões e origem de yt-dlp/deno/libopus, atualizar yt-dlp, logs e resumo de diagnóstico |
 
-1. Em [nightbot.tv/settings/connections](https://nightbot.tv/settings/connections) (o botão **Criar app no Nightbot** abre essa página), clique em **New App** e cole como Redirect URI exatamente `http://127.0.0.1:48912/callback` (o botão **Copiar URL de redirecionamento** copia).
-2. Abra o app criado, clique em **New Secret** e cole o **Client ID** e o **Client Secret** em **Configurações › Integrações** (Ctrl+V ou o botão **Colar** ao lado de cada campo). Cada campo é conferido na hora: URL colada no lugar errado, espaço no meio, texto curto demais ou o Secret igual ao Client ID aparecem em vermelho antes de conectar.
-3. **Conectar Nightbot** abre a autorização no seu navegador padrão. **Testar conexão** confere o token e mostra o nome do canal conectado. Depois, abra **Song Request** na barra lateral.
+## Integrações para streamers
 
-**Sem interruptor: o Song Request segue o que você está fazendo.** Abrir a tela **Song Request** (com o Nightbot conectado) ou tocar algo dela (**▶ Tocar fila**, **▶ Tocar pool agora**, duplo clique num pedido ou no pool) ativa o modo na sessão: o app busca a fila do chat e os pedidos tocam antes do resto. Com ele ativo, dá para navegar à vontade por Início, Explorar, Biblioteca e busca sem atrapalhar a live. Assim que você toca **qualquer coisa do YouTube Music** — Reproduzir, Aleatório ou Rádio de um álbum/playlist, uma música da busca, do Início, da Biblioteca, de Downloads ou da aba A seguir —, o Song Request é desativado na hora: o álbum toca até o fim sem voltar para o pool. Para voltar, abra a tela Song Request: o cartão do topo mostra **"Ativo na sessão atual"** ou **"Inativo — reproduzindo catálogo do YouTube Music"** com o botão **Retomar Song Request** (os pedidos voltam a tocar depois da música atual). Cada vez que o app abre, o Song Request começa inativo.
+### Nightbot Song Request — o app toca os pedidos do chat
 
-Na tela **Song Request** ficam o estado da sessão e o interruptor do pool, uma linha **"⏭ Próximo: …"** que diz o que toca em seguida (pedido do chat com quem pediu, pool da comunidade, playlist reserva ou o rádio do YouTube Music), o que está tocando agora (com o selo **PEDIDO DO CHAT** ou **POOL DA COMUNIDADE** e quem pediu, com **Pular**, **Pular e remover do pool** e **Abrir letras**), a **fila de pedidos do chat** (promover para o topo, remover, **duplo clique para tocar já**; com o player parado, o botão **▶ Tocar fila** começa pelo 1º pedido) e o **pool da comunidade** (busca, remover, limpar, **duplo clique para tocar já** e o botão **▶ Tocar pool agora**) — lado a lado em janelas largas, em abas nas estreitas. A aba **A seguir** fica com a faixa atual e as próximas do YouTube Music (o que já tocou fica recolhido em **Mostrar N faixas anteriores**; pedidos/pool nunca aparecem ali) e um cartão "Song Request ativo • N pedidos na fila". O item da barra lateral mostra um ponto verde com o Song Request ativo e quantos pedidos aguardam.
+1. Em [nightbot.tv/settings/connections](https://nightbot.tv/settings/connections),
+   crie um app (**New App**) e cole como Redirect URI exatamente
+   `http://127.0.0.1:48912/callback` (o botão **Copiar URL de redirecionamento**
+   copia).
+2. Gere o Secret (**New Secret**) e cole o **Client ID** e o **Client Secret** em
+   **Configurações › Integrações**. Os campos são conferidos enquanto você digita.
+3. **Conectar Nightbot** abre a autorização no seu navegador padrão. **Testar
+   conexão** mostra o canal conectado.
+4. Abra **Song Request** na barra lateral.
 
-Com a fila do chat vazia, o app sorteia pedidos antigos que tocaram até o fim (**pool comunitário**, a partir de 1 música salva): o sorteado já entra como próximo enquanto o último pedido toca, sem silêncio, e o sorteio continua até chegar um pedido novo, que passa na frente. Sem pool, segue com o rádio ou a playlist reserva — e com a **Reprodução automática** desligada nenhuma faixa nova entra sozinha. Feche o player do Nightbot no navegador para não tocar em dobro. Com ele fechado, o Nightbot fica **sem música atual** — a API dele não deixa outro programa definir uma (medido na v1.8.0) —, então o painel e o `!songs current` não mostram a faixa que toca no app (a tela Song Request avisa uma vez); cada pedido sai da fila de lá quando termina ou é pulado. Com o player do Nightbot aberto (ex.: tocando a playlist dele), o app tenta fazer do pedido a música atual de lá. Se um pedido ou sorteado não puder tocar (vídeo removido, privado ou bloqueado na região), o app o pula na hora, tira o pedido da fila do Nightbot (sem levá-lo ao pool) e mostra um aviso curto na tela Song Request — nada fica tentando a mesma música; três falhas seguidas param a reprodução com um aviso.
+O Song Request segue o contexto: abrir a tela Song Request (ou tocar algo dela)
+ativa o modo na sessão, e tocar qualquer coisa do catálogo do YouTube Music o
+desativa na hora. Pedidos do chat tocam antes do resto. Com a fila vazia, o
+**pool da comunidade** sorteia pedidos antigos que tocaram até o fim. A
+**moderação** bloqueia músicas ou artistas, aplica cooldown por pessoa e recusa
+repetições recentes. Pedidos indisponíveis são pulados e retirados da fila do
+Nightbot, sem tentar de novo em loop.
 
-**Moderação** — na tela Song Request, **Bloquear…** (no "Tocando agora") pula a música e a coloca numa lista de bloqueio local — só a música ou o artista/canal inteiro —, e o 🚫 de cada pedido faz o mesmo direto da fila. Em **Configurações › Integrações** ficam o **cooldown por pessoa** (cada pessoa do chat pede 1 música a cada N minutos), o **bloqueio de repetição** (ignora a música que tocou nos últimos N minutos) e a lista de bloqueados com **Desbloquear**. Pedido recusado sai da fila do Nightbot, nunca entra no pool e aparece por alguns minutos no topo da tela com o motivo; pedido de outro serviço (ex.: SoundCloud) fica no Nightbot com um aviso, porque o app só toca YouTube. O dono do canal não sofre cooldown nem bloqueio de repetição.
+Feche o player do Nightbot no navegador para não tocar em dobro.
 
-**OBS** — `%APPDATA%\ytmusic-rs\now_playing.txt` (e, opcionalmente, `now_playing.json` + `now_playing_cover.jpg`) com a música atual e quem pediu, sem abrir porta de rede. Para um overlay pronto, ligue **Servidor local para o OBS (Browser Source)** em **Configurações › Integrações** (desligado por padrão; porta 48913, ajustável) e cole no Browser Source um dos endereços mostrados ali (botão **Copiar**):
+**Por que o `!currentsong` não mostra a música do app.** O comando nativo do
+Nightbot (`!currentsong`) lê a "música
+atual" da fila de pedidos, e quem define essa música é o **player do próprio
+Nightbot** (painel web ou app dele) quando toca um pedido. A API pública não tem como
+outro programa definir a música atual: com o player fechado, um pedido não vira o
+atual sozinho e o comando de pular é recusado (medido na conta real na v1.8.0).
+Com o player dele aberto, o app tenta deixar o pedido que está tocando como atual,
+mas aí os dois players tocariam juntos. Para mostrar no chat o que toca no app,
+use o recurso abaixo.
 
-- `http://127.0.0.1:48913/overlay.html` — cartão com capa grande;
-- `http://127.0.0.1:48913/overlay.html?modelo=barra` — barra estreita (lower third); acrescente `&tema=claro` para fundo claro.
+### Música atual no chat (comando e anúncio) — novo na 2.0
 
-Os dois mostram capa, título, artista, uma barra de progresso animada e "Pedido por @usuario", e se ajustam ao tamanho do Browser Source. Quem quiser montar o próprio overlay lê `/status.json` e `/cover.jpg`. O servidor só atende o próprio computador (`127.0.0.1`), só leitura, e não guarda nada em cache.
+Em **Configurações › Integrações › Música atual no chat**:
 
-**Áudio separado para o VOD** — para a música tocar na live mas ficar fora do VOD da Twitch (evitando silenciamento por direitos autorais), mande o app para um **cabo virtual** (VB-Cable, Voicemeeter ou SteelSeries Sonar) em **Áudio & Equalizador › Dispositivo de saída** e, no OBS, capture esse cabo numa fonte de áudio própria que só vai para a faixa da live (Propriedades avançadas de áudio: marque só as faixas da live e desmarque a "Twitch VOD Track"). A seção **Áudio separado para o VOD** das Integrações mostra a saída atual e o passo a passo; a tela Song Request mostra por onde a música está saindo.
+- **Atualizar um comando do chat a cada música**: o app cria (ou reescreve) um
+  comando personalizado do seu canal, `!musica` por padrão. Quem digitar `!musica`
+  vê o que toca no app, com ou sem o player do Nightbot aberto. É um comando à
+  parte: o `!currentsong` nativo continua mostrando só o que o player do Nightbot
+  toca. A mensagem é configurável, com `{titulo}`, `{artista}`, `{album}`,
+  `{pedido}` e `{link}`. Se já existir um comando com o mesmo nome que não foi criado
+  pelo app, ele **não é alterado**: você escolhe outro nome ou clica em **Usar este
+  comando**.
+- **Anunciar cada música no chat** (opcional e separado): uma mensagem por música
+  que toca por pelo menos 10 s, com intervalo mínimo configurável. Com trocas
+  rápidas, só a última é anunciada.
+- **Permissões extras**: o comando usa o escopo `commands` e o anúncio usa
+  `channel_send` do Nightbot. Elas só são pedidas quando você clica em
+  **Reconectar autorizando** com o recurso ligado; nada é ampliado sozinho. Para
+  parar, desmarque a opção; para revogar, use **Desconectar** ou remova o app nas
+  conexões da sua conta do Nightbot.
+- **Testar** confere as permissões e a situação do comando sem alterar nada.
+- Título e artista vêm do YouTube (de terceiros): as variáveis `$(...)` do Nightbot
+  são neutralizadas, a mensagem nunca começa com `/`, `.` ou `!` e é cortada em 400
+  caracteres.
 
-**Discord** — Rich Presence com música, artista, capa e tempo, num clique.
+### OBS
+
+- **Arquivos**: `%APPDATA%\ytmusic-rs\now_playing.txt` (e, se quiser,
+  `now_playing.json` + `now_playing_cover.jpg`) com a música atual e quem pediu, sem
+  abrir porta de rede.
+- **Overlay pronto**: ligue **Servidor local para o OBS (Browser Source)** em
+  Integrações (desligado por padrão; porta 48913, ajustável) e use num Browser
+  Source:
+  - `http://127.0.0.1:48913/overlay.html` — cartão com capa grande;
+  - `http://127.0.0.1:48913/overlay.html?modelo=barra` — barra estreita;
+  - parâmetros: `&tema=claro` (fundo claro), `&autohide=5` (some 5 s depois de
+    pausar e volta com fade), `&cores=capa` (fundo e destaque tirados da capa, com
+    contraste garantido).
+
+  O servidor só atende o próprio computador (`127.0.0.1`), só leitura, sem cache.
+  Quem quiser montar o próprio overlay lê `/status.json` e `/cover.jpg`.
+
+### Áudio separado para o VOD
+
+Para a música tocar na live mas ficar fora do VOD da Twitch, mande o app para um
+**cabo virtual** (VB-Cable, Voicemeeter ou SteelSeries Sonar) em **Áudio &
+Equalizador › Dispositivo de saída** e, no OBS, capture esse cabo numa fonte de
+áudio que só vai para as faixas da live. A seção **Áudio separado para o VOD** das
+Integrações mostra o passo a passo.
+
+### Discord
+
+Rich Presence com música, artista, capa e tempo, num clique.
 
 ## Privacidade e segurança
 
-- Sessão do Google e token do Nightbot criptografados com DPAPI, numa pasta e em arquivos que já nascem acessíveis só pelo seu usuário do Windows (inclusive no `--login` e na importação de cookies); nada de cookies ou tokens em logs.
-- Apenas HTTPS, com certificados verificados, e só para os domínios do YouTube/Google, do LRCLIB, da API do Nightbot (se conectado) e da API de releases do GitHub (se pedido).
-- O atualizador só baixa os arquivos da release deste repositório em `github.com` (e do CDN de releases do GitHub para onde ele redireciona), confere o SHA-256 antes de extrair, recusa caminhos fora da pasta e links no `.zip` e guarda o download numa pasta só do seu usuário.
-- O servidor do OBS (desligado por padrão) só escuta em `127.0.0.1`, só aceita leitura com o `Host` do próprio computador e não envia nada para fora; a exportação offline só cria pastas e arquivos novos, nunca sobrescreve.
-- O histórico local e as estatísticas nunca saem do computador — nem os arquivos de áudio do PC que você toca, o ajuste de sincronia das letras e a posição das faixas longas (só no banco local).
+**O que fica no seu computador**
+- Sessão do Google e token do Nightbot criptografados com **DPAPI**, em pasta e
+  arquivos que já nascem acessíveis só pelo seu usuário do Windows. Cookies e
+  tokens nunca vão para logs.
+- Histórico local, estatísticas, arquivos do PC que você toca, ajustes de sincronia
+  das letras e posições de faixas longas ficam só no banco local.
+
+**O que é enviado, e para quem** (só HTTPS, com certificados verificados)
+- **YouTube/Google**: as buscas, páginas e streams que você abre, como no site; com
+  login e a opção **Registrar o que eu ouço no histórico da minha conta** ligada, as
+  reproduções também entram no histórico da conta, como no site. O **yt-dlp** (em
+  `bin\`) faz a extração do áudio nesses mesmos domínios; com login, a sessão vai
+  para ele pela entrada padrão, nunca em arquivo.
+- **LRCLIB** (`lrclib.net`): título, artista, álbum e duração, para buscar letras
+  quando o YouTube Music não tem a letra sincronizada.
+- **Nightbot** (`api.nightbot.tv`), só se conectado: as operações da fila de
+  pedidos e, se você ligar a música atual no chat, o título, o artista, o álbum,
+  quem pediu e o link do YouTube da música atual.
+- **GitHub** (`api.github.com` e o CDN de releases), só para checar e baixar
+  atualizações (checagem automática opcional).
+- **Discord**: só pelo cliente do Discord instalado, se você ligar o Rich Presence.
+
+**Proteções**
+- O atualizador só baixa os arquivos da release deste repositório, confere o
+  SHA-256 antes de extrair e recusa caminhos fora da pasta e links no `.zip`.
+- O servidor do OBS (desligado por padrão) só escuta em `127.0.0.1`, só aceita
+  leitura e confere o `Host`.
+- Arquivos de áudio malformados não derrubam o app: o decodificador (symphonia
+  0.6) recusa com erro limpo e, se algo ainda entrar em pânico, a faixa é
+  descartada e o motor continua.
 
 ## Solução de problemas
 
@@ -135,30 +357,56 @@ Os dois mostram capa, título, artista, uma barra de progresso animada e "Pedido
 | Faixa "exige conta" | Faça login |
 | Erro de gateway / conexão segura recusada | VPN, proxy ou antivírus interceptando: troque de servidor ou de rede |
 | "A porta 48912 já está em uso" (Nightbot) | Troque a porta no Redirect URI das Configurações **e** no app do Nightbot |
-| "Servidor do OBS não iniciou" | Outra coisa usa a porta 48913: troque a porta em **Integrações** e use o endereço novo no Browser Source |
-| Pedido do chat não tocou | Veja o aviso no topo da tela Song Request: música/artista bloqueado, cooldown da pessoa, repetida há pouco ou de outro serviço (SoundCloud) |
-| `!songs current` não mostra a música do app | Limitação da API do Nightbot: sem o player dele aberto não existe música atual e nenhum programa consegue definir uma. Os pedidos tocam e saem da fila normalmente |
-| "Não foi possível abrir o navegador" | Defina um navegador padrão no Windows ou acesse o endereço mostrado na mensagem |
-| A música pausou sozinha ao desligar o fone | É a opção **Pausar reprodução se o dispositivo de saída escolhido desconectar** (Áudio & Equalizador): reconecte o fone ou escolha outra saída e dê play. Desligada, o som passa para o padrão do Windows |
-| O PC suspende no meio da playlist | Ligue **Impedir a suspensão do Windows enquanto a música toca** (Geral & Janela); pausado, a suspensão volta a valer |
-| A letra aparece antes/depois da voz | Na tela **Tocando agora** (F) ou na aba Letras: **+0,5 s** atrasa a letra, **−0,5 s** adianta; fica salvo para a música |
-| Arquivo do PC não entra na fila | Formatos aceitos: MP3, FLAC, M4A/AAC, OGG/Vorbis, Opus e WAV (PCM). Arquivos protegidos (DRM) e outros formatos são ignorados com um aviso |
+| "Servidor do OBS não iniciou" | Outra coisa usa a porta 48913: troque a porta em Integrações e use o endereço novo |
+| Pedido do chat não tocou | Veja o aviso no topo da tela Song Request (bloqueio, cooldown, repetição ou outro serviço) |
+| `!currentsong` não mostra a música do app | Ele mostra o que o player do Nightbot toca, e a API não deixa outro programa definir isso. Use **Música atual no chat** (comando `!musica`) |
+| "Falta a permissão commands/channel_send" | Clique em **Reconectar autorizando** em Integrações › Música atual no chat |
+| "Já existe um comando !musica" | O app não altera comandos que não criou: troque o nome ou clique em **Usar este comando** |
+| A voz soa com leve eco ao acelerar música | Limite conhecido do método que preserva o tom em música com muitos ataques; desligue **Preservar o tom** para o modo tradicional |
+| A música pausou ao desligar o fone | Opção **Pausar se o dispositivo de saída desconectar** (Áudio & Equalizador) |
+| O PC suspende no meio da playlist | Ligue **Impedir a suspensão do Windows enquanto a música toca** (Geral & Janela) |
+| A letra aparece antes/depois da voz | Na tela Tocando agora (F) ou na aba Letras: **+0,5 s** / **−0,5 s** (fica salvo) |
+| Arquivo do PC não entra na fila | Formatos aceitos: MP3, FLAC, M4A/AAC, OGG/Vorbis, Opus e WAV; arquivos com DRM são ignorados com aviso |
 | Relatar um problema | **Abrir pasta de logs** e **Copiar resumo de diagnóstico** (sem dados pessoais) |
+
+## Arquitetura e tecnologia
+
+| Peça | Papel |
+|---|---|
+| **Rust** (edição 2021) | Todo o app, num único executável com o CRT estático |
+| **egui / eframe** (glow) | Interface imediata, com redesenho só quando algo muda |
+| **symphonia 0.6** + **libopus** | Demux e decodificação (AAC, Opus, Vorbis, MP3, FLAC, WAV); Opus pela libopus de referência |
+| **cpal** (via rodio) | Saída de áudio; reamostragem, EQ, WSOLA, fades e limitador no callback, sem alocação |
+| **tokio** + **reqwest** (rustls) | Rede assíncrona, só HTTPS com as raízes da Mozilla |
+| **SQLite** (rusqlite) | Preferências, cache, histórico, pool do Nightbot e downloads |
+| **InnerTube** (`WEB_REMIX`) | A API do próprio YouTube Music |
+| **yt-dlp** + **deno** | Extração do áudio (processos auxiliares em `bin\`) |
+| APIs do Windows | SMTC, `ITaskbarList3`, bandeja, atalhos globais, DPAPI, energia, WebView2 (login) |
+
+Detalhes internos, contratos entre módulos e medições por versão ficam no
+[mapa técnico](docs/ai/technical-map.md); o relatório da 2.0 está em
+[`docs/v2/relatorio-2.0.md`](docs/v2/relatorio-2.0.md).
 
 ## Compilar a partir do código-fonte
 
-Requisitos: Rust estável (MSVC) e Visual Studio Build Tools 2022 (C++, Windows SDK e "Ferramentas do CMake", usadas pelo libopus).
+Requisitos:
+
+- Rust estável com o alvo `x86_64-pc-windows-msvc`.
+- Visual Studio Build Tools 2022 com C++, Windows SDK e **Ferramentas do CMake**
+  (o CMake compila a libopus estática).
 
 ```powershell
 cargo build --release                         # target\release\ytmusic-rs.exe
-cargo build --release --no-default-features   # sem libopus/cmake (Economia em AAC)
-cargo test
+cargo build --release --no-default-features   # sem libopus/CMake (a qualidade Economia usa AAC)
+cargo test                                    # testes offline (os ao vivo ficam em --ignored)
 cargo clippy --all-targets -- -D warnings
-powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1   # zip em dist\
+powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1   # .zip + .sha256 em dist\
 ```
 
-Arquitetura, contratos internos e medições por versão: [`CLAUDE.md`](CLAUDE.md) e [`docs/ai/technical-map.md`](docs/ai/technical-map.md).
+Recursos do Cargo: `opus` (padrão; Opus pela libopus) e `mimalloc` (alocador
+alternativo, desligado; avaliado e não adotado).
 
 ## Licença
 
-[Apache License 2.0](LICENSE).
+[Apache License 2.0](LICENSE). As licenças dos componentes de terceiros vão no
+`THIRD_PARTY_NOTICES.txt` de cada pacote.

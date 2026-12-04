@@ -843,6 +843,67 @@ pub struct Settings {
     pub nightbot_repeat_min: u32,
     /// v1.7: downloads offline simultâneos (1–[`MAX_OFFLINE_PARALLEL`], padrão 2).
     pub offline_parallel: u8,
+    /// v2.0: balanço L/R em % (−100 = só a esquerda, 0 = centro, 100 = só a direita).
+    pub balance: i8,
+    /// v2.0: saída mono (os dois canais somados; para um fone só ou perda auditiva).
+    pub mono: bool,
+    /// v2.0: volume do "Modo Falar" em % do volume atual ([`MIN_DUCK_PERCENT`]–[`MAX_DUCK_PERCENT`]).
+    pub duck_percent: u8,
+    /// v2.0: velocidade ≠ 1× mantém o tom (WSOLA; para podcasts e falas). **Ligada
+    /// por padrão**, inclusive em bancos antigos sem a chave; desligada (escolha
+    /// salva como `0`), a velocidade muda o tom junto, como na v1.6. Em 1× não há
+    /// processamento nenhum.
+    pub preserve_pitch: bool,
+    /// v2.0: atualizar um comando do Nightbot (ex.: `!musica`) a cada música (escopo
+    /// `commands`; desligado por padrão).
+    pub nightbot_now_command: bool,
+    /// v2.0: nome do comando (`!` + até 30 caracteres).
+    pub nightbot_now_name: String,
+    /// v2.0: modelo da mensagem do comando (marcadores {titulo} {artista} {album}
+    /// {pedido} {link}).
+    pub nightbot_now_template: String,
+    /// v2.0: id do comando que o app atualiza (criado por ele ou escolhido pelo
+    /// usuário); vazio = ainda nenhum. Gravado pela tarefa do Nightbot, não pela UI.
+    pub nightbot_now_command_id: String,
+    /// v2.0: anunciar cada música no chat (escopo `channel_send`; desligado).
+    pub nightbot_announce: bool,
+    pub nightbot_announce_template: String,
+    /// v2.0: intervalo mínimo entre anúncios (s).
+    pub nightbot_announce_gap_secs: u32,
+}
+
+/// v2.0: texto livre do Nightbot salvo (nome/modelo): sem controles, cortado.
+pub fn clean_nightbot_text(s: &str, max: usize) -> String {
+    s.chars().filter(|c| !c.is_control()).take(max).collect::<String>().trim().to_owned()
+}
+
+/// v2.0: faixa do "Modo Falar" (% do volume atual) e o padrão.
+pub const MIN_DUCK_PERCENT: u8 = 5;
+pub const MAX_DUCK_PERCENT: u8 = 50;
+pub const DEFAULT_DUCK_PERCENT: u8 = 20;
+/// Os mesmos limites como fator linear (motor de áudio).
+pub const MIN_DUCK: f32 = MIN_DUCK_PERCENT as f32 / 100.0;
+pub const MAX_DUCK: f32 = MAX_DUCK_PERCENT as f32 / 100.0;
+
+impl Settings {
+    /// v2.0: balanço como fração (−1…1) para o motor.
+    pub fn balance_fraction(&self) -> f32 {
+        self.balance.clamp(-100, 100) as f32 / 100.0
+    }
+
+    /// v2.0: fator do "Modo Falar" para o motor.
+    pub fn duck_factor(&self) -> f32 {
+        self.duck_percent.clamp(MIN_DUCK_PERCENT, MAX_DUCK_PERCENT) as f32 / 100.0
+    }
+}
+
+/// v2.0: texto do balanço ("Centro", "E 30%", "D 100%").
+pub fn balance_label(b: i8) -> String {
+    match b.clamp(-100, 100) {
+        0 => "Centro".into(),
+        v if v < 0 => format!("E {}%", -(v as i16)),
+        v => format!("D {v}%"),
+    }
 }
 
 /// Formato dos downloads offline.
@@ -1142,6 +1203,17 @@ impl Default for Settings {
             nightbot_user_cooldown_min: 0,
             nightbot_repeat_min: 0,
             offline_parallel: DEFAULT_OFFLINE_PARALLEL,
+            balance: 0,
+            mono: false,
+            duck_percent: DEFAULT_DUCK_PERCENT,
+            preserve_pitch: true,
+            nightbot_now_command: false,
+            nightbot_now_name: crate::nightbot::now_command::DEFAULT_COMMAND.into(),
+            nightbot_now_template: crate::nightbot::now_command::DEFAULT_TEMPLATE.into(),
+            nightbot_now_command_id: String::new(),
+            nightbot_announce: false,
+            nightbot_announce_template: crate::nightbot::now_command::DEFAULT_ANNOUNCE.into(),
+            nightbot_announce_gap_secs: crate::nightbot::now_command::DEFAULT_ANNOUNCE_GAP_SECS,
         }
     }
 }
@@ -1154,6 +1226,8 @@ pub struct Hotkeys {
     pub prev: String,
     pub like: String,
     pub show: String,
+    /// v2.0: liga/desliga o "Modo Falar".
+    pub duck: String,
 }
 
 impl Default for Hotkeys {
@@ -1166,29 +1240,32 @@ impl Default for Hotkeys {
             prev: "ctrl+alt+KeyB".into(),
             like: "ctrl+alt+KeyL".into(),
             show: "ctrl+alt+KeyY".into(),
+            duck: "ctrl+alt+KeyM".into(),
         }
     }
 }
 
 impl Hotkeys {
     /// (chave no banco, rótulo, valor) de cada atalho.
-    pub fn entries(&self) -> [(&'static str, &'static str, &String); 5] {
+    pub fn entries(&self) -> [(&'static str, &'static str, &String); 6] {
         [
             ("hotkey_play_pause", "Reproduzir/pausar", &self.play_pause),
             ("hotkey_next", "Próxima", &self.next),
             ("hotkey_prev", "Anterior", &self.prev),
             ("hotkey_like", "Curtir faixa atual", &self.like),
             ("hotkey_show", "Mostrar/ocultar janela", &self.show),
+            ("hotkey_duck", "Modo Falar", &self.duck),
         ]
     }
 
-    pub fn entries_mut(&mut self) -> [(&'static str, &mut String); 5] {
+    pub fn entries_mut(&mut self) -> [(&'static str, &mut String); 6] {
         [
             ("Reproduzir/pausar", &mut self.play_pause),
             ("Próxima", &mut self.next),
             ("Anterior", &mut self.prev),
             ("Curtir faixa atual", &mut self.like),
             ("Mostrar/ocultar janela", &mut self.show),
+            ("Modo Falar", &mut self.duck),
         ]
     }
 }

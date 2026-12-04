@@ -354,12 +354,15 @@ pub fn open_in_browser(url: &str) -> Result<()> {
 }
 
 /// Abre o navegador, espera a autorização e devolve as credenciais prontas para salvar.
-pub async fn connect(api: &NightbotApi, client_id: &str, client_secret: &str, redirect_uri: &str) -> Result<NightbotAuth> {
-    connect_via(api, &open_in_browser, AUTHORIZE_URL, AUTH_TIMEOUT, client_id, client_secret, redirect_uri).await
+/// `scopes` = [`super::api::scopes_for`]: os do Song Request e, v2.0, os do comando
+/// e do anúncio só quando o usuário ligou o recurso.
+pub async fn connect(api: &NightbotApi, client_id: &str, client_secret: &str, redirect_uri: &str, scopes: &str) -> Result<NightbotAuth> {
+    connect_via(api, &open_in_browser, AUTHORIZE_URL, AUTH_TIMEOUT, client_id, client_secret, redirect_uri, scopes).await
 }
 
 /// [`connect`] com o "navegador" e a página de autorização escolhidos (os testes
 /// usam um cliente HTTP que segue o 302 do servidor OAuth local até o loopback).
+#[allow(clippy::too_many_arguments)] // o "navegador", a página e o prazo são trocados nos testes
 pub(crate) async fn connect_via(
     api: &NightbotApi,
     open: &(dyn Fn(&str) -> Result<()> + Sync),
@@ -368,13 +371,14 @@ pub(crate) async fn connect_via(
     client_id: &str,
     client_secret: &str,
     redirect_uri: &str,
+    scopes: &str,
 ) -> Result<NightbotAuth> {
     validate_client(client_id, client_secret)?;
     let redirect = validate_redirect(redirect_uri)?;
     let lb = loopback_of(&redirect)?;
     let client_id = client_id.trim();
     let state = random_state()?;
-    let url = authorize_url(authorize, client_id, &redirect, &state);
+    let url = authorize_url(authorize, client_id, &redirect, &state, scopes);
 
     // Socket aberto antes do navegador: o retorno nunca encontra a porta fechada.
     let (v4, v6) = bind(&lb).await?;
@@ -535,12 +539,12 @@ mod tests {
             opened.store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         };
-        let e = rt.block_on(connect_via(&api, &open, AUTHORIZE_URL, Duration::from_secs(1), "cid", "s", &redirect)).unwrap_err();
+        let e = rt.block_on(connect_via(&api, &open, AUTHORIZE_URL, Duration::from_secs(1), "cid", "s", &redirect, crate::nightbot::api::SCOPES)).unwrap_err();
         assert!(e.to_string().contains("já está em uso"), "{e}");
         assert!(!opened.load(std::sync::atomic::Ordering::SeqCst), "navegador não abre com a porta ocupada");
         drop(busy);
         let t0 = Instant::now();
-        let e = rt.block_on(connect_via(&api, &open, AUTHORIZE_URL, Duration::from_millis(300), "cid", "s", &redirect)).unwrap_err();
+        let e = rt.block_on(connect_via(&api, &open, AUTHORIZE_URL, Duration::from_millis(300), "cid", "s", &redirect, crate::nightbot::api::SCOPES)).unwrap_err();
         assert!(e.to_string().contains("tempo esgotado") && t0.elapsed() < Duration::from_secs(3), "{e}");
         std::net::TcpListener::bind(("127.0.0.1", port)).expect("porta liberada depois do prazo");
     }

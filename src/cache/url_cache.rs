@@ -48,6 +48,15 @@ impl UrlCache {
     pub fn invalidate(&self, video_id: &str) {
         self.store.url_invalidate(video_id);
     }
+
+    /// 2.0.0: loudness guardado do vídeo (ver [`Store::loudness_get`]).
+    pub fn loudness(&self, video_id: &str) -> Option<Option<f32>> {
+        self.store.loudness_get(video_id)
+    }
+
+    pub fn remember_loudness(&self, video_id: &str, lufs: Option<f32>) {
+        self.store.loudness_put(video_id, lufs);
+    }
 }
 
 /// Extrai o parâmetro `expire=<unix>` das URLs do googlevideo.

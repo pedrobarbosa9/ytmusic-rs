@@ -70,6 +70,10 @@ pub struct Ctx<'a> {
     pub has_track: bool,
     pub logged_in: bool,
     pub now_playing_open: bool,
+    /// v2.0: Modo Falar ligado, fila desfazível e inspetor aberto.
+    pub ducked: bool,
+    pub can_undo: bool,
+    pub inspector_open: bool,
 }
 
 fn cmd(group: &'static str, label: impl Into<String>, action: Action, current: bool) -> Command {
@@ -93,7 +97,20 @@ pub fn commands(c: &Ctx<'_>) -> Vec<Command> {
     v.push(cmd(p, "Mini-player", Action::ToggleMini, false));
     let viz = if c.settings.visualizer { "Desligar visualizador de áudio" } else { "Ligar visualizador de áudio" };
     v.push(cmd(p, viz, Action::ToggleVisualizer, false));
+    // v2.0
+    if c.can_undo {
+        v.push(cmd(p, "Desfazer: voltar a fila anterior (Ctrl+Z)", Action::UndoQueue, false));
+    }
+    let duck = if c.ducked { "Sair do Modo Falar (volume normal)" } else { "Modo Falar: abaixar a música (T)" };
+    v.push(cmd(p, duck, Action::ToggleDuck, c.ducked));
+    let insp = if c.inspector_open { "Fechar inspetor de áudio" } else { "Inspetor de áudio: codec, taxas, buffer (I)" };
+    v.push(cmd(p, insp, Action::ToggleAudioInspector, false));
+    let ch = "Canais";
+    v.push(cmd(ch, if c.settings.mono { "Saída mono: desligar (estéreo)" } else { "Saída mono: ligar" }, Action::ToggleMono, c.settings.mono));
+    v.push(cmd(ch, "Balanço no centro", Action::SetBalance(0), c.settings.balance == 0));
 
+    let pp = c.settings.preserve_pitch;
+    v.push(cmd("Velocidade", if pp { "Tom preservado: desligar (o tom acompanha a velocidade)" } else { "Preservar o tom ao mudar a velocidade" }, Action::TogglePreservePitch, pp));
     for s in PLAYBACK_SPEEDS {
         v.push(cmd("Velocidade", format!("Velocidade {}", speed_label(s)), Action::SetSpeed(s), (c.speed - s).abs() < 0.01));
     }
@@ -261,7 +278,7 @@ mod tests {
     use super::*;
 
     fn ctx_with<'a>(s: &'a Settings, devices: &'a [String], playlists: &'a [(String, String)], themes: &'a [(String, String)]) -> Ctx<'a> {
-        Ctx { settings: s, playlists, devices, themes, speed: 1.5, has_track: true, logged_in: true, now_playing_open: false }
+        Ctx { settings: s, playlists, devices, themes, speed: 1.5, has_track: true, logged_in: true, now_playing_open: false, ducked: false, can_undo: false, inspector_open: false }
     }
 
     #[test]

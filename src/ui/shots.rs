@@ -6,7 +6,8 @@
 //! tocando e desconectada), Configurações, o atualizador assistido, Estatísticas,
 //! Downloads em lote e mini-player) e, a cada tela estável, grava `<pasta>\ready.txt`
 //! com o nome da captura (v1.8.1: `--shots <pasta> foco` = roteiro curto do
-//! mini-player, da Tocando agora e da geometria da janela, ver [`focus_script`]).
+//! mini-player, da Tocando agora e da geometria da janela, ver [`focus_script`];
+//! v2.0: `--shots <pasta> v20` = os elementos novos da 2.0, ver [`v20_script`]).
 //! Um script externo tira a captura só da janela
 //! (`PrintWindow` com `PW_RENDERFULLCONTENT`), salva `<nome>.png` e apaga o
 //! `ready.txt`; o app então segue. No fim grava `done.txt` e fecha.
@@ -86,6 +87,19 @@ pub enum ShotStep {
     NowPlaying(bool),
     /// v1.6: paleta de comandos aberta com o texto (`None` fecha).
     Palette(Option<&'static str>),
+    /// v2.0: Modo Falar ligado/desligado (🎤 na barra).
+    Duck(bool),
+    /// v2.0: inspetor de áudio aberto/fechado.
+    Inspector(bool),
+    /// v2.0: rola a aba aberta das Configurações até a seção com este título.
+    SettingsAnchor(&'static str),
+    /// v2.0: Integrações com a música atual ligada (situação fictícia, só desenho).
+    NightbotNowDemo,
+    /// v2.0 (2.0.0): tira os avisos (toasts) da tela antes de uma captura.
+    ClearToasts,
+    /// v2.0 (2.0.0): escala da interface (como o DPI do Windows: 1,25 = 125%). Com
+    /// `Size` em pontos, a janela em pixels cresce junto.
+    Zoom(f32),
     /// v1.8.1 (geometria): maximiza/restaura a janela pelo egui (como o botão da moldura).
     Maximize(bool),
     /// v1.8.1 (geometria): minimiza e restaura sozinha 1,5 s depois (minimizada,
@@ -296,6 +310,114 @@ pub fn focus_script() -> Vec<ShotStep> {
     s
 }
 
+/// Qual roteiro o `--shots` percorre.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Script {
+    #[default]
+    Full,
+    /// v1.8.1: `foco`.
+    Focus,
+    /// v2.0: `v20`.
+    V20,
+}
+
+impl Script {
+    pub fn from_arg(a: Option<&str>) -> Self {
+        match a {
+            Some("foco") => Script::Focus,
+            Some("v20") => Script::V20,
+            _ => Script::Full,
+        }
+    }
+}
+
+/// v2.0 (`--shots <pasta> v20`): os elementos novos em 900×560 e 1280×720, nos temas
+/// Padrão, Claro e Alto Contraste — barra com o Modo Falar (🎤 aceso), inspetor de
+/// áudio, aviso "Fila substituída — Desfazer", Configurações › Áudio nas seções
+/// Canais, Velocidade (tom preservado) e Modo Falar, Integrações com a música atual,
+/// Tocando agora e mini-player.
+pub fn v20_script() -> Vec<ShotStep> {
+    use super::dialogs::SettingsTab;
+    use ShotStep::*;
+    // Captura sem avisos de passos anteriores por cima (os que a tela quer mostrar —
+    // Modo Falar, Desfazer — usam `Capture` direto).
+    let cap = |name: String| [ClearToasts, Capture(name)];
+    let mut s = vec![Size(1280.0, 720.0), Theme(0), Search("queen bohemian rhapsody"), PlayFirstAndPark(62)];
+    for (t, theme) in [(0usize, "padrao"), (4, "claro"), (3, "alto-contraste")] {
+        s.push(Theme(t));
+        for (w, h) in [(900.0, 560.0), (1280.0, 720.0)] {
+            let tag = format!("{}x{}-{theme}", w as u32, h as u32);
+            s.extend([Size(w, h), Home]);
+            s.extend(cap(format!("{tag}-inicio")));
+            s.extend([Duck(true), Capture(format!("{tag}-modo-falar")), Duck(false), Inspector(true)]);
+            s.extend(cap(format!("{tag}-inspetor")));
+            s.extend([Inspector(false), Settings(false), SettingsTab(SettingsTab::Audio), SettingsAnchor("Canais")]);
+            s.extend(cap(format!("{tag}-config-canais-velocidade")));
+            s.push(SettingsAnchor(super::dialogs::DUCK_TITLE));
+            s.extend(cap(format!("{tag}-config-modo-falar")));
+            s.extend([SettingsTab(SettingsTab::Integrations), NightbotNowDemo, SettingsAnchor(super::dialogs::NOW_TITLE)]);
+            s.extend(cap(format!("{tag}-config-musica-atual")));
+            s.extend([CloseDialog, NowPlaying(true)]);
+            s.extend(cap(format!("{tag}-tocando-agora")));
+            s.extend([NowPlaying(false), Mini(true)]);
+            s.extend(cap(format!("{tag}-mini")));
+            s.push(Mini(false));
+        }
+    }
+    // 2.0.0: as telas novas nos outros tamanhos pedidos (tema Padrão).
+    s.push(Theme(0));
+    for (w, h) in V20_EXTRA_SIZES {
+        let tag = format!("{}x{}-padrao", w as u32, h as u32);
+        s.extend([Size(w, h), Home]);
+        s.extend(cap(format!("{tag}-inicio")));
+        s.push(Inspector(true));
+        s.extend(cap(format!("{tag}-inspetor")));
+        s.extend([Inspector(false), Settings(false), SettingsTab(SettingsTab::Audio), SettingsAnchor("Canais")]);
+        s.extend(cap(format!("{tag}-config-canais-velocidade")));
+        s.extend([SettingsTab(SettingsTab::Integrations), NightbotNowDemo, SettingsAnchor(super::dialogs::NOW_TITLE)]);
+        s.extend(cap(format!("{tag}-config-musica-atual")));
+        s.extend([CloseDialog, NowPlaying(true)]);
+        s.extend(cap(format!("{tag}-tocando-agora")));
+        s.push(NowPlaying(false));
+    }
+    // 2.0.0: escala de 125% a 200% (como o DPI do Windows) na janela mínima (900×560 pt).
+    for z in V20_ZOOMS {
+        let tag = format!("escala{}-900x560", (z * 100.0).round() as u32);
+        s.extend([Zoom(z), Size(900.0, 560.0), Home]);
+        s.extend(cap(format!("{tag}-inicio")));
+        s.push(Inspector(true));
+        s.extend(cap(format!("{tag}-inspetor")));
+        s.extend([Inspector(false), Settings(false), SettingsTab(SettingsTab::Integrations), NightbotNowDemo, SettingsAnchor(super::dialogs::NOW_TITLE)]);
+        s.extend(cap(format!("{tag}-config-musica-atual")));
+        s.extend([CloseDialog, NowPlaying(true)]);
+        s.extend(cap(format!("{tag}-tocando-agora")));
+        s.extend([NowPlaying(false), Mini(true)]);
+        s.extend(cap(format!("{tag}-mini")));
+        s.push(Mini(false));
+    }
+    s.extend([Zoom(1.0), Size(1280.0, 720.0)]);
+    // 2.0.0: álbum com o painel lateral aberto na janela mínima (cabeçalho e linhas
+    // estreitos: botões, colunas e filtro).
+    s.extend([Size(900.0, 560.0), Panel(Some(super::soak::SoakTab::Queue)), Album(SHOTS_ALBUM)]);
+    s.extend(cap("900x560-padrao-album-painel".into()));
+    s.extend([Filter("love")]);
+    s.extend(cap("900x560-padrao-album-painel-filtro".into()));
+    s.extend([Panel(None), Size(1280.0, 720.0)]);
+    // Song Request com pedidos fictícios (para o README e a auditoria).
+    s.extend([Theme(0), Size(1280.0, 720.0), Requests, SongRequest]);
+    s.extend(cap("1280x720-padrao-song-request".into()));
+    s.extend([ClearRequests, Home]);
+    // Fila substituída: tocar outra busca troca a fila e mostra o "Desfazer" (20 s).
+    s.extend([Theme(0), Size(1280.0, 720.0), Search("the weeknd blinding lights"), PlayFirstAndPark(40), Capture("1280x720-padrao-desfazer".into())]);
+    s.extend([Size(900.0, 560.0), Capture("900x560-padrao-desfazer".into())]);
+    s
+}
+
+/// 2.0.0: tamanhos além de 900×560 e 1280×720 no roteiro `v20` (tema Padrão).
+pub const V20_EXTRA_SIZES: [(f32, f32); 4] = [(1024.0, 768.0), (1366.0, 768.0), (1920.0, 1080.0), (2560.0, 1440.0)];
+/// 2.0.0: escalas da interface no roteiro `v20` (125%, 150%, 175%, 200%).
+pub const V20_ZOOMS: [f32; 4] = [1.25, 1.5, 1.75, 2.0];
+
 /// Espera mínima com a tela pronta antes da captura (capas e animações).
 const SETTLE: Duration = Duration::from_millis(2000);
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -317,14 +439,18 @@ pub struct Shots {
 }
 
 impl Shots {
-    /// `focus` = roteiro curto ([`focus_script`]) em vez do completo.
-    pub fn new(dir: PathBuf, focus: bool) -> Self {
+    /// `script` = qual roteiro (completo, `foco` ou `v20`).
+    pub fn new(dir: PathBuf, script: Script) -> Self {
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::remove_file(dir.join("ready.txt"));
         let _ = std::fs::remove_file(dir.join("done.txt"));
         Self {
             dir,
-            steps: if focus { focus_script() } else { script() },
+            steps: match script {
+                Script::Full => self::script(),
+                Script::Focus => focus_script(),
+                Script::V20 => v20_script(),
+            },
             next: 0,
             last_step: Instant::now(),
             waiting: None,
@@ -393,6 +519,56 @@ impl Shots {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// v2.0: o roteiro `v20` captura cada elemento novo nos 2 tamanhos × 3 temas
+    /// pedidos (Padrão, Claro, Alto Contraste) e o aviso de Desfazer.
+    #[test]
+    fn v20_script_covers_new_elements_sizes_and_themes() {
+        let names: Vec<String> = v20_script().into_iter().filter_map(|s| if let ShotStep::Capture(n) = s { Some(n) } else { None }).collect();
+        for size in ["900x560", "1280x720"] {
+            for theme in ["padrao", "claro", "alto-contraste"] {
+                for what in ["modo-falar", "inspetor", "config-canais-velocidade", "config-modo-falar", "config-musica-atual", "tocando-agora", "mini"] {
+                    let n = format!("{size}-{theme}-{what}");
+                    assert!(names.contains(&n), "falta {n}");
+                }
+            }
+            assert!(names.contains(&format!("{size}-padrao-desfazer")));
+        }
+        // 2.0.0: os outros tamanhos e as escalas de DPI; álbum estreito com o painel.
+        for (w, h) in V20_EXTRA_SIZES {
+            for what in ["inicio", "inspetor", "config-canais-velocidade", "config-musica-atual", "tocando-agora"] {
+                let n = format!("{}x{}-padrao-{what}", w as u32, h as u32);
+                assert!(names.contains(&n), "falta {n}");
+            }
+        }
+        for z in ["125", "150", "175", "200"] {
+            for what in ["inicio", "inspetor", "config-musica-atual", "tocando-agora", "mini"] {
+                let n = format!("escala{z}-900x560-{what}");
+                assert!(names.contains(&n), "falta {n}");
+            }
+        }
+        assert!(names.contains(&"900x560-padrao-album-painel".to_owned()) && names.contains(&"900x560-padrao-album-painel-filtro".to_owned()));
+        let steps = v20_script();
+        assert_eq!(steps.last(), Some(&ShotStep::Capture("900x560-padrao-desfazer".into())));
+        assert!(steps.contains(&ShotStep::Zoom(1.0)), "a escala volta a 100%");
+        // Avisos limpos antes das capturas (fora as que mostram um aviso de propósito).
+        for (i, s) in steps.iter().enumerate() {
+            if let ShotStep::Capture(n) = s {
+                if !n.ends_with("modo-falar") && !n.ends_with("desfazer") {
+                    assert_eq!(steps[i - 1], ShotStep::ClearToasts, "{n} sem limpar os avisos");
+                }
+            }
+        }
+        let mut uniq = names.clone();
+        uniq.sort();
+        uniq.dedup();
+        assert_eq!(uniq.len(), names.len(), "nomes repetidos");
+        assert_eq!(Script::from_arg(Some("v20")), Script::V20);
+        assert_eq!(Script::from_arg(Some("foco")), Script::Focus);
+        assert_eq!(Script::from_arg(None), Script::Full);
+        assert_eq!(THEME_NAMES[3], "alto-contraste");
+        assert_eq!(THEME_NAMES[4], "claro");
+    }
 
     #[test]
     fn script_covers_every_screen_size_and_theme() {

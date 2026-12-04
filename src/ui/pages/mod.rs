@@ -39,28 +39,37 @@ pub fn show(ui: &mut Ui, st: &mut PageState, cx: &mut Ctx, out: &mut Vec<Action>
     if let Some(y) = st.scroll_to.take() {
         area = area.vertical_scroll_offset(y);
     }
+    let page_id = st.id;
     area.show(ui, |ui| {
-        ui.add_space(20.0);
-        if let Route::Library(tab) = st.route {
-            library::show(ui, st, tab, cx, out);
-        } else if st.content.is_none() {
-            if st.loading {
-                widgets::spinner_centered(ui, 120.0);
-            } else if let Some(err) = &st.error {
-                widgets::error_box(ui, "Não foi possível carregar esta página", err, out);
-            }
-        } else if let Some(s) = st.search() {
-            let Route::Search { query, params } = &st.route else { return };
-            search::show(ui, query, params.as_deref(), s, st.loading_more, cx, out);
-        } else if let Some(p) = st.page() {
-            match p.kind {
-                PageKind::Feed => feed::show(ui, st, p, cx, out),
-                PageKind::Artist => detail::artist(ui, st, p, cx, out),
-                PageKind::Album | PageKind::Playlist => detail::collection(ui, st, p, cx, out),
-            }
-        }
-        ui.add_space(24.0);
+        // 2.0.0: o conteúdo da `ScrollArea` não herda o id dela; sem este escopo, todo
+        // estado de widget guardado pelo `scope_id` (filtro e ordenação da lista, ⋮ do
+        // cabeçalho, rolagem dos carrosséis) era o mesmo em todas as páginas: entrar em
+        // outro álbum herdava o filtro aberto do anterior e o mostrava vazio.
+        ui.push_id(("page-content", page_id), |ui| show_content(ui, st, cx, out));
     });
+}
+
+fn show_content(ui: &mut Ui, st: &mut PageState, cx: &mut Ctx, out: &mut Vec<Action>) {
+    ui.add_space(20.0);
+    if let Route::Library(tab) = st.route {
+        library::show(ui, st, tab, cx, out);
+    } else if st.content.is_none() {
+        if st.loading {
+            widgets::spinner_centered(ui, 120.0);
+        } else if let Some(err) = &st.error {
+            widgets::error_box(ui, "Não foi possível carregar esta página", err, out);
+        }
+    } else if let Some(s) = st.search() {
+        let Route::Search { query, params } = &st.route else { return };
+        search::show(ui, query, params.as_deref(), s, st.loading_more, cx, out);
+    } else if let Some(p) = st.page() {
+        match p.kind {
+            PageKind::Feed => feed::show(ui, st, p, cx, out),
+            PageKind::Artist => detail::artist(ui, st, p, cx, out),
+            PageKind::Album | PageKind::Playlist => detail::collection(ui, st, p, cx, out),
+        }
+    }
+    ui.add_space(24.0);
 }
 
 /// Sentinela de rolagem infinita: pede mais conteúdo quando entra na tela.

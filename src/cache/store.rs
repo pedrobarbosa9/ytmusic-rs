@@ -38,6 +38,8 @@ pub const OFFLINE_EXTS: [&str; 2] = ["m4a", "webm"];
 pub const LYRICS_OFFSETS_MAX: usize = 2000;
 /// v1.6: faixas longas com posição lembrada para retomar.
 pub const RESUME_MAX: usize = 500;
+/// 2.0.0: teto da tabela `loudness` (~20 bytes de dado por linha).
+pub const LOUDNESS_MAX_ROWS: i64 = 20_000;
 /// v1.7: itens da blacklist do Song Request.
 pub const BLACKLIST_MAX: i64 = 1000;
 /// Teto do id gravado nas tabelas da v1.6 (`videoId` = 11; `local:<hash>` = 22).
@@ -129,7 +131,11 @@ impl Store {
                  PRIMARY KEY(kind, value));
              CREATE TABLE IF NOT EXISTS resume_positions(
                  video_id TEXT PRIMARY KEY, position_ms INTEGER NOT NULL, duration_ms INTEGER NOT NULL,
-                 updated_at INTEGER NOT NULL);",
+                 updated_at INTEGER NOT NULL);
+             -- 2.0.0: loudness (LUFS) do endpoint `player` por vídeo (NULL = o YouTube não
+             -- informa). Com ele o som não espera o `player` quando a URL já está em cache.
+             CREATE TABLE IF NOT EXISTS loudness(
+                 video_id TEXT PRIMARY KEY, lufs REAL, updated_at INTEGER NOT NULL);",
         )?;
         // v1.3: formato do arquivo offline (`m4a` até a v1.2; `webm` = Opus).
         let has_ext = conn
@@ -468,6 +474,35 @@ impl Store {
         );
     }
 
+    /// 2.0.0: loudness conhecido do vídeo: `Some(Some(lufs))`, `Some(None)` = o
+    /// YouTube não informa, `None` = nunca buscado.
+    pub fn loudness_get(&self, video_id: &str) -> Option<Option<f32>> {
+        let v: Option<f64> = self
+            .conn()
+            .query_row("SELECT lufs FROM loudness WHERE video_id=?1", [video_id], |r| r.get(0))
+            .optional()
+            .ok()??;
+        Some(v.map(|x| x as f32).filter(|x| x.is_finite() && (-70.0..=10.0).contains(x)))
+    }
+
+    /// 2.0.0: guarda o loudness do vídeo (valor fora de −70…10 LUFS = "não informado").
+    /// Fica no máximo [`LOUDNESS_MAX_ROWS`] entradas (as mais antigas saem).
+    pub fn loudness_put(&self, video_id: &str, lufs: Option<f32>) {
+        let lufs = lufs.filter(|x| x.is_finite() && (-70.0..=10.0).contains(x)).map(f64::from);
+        let conn = self.conn();
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO loudness(video_id,lufs,updated_at) VALUES(?1,?2,?3)",
+            params![video_id, lufs, self.stamp()],
+        );
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM loudness", [], |r| r.get(0)).unwrap_or(0);
+        if n > LOUDNESS_MAX_ROWS + 500 {
+            let _ = conn.execute(
+                "DELETE FROM loudness WHERE video_id IN (SELECT video_id FROM loudness ORDER BY updated_at LIMIT ?1)",
+                [n - LOUDNESS_MAX_ROWS],
+            );
+        }
+    }
+
     #[cfg(test)]
     pub fn lyrics_put_at_for_test(&self, video_id: &str, at: i64) {
         let _ = self.conn().execute("UPDATE lyrics SET fetched_at=?2 WHERE video_id=?1", params![video_id, at]);
@@ -710,6 +745,7 @@ impl Store {
                 prev: text("hotkey_prev", &d.hotkeys.prev),
                 like: text("hotkey_like", &d.hotkeys.like),
                 show: text("hotkey_show", &d.hotkeys.show),
+                duck: text("hotkey_duck", &d.hotkeys.duck),
             },
             discord_rpc: flag("discord_rpc", d.discord_rpc),
             discord_app_id: text("discord_app_id", &d.discord_app_id),
@@ -763,6 +799,32 @@ impl Store {
             offline_parallel: get("offline_parallel")
                 .and_then(|v| v.parse().ok())
                 .map_or(d.offline_parallel, |v: u8| v.clamp(1, crate::models::MAX_OFFLINE_PARALLEL)),
+            balance: get("balance").and_then(|v| v.parse().ok()).map_or(d.balance, |v: i8| v.clamp(-100, 100)),
+            mono: flag("mono", d.mono),
+            preserve_pitch: flag("preserve_pitch", d.preserve_pitch),
+            nightbot_now_command: flag("nightbot_now_command", d.nightbot_now_command),
+            nightbot_now_name: get("nightbot_now_name")
+                .map(|v| crate::models::clean_nightbot_text(&v, crate::nightbot::now_command::MAX_COMMAND_NAME))
+                .filter(|v| !v.is_empty())
+                .unwrap_or(d.nightbot_now_name),
+            nightbot_now_template: get("nightbot_now_template")
+                .map(|v| crate::models::clean_nightbot_text(&v, crate::nightbot::now_command::MAX_TEMPLATE))
+                .filter(|v| !v.is_empty())
+                .unwrap_or(d.nightbot_now_template),
+            nightbot_now_command_id: get("nightbot_now_command_id")
+                .filter(|v| crate::util::validate::is_safe_token(v) && v.len() <= 64)
+                .unwrap_or_default(),
+            nightbot_announce: flag("nightbot_announce", d.nightbot_announce),
+            nightbot_announce_template: get("nightbot_announce_template")
+                .map(|v| crate::models::clean_nightbot_text(&v, crate::nightbot::now_command::MAX_TEMPLATE))
+                .filter(|v| !v.is_empty())
+                .unwrap_or(d.nightbot_announce_template),
+            nightbot_announce_gap_secs: get("nightbot_announce_gap_secs").and_then(|v| v.parse().ok()).map_or(d.nightbot_announce_gap_secs, |v: u32| {
+                v.clamp(crate::nightbot::now_command::MIN_ANNOUNCE_GAP_SECS, crate::nightbot::now_command::MAX_ANNOUNCE_GAP_SECS)
+            }),
+            duck_percent: get("duck_percent")
+                .and_then(|v| v.parse().ok())
+                .map_or(d.duck_percent, |v: u8| v.clamp(crate::models::MIN_DUCK_PERCENT, crate::models::MAX_DUCK_PERCENT)),
         }
     }
 
@@ -782,6 +844,15 @@ impl Store {
         let cooldown = s.nightbot_user_cooldown_min.min(crate::models::MAX_USER_COOLDOWN_MINUTES).to_string();
         let repeat = s.nightbot_repeat_min.min(crate::models::MAX_REPEAT_MINUTES).to_string();
         let parallel = s.offline_parallel.clamp(1, crate::models::MAX_OFFLINE_PARALLEL).to_string();
+        let balance = s.balance.clamp(-100, 100).to_string();
+        let duck = s.duck_percent.clamp(crate::models::MIN_DUCK_PERCENT, crate::models::MAX_DUCK_PERCENT).to_string();
+        use crate::nightbot::now_command as nc;
+        let now_name = crate::models::clean_nightbot_text(&s.nightbot_now_name, nc::MAX_COMMAND_NAME);
+        let now_template = crate::models::clean_nightbot_text(&s.nightbot_now_template, nc::MAX_TEMPLATE);
+        let announce_template = crate::models::clean_nightbot_text(&s.nightbot_announce_template, nc::MAX_TEMPLATE);
+        let announce_gap = s.nightbot_announce_gap_secs.clamp(nc::MIN_ANNOUNCE_GAP_SECS, nc::MAX_ANNOUNCE_GAP_SECS).to_string();
+        let command_id =
+            if crate::util::validate::is_safe_token(&s.nightbot_now_command_id) && s.nightbot_now_command_id.len() <= 64 { s.nightbot_now_command_id.as_str() } else { "" };
         let mut pairs: Vec<(&str, &str)> = vec![
             ("quality", s.quality.key()),
             ("normalize", b(s.normalize)),
@@ -823,6 +894,17 @@ impl Store {
             ("nightbot_user_cooldown_min", cooldown.as_str()),
             ("nightbot_repeat_min", repeat.as_str()),
             ("offline_parallel", parallel.as_str()),
+            ("balance", balance.as_str()),
+            ("mono", b(s.mono)),
+            ("preserve_pitch", b(s.preserve_pitch)),
+            ("duck_percent", duck.as_str()),
+            ("nightbot_now_command", b(s.nightbot_now_command)),
+            ("nightbot_now_name", now_name.as_str()),
+            ("nightbot_now_template", now_template.as_str()),
+            ("nightbot_now_command_id", command_id),
+            ("nightbot_announce", b(s.nightbot_announce)),
+            ("nightbot_announce_template", announce_template.as_str()),
+            ("nightbot_announce_gap_secs", announce_gap.as_str()),
         ];
         for (k, _, v) in s.hotkeys.entries() {
             pairs.push((k, v.as_str()));
@@ -985,6 +1067,22 @@ impl Store {
     }
 
     /// Remove a faixa do índice; retorna `true` se ela existia.
+    /// 2.0.0: tira a faixa do índice **só se** ele ainda aponta para o arquivo que
+    /// sumiu (`ext`, `size`). Uma conversão que acabou de trocar o arquivo e o índice
+    /// entre a leitura e a conferência não perde a entrada nem as fixações.
+    pub fn offline_remove_if(&self, video_id: &str, ext: &str, size: u64) -> bool {
+        let conn = self.conn();
+        let Ok(tx) = conn.unchecked_transaction() else { return false };
+        let gone = tx
+            .execute("DELETE FROM offline_tracks WHERE video_id=?1 AND ext=?2 AND size=?3", params![video_id, ext, size as i64])
+            .map(|n| n > 0)
+            .unwrap_or(false);
+        if gone {
+            let _ = tx.execute("DELETE FROM offline_links WHERE video_id=?1", [video_id]);
+        }
+        tx.commit().is_ok() && gone
+    }
+
     pub fn offline_remove(&self, video_id: &str) -> bool {
         let conn = self.conn();
         let _ = conn.execute("DELETE FROM offline_links WHERE video_id=?1", [video_id]);
@@ -1103,11 +1201,65 @@ mod tests {
         assert!(store.search_history("%", 10).is_empty(), "curingas do LIKE não vazam");
     }
 
+    /// Fechamento da 2.0: "preservar o tom" nasce ligado — banco novo e banco da
+    /// v1.8.1 (outras chaves salvas, esta não) —, mas a escolha
+    /// explícita do usuário (`0` ou `1`) sobrevive a salvar outras preferências.
+    #[test]
+    fn v200_loudness_cache_roundtrip_absent_invalid_and_cap() {
+        let s = Store::in_memory(1).unwrap();
+        assert_eq!(s.loudness_get("dQw4w9WgXcQ"), None, "nunca buscado");
+        s.loudness_put("dQw4w9WgXcQ", Some(-9.25));
+        assert_eq!(s.loudness_get("dQw4w9WgXcQ"), Some(Some(-9.25)));
+        s.loudness_put("fJ9rUzIMcZQ", None);
+        assert_eq!(s.loudness_get("fJ9rUzIMcZQ"), Some(None), "o YouTube não informa: guardado como conhecido");
+        for bad in [f32::NAN, f32::INFINITY, -200.0, 40.0] {
+            s.loudness_put("kJQP7kiw5Fk", Some(bad));
+            assert_eq!(s.loudness_get("kJQP7kiw5Fk"), Some(None), "{bad} vira \"não informado\"");
+        }
+        // Teto: as mais antigas saem quando passa de LOUDNESS_MAX_ROWS + 500.
+        for i in 0..(LOUDNESS_MAX_ROWS + 501) {
+            s.loudness_put(&format!("v{i:010}"), Some(-10.0));
+        }
+        let n: i64 = s.conn().query_row("SELECT COUNT(*) FROM loudness", [], |r| r.get(0)).unwrap();
+        assert!(n <= LOUDNESS_MAX_ROWS + 500, "{n} linhas");
+        assert_eq!(s.loudness_get("dQw4w9WgXcQ"), None, "a mais antiga saiu");
+        assert_eq!(s.loudness_get(&format!("v{:010}", LOUDNESS_MAX_ROWS + 500)), Some(Some(-10.0)), "a mais nova ficou");
+    }
+
+    #[test]
+    fn v20_preserve_pitch_defaults_on_but_keeps_the_users_choice() {
+        assert!(Settings::default().preserve_pitch, "padrão de fábrica");
+        let store = Store::in_memory(1).unwrap();
+        assert!(store.settings().preserve_pitch, "instalação nova");
+        // Banco da v1.8.1: preferências salvas sem a chave nova.
+        let conn = store.conn();
+        for (k, v) in [("quality", "low"), ("crossfade_secs", "6"), ("normalize", "0")] {
+            conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,?2)", params![k, v]).unwrap();
+        }
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM settings WHERE key='preserve_pitch'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        drop(conn);
+        assert!(store.settings().preserve_pitch, "banco antigo sem a chave = ligado");
+        // Desligado à mão: continua desligado ao salvar outra coisa e ao reabrir.
+        let mut s = store.settings();
+        s.preserve_pitch = false;
+        store.save_settings(&s);
+        let mut s = store.settings();
+        assert!(!s.preserve_pitch);
+        s.crossfade_secs = 4;
+        store.save_settings(&s);
+        assert!(!store.settings().preserve_pitch, "escolha manual preservada");
+        // Religado à mão.
+        let mut s = store.settings();
+        s.preserve_pitch = true;
+        store.save_settings(&s);
+        assert!(store.settings().preserve_pitch);
+    }
+
     #[test]
     fn settings_roundtrip() {
         let store = Store::in_memory(1).unwrap();
         assert_eq!(store.settings(), Settings::default());
-        let hotkeys = Hotkeys { like: "ctrl+shift+KeyK".into(), ..Default::default() };
+        let hotkeys = Hotkeys { like: "ctrl+shift+KeyK".into(), duck: "ctrl+shift+KeyT".into(), ..Default::default() };
         let s = Settings {
             quality: AudioQuality::Low,
             normalize: false,
@@ -1148,6 +1300,17 @@ mod tests {
             nightbot_user_cooldown_min: 5,
             nightbot_repeat_min: 90,
             offline_parallel: 3,
+            balance: -35,
+            mono: true,
+            duck_percent: 40,
+            preserve_pitch: true,
+            nightbot_now_command: true,
+            nightbot_now_name: "!tocando".into(),
+            nightbot_now_template: "{titulo} — {artista} {link}".into(),
+            nightbot_now_command_id: "64a0f1c2e3d4b5a697887766".into(),
+            nightbot_announce: true,
+            nightbot_announce_template: "Agora: {titulo}{pedido}".into(),
+            nightbot_announce_gap_secs: 120,
         };
         store.save_settings(&s);
         assert_eq!(store.settings(), s);
@@ -1164,6 +1327,10 @@ mod tests {
             ("nightbot_user_cooldown_min", "100000"),
             ("nightbot_repeat_min", "99999"),
             ("offline_parallel", "9"),
+            ("balance", "-128"),
+            ("duck_percent", "90"),
+            ("nightbot_announce_gap_secs", "5"),
+            ("nightbot_now_command_id", "../1/me"),
         ] {
             conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,?2)", params![k, v]).unwrap();
         }
@@ -1178,6 +1345,10 @@ mod tests {
         assert_eq!(got.nightbot_user_cooldown_min, crate::models::MAX_USER_COOLDOWN_MINUTES);
         assert_eq!(got.nightbot_repeat_min, crate::models::MAX_REPEAT_MINUTES);
         assert_eq!(got.offline_parallel, crate::models::MAX_OFFLINE_PARALLEL);
+        assert_eq!(got.balance, -100, "v2.0: balanço limitado a ±100");
+        assert_eq!(got.duck_percent, crate::models::MAX_DUCK_PERCENT, "v2.0: Modo Falar no máximo 50%");
+        assert_eq!(got.nightbot_announce_gap_secs, crate::nightbot::now_command::MIN_ANNOUNCE_GAP_SECS, "v2.0: anúncio no mínimo a cada 10 s");
+        assert_eq!(got.nightbot_now_command_id, "", "id inválido nunca vira caminho de URL");
         assert_eq!(got.reconnect_secs, MAX_RECONNECT_SECS);
         assert_eq!(got.accent, "", "cor inválida = a do tema");
         assert_eq!(got.offline_format, OfflineFormat::Aac);

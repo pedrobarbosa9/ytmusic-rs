@@ -29,6 +29,32 @@ pub const API_BASE: &str = "https://api.nightbot.tv";
 pub const AUTHORIZE_URL: &str = "https://api.nightbot.tv/oauth2/authorize";
 /// Fila + playlist reserva; `song_requests` (configurações) para ler o estado do recurso.
 pub const SCOPES: &str = "song_requests song_requests_queue song_requests_playlist";
+/// v2.0: "View, add, edit, and remove channel custom commands" (api-docs.nightbot.tv)
+/// — só pedido com "Atualizar o comando a cada música" ligado.
+pub const COMMANDS_SCOPE: &str = "commands";
+/// v2.0: "Ability to send messages to the channel as Nightbot" — só com o anúncio ligado.
+pub const CHANNEL_SEND_SCOPE: &str = "channel_send";
+
+/// v2.0: escopos pedidos na autorização: os do Song Request e, só se o recurso
+/// estiver ligado, os do comando (`commands`) e do anúncio (`channel_send`). Nada é
+/// ampliado sem o usuário reconectar.
+pub fn scopes_for(command: bool, announce: bool) -> String {
+    let mut s = SCOPES.to_owned();
+    for (on, scope) in [(command, COMMANDS_SCOPE), (announce, CHANNEL_SEND_SCOPE)] {
+        if on {
+            s.push(' ');
+            s.push_str(scope);
+        }
+    }
+    s
+}
+
+/// v2.0: comando personalizado do canal (só o que o app usa).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomCommand {
+    pub id: String,
+    pub name: String,
+}
 const TIMEOUT: Duration = Duration::from_secs(12);
 /// Teto do corpo de uma resposta da API (a fila/playlist cabe em poucos KB).
 const MAX_BODY: usize = 2 * 1024 * 1024;
@@ -39,6 +65,9 @@ pub enum NbError {
     Unauthorized,
     /// 429: espera o `Retry-After` (ou 30 s).
     RateLimited(Duration),
+    /// v2.0: 403 num endpoint de comando/chat — o token não tem este escopo. Não
+    /// renova nem derruba a conexão do Song Request: pede reautorização.
+    Scope(&'static str),
     Status(u16, String),
     Network(String),
 }
@@ -48,6 +77,7 @@ impl std::fmt::Display for NbError {
         match self {
             NbError::Unauthorized => write!(f, "Nightbot recusou o token (reconecte em Configurações)"),
             NbError::RateLimited(d) => write!(f, "Nightbot pediu para esperar {} s", d.as_secs()),
+            NbError::Scope(s) => write!(f, "a conexão com o Nightbot não tem a permissão \"{s}\" (reconecte em Configurações → Integrações)"),
             NbError::Status(c, m) if m.is_empty() => write!(f, "Nightbot respondeu HTTP {c}"),
             NbError::Status(c, m) => write!(f, "Nightbot respondeu HTTP {c}: {m}"),
             NbError::Network(m) => write!(f, "sem conexão com o Nightbot: {m}"),
@@ -394,15 +424,94 @@ impl NightbotApi {
     }
 }
 
-/// URL de autorização (escopos de pedidos de música + `state` anti-CSRF).
-/// `base` = [`AUTHORIZE_URL`] (o teste E2E usa um servidor local).
-pub fn authorize_url(base: &str, client_id: &str, redirect_uri: &str, state: &str) -> String {
+/// v2.0: comando personalizado e envio ao chat (rotas e escopos documentados em
+/// api-docs.nightbot.tv). O 403 destes endpoints é "falta o escopo" ([`NbError::Scope`]):
+/// um token antigo, autorizado só para pedidos de música, continua valendo para o
+/// Song Request.
+impl NightbotApi {
+    async fn scoped(&self, method: reqwest::Method, path: &str, token: &str, form: Option<&[(&str, &str)]>, scope: &'static str) -> Result<Value, NbError> {
+        let mut req = self.http.request(method, format!("{}{path}", self.base)).header(AUTHORIZATION, bearer(token)).timeout(TIMEOUT);
+        if let Some(form) = form {
+            req = req.form(form);
+        }
+        let resp = req.send().await.map_err(net)?;
+        if resp.status().as_u16() == 403 {
+            return Err(NbError::Scope(scope));
+        }
+        check(resp).await
+    }
+
+    /// Comandos personalizados do canal (`GET /1/commands`, escopo `commands`); ids
+    /// validados (viram caminho de URL), nomes sem controles, no máximo 1000.
+    pub async fn commands(&self, token: &str) -> Result<Vec<CustomCommand>, NbError> {
+        let v = self.scoped(reqwest::Method::GET, "/1/commands", token, None, COMMANDS_SCOPE).await?;
+        let list = v.get("commands").and_then(Value::as_array).ok_or_else(|| NbError::Status(200, "resposta inválida dos comandos".into()))?;
+        Ok(list
+            .iter()
+            .take(1000)
+            .filter_map(|c| {
+                let id = c.get("_id").and_then(Value::as_str).filter(|id| is_safe_token(id) && id.len() <= 64)?;
+                Some(CustomCommand { id: id.to_owned(), name: text(c.get("name"), 64) })
+            })
+            .collect())
+    }
+
+    /// Cria o comando (`POST /1/commands`; os 4 campos são obrigatórios). Espera de
+    /// 5 s entre usos (anti-spam no chat) e liberado para todos. Devolve o `_id`.
+    pub async fn create_command(&self, token: &str, name: &str, message: &str) -> Result<String, NbError> {
+        let form = [("name", name), ("message", message), ("coolDown", "5"), ("userLevel", "everyone")];
+        let v = self.scoped(reqwest::Method::POST, "/1/commands", token, Some(&form), COMMANDS_SCOPE).await?;
+        v.pointer("/command/_id")
+            .and_then(Value::as_str)
+            .filter(|id| is_safe_token(id) && id.len() <= 64)
+            .map(str::to_owned)
+            .ok_or_else(|| NbError::Status(200, "resposta sem o comando criado".into()))
+    }
+
+    /// Troca só o `message` do comando (`PUT /1/commands/:id`; atualização parcial).
+    pub async fn update_command(&self, token: &str, id: &str, message: &str) -> Result<(), NbError> {
+        if !is_safe_token(id) || id.len() > 64 {
+            return Err(NbError::Status(400, "id inválido".into()));
+        }
+        self.scoped(reqwest::Method::PUT, &format!("/1/commands/{id}"), token, Some(&[("message", message)]), COMMANDS_SCOPE).await.map(drop)
+    }
+
+    /// Mensagem no chat como Nightbot (`POST /1/channel/send`, escopo `channel_send`;
+    /// documentado: 1 pedido a cada 5 s, senão 429).
+    pub async fn channel_send(&self, token: &str, message: &str) -> Result<(), NbError> {
+        self.scoped(reqwest::Method::POST, "/1/channel/send", token, Some(&[("message", message)]), CHANNEL_SEND_SCOPE).await.map(drop)
+    }
+}
+
+/// Só no teste ao vivo da v2.0 (`live_nightbot_v20_now_command`): ler a mensagem
+/// gravada no servidor e apagar o comando de teste no fim.
+#[cfg(test)]
+impl NightbotApi {
+    /// `GET /1/commands/:id` → (nome, mensagem).
+    pub async fn command_for_test(&self, token: &str, id: &str) -> Result<(String, String), NbError> {
+        assert!(is_safe_token(id) && id.len() <= 64, "id inválido");
+        let v = self.scoped(reqwest::Method::GET, &format!("/1/commands/{id}"), token, None, COMMANDS_SCOPE).await?;
+        let field = |k: &str| v.pointer(&format!("/command/{k}")).and_then(Value::as_str).map(str::to_owned);
+        Ok((field("name").unwrap_or_default(), field("message").ok_or_else(|| NbError::Status(200, "resposta sem o comando".into()))?))
+    }
+
+    /// `DELETE /1/commands/:id`.
+    pub async fn delete_command_for_test(&self, token: &str, id: &str) -> Result<(), NbError> {
+        assert!(is_safe_token(id) && id.len() <= 64, "id inválido");
+        self.scoped(reqwest::Method::DELETE, &format!("/1/commands/{id}"), token, None, COMMANDS_SCOPE).await.map(drop)
+    }
+}
+
+/// URL de autorização (escopos pedidos + `state` anti-CSRF). `base` =
+/// [`AUTHORIZE_URL`] (o teste E2E usa um servidor local); `scopes` =
+/// [`scopes_for`] (v2.0: os extras só com o recurso ligado).
+pub fn authorize_url(base: &str, client_id: &str, redirect_uri: &str, state: &str, scopes: &str) -> String {
     let mut u = reqwest::Url::parse(base).unwrap_or_else(|_| reqwest::Url::parse(AUTHORIZE_URL).expect("URL fixa"));
     u.query_pairs_mut()
         .append_pair("response_type", "code")
         .append_pair("client_id", client_id)
         .append_pair("redirect_uri", redirect_uri)
-        .append_pair("scope", SCOPES)
+        .append_pair("scope", scopes)
         .append_pair("state", state);
     u.into()
 }
@@ -460,10 +569,16 @@ mod tests {
 
     #[test]
     fn authorize_url_is_encoded() {
-        let u = authorize_url(AUTHORIZE_URL, "abc", "http://localhost:53682/callback", "st4te");
+        let u = authorize_url(AUTHORIZE_URL, "abc", "http://localhost:53682/callback", "st4te", SCOPES);
         assert!(u.starts_with("https://api.nightbot.tv/oauth2/authorize?response_type=code&client_id=abc&redirect_uri=http%3A%2F%2Flocalhost%3A53682%2Fcallback"));
-        assert!(u.contains("scope=song_requests+song_requests_queue+song_requests_playlist"));
+        assert!(u.contains("scope=song_requests+song_requests_queue+song_requests_playlist&"));
         assert!(u.ends_with("state=st4te"));
+        // v2.0: os escopos extras só entram com o recurso ligado.
+        assert_eq!(scopes_for(false, false), SCOPES);
+        assert_eq!(scopes_for(true, false), format!("{SCOPES} commands"));
+        assert_eq!(scopes_for(false, true), format!("{SCOPES} channel_send"));
+        let u = authorize_url(AUTHORIZE_URL, "abc", "http://localhost:53682/callback", "st4te", &scopes_for(true, true));
+        assert!(u.contains("scope=song_requests+song_requests_queue+song_requests_playlist+commands+channel_send&"));
     }
 
     #[test]

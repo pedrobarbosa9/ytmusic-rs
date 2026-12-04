@@ -10,14 +10,11 @@
 //! symphonia (ID3v2, Vorbis comments, átomos MP4, RIFF INFO), fora da thread da UI.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use sha1::{Digest, Sha1};
-use symphonia::core::formats::FormatOptions;
 use symphonia::core::io::MediaSourceStream;
-use symphonia::core::meta::{MetadataOptions, MetadataRevision, StandardTagKey};
-use symphonia::core::probe::Hint;
+use symphonia::core::meta::{MetadataRevision, StandardTag};
 
 use crate::models::{Track, LOCAL_ID_PREFIX};
 
@@ -70,18 +67,78 @@ struct Tags {
 
 impl Tags {
     fn read(&mut self, rev: &MetadataRevision) {
-        for tag in rev.tags() {
-            let slot = match tag.std_key {
-                Some(StandardTagKey::TrackTitle) => &mut self.title,
-                Some(StandardTagKey::Artist) => &mut self.artist,
-                Some(StandardTagKey::AlbumArtist) => &mut self.album_artist,
-                Some(StandardTagKey::Album) => &mut self.album,
+        for tag in crate::audio::decoder::tags_of(rev) {
+            let (slot, value) = match &tag.std {
+                Some(StandardTag::TrackTitle(v)) => (&mut self.title, v),
+                Some(StandardTag::Artist(v)) => (&mut self.artist, v),
+                Some(StandardTag::AlbumArtist(v)) => (&mut self.album_artist, v),
+                Some(StandardTag::Album(v)) => (&mut self.album, v),
                 _ => continue,
             };
             if slot.is_none() {
-                *slot = clean(&tag.value.to_string());
+                *slot = clean(value);
             }
         }
+    }
+}
+
+/// Máximo de blocos RIFF percorridos e de bytes de um `LIST/INFO` (etiquetas reais
+/// têm poucos KB; arquivo hostil não vira laço longo nem alocação grande).
+const RIFF_MAX_CHUNKS: usize = 256;
+const RIFF_MAX_INFO: u32 = 64 * 1024;
+
+/// `LIST/INFO` de um WAV: INAM (título), IART (artista), IPRD (álbum). Texto em
+/// UTF-8 quando válido, senão Latin-1 (o comum em gravadores antigos); o que já veio
+/// do symphonia tem prioridade.
+fn riff_info(path: &Path, tags: &mut Tags) {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else { return };
+    let mut head = [0u8; 12];
+    if f.read_exact(&mut head).is_err() || &head[..4] != b"RIFF" || &head[8..] != b"WAVE" {
+        return;
+    }
+    let mut hdr = [0u8; 8];
+    for _ in 0..RIFF_MAX_CHUNKS {
+        if f.read_exact(&mut hdr).is_err() {
+            return;
+        }
+        let len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        let padded = len as i64 + (len & 1) as i64;
+        if &hdr[..4] != b"LIST" || !(4..=RIFF_MAX_INFO).contains(&len) {
+            if f.seek(SeekFrom::Current(padded)).is_err() {
+                return;
+            }
+            continue;
+        }
+        let mut body = vec![0u8; len as usize];
+        if f.read_exact(&mut body).is_err() {
+            return;
+        }
+        if len & 1 == 1 {
+            let _ = f.seek(SeekFrom::Current(1));
+        }
+        if &body[..4] != b"INFO" {
+            continue;
+        }
+        let mut i = 4;
+        while i + 8 <= body.len() {
+            let id = &body[i..i + 4];
+            let n = u32::from_le_bytes([body[i + 4], body[i + 5], body[i + 6], body[i + 7]]) as usize;
+            let Some(raw) = body.get(i + 8..i + 8 + n) else { break };
+            let raw = raw.split(|b| *b == 0).next().unwrap_or_default();
+            let text = std::str::from_utf8(raw).map(str::to_owned).unwrap_or_else(|_| raw.iter().map(|&b| b as char).collect());
+            let slot = match id {
+                b"INAM" => &mut tags.title,
+                b"IART" => &mut tags.artist,
+                b"IPRD" => &mut tags.album,
+                _ => &mut None,
+            };
+            if slot.is_none() {
+                *slot = clean(&text);
+            }
+            i += 8 + n + (n & 1);
+        }
+        return;
     }
 }
 
@@ -90,35 +147,24 @@ pub fn probe(path: &Path) -> Result<Track> {
     let path = check_playable(path)?;
     let file = std::fs::File::open(&path).context("abrindo o arquivo")?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
-    let mut hint = Hint::new();
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        hint.with_extension(ext);
-    }
-    let mut probed = symphonia::default::get_probe()
-        .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
-        .map_err(|e| anyhow!(e).context(crate::audio::decoder::UNSUPPORTED_FORMAT))?;
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let mut format =
+        crate::audio::decoder::probe(mss, ext).map_err(|e| anyhow!(e).context(crate::audio::decoder::UNSUPPORTED_FORMAT))?;
+    // v2.0 (symphonia 0.6): as etiquetas de antes do contêiner (ID3v2 de um MP3)
+    // já vêm na mesma linha do tempo de metadados do leitor.
     let mut tags = Tags::default();
-    if let Some(rev) = probed.metadata.get().as_ref().and_then(|m| m.current()) {
+    if let Some(rev) = format.metadata().current() {
         tags.read(rev);
     }
-    if let Some(rev) = probed.format.metadata().current() {
-        tags.read(rev);
+    if ext.eq_ignore_ascii_case("wav") || ext.eq_ignore_ascii_case("wave") {
+        // symphonia 0.6.1 lê o LIST/INFO do WAV e o descarta (o leitor é montado com
+        // os metadados externos: `symphonia-format-riff` 0.6.1, `wave/mod.rs`). Até
+        // corrigirem, o título/artista/álbum vêm desta leitura própria e limitada.
+        riff_info(&path, &mut tags);
     }
-    let track = probed
-        .format
-        .tracks()
-        .iter()
-        .find(|t| t.codec_params.codec != symphonia::core::codecs::CODEC_TYPE_NULL)
-        .ok_or_else(|| anyhow!("nenhuma trilha de áudio no arquivo"))?;
-    let p = &track.codec_params;
-    let duration = match (p.n_frames, p.time_base, p.sample_rate) {
-        (Some(n), Some(tb), _) => {
-            let t = tb.calc_time(n);
-            Some(Duration::from_secs_f64(t.seconds as f64 + t.frac))
-        }
-        (Some(n), None, Some(rate)) if rate > 0 => Some(Duration::from_secs_f64(n as f64 / rate as f64)),
-        _ => None,
-    };
+    let (_, params, tb, frames, dur) =
+        crate::audio::decoder::audio_track(format.as_ref()).ok_or_else(|| anyhow!("nenhuma trilha de áudio no arquivo"))?;
+    let duration = crate::audio::decoder::track_duration(tb, dur, frames, params.sample_rate.unwrap_or(0));
     let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).and_then(|s| clean(&s)).unwrap_or_else(|| "Arquivo local".into());
     Ok(Track {
         video_id: local_id(&path),
@@ -270,20 +316,17 @@ pub(crate) mod tests {
     /// player (`decoder::codecs`): todos os frames, estéreo, sem erro.
     #[test]
     fn v16_local_wav_decodes_with_the_player_codecs() {
-        use symphonia::core::codecs::DecoderOptions;
         let dir = temp_dir("decode");
         let f = dir.join("tom.wav");
         std::fs::write(&f, wav_bytes(48_000, 1.5, "Tom", "Teste")).unwrap();
         let mss = MediaSourceStream::new(Box::new(std::fs::File::open(&f).unwrap()), Default::default());
-        let mut hint = Hint::new();
-        hint.with_extension("wav");
-        let mut probed = symphonia::default::get_probe().format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default()).unwrap();
-        let track = probed.format.default_track().unwrap().clone();
-        let mut dec = crate::audio::decoder::codecs().make(&track.codec_params, &DecoderOptions::default()).unwrap();
+        let mut format = crate::audio::decoder::probe(mss, "wav").unwrap();
+        let (_, params, ..) = crate::audio::decoder::audio_track(format.as_ref()).unwrap();
+        let mut dec = crate::audio::decoder::codecs().make_audio_decoder(&params, &Default::default()).unwrap();
         let mut frames = 0u64;
-        while let Ok(packet) = probed.format.next_packet() {
+        while let Ok(Some(packet)) = format.next_packet() {
             let buf = dec.decode(&packet).expect("pacote PCM");
-            assert_eq!(buf.spec().channels.count(), 2);
+            assert_eq!(buf.spec().channels().count(), 2);
             frames += buf.frames() as u64;
         }
         assert_eq!(frames, 72_000, "1,5 s a 48 kHz");
@@ -307,3 +350,4 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+

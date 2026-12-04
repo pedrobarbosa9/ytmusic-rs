@@ -14,7 +14,7 @@ use std::future::Future;
 
 use zeroize::Zeroizing;
 
-use super::api::{NbError, NightbotApi, QueueItem, QueueState};
+use super::api::{CustomCommand, NbError, NightbotApi, QueueItem, QueueState};
 use super::token::NightbotAuth;
 
 /// v1.8.0: o que [`SongRequestProvider::finish`] fez no serviço.
@@ -67,6 +67,30 @@ pub trait SongRequestProvider: Send + 'static {
     /// v1.7 ("Testar conexão"): confere a credencial atual no serviço e devolve o
     /// nome do canal; escopo faltando = `Err(NbError::Status(403, …))`.
     fn verify(&mut self) -> impl Future<Output = Result<String, NbError>> + Send;
+
+    // ---- v2.0: música atual no chat (opcional para outros serviços) ----------
+
+    /// Escopos concedidos à credencial (lidos uma vez por conexão; lista vazia = o
+    /// serviço não informa).
+    fn granted(&mut self) -> impl Future<Output = Result<Vec<String>, NbError>> + Send {
+        async { Ok(Vec::new()) }
+    }
+    /// Comandos personalizados do canal.
+    fn commands(&mut self) -> impl Future<Output = Result<Vec<CustomCommand>, NbError>> + Send {
+        async { Err(NbError::Status(501, "comandos não suportados por este serviço".into())) }
+    }
+    /// Cria um comando e devolve o id.
+    fn create_command(&mut self, _name: &str, _message: &str) -> impl Future<Output = Result<String, NbError>> + Send {
+        async { Err(NbError::Status(501, "comandos não suportados por este serviço".into())) }
+    }
+    /// Troca só a mensagem do comando `id`.
+    fn update_command(&mut self, _id: &str, _message: &str) -> impl Future<Output = Result<(), NbError>> + Send {
+        async { Err(NbError::Status(501, "comandos não suportados por este serviço".into())) }
+    }
+    /// Mensagem no chat como o bot.
+    fn send_chat(&mut self, _message: &str) -> impl Future<Output = Result<(), NbError>> + Send {
+        async { Err(NbError::Status(501, "envio ao chat não suportado por este serviço".into())) }
+    }
 }
 
 pub type TokenSaver = Box<dyn Fn(&NightbotAuth) + Send + Sync>;
@@ -77,11 +101,13 @@ pub struct NightbotProvider {
     auth: Option<NightbotAuth>,
     save: TokenSaver,
     broken: bool,
+    /// v2.0: escopos concedidos (`GET /1/me`), lidos uma vez por conexão.
+    scopes: Option<Vec<String>>,
 }
 
 impl NightbotProvider {
     pub fn new(api: NightbotApi, save: TokenSaver, auth: Option<NightbotAuth>) -> Self {
-        Self { api, auth, save, broken: false }
+        Self { api, auth, save, broken: false, scopes: None }
     }
 
     /// Token válido (renova perto de expirar). A cópia é zerada ao sair de escopo.
@@ -166,6 +192,26 @@ impl NightbotProvider {
         })
         .await
     }
+
+    /// Teste ao vivo da v2.0: (nome, mensagem) do comando no servidor.
+    pub(crate) async fn command_for_test(&mut self, id: &str) -> Result<(String, String), NbError> {
+        let id = id.to_owned();
+        self.with_token(|api, t| {
+            let id = id.clone();
+            async move { api.command_for_test(&t, &id).await }
+        })
+        .await
+    }
+
+    /// Limpeza do teste ao vivo da v2.0: apaga o comando de teste.
+    pub(crate) async fn delete_command_for_test(&mut self, id: &str) -> Result<(), NbError> {
+        let id = id.to_owned();
+        self.with_token(|api, t| {
+            let id = id.clone();
+            async move { api.delete_command_for_test(&t, &id).await }
+        })
+        .await
+    }
 }
 
 impl SongRequestProvider for NightbotProvider {
@@ -187,6 +233,7 @@ impl SongRequestProvider for NightbotProvider {
         let user = auth.user.clone();
         self.auth = Some(auth);
         self.broken = false;
+        self.scopes = None;
         user
     }
 
@@ -195,6 +242,7 @@ impl SongRequestProvider for NightbotProvider {
             self.api.revoke(&a.access_token).await;
         }
         self.broken = false;
+        self.scopes = None;
     }
 
     async fn queue(&mut self) -> Result<QueueState, NbError> {
@@ -248,11 +296,52 @@ impl SongRequestProvider for NightbotProvider {
 
     async fn verify(&mut self) -> Result<String, NbError> {
         let (name, scopes) = self.with_token(|api, t| async move { api.me_info(&t).await }).await?;
+        self.scopes = Some(scopes.clone());
         let missing = missing_scopes(&scopes);
         if !missing.is_empty() {
             return Err(NbError::Status(403, format!("token sem o escopo {} (reconecte para autorizar de novo)", missing.join(", "))));
         }
         Ok(name)
+    }
+
+    async fn granted(&mut self) -> Result<Vec<String>, NbError> {
+        if let Some(s) = &self.scopes {
+            return Ok(s.clone());
+        }
+        let (_, scopes) = self.with_token(|api, t| async move { api.me_info(&t).await }).await?;
+        self.scopes = Some(scopes.clone());
+        Ok(scopes)
+    }
+
+    async fn commands(&mut self) -> Result<Vec<CustomCommand>, NbError> {
+        self.with_token(|api, t| async move { api.commands(&t).await }).await
+    }
+
+    async fn create_command(&mut self, name: &str, message: &str) -> Result<String, NbError> {
+        let (name, message) = (name.to_owned(), message.to_owned());
+        self.with_token(|api, t| {
+            let (name, message) = (name.clone(), message.clone());
+            async move { api.create_command(&t, &name, &message).await }
+        })
+        .await
+    }
+
+    async fn update_command(&mut self, id: &str, message: &str) -> Result<(), NbError> {
+        let (id, message) = (id.to_owned(), message.to_owned());
+        self.with_token(|api, t| {
+            let (id, message) = (id.clone(), message.clone());
+            async move { api.update_command(&t, &id, &message).await }
+        })
+        .await
+    }
+
+    async fn send_chat(&mut self, message: &str) -> Result<(), NbError> {
+        let message = message.to_owned();
+        self.with_token(|api, t| {
+            let message = message.clone();
+            async move { api.channel_send(&t, &message).await }
+        })
+        .await
     }
 }
 

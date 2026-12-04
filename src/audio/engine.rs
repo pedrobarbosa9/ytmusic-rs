@@ -1,5 +1,6 @@
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -66,6 +67,14 @@ pub(crate) struct Chunk {
     pub data: Vec<f32>,
 }
 
+impl Chunk {
+    /// Duração do PCM do bloco (ms); 0 no bloco de fim.
+    pub fn duration_ms(&self) -> u64 {
+        let frames = (self.data.len() / self.channels.max(1) as usize) as u64;
+        frames * 1000 / self.rate.max(1) as u64
+    }
+}
+
 /// Estado compartilhado (lock-free) entre UI, decodificador e callback de áudio.
 pub(crate) struct Shared {
     /// Incrementado a cada load/seek/stop: blocos antigos são descartados.
@@ -96,8 +105,55 @@ pub(crate) struct Shared {
     pub speed_bits: AtomicU32,
     /// v1.6: o visualizador está visível (o callback só escreve no anel com isto ligado).
     pub viz_on: AtomicBool,
+    /// v2.0: velocidade ≠ 1× preserva o tom (WSOLA, `stretch.rs`) em vez de mudar o passo.
+    pub preserve_pitch: AtomicBool,
     /// v1.6: últimas amostras mono pós-EQ (lidas pela UI).
     pub viz: super::visualizer::Ring,
+    /// v2.0: balanço L/R (bits de um `f32`, −1 = só a esquerda, 1 = só a direita)
+    /// e saída mono; lidos pelo callback a cada ~10 ms e aplicados com rampa.
+    pub balance_bits: AtomicU32,
+    pub mono: AtomicBool,
+    /// v2.0: "Modo Falar" — fator alvo do volume (bits de um `f32`; 1 = desligado).
+    /// Não mexe no volume escolhido: é um ganho à parte, com rampa de ~250 ms.
+    pub duck_bits: AtomicU32,
+    /// v2.0: fade do timer de desligamento — fator alvo (bits de um `f32`) e a
+    /// duração da rampa até ele (s, bits de um `f32`).
+    pub fade_bits: AtomicU32,
+    pub fade_secs_bits: AtomicU32,
+    /// Nível atual do fade (bits de um `f32`), publicado pelo callback a cada ~10 ms.
+    pub fade_level_bits: AtomicU32,
+    /// v2.0: taxa do dispositivo aberto (0 = fechado) e o nome dele (inspetor de áudio).
+    pub out_rate: AtomicU32,
+    pub out_device: Mutex<String>,
+    /// v2.0: duração (ms) do PCM na fila entre o decodificador e a saída.
+    pub queued_ms: AtomicI64,
+    /// v2.0: o que o decodificador abriu (codec, taxa, canais) por faixa; no
+    /// máximo [`SOURCES_KEPT`] (atual, pré-carga, faixa que sai do crossfade).
+    pub sources: Mutex<VecDeque<(u64, SourceInfo)>>,
+}
+
+/// Fontes abertas lembradas para o inspetor de áudio.
+pub(crate) const SOURCES_KEPT: usize = 4;
+
+/// v2.0: dados técnicos reais de uma faixa aberta pelo decodificador (inspetor de
+/// áudio). Nada de URL nem caminho: só o que o symphonia leu do cabeçalho.
+#[derive(Debug, Clone, Default)]
+pub struct SourceInfo {
+    /// Nome curto do codec no symphonia (`aac`, `opus`, `flac`, `mp3`…).
+    pub codec: String,
+    pub rate: u32,
+    /// Canais do arquivo (a saída é sempre estéreo; > 2 canais = mixagem para estéreo).
+    pub channels: u16,
+    pub bits_per_sample: Option<u32>,
+    /// Download do stream (bytes gravados, total); `None` para arquivos do disco.
+    pub download: Option<std::sync::Weak<super::stream::StreamFile>>,
+}
+
+impl SourceInfo {
+    /// (gravados, total, terminou) do download em andamento, se for stream.
+    pub fn download_progress(&self) -> Option<(u64, Option<u64>, bool)> {
+        self.download.as_ref()?.upgrade().map(|s| s.progress())
+    }
 }
 
 impl Shared {
@@ -121,8 +177,36 @@ impl Shared {
             pause_on_loss: AtomicBool::new(false),
             speed_bits: AtomicU32::new(1.0f32.to_bits()),
             viz_on: AtomicBool::new(false),
+            preserve_pitch: AtomicBool::new(true),
             viz: super::visualizer::Ring::new(),
+            balance_bits: AtomicU32::new(0.0f32.to_bits()),
+            mono: AtomicBool::new(false),
+            duck_bits: AtomicU32::new(1.0f32.to_bits()),
+            fade_bits: AtomicU32::new(1.0f32.to_bits()),
+            fade_secs_bits: AtomicU32::new(0.5f32.to_bits()),
+            fade_level_bits: AtomicU32::new(1.0f32.to_bits()),
+            out_rate: AtomicU32::new(0),
+            out_device: Mutex::new(String::new()),
+            queued_ms: AtomicI64::new(0),
+            sources: Mutex::new(VecDeque::new()),
         }
+    }
+
+    /// Guarda o que o decodificador abriu para `id` (substitui a anterior do mesmo id).
+    pub(crate) fn remember_source(&self, id: u64, info: SourceInfo) {
+        let mut s = self.sources.lock().unwrap_or_else(|p| p.into_inner());
+        s.retain(|(i, _)| *i != id);
+        if s.len() >= SOURCES_KEPT {
+            s.pop_front();
+        }
+        s.push_back((id, info));
+    }
+
+    pub fn duck(&self) -> f32 {
+        f32::from_bits(self.duck_bits.load(Relaxed))
+    }
+    pub fn fade(&self) -> f32 {
+        f32::from_bits(self.fade_bits.load(Relaxed))
     }
 
     #[cfg(test)]
@@ -252,10 +336,13 @@ impl AudioEngine {
     }
 
     /// Pula imediatamente para a faixa pré-carregada (download já em andamento).
-    pub fn play_preloaded(&self, id: u64) {
+    /// `duration_hint` = duração conhecida dela (2.0.0: como no [`Self::load`]; antes a
+    /// da faixa anterior ficava até o decodificador abrir a nova).
+    pub fn play_preloaded(&self, id: u64, duration_hint: Option<Duration>) {
         let gen = self.bump_gen();
         self.shared.paused.store(false, Release);
         self.shared.pos_frames.store(0, Release);
+        self.shared.duration_ms.store(duration_hint.map_or(0, |d| d.as_millis() as u64), Release);
         self.shared.track.store(id, Release);
         self.shared.set_state(PlaybackState::Loading);
         let _ = self.cmd_tx.send(DecoderCmd::PlayPreloaded { gen });
@@ -315,6 +402,15 @@ impl AudioEngine {
         self.shared.speed()
     }
 
+    /// v2.0: velocidade com o tom preservado (WSOLA) em vez de "fita acelerada".
+    pub fn set_preserve_pitch(&self, on: bool) {
+        self.shared.preserve_pitch.store(on, Relaxed);
+    }
+
+    pub fn preserve_pitch(&self) -> bool {
+        self.shared.preserve_pitch.load(Relaxed)
+    }
+
     /// v1.6: liga/desliga a escrita do PCM pós-EQ no anel do visualizador.
     pub fn set_visualizer(&self, on: bool) {
         self.shared.viz_on.store(on, Relaxed);
@@ -323,6 +419,78 @@ impl AudioEngine {
     /// Anel do visualizador (a UI lê as últimas amostras).
     pub fn visualizer(&self) -> &super::visualizer::Ring {
         &self.shared.viz
+    }
+
+    /// v2.0: balanço (−1 = só esquerda … 1 = só direita) e saída mono. Aplicados no
+    /// callback com rampa curta (sem estalo ao arrastar o controle).
+    pub fn set_channels(&self, balance: f32, mono: bool) {
+        let b = if balance.is_finite() { balance.clamp(-1.0, 1.0) } else { 0.0 };
+        self.shared.balance_bits.store(b.to_bits(), Relaxed);
+        self.shared.mono.store(mono, Relaxed);
+    }
+
+    /// v2.0: (balanço, mono) em vigor no motor.
+    pub fn channels(&self) -> (f32, bool) {
+        (f32::from_bits(self.shared.balance_bits.load(Relaxed)), self.shared.mono.load(Relaxed))
+    }
+
+    /// v2.0: "Modo Falar". `Some(fator)` abaixa o volume para `fator` (0,05–0,5)
+    /// com rampa de ~250 ms; `None` volta ao volume escolhido. O volume do usuário
+    /// não muda: mexer no controle durante o modo ajusta a base, e o modo continua
+    /// valendo por cima dela.
+    pub fn set_duck(&self, factor: Option<f32>) {
+        let f = factor.filter(|f| f.is_finite()).map_or(1.0, |f| f.clamp(crate::models::MIN_DUCK, crate::models::MAX_DUCK));
+        self.shared.duck_bits.store(f.to_bits(), Relaxed);
+    }
+
+    /// O "Modo Falar" está ligado?
+    pub fn ducked(&self) -> bool {
+        self.shared.duck() < 1.0
+    }
+
+    /// Liga/desliga o "Modo Falar" com `factor` (da preferência); devolve o novo estado.
+    /// UI, bandeja, atalho global e paleta passam todos por aqui: o estado é um só.
+    pub fn toggle_duck(&self, factor: f32) -> bool {
+        let on = !self.ducked();
+        self.set_duck(on.then_some(factor));
+        on
+    }
+
+    /// v2.0: fade do timer de desligamento — leva o ganho até `target` (0–1) em
+    /// `secs` segundos. Parado ou pausado, a volta para 1 é imediata (nada soa).
+    pub fn fade_to(&self, target: f32, secs: f32) {
+        let t = if target.is_finite() { target.clamp(0.0, 1.0) } else { 1.0 };
+        let s = if secs.is_finite() { secs.clamp(0.01, 60.0) } else { 0.5 };
+        self.shared.fade_secs_bits.store(s.to_bits(), Relaxed);
+        self.shared.fade_bits.store(t.to_bits(), Relaxed);
+    }
+
+    /// Alvo atual do fade do timer (1 = sem fade).
+    #[cfg(test)]
+    pub fn fade_target(&self) -> f32 {
+        self.shared.fade()
+    }
+
+    /// Nível em que o fade do timer está agora (inspetor de áudio; 1 = sem fade).
+    pub fn fade_level(&self) -> f32 {
+        f32::from_bits(self.shared.fade_level_bits.load(Relaxed))
+    }
+
+    /// v2.0 (inspetor de áudio): o que o decodificador abriu para a faixa `id`.
+    pub fn source_info(&self, id: u64) -> Option<SourceInfo> {
+        let s = self.shared.sources.lock().unwrap_or_else(|p| p.into_inner());
+        s.iter().find(|(i, _)| *i == id).map(|(_, info)| info.clone())
+    }
+
+    /// v2.0 (inspetor de áudio): (taxa, nome) do dispositivo aberto; taxa 0 = fechado.
+    pub fn output_info(&self) -> (u32, String) {
+        let name = self.shared.out_device.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        (self.shared.out_rate.load(Acquire), name)
+    }
+
+    /// v2.0 (inspetor de áudio): PCM decodificado esperando a saída.
+    pub fn buffered(&self) -> Duration {
+        Duration::from_millis(self.shared.queued_ms.load(Acquire).max(0) as u64)
     }
 
     pub fn status(&self) -> Status {
@@ -465,7 +633,9 @@ mod live_tests {
         let b = rt.block_on(resolver.resolve("jNQXAC9IVRw", crate::models::AudioQuality::Medium, None)).unwrap(); // 19 s
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let engine = AudioEngine::new(rt.handle().clone(), crate::api::build_http_client().unwrap(), tx, std::env::temp_dir());
-        engine.set_volume(0.3);
+        // Volume 0 como os outros testes ao vivo: o usuário usa o PC durante os testes
+        // (nenhuma verificação depende do nível).
+        engine.set_volume(0.0);
 
         engine.load(1, MediaSource::Url(a.url), a.duration, 1.0);
         wait_for(&engine, "tocando", Duration::from_secs(10), |s| s.state == PlaybackState::Playing && s.position > Duration::from_millis(300));

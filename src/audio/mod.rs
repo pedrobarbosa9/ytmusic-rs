@@ -13,6 +13,11 @@
 //! v1.6: velocidade 0,5×–2,0× no passo do reamostrador da saída (o tom
 //! acompanha), arquivos do PC (`local.rs`) pelo mesmo pipeline e um anel
 //! opcional de PCM pós-EQ para o visualizador (`visualizer.rs`).
+//!
+//! v2.0: balanço L/R e mono, "Modo Falar" (ducking) e fade do timer como ganhos
+//! suavizados no callback; fade de ~8 ms no áudio cortado por seek/troca/Stop;
+//! mixagem para estéreo de arquivos com mais de 2 canais; ReplayGain/R128 dos
+//! arquivos do PC (`replaygain.rs`); dados reais da faixa para o inspetor de áudio.
 
 pub mod controller;
 pub mod decoder;
@@ -21,9 +26,14 @@ pub mod eq;
 pub mod local;
 pub mod output;
 pub mod queue;
+pub mod replaygain;
 pub mod resample;
 pub mod resolver;
 pub mod stream;
+pub mod stretch;
+pub mod trace;
+#[cfg(test)]
+mod startup_tests;
 pub mod visualizer;
 
 pub use engine::PlaybackState;

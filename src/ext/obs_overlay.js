@@ -2,7 +2,30 @@
   "use strict";
   var q = new URLSearchParams(location.search);
   var modelo = q.get("modelo") === "barra" ? "barra" : "cartao";
-  document.body.className = "m-" + modelo + (q.get("tema") === "claro" ? " claro" : "");
+  var claro = q.get("tema") === "claro";
+  document.body.className = "m-" + modelo + (claro ? " claro" : "");
+  // v2.0: &autohide=N some depois de N s pausado (volta com fade ao tocar);
+  // &cores=capa usa fundo/destaque da capa (cores já com contraste, vindas do app).
+  var hideAfter = Math.min(600, Math.max(0, parseInt(q.get("autohide"), 10) || 0));
+  var coverColors = q.get("cores") === "capa";
+  var pausedSince = 0;
+  var hexOk = /^#[0-9a-f]{6}$/i;
+  function alpha(hex, a) {
+    var n = parseInt(hex.slice(1), 16);
+    return "rgba(" + (n >> 16) + "," + ((n >> 8) & 255) + "," + (n & 255) + "," + a + ")";
+  }
+  function paint(d) {
+    var s = document.body.style;
+    var c = coverColors && d && d.colors && d.colors[claro ? "light" : "dark"];
+    if (c && hexOk.test(c.bg)) { s.setProperty("--bg", alpha(c.bg, claro ? 0.9 : 0.86)); } else { s.removeProperty("--bg"); }
+    if (c && hexOk.test(c.accent || "")) {
+      s.setProperty("--accent", c.accent);
+      s.setProperty("--pill", alpha(c.accent, 0.22));
+    } else {
+      s.removeProperty("--accent");
+      s.removeProperty("--pill");
+    }
+  }
   function $(id) { return document.getElementById(id); }
   var np = $("np"), cover = $("cover"), title = $("title"), artist = $("artist"), req = $("req");
   var bar = $("bar"), cur = $("cur"), tot = $("tot");
@@ -15,7 +38,10 @@
   }
   function apply(d) {
     var on = d && d.state && d.state !== "stopped" && d.title;
-    np.className = on ? "on" + (d.state === "paused" ? " pausa" : "") : "";
+    if (on && d.state === "paused") { if (!pausedSince) { pausedSince = Date.now(); } } else { pausedSince = 0; }
+    var hidden = on && hideAfter > 0 && pausedSince > 0 && Date.now() - pausedSince >= hideAfter * 1000;
+    np.className = on && !hidden ? "on" + (d.state === "paused" ? " pausa" : "") : "";
+    paint(on ? d : null);
     if (!on) { st = null; lastId = null; return; }
     st = d;
     at = Date.now();

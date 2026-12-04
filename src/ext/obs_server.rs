@@ -7,7 +7,9 @@
 //! - `GET /status.json` — o mesmo JSON do `now_playing.json`, calculado na hora
 //!   (posição atual + `updated_at` para o overlay extrapolar);
 //! - `GET /cover.jpg` — a capa da faixa atual (JPEG, da memória);
-//! - `GET /overlay.html` — modelos prontos (`?modelo=cartao|barra`, `&tema=claro`).
+//! - `GET /overlay.html` — modelos prontos (`?modelo=cartao|barra`, `&tema=claro`;
+//!   v2.0: `&autohide=N` some após N s pausado, `&cores=capa` usa as cores da capa
+//!   que o `status.json` traz em `colors` — tudo no próprio script, sem rota nova).
 //!
 //! Superfície mínima e só leitura: bind exclusivo em `127.0.0.1` (nunca `0.0.0.0`),
 //! peer conferido como loopback, **exatamente um** `Host` = `127.0.0.1:<porta>` ou

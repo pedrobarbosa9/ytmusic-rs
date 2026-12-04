@@ -237,15 +237,40 @@ pub struct NightbotPanel {
     pub test: Option<crate::nightbot::ConnTest>,
     /// v1.7: músicas e artistas bloqueados (blacklist local).
     pub blocked: Vec<BlockEntry>,
+    /// v2.0: música atual no chat (renovado a cada frame).
+    pub now: crate::nightbot::now_command::NowStatus,
 }
 
 impl NightbotPanel {
     pub fn new(user: Option<String>, pool: usize) -> Self {
-        Self { user, secret: String::new(), busy: false, error: None, pool, confirm_clear: false, test: None, blocked: Vec::new() }
+        Self {
+            user,
+            secret: String::new(),
+            busy: false,
+            error: None,
+            pool,
+            confirm_clear: false,
+            test: None,
+            blocked: Vec::new(),
+            now: Default::default(),
+        }
     }
 }
 
 pub const NIGHTBOT_TEST: &str = "Testar conexão";
+/// v2.0: música atual no chat.
+pub const NOW_TITLE: &str = "Música atual no chat";
+pub const NOW_COMMAND_TOGGLE: &str = "Atualizar um comando do chat a cada música";
+pub const NOW_COMMAND_NAME: &str = "Nome do comando";
+pub const NOW_COMMAND_MESSAGE: &str = "Mensagem do comando";
+pub const NOW_ANNOUNCE_TOGGLE: &str = "Anunciar cada música no chat";
+pub const NOW_ANNOUNCE_MESSAGE: &str = "Mensagem do anúncio";
+pub const NOW_ANNOUNCE_GAP: &str = "Intervalo mínimo entre anúncios";
+pub const NOW_TEST: &str = "Testar";
+pub const NOW_REAUTH: &str = "Reconectar autorizando";
+pub const NOW_ADOPT: &str = "Usar este comando";
+pub const NOW_HINT: &str = "O !currentsong do próprio Nightbot só mostra o que o player dele toca — com o player fechado, a API não deixa nenhum app definir a música atual. Este comando é a alternativa: funciona com o player fechado e quem o digitar no chat vê a música que toca aqui. O app envia ao Nightbot só o título, o artista, o álbum, quem pediu e o link do YouTube da música atual.";
+pub const NOW_SCOPES_HINT: &str = "Permissões extras, pedidas só quando você clica em \"Reconectar autorizando\" com o recurso ligado: o comando usa \"commands\" (ver, criar e editar os comandos do canal; o app só mexe no comando acima) e o anúncio usa \"channel_send\" (enviar mensagens como Nightbot). Para parar, desmarque a opção; para revogar o acesso, use Desconectar ou remova o app nas conexões da sua conta do Nightbot.";
 pub const NIGHTBOT_UNBLOCK: &str = "Desbloquear";
 pub const COOLDOWN_LABEL: &str = "Cada pessoa pode pedir 1 música a cada";
 pub const REPEAT_LABEL: &str = "Ignorar música que já tocou nos últimos";
@@ -439,7 +464,15 @@ pub enum DialogAction {
     PreviewTheme(String),
     OpenThemesFolder,
     /// Abre a autorização do Nightbot no navegador padrão e espera o retorno no loopback.
-    NightbotConnect { client_id: String, client_secret: String, redirect: String },
+    /// `scopes` = os do Song Request + os da música atual que estiverem ligados (v2.0).
+    NightbotConnect { client_id: String, client_secret: String, redirect: String, scopes: String },
+    /// v2.0: reconecta com as credenciais salvas pedindo os escopos da música atual
+    /// (o usuário clica; nada é ampliado sozinho).
+    NightbotReauthorize { scopes: String },
+    /// v2.0: "Testar" da música atual (só leitura no Nightbot).
+    NightbotNowTest,
+    /// v2.0: "Usar este comando" (o já existente com o mesmo nome).
+    NightbotNowAdopt,
     /// Desiste da autorização em andamento (o listener loopback fecha na hora).
     NightbotCancel,
     /// Copia o Redirect URI para colar no app do Nightbot.
@@ -454,6 +487,8 @@ pub enum DialogAction {
     PreviewEq(crate::audio::eq::EqSettings),
     /// Dispositivo de saída escolhido: troca na hora (Cancelar desfaz).
     PreviewDevice(String),
+    /// v2.0: prévia do balanço (%) e da saída mono ("Cancelar" desfaz).
+    PreviewChannels { balance: i8, mono: bool },
     /// "Iniciar com o Windows" (gravado no Registro na hora).
     SetAutostart(bool),
     CreateStartMenuShortcut,
@@ -577,9 +612,15 @@ fn labeled_row<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui
     .inner
 }
 
+/// v2.0 (`--shots`): título da seção que a aba aberta mantém no topo.
+pub const SHOTS_SETTINGS_ANCHOR: &str = "shots-settings-anchor";
+
 fn section(ui: &mut egui::Ui, title: &str) {
     ui.add_space(14.0);
-    ui.label(egui::RichText::new(title).font(theme::font_bold(15.0)));
+    let r = ui.label(egui::RichText::new(title).font(theme::font_bold(15.0)));
+    if ui.ctx().data(|d| d.get_temp::<String>(egui::Id::unique(SHOTS_SETTINGS_ANCHOR))).as_deref() == Some(title) {
+        r.scroll_to_me(Some(egui::Align::Min));
+    }
     ui.add_space(2.0);
 }
 
@@ -671,8 +712,23 @@ fn slider_row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) ->
     });
 }
 
-/// Erro que impede salvar (atalhos globais inválidos, Discord sem ID).
+/// Erro que impede salvar (atalhos globais inválidos, Discord sem ID, v2.0: nome
+/// ou mensagem da música atual inválidos).
 fn settings_error(draft: &Settings) -> Option<String> {
+    use crate::nightbot::now_command as nc;
+    if draft.nightbot_now_command {
+        if let Err(e) = nc::validate_command_name(draft.nightbot_now_name.trim()) {
+            return Some(format!("Nome do comando do Nightbot: {e}"));
+        }
+        if let Err(e) = nc::validate_template(&draft.nightbot_now_template) {
+            return Some(format!("Mensagem do comando do Nightbot: {e}"));
+        }
+    }
+    if draft.nightbot_announce {
+        if let Err(e) = nc::validate_template(&draft.nightbot_announce_template) {
+            return Some(format!("Mensagem do anúncio do Nightbot: {e}"));
+        }
+    }
     #[cfg(windows)]
     if draft.global_hotkeys {
         if let Err(e) = crate::os::tray::parse_hotkeys(&draft.hotkeys) {
@@ -1070,6 +1126,9 @@ fn appearance_tab(ui: &mut egui::Ui, draft: &mut Settings, themes: &[(String, St
 /// VOD e Discord.
 fn integrations_tab(ui: &mut egui::Ui, draft: &mut Settings, nb: &mut NightbotPanel, system: &SystemPanel) -> Option<DialogAction> {
     let mut action = nightbot_section(ui, draft, nb);
+    if let Some(a) = now_section(ui, draft, nb) {
+        action = Some(a);
+    }
     if let Some(a) = moderation_section(ui, draft, nb) {
         action = Some(a);
     }
@@ -1197,8 +1256,53 @@ fn audio_section(ui: &mut egui::Ui, draft: &mut Settings, system: &SystemPanel) 
         action = Some(DialogAction::PreviewEq(draft.eq));
     }
     hint(ui, "O equalizador e a saída mudam na hora; \"Cancelar\" desfaz.");
+
+    // v2.0: balanço L/R e mono (aplicados depois do equalizador, com rampa curta).
+    section(ui, "Canais");
+    let (bal0, mono0) = (draft.balance, draft.mono);
+    slider_row(ui, BALANCE, |ui| {
+        let mut b = draft.balance as f32;
+        let r = widgets::slider(ui, egui::Slider::new(&mut b, -100.0..=100.0).step_by(5.0).show_value(false));
+        if r.changed() {
+            draft.balance = b.round().clamp(-100.0, 100.0) as i8;
+        }
+        if r.double_clicked() {
+            draft.balance = 0;
+        }
+        crate::models::balance_label(draft.balance)
+    });
+    ui.checkbox(&mut draft.mono, MONO);
+    hint(ui, "Mono soma os dois canais (um fone só, perda auditiva de um lado). Duplo clique no balanço volta ao centro.");
+    if (draft.balance, draft.mono) != (bal0, mono0) {
+        action = Some(DialogAction::PreviewChannels { balance: draft.balance, mono: draft.mono });
+    }
+
+    // v2.0: velocidade com o tom preservado (WSOLA).
+    section(ui, "Velocidade");
+    ui.checkbox(&mut draft.preserve_pitch, PRESERVE_PITCH);
+    hint(ui, PRESERVE_PITCH_HINT);
+
+    // v2.0: "Modo Falar" (ducking): abaixa a música enquanto você fala.
+    section(ui, DUCK_TITLE);
+    slider_row(ui, "Volume no Modo Falar", |ui| {
+        let mut p = draft.duck_percent as f32;
+        let (lo, hi) = (crate::models::MIN_DUCK_PERCENT as f32, crate::models::MAX_DUCK_PERCENT as f32);
+        if widgets::slider(ui, egui::Slider::new(&mut p, lo..=hi).step_by(5.0).show_value(false)).changed() {
+            draft.duck_percent = p.round() as u8;
+        }
+        format!("{}%", draft.duck_percent)
+    });
+    hint(ui, DUCK_HINT);
     action
 }
+
+/// v2.0: rótulos da seção Canais e do Modo Falar (também na paleta e nos testes).
+pub const BALANCE: &str = "Balanço";
+pub const MONO: &str = "Saída mono";
+pub const PRESERVE_PITCH: &str = "Preservar o tom ao mudar a velocidade";
+pub const PRESERVE_PITCH_HINT: &str = "Ligado (padrão): acelerar ou desacelerar mantém o tom natural da voz e dos instrumentos — ideal para podcasts, entrevistas, lives e audiobooks; em música com muitos ataques pode surgir um leve eco. Desligado: a velocidade muda o tom junto, como uma fita acelerada. Em 1× os dois modos soam iguais e nada é processado.";
+pub const DUCK_TITLE: &str = "Modo Falar";
+pub const DUCK_HINT: &str = "Abaixa a música (sem mexer no volume escolhido) até você desligar: T no app, atalho global, bandeja, paleta (Ctrl+K) ou o 🎤 da barra. Mudar o volume durante o modo ajusta a base; ao sair, a música volta ao volume novo.";
 
 /// Tema da interface (troca na hora; "Cancelar" volta ao salvo).
 fn theme_section(ui: &mut egui::Ui, draft: &mut Settings, themes: &[(String, String)]) -> Option<DialogAction> {
@@ -1394,6 +1498,99 @@ fn system_tab(ui: &mut egui::Ui, draft: &mut Settings, ytdlp: &YtdlpPanel, about
 
 /// Nightbot Song Request: conexão OAuth, consulta/limites e arquivo para overlays.
 /// (v1.4: sem "Modo Nightbot" — o Song Request liga pela tela, por contexto.)
+/// Linha de situação de um recurso da música atual (`None` = nada a mostrar).
+fn now_state_line(ui: &mut egui::Ui, state: &crate::nightbot::now_command::NowState) {
+    use crate::nightbot::now_command::NowState as S;
+    let (text, color) = match state {
+        S::Off => return,
+        S::Waiting => ("Aguardando a próxima música.".to_owned(), theme::text_dim()),
+        S::Synced { text, at } => {
+            let ago = at.elapsed().as_secs();
+            let when = if ago < 60 { "agora há pouco".to_owned() } else { format!("há {} min", ago / 60) };
+            let text: String = text.chars().take(120).collect();
+            (format!("Sincronizado {when}: \"{text}\""), theme::offline())
+        }
+        S::Conflict(name) => (format!("Já existe um comando {name} que não foi criado pelo app: ele não é alterado. Use outro nome ou \"{NOW_ADOPT}\"."), theme::error()),
+        S::NeedsScope(scope) => (format!("Falta a permissão \"{scope}\": clique em \"{NOW_REAUTH}\"."), theme::error()),
+        S::Failed(e) => (format!("Falhou: {e}"), theme::error()),
+    };
+    ui.add(egui::Label::new(egui::RichText::new(text).font(theme::font(12.0)).color(color)).wrap());
+}
+
+/// v2.0: música atual no chat (comando personalizado e anúncio), com reautorização
+/// explícita para os escopos extras.
+fn now_section(ui: &mut egui::Ui, draft: &mut Settings, nb: &mut NightbotPanel) -> Option<DialogAction> {
+    use crate::nightbot::now_command as nc;
+    section(ui, NOW_TITLE);
+    hint(ui, NOW_HINT);
+    let mut action = None;
+    ui.add_enabled_ui(nb.user.is_some(), |ui| {
+        let field_w = (ui.available_width() - 190.0).clamp(160.0, 360.0);
+        ui.checkbox(&mut draft.nightbot_now_command, NOW_COMMAND_TOGGLE);
+        if draft.nightbot_now_command {
+            labeled_row(ui, NOW_COMMAND_NAME, |ui| {
+                ui.add(egui::TextEdit::singleline(&mut draft.nightbot_now_name).id(egui::Id::unique("nb-now-name")).desired_width(120.0).char_limit(nc::MAX_COMMAND_NAME));
+            });
+            if let Err(e) = nc::validate_command_name(draft.nightbot_now_name.trim()) {
+                ui.label(egui::RichText::new(e).font(theme::font(12.0)).color(theme::error()));
+            }
+            labeled_row(ui, NOW_COMMAND_MESSAGE, |ui| {
+                ui.add(egui::TextEdit::singleline(&mut draft.nightbot_now_template).id(egui::Id::unique("nb-now-msg")).desired_width(field_w).char_limit(nc::MAX_TEMPLATE));
+            });
+            match nc::validate_template(&draft.nightbot_now_template) {
+                Err(e) => {
+                    ui.add(egui::Label::new(egui::RichText::new(e).font(theme::font(12.0)).color(theme::error())).wrap());
+                }
+                Ok(()) => hint(ui, format!("Marcadores: {}", nc::PLACEHOLDERS.join(" "))),
+            }
+            now_state_line(ui, &nb.now.command);
+            if matches!(nb.now.command, nc::NowState::Conflict(_)) && ui.button(NOW_ADOPT).clicked() {
+                action = Some(DialogAction::NightbotNowAdopt);
+            }
+        }
+        ui.checkbox(&mut draft.nightbot_announce, NOW_ANNOUNCE_TOGGLE);
+        if draft.nightbot_announce {
+            labeled_row(ui, NOW_ANNOUNCE_MESSAGE, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut draft.nightbot_announce_template).id(egui::Id::unique("nb-now-ann")).desired_width(field_w).char_limit(nc::MAX_TEMPLATE),
+                );
+            });
+            if let Err(e) = nc::validate_template(&draft.nightbot_announce_template) {
+                ui.add(egui::Label::new(egui::RichText::new(e).font(theme::font(12.0)).color(theme::error())).wrap());
+            }
+            slider_row(ui, NOW_ANNOUNCE_GAP, |ui| {
+                widgets::slider(
+                    ui,
+                    egui::Slider::new(&mut draft.nightbot_announce_gap_secs, nc::MIN_ANNOUNCE_GAP_SECS..=nc::MAX_ANNOUNCE_GAP_SECS).step_by(10.0).show_value(false),
+                );
+                let g = draft.nightbot_announce_gap_secs;
+                if g < 60 { format!("{g} s") } else if g.is_multiple_of(60) { format!("{} min", g / 60) } else { format!("{}m{:02}", g / 60, g % 60) }
+            });
+            hint(ui, "Só anuncia depois de 10 s tocando; com trocas rápidas, vai só a última. O Nightbot aceita no máximo 1 mensagem a cada 5 s.");
+            now_state_line(ui, &nb.now.announce);
+        }
+        if draft.nightbot_now_command || draft.nightbot_announce {
+            ui.horizontal(|ui| {
+                let testing = nb.now.test.as_deref() == Some("Testando…");
+                if ui.add_enabled(!testing, egui::Button::new(NOW_TEST)).on_hover_text("Confere as permissões e o comando no Nightbot (sem alterar nada)").clicked() {
+                    action = Some(DialogAction::NightbotNowTest);
+                }
+                let reauth = egui::Button::new(NOW_REAUTH);
+                if ui.add_enabled(!nb.busy, reauth).on_hover_text("Abre a autorização do Nightbot no navegador pedindo as permissões dos recursos ligados").clicked() {
+                    action = Some(DialogAction::NightbotReauthorize {
+                        scopes: crate::nightbot::api::scopes_for(draft.nightbot_now_command, draft.nightbot_announce),
+                    });
+                }
+            });
+            if let Some(t) = &nb.now.test {
+                ui.add(egui::Label::new(egui::RichText::new(t).font(theme::font(12.0)).color(theme::text_dim())).wrap());
+            }
+            hint(ui, NOW_SCOPES_HINT);
+        }
+    });
+    action
+}
+
 fn nightbot_section(ui: &mut egui::Ui, draft: &mut Settings, nb: &mut NightbotPanel) -> Option<DialogAction> {
     section(ui, "Nightbot Song Request");
     let mut action = None;
@@ -1516,6 +1713,7 @@ fn nightbot_section(ui: &mut egui::Ui, draft: &mut Settings, nb: &mut NightbotPa
                             client_id: draft.nightbot_client_id.trim().to_owned(),
                             client_secret: nb.secret.trim().to_owned(),
                             redirect: draft.nightbot_redirect.trim().to_owned(),
+                            scopes: crate::nightbot::api::scopes_for(draft.nightbot_now_command, draft.nightbot_announce),
                         });
                     }
                     if ui.button(NIGHTBOT_CREATE_APP).clicked() {
@@ -1660,7 +1858,8 @@ fn obs_section(ui: &mut egui::Ui, draft: &mut Settings) -> Option<DialogAction> 
         }
         hint(
             ui,
-            "No OBS: Fontes › + › Navegador, cole a URL (cartão 600 × 200, barra 1280 × 80). Acrescente &tema=claro para o fundo claro. \
+            "No OBS: Fontes › + › Navegador, cole a URL (cartão 600 × 200, barra 1280 × 80). Acrescente &tema=claro para o fundo claro, \
+             &autohide=5 para sumir 5 s depois de pausar e &cores=capa para usar as cores da capa. \
              Só leitura em 127.0.0.1: capa, título, artista, progresso e quem pediu — nada da conta nem dos tokens.",
         );
     }

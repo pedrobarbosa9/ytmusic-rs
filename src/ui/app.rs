@@ -12,6 +12,7 @@ use tokio::task::AbortHandle;
 use super::actions::{Action, CollectionOp, PlayerControl};
 use super::dialogs::{self, Dialog, DialogAction};
 use super::login::{self, LoginAction, LoginUi};
+use super::inspector;
 use super::now_playing::{self, NowPlayingUi};
 use super::palette::{self, PaletteUi};
 use super::pages;
@@ -111,6 +112,10 @@ enum AppMsg {
     ImportDone { generation: u64 },
     /// v1.7: pasta da exportação escolhida (`false` = cancelada).
     ExportStarted(bool),
+    /// v2.0: lista exportada para arquivo: (nome do arquivo, faixas); `None` = cancelada.
+    ListExported(anyhow::Result<Option<(String, usize)>>),
+    /// v2.0: limpeza do armazenamento terminou fora da UI: (aviso pronto).
+    Cleaned(String),
 }
 
 /// Músicas por chamada ao criar/preencher a playlist importada.
@@ -170,7 +175,7 @@ pub struct StartOptions {
     /// `--shots <pasta>`: auditoria visual (capturas da janela por script externo).
     pub shots_dir: Option<std::path::PathBuf>,
     /// v1.8.1: `--shots <pasta> foco` (roteiro curto: mini-player, Tocando agora, geometria).
-    pub shots_focus: bool,
+    pub shots_script: super::shots::Script,
     /// `--tray` (inicialização com o Windows): abre escondido na bandeja.
     pub start_in_tray: bool,
 }
@@ -188,6 +193,8 @@ pub const SHOTS_SETTINGS_SCROLL: &str = "shots-settings-scroll";
 pub const SHOTS_SETTINGS_AUDIO: &str = "shots-settings-audio";
 /// `--shots`: texto do filtro da lista (aberto e ordenado por duração).
 pub const SHOTS_FILTER: &str = "shots-filter";
+/// `--shots` (2.0.0): situação fictícia da música atual no chat (só desenho).
+pub const SHOTS_NOW_DEMO: &str = "shots-now-demo";
 /// `--shots`: Configurações roladas até "Sistema e diagnóstico".
 pub const SHOTS_SETTINGS_SYSTEM: &str = "shots-settings-system";
 
@@ -232,6 +239,12 @@ mod v17_app_tests;
 #[cfg(test)]
 #[path = "v181_app_tests.rs"]
 mod v181_app_tests;
+#[cfg(test)]
+#[path = "v20_app_tests.rs"]
+mod v20_app_tests;
+#[cfg(test)]
+#[path = "v200_tests.rs"]
+mod v200_tests;
 
 pub struct YtmApp {
     rt: Option<tokio::runtime::Runtime>,
@@ -345,6 +358,12 @@ pub struct YtmApp {
     pub(crate) lyrics_offset: (Option<String>, i32),
     /// v1.6: faixa longa com posição lembrada (id, onde parou): aviso "Retomar".
     pub(crate) resume_offer: Option<(String, Duration)>,
+    /// v2.0: Inspetor de áudio aberto (painel flutuante).
+    pub(crate) inspector_open: bool,
+    /// v2.0: limpeza de armazenamento rodando fora da UI (uma por vez).
+    pub(crate) cleaning: bool,
+    /// v2.0: aviso de "Fila substituída" já fechado (número da substituição).
+    pub(crate) undo_dismissed: u64,
     /// v1.6: analisador do visualizador (só existe com ele ligado).
     analyzer: Option<crate::audio::visualizer::Analyzer>,
     /// v1.7: busca da importação em andamento (geração atual + tarefa).
@@ -515,7 +534,7 @@ impl YtmApp {
             was_minimized: false,
             soak: opts.soak_cycles.map(Soak::new),
             soak_seen: soak::Seen::default(),
-            shots: opts.shots_dir.clone().map(|d| Shots::new(d, opts.shots_focus)),
+            shots: opts.shots_dir.clone().map(|d| Shots::new(d, opts.shots_script)),
             shots_park: None,
             os: os_handle,
             notices,
@@ -563,6 +582,9 @@ impl YtmApp {
             system_light,
             lyrics_offset: (None, 0),
             resume_offer: None,
+            inspector_open: false,
+            cleaning: false,
+            undo_dismissed: 0,
             analyzer: None,
             import_generation: 0,
             import_task: None,
@@ -1103,6 +1125,7 @@ impl YtmApp {
                     self.reapply_theme();
                 }
             }
+            UiNotice::Duck(on) => self.toast(duck_toast(on, self.settings.duck_percent)),
         }
     }
 
@@ -1352,6 +1375,12 @@ impl YtmApp {
     // ---- mensagens -----------------------------------------------------------
 
     fn pump_messages(&mut self) {
+        // v2.0: comando da música atual criado/escolhido pela tarefa do Nightbot.
+        let now_id = self.nightbot.now_command_id().unwrap_or_default();
+        if now_id != self.settings.nightbot_now_command_id {
+            self.settings.nightbot_now_command_id = now_id;
+            self.store.save_settings(&self.settings);
+        }
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 AppMsg::LocalFiles { play, tracks, skipped } => self.on_local_files(play, tracks, skipped),
@@ -1512,6 +1541,20 @@ impl YtmApp {
                         self.toast(format!("Não foi possível votar: {}", crate::util::net::friendly_err(&e)));
                     }
                 }
+                AppMsg::Cleaned(msg) => {
+                    self.cleaning = false;
+                    let panel = self.storage_panel();
+                    if let Some(Dialog::Settings { storage, .. }) = &mut self.dialog {
+                        *storage = panel;
+                    }
+                    self.toast(msg);
+                    self.refresh_downloads_view();
+                }
+                AppMsg::ListExported(result) => match result {
+                    Ok(Some((file, n))) => self.toast(format!("{n} música(s) exportada(s) para \"{file}\"")),
+                    Ok(None) => {}
+                    Err(e) => self.toast(format!("Não foi possível exportar: {}", redact::error(&e))),
+                },
                 AppMsg::CollectionTracks { title, op, result } => match result {
                     Ok(tracks) if !tracks.is_empty() => self.apply_collection(title, op, tracks),
                     Ok(_) => self.toast(format!("\"{title}\" não tem faixas")),
@@ -1720,7 +1763,39 @@ impl YtmApp {
                 let video_ids = tracks.into_iter().map(|t| t.video_id).collect();
                 self.open_add_to(format!("{title} ({n} faixas)"), video_ids);
             }
+            CollectionOp::Export => self.export_list(title, tracks),
         }
+    }
+
+    /// v2.0: "Salvar como…" (M3U8/CSV/TXT) e gravação fora da thread da UI. Só o
+    /// nome do arquivo volta para o aviso (o caminho não vai para toast nem log).
+    fn export_list(&mut self, title: String, tracks: Vec<Track>) {
+        if tracks.is_empty() {
+            self.toast("Nada para exportar");
+            return;
+        }
+        let name = crate::ext::playlist_file::suggested_name(&title, crate::ext::playlist_file::Format::M3u8);
+        self.spawn(async move {
+            let result = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<(String, usize)>> {
+                let Some(path) = rfd::FileDialog::new()
+                    .set_title("Exportar lista de músicas")
+                    .set_file_name(&name)
+                    .add_filter("Playlist M3U8 (players de música)", &["m3u8"])
+                    .add_filter("Planilha CSV (reimportável)", &["csv"])
+                    .add_filter("Texto (Artista - Música)", &["txt"])
+                    .save_file()
+                else {
+                    return Ok(None);
+                };
+                let n = crate::ext::playlist_file::write(&path, &title, &tracks)?;
+                let file = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+                Ok(Some((file, n)))
+            })
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|r| r);
+            AppMsg::ListExported(result)
+        });
     }
 
     fn open_add_to(&mut self, label: String, video_ids: Vec<String>) {
@@ -1790,7 +1865,9 @@ impl YtmApp {
         let Some(track) = track.cloned() else { return };
         if self.panel.wants_lyrics() {
             // Cache local (SQLite): instantâneo e sem rede; senão busca e grava.
-            if let Some(hit) = self.store.lyrics_get(&track.video_id) {
+            // v2.0: arquivo do PC passa sempre pelo `cached` (o `.lrc` ao lado vence o cache).
+            let hit = if track.local_path.is_some() { None } else { self.store.lyrics_get(&track.video_id) };
+            if let Some(hit) = hit {
                 self.panel.lyrics = Load::Ready(hit);
             } else {
                 self.panel.lyrics = Load::Loading;
@@ -2037,6 +2114,7 @@ impl YtmApp {
         let mut nightbot = dialogs::NightbotPanel::new(nb.user, nb.pool);
         nightbot.blocked = self.store.blacklist_list();
         nightbot.test = nb.test;
+        nightbot.now = nb.now;
         let themes = theme::available(&theme::themes_dir()).into_iter().map(|e| (e.id, e.name)).collect();
         let system = dialogs::SystemPanel {
             devices: if cfg!(test) { Vec::new() } else { crate::audio::output::output_devices() },
@@ -2600,6 +2678,41 @@ impl YtmApp {
                 }
             }
             Action::DismissResume => self.resume_offer = None,
+            Action::ToggleDuck => {
+                let on = self.player.engine().toggle_duck(self.settings.duck_factor());
+                self.toast(duck_toast(on, self.settings.duck_percent));
+            }
+            Action::UndoQueue => {
+                let can = self.player.view().undo.as_ref().is_some_and(|u| Instant::now() < u.until);
+                if can {
+                    // Volta uma fila do catálogo: como todo play fora da tela Song Request.
+                    self.sr_leave_for_catalog();
+                    self.player.send(PlayerCmd::UndoQueue);
+                    self.toast("Fila anterior restaurada");
+                } else {
+                    self.toast("Nada para desfazer na fila");
+                }
+            }
+            Action::ToggleAudioInspector => self.inspector_open = !self.inspector_open,
+            Action::ToggleMono => {
+                let on = !self.settings.mono;
+                self.update_settings(|s| s.mono = on);
+                self.toast(if on { "Saída mono ligada" } else { "Saída mono desligada (estéreo)" });
+            }
+            Action::TogglePreservePitch => {
+                let on = !self.settings.preserve_pitch;
+                self.update_settings(|s| s.preserve_pitch = on);
+                self.toast(if on { "Velocidade com o tom preservado" } else { "Velocidade muda o tom (como uma fita)" });
+            }
+            Action::ExportQueue => {
+                let tracks: Vec<Track> = self.player.view().queue.items.clone();
+                self.export_list("Fila".to_owned(), tracks);
+            }
+            Action::SetBalance(b) => {
+                let b = b.clamp(-100, 100);
+                self.update_settings(|s| s.balance = b);
+                self.toast(format!("Balanço: {}", crate::models::balance_label(b)));
+            }
         }
     }
 
@@ -2615,7 +2728,10 @@ impl YtmApp {
     }
 
     /// Grava e propaga preferências novas; `false` = nada mudou.
-    fn commit_settings(&mut self, s: Settings) -> bool {
+    fn commit_settings(&mut self, mut s: Settings) -> bool {
+        // v2.0: o id do comando da música atual é da tarefa do Nightbot, nunca do
+        // rascunho (que pode ter sido aberto antes de o comando ser criado).
+        s.nightbot_now_command_id = self.settings.nightbot_now_command_id.clone();
         if s == self.settings {
             return false;
         }
@@ -2650,15 +2766,23 @@ impl YtmApp {
     fn palette_commands(&self) -> Vec<palette::Command> {
         let themes: Vec<(String, String)> = theme::available(&theme::themes_dir()).into_iter().map(|e| (e.id, e.name)).collect();
         let devices = self.palette.devices.clone().unwrap_or_default();
+        // Uma trava só do `PlayerView` (dois `view()` no mesmo literal = deadlock).
+        let (has_track, can_undo) = {
+            let v = self.player.view();
+            (v.current().is_some(), v.undo.as_ref().is_some_and(|u| Instant::now() < u.until))
+        };
         palette::commands(&palette::Ctx {
             settings: &self.settings,
             playlists: &self.playlists,
             devices: &devices,
             themes: &themes,
             speed: self.player.engine().speed(),
-            has_track: self.player.view().current().is_some(),
+            has_track,
             logged_in: self.logged_in,
             now_playing_open: self.np.open,
+            ducked: self.player.engine().ducked(),
+            can_undo,
+            inspector_open: self.inspector_open,
         })
     }
 
@@ -2818,11 +2942,17 @@ impl YtmApp {
                     if draft.audio_device != self.settings.audio_device {
                         self.player.engine().set_device(&self.settings.audio_device);
                     }
+                    if (draft.balance, draft.mono) != (self.settings.balance, self.settings.mono) {
+                        self.player.engine().set_channels(self.settings.balance_fraction(), self.settings.mono);
+                    }
                 }
                 self.dialog = None;
             }
             DialogAction::PreviewEq(eq) => self.player.engine().set_eq(eq),
             DialogAction::PreviewDevice(name) => self.player.engine().set_device(&name),
+            DialogAction::PreviewChannels { balance, mono } => {
+                self.player.engine().set_channels(balance.clamp(-100, 100) as f32 / 100.0, mono);
+            }
             DialogAction::SetAutostart(on) => {
                 #[cfg(windows)]
                 match os::shell::set_autostart(on) {
@@ -2897,21 +3027,28 @@ impl YtmApp {
                     Err(e) => self.toast(format!("Não foi possível duplicar o tema: {}", redact::error(&e))),
                 }
             }
+            // v2.0 (pendência da v1.7.1): `DELETE` + `VACUUM` e a remoção de arquivos
+            // rodavam na thread da UI (94 ms em NVMe, > 1 s em HDD com 200 MB de capas).
+            // Agora em `spawn_blocking`; uma limpeza por vez (o `Store` serializa o SQLite).
             DialogAction::ClearCoverCache => {
-                let freed = self.store.covers_clear();
-                if let Some(Dialog::Settings { storage, .. }) = &mut self.dialog {
-                    storage.covers_bytes = self.store.covers_bytes();
+                if !std::mem::replace(&mut self.cleaning, true) {
+                    self.toast("Limpando o cache de capas…");
+                    let store = self.store.clone();
+                    self.spawn(async move {
+                        let freed = tokio::task::spawn_blocking(move || store.covers_clear()).await.unwrap_or(0);
+                        AppMsg::Cleaned(format!("Cache de capas limpo ({:.0} MB liberados)", freed as f64 / 1_048_576.0))
+                    });
                 }
-                self.toast(format!("Cache de capas limpo ({:.0} MB liberados)", freed as f64 / 1_048_576.0));
             }
             DialogAction::RemoveUnpinnedOffline => {
-                let (n, freed) = self.offline.remove_unpinned();
-                let panel = self.storage_panel();
-                if let Some(Dialog::Settings { storage, .. }) = &mut self.dialog {
-                    *storage = panel;
+                if !std::mem::replace(&mut self.cleaning, true) {
+                    self.toast("Apagando as faixas avulsas…");
+                    let offline = self.offline.clone();
+                    self.spawn(async move {
+                        let (n, freed) = tokio::task::spawn_blocking(move || offline.remove_unpinned()).await.unwrap_or((0, 0));
+                        AppMsg::Cleaned(format!("{n} faixa(s) avulsa(s) apagada(s) ({:.0} MB liberados)", freed as f64 / 1_048_576.0))
+                    });
                 }
-                self.toast(format!("{n} faixa(s) avulsa(s) apagada(s) ({:.0} MB liberados)", freed as f64 / 1_048_576.0));
-                self.refresh_downloads_view();
             }
             DialogAction::OpenLogsFolder => open_folder(&paths::cache_dir()),
             DialogAction::CopyDiagnostics => {
@@ -2945,7 +3082,7 @@ impl YtmApp {
             }
             DialogAction::NightbotPaste(field) => self.paste_nightbot_field(field),
             DialogAction::NightbotPoolClear => self.handle_action(Action::NightbotPoolClear),
-            DialogAction::NightbotConnect { client_id, client_secret, redirect } => {
+            DialogAction::NightbotConnect { client_id, client_secret, redirect, scopes } => {
                 if let Some(Dialog::Settings { nightbot, .. }) = &mut self.dialog {
                     nightbot.busy = true;
                     nightbot.error = None;
@@ -2956,11 +3093,40 @@ impl YtmApp {
                 }
                 self.nightbot_task = Some(self.spawn(async move {
                     let mut secret = client_secret;
-                    let r = nightbot::oauth::connect(&api, &client_id, &secret, &redirect).await;
+                    let r = nightbot::oauth::connect(&api, &client_id, &secret, &redirect, &scopes).await;
                     zeroize::Zeroize::zeroize(&mut secret);
                     AppMsg::Nightbot(r)
                 }));
             }
+            DialogAction::NightbotReauthorize { scopes } => {
+                // v2.0: mesma conexão (Client ID/Secret/Redirect salvos com DPAPI), agora
+                // pedindo os escopos da música atual. O usuário vê e aprova no navegador.
+                if let Some(Dialog::Settings { nightbot, .. }) = &mut self.dialog {
+                    nightbot.busy = true;
+                    nightbot.error = None;
+                }
+                let api = self.nightbot_api.clone();
+                if let Some(t) = self.nightbot_task.take() {
+                    t.abort();
+                }
+                self.nightbot_task = Some(self.spawn(async move {
+                    let saved = tokio::task::spawn_blocking(nightbot::token::load).await.ok().flatten();
+                    let r = match saved {
+                        Some(a) => {
+                            let (id, redirect) = (a.client_id.clone(), a.redirect_uri.clone());
+                            let mut secret = a.client_secret.clone();
+                            drop(a);
+                            let r = nightbot::oauth::connect(&api, &id, &secret, &redirect, &scopes).await;
+                            zeroize::Zeroize::zeroize(&mut secret);
+                            r
+                        }
+                        None => Err(anyhow::anyhow!("conexão salva do Nightbot não encontrada: desconecte e conecte de novo")),
+                    };
+                    AppMsg::Nightbot(r)
+                }));
+            }
+            DialogAction::NightbotNowTest => self.nightbot.send(NbCmd::NowTest),
+            DialogAction::NightbotNowAdopt => self.nightbot.send(NbCmd::NowAdopt),
             DialogAction::NightbotCancel => {
                 // Abortar a tarefa derruba o listener loopback junto (porta liberada na hora).
                 if let Some(t) = self.nightbot_task.take() {
@@ -3192,14 +3358,78 @@ impl YtmApp {
         }
     }
 
+    /// v2.0: o aviso de fila substituída que ainda vale (e não foi fechado).
+    fn undo_offer(&self) -> Option<crate::audio::controller::UndoOffer> {
+        self.player.view().undo.clone().filter(|u| Instant::now() < u.until && u.seq != self.undo_dismissed)
+    }
+
+    /// v2.0: "Fila de N músicas substituída — Desfazer ✖" acima dos avisos, enquanto
+    /// o controlador guarda o retrato ([`crate::audio::controller::UNDO_TTL`]).
+    fn draw_undo_offer(&mut self, ctx: &egui::Context) -> Option<Action> {
+        let offer = self.undo_offer()?;
+        let mut out = None;
+        egui::Area::new(egui::Id::unique("undo-offer"))
+            .anchor(Align2::LEFT_BOTTOM, [16.0, -(player_bar::BAR_HEIGHT + 16.0)])
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::new().fill(theme::toast()).corner_radius(6).inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(undo_label(offer.tracks));
+                        ui.add_space(8.0);
+                        if widgets::pill(ui, UNDO_BUTTON, true).on_hover_text("Ctrl+Z").clicked() {
+                            out = Some(Action::UndoQueue);
+                        }
+                        let r = widgets::icon_button(ui, "✖", 12.0, true).on_hover_text("Fechar aviso");
+                        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Fechar aviso de fila substituída"));
+                        if r.clicked() {
+                            self.undo_dismissed = offer.seq;
+                        }
+                    });
+                });
+            });
+        ctx.request_repaint_after(offer.until.saturating_duration_since(Instant::now()) + Duration::from_millis(20));
+        out
+    }
+
+    /// v2.0: estado real do pipeline para o inspetor de áudio (só com ele aberto).
+    fn inspector_snapshot(&self) -> inspector::Snapshot {
+        let engine = self.player.engine();
+        let st = engine.status();
+        let (tech, has_track) = {
+            let v = self.player.view();
+            (v.tech.clone(), v.current().is_some())
+        };
+        let (out_rate, out_device) = engine.output_info();
+        // O que o motor aplica agora (inclui a prévia das Configurações abertas).
+        let (balance, mono) = engine.channels();
+        inspector::Snapshot {
+            has_track,
+            state: Some(st.state),
+            tech,
+            source: engine.source_info(st.track),
+            out_rate,
+            out_device,
+            buffered: engine.buffered(),
+            speed: engine.speed(),
+            preserve: engine.preserve_pitch(),
+            eq_on: self.settings.eq.enabled,
+            balance: (balance * 100.0).round() as i8,
+            mono,
+            duck: engine.ducked().then_some(self.settings.duck_percent),
+            fade: engine.fade_level(),
+        }
+    }
+
     fn draw_toasts(&mut self, ctx: &egui::Context) {
         const TTL: Duration = Duration::from_secs(5);
         self.toasts.retain(|(_, t)| t.elapsed() < TTL);
         if self.toasts.is_empty() {
             return;
         }
+        // v2.0: com o aviso de "Desfazer" visível, os outros sobem acima dele.
+        let lift = if self.undo_offer().is_some() { 52.0 } else { 0.0 };
         egui::Area::new(egui::Id::unique("toasts"))
-            .anchor(Align2::LEFT_BOTTOM, [16.0, -(player_bar::BAR_HEIGHT + 16.0)])
+            .anchor(Align2::LEFT_BOTTOM, [16.0, -(player_bar::BAR_HEIGHT + 16.0 + lift)])
             .order(egui::Order::Foreground)
             .interactable(false)
             .show(ctx, |ui| {
@@ -3242,6 +3472,7 @@ impl YtmApp {
             PlayerAction::ToggleMini => self.handle_action(Action::ToggleMini),
             PlayerAction::NowPlaying => self.handle_action(Action::NowPlaying(None)),
             PlayerAction::Speed(s) => self.handle_action(Action::SetSpeed(s)),
+            PlayerAction::ToggleDuck => self.handle_action(Action::ToggleDuck),
         }
     }
 
@@ -3264,6 +3495,15 @@ impl YtmApp {
         }
         if k.open_files && self.mini.is_none() {
             actions.push(Action::OpenLocalFiles);
+        }
+        if k.undo {
+            actions.push(Action::UndoQueue);
+        }
+        if k.duck {
+            actions.push(Action::ToggleDuck);
+        }
+        if k.inspector && self.mini.is_none() {
+            actions.push(Action::ToggleAudioInspector);
         }
         if let Some(step) = k.speed {
             let cur = self.player.engine().speed();
@@ -3710,6 +3950,7 @@ impl YtmApp {
                     d.remove::<bool>(egui::Id::unique(SHOTS_SETTINGS_SCROLL));
                     d.remove::<bool>(egui::Id::unique(SHOTS_SETTINGS_AUDIO));
                     d.remove::<bool>(egui::Id::unique(SHOTS_SETTINGS_SYSTEM));
+                    d.remove::<String>(egui::Id::unique(dialogs::SHOTS_SETTINGS_ANCHOR));
                 });
                 // Prévia do destaque (só no tema padrão do roteiro) volta ao preset.
                 if matches!(&self.dialog, Some(Dialog::Settings { draft, .. }) if !draft.accent.is_empty()) {
@@ -3718,6 +3959,37 @@ impl YtmApp {
                 self.app_update = None;
                 self.update_state = dialogs::UpdateFlow::Idle;
                 self.dialog = None;
+                None
+            }
+            ShotStep::Duck(on) => (on != self.player.engine().ducked()).then_some(Action::ToggleDuck),
+            ShotStep::Inspector(on) => (on != self.inspector_open).then_some(Action::ToggleAudioInspector),
+            ShotStep::SettingsAnchor(title) => {
+                ctx.data_mut(|d| d.insert_temp(egui::Id::unique(dialogs::SHOTS_SETTINGS_ANCHOR), title.to_owned()));
+                None
+            }
+            ShotStep::NightbotNowDemo => {
+                use crate::nightbot::now_command::{NowState, NowStatus};
+                if let Some(Dialog::Settings { draft, nightbot, .. }) = &mut self.dialog {
+                    nightbot.user = Some("CanalDeDemonstracao".into());
+                    draft.nightbot_now_command = true;
+                    draft.nightbot_announce = true;
+                }
+                // 2.0.0: guardado à parte — o painel recebe o estado real da tarefa do
+                // Nightbot a cada quadro e apagava o de demonstração antes da captura.
+                let demo = NowStatus {
+                    command: NowState::Synced { text: "Tocando agora: Queen — Bohemian Rhapsody (pedido por @fã) https://youtu.be/fJ9rUzIMcZQ".into(), at: Instant::now() },
+                    announce: NowState::NeedsScope(crate::nightbot::api::CHANNEL_SEND_SCOPE),
+                    ..Default::default()
+                };
+                ctx.data_mut(|d| d.insert_temp(egui::Id::unique(SHOTS_NOW_DEMO), demo));
+                None
+            }
+            ShotStep::ClearToasts => {
+                self.toasts.clear();
+                None
+            }
+            ShotStep::Zoom(z) => {
+                ctx.set_zoom_factor(z);
                 None
             }
             ShotStep::Mini(on) => (on != self.mini.is_some()).then_some(Action::ToggleMini),
@@ -4141,6 +4413,21 @@ pub fn banner(root: &mut egui::Ui, id: &str, text: &str, buttons: &[&str], dismi
     click
 }
 
+/// v2.0: textos do aviso de fila substituída e do Modo Falar.
+pub const UNDO_BUTTON: &str = "Desfazer";
+
+pub fn undo_label(tracks: usize) -> String {
+    format!("Fila de {tracks} músicas substituída")
+}
+
+pub fn duck_toast(on: bool, percent: u8) -> String {
+    if on {
+        format!("Modo Falar: música a {percent}% (T ou 🎤 para voltar)")
+    } else {
+        "Modo Falar desligado: volume normal".to_owned()
+    }
+}
+
 pub const SESSION_EXPIRED: &str =
     "Sua sessão do YouTube Music expirou. A reprodução continua; renove o login para voltar a sincronizar a biblioteca.";
 pub const RENEW_LOGIN: &str = "Renovar login";
@@ -4175,6 +4462,11 @@ pub struct Shortcuts {
     pub open_files: bool,
     /// v1.6: Shift+. / Shift+, (> e <): velocidade um passo acima/abaixo.
     pub speed: Option<i8>,
+    /// v2.0: Ctrl+Z desfaz a última substituição da fila (fora de campos de texto).
+    pub undo: bool,
+    /// v2.0: T liga/desliga o Modo Falar; I abre/fecha o inspetor de áudio.
+    pub duck: bool,
+    pub inspector: bool,
 }
 
 /// Passo das setas ↑/↓ no volume.
@@ -4205,6 +4497,9 @@ impl Shortcuts {
             escape: plain && i.key_pressed(Key::Escape),
             open_files: m.command && !m.shift && i.key_pressed(Key::O),
             speed: None,
+            undo: m.command && !m.shift && !m.alt && i.key_pressed(Key::Z),
+            duck: plain && i.key_pressed(Key::T),
+            inspector: plain && i.key_pressed(Key::I),
         };
         // Shift+. / Shift+, pela tecla física (no ABNT2 e no US viram > e <).
         for e in &i.events {
@@ -4241,6 +4536,10 @@ fn f_sync(draft: &mut Settings, s: &Settings) {
     draft.theme = s.theme.clone();
     draft.follow_system_theme = s.follow_system_theme;
     draft.visualizer = s.visualizer;
+    // v2.0: paleta também mexe em canais e na preservação do tom.
+    draft.balance = s.balance;
+    draft.mono = s.mono;
+    draft.preserve_pitch = s.preserve_pitch;
 }
 
 /// v1.6: aviso sobre a janela enquanto arquivos são arrastados sobre ela.
@@ -4460,6 +4759,7 @@ impl eframe::App for YtmApp {
                     speed,
                     now_playing: self.np.open,
                     viz: self.analyzer.as_ref().map(|a| a.levels.as_slice()),
+                    ducked: self.player.engine().ducked(),
                 };
                 player_action = player_bar::show(ui, &bar, &status, &mut self.player_ui, &mut self.thumbs);
             });
@@ -4555,15 +4855,18 @@ impl eframe::App for YtmApp {
         }
 
         let login_action = login::show(ctx, &mut self.login, self.tools.ytdlp.is_some());
-        let (pool, test) = {
+        let (pool, test, now) = {
             let nb = self.nb_status();
-            (nb.pool, nb.test)
+            // `--shots`: a situação de demonstração fica no lugar da real.
+            let demo = ctx.data(|d| d.get_temp::<crate::nightbot::now_command::NowStatus>(egui::Id::unique(SHOTS_NOW_DEMO)));
+            (nb.pool, nb.test, demo.unwrap_or(nb.now))
         };
         let (flow, package) = (self.update_flow(), self.update_package_size());
         match &mut self.dialog {
             Some(Dialog::Settings { nightbot, about, .. }) => {
                 nightbot.pool = pool;
                 nightbot.test = test;
+                nightbot.now = now;
                 about.flow = flow;
                 about.package = package;
             }
@@ -4579,6 +4882,12 @@ impl eframe::App for YtmApp {
         };
         if let Some(a) = palette::show(ctx, &mut self.palette) {
             actions.push(a);
+        }
+        if let Some(a) = self.draw_undo_offer(ctx) {
+            actions.push(a);
+        }
+        if self.inspector_open && inspector::show(ctx, &self.inspector_snapshot()) {
+            self.inspector_open = false;
         }
         self.draw_toasts(ctx);
 

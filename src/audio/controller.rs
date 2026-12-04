@@ -58,6 +58,141 @@ const PREWARM_MAX: usize = 2;
 const PREFETCH_TTL: Duration = Duration::from_secs(600);
 const PREFETCH_CAP: usize = 8;
 
+/// v2.0: fade-out antes de o timer de desligamento pausar (num horário ou no fim
+/// da faixa). Cancelar/adiar o timer volta o volume em [`SLEEP_FADE_UNDO_SECS`].
+pub const SLEEP_FADE: Duration = Duration::from_secs(8);
+const SLEEP_FADE_UNDO_SECS: f32 = 0.6;
+
+/// v2.0: "Desfazer" depois de um clique substituir a fila (álbum, música, playlist,
+/// rádio): o estado anterior fica guardado por este tempo (um nível só).
+pub const UNDO_TTL: Duration = Duration::from_secs(20);
+/// Fila anterior maior que isto não é guardada (memória com limite claro).
+const UNDO_MAX_TRACKS: usize = 5000;
+
+/// v2.0 (inspetor de áudio): de onde a faixa veio e como foi preparada. Só fatos
+/// que o app conhece — nunca URL, caminho, cookie ou token.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TechInfo {
+    pub origin: Origin,
+    /// itag do YouTube do formato tocado (lido da URL do stream, que não é guardada).
+    pub itag: Option<u32>,
+    /// Contêiner (`webm`, `m4a`, `flac`, `mp3`…).
+    pub container: Option<String>,
+    /// Taxa média do arquivo (kbps): tamanho × 8 ÷ duração.
+    pub bitrate_kbps: Option<u32>,
+    /// Loudness integrada usada na normalização (LUFS) e de onde ela veio.
+    pub loudness: Option<f32>,
+    pub loudness_source: &'static str,
+    /// Ganho de normalização aplicado (dB; 0 = nenhum).
+    pub gain_db: f32,
+    pub normalize: bool,
+}
+
+/// Origem do áudio da faixa.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Origin {
+    #[default]
+    Streaming,
+    /// Plano B: AAC-LC (itag 140) porque o formato escolhido não abriu.
+    Fallback,
+    Offline,
+    PcFile,
+}
+
+impl Origin {
+    pub fn label(self) -> &'static str {
+        match self {
+            Origin::Streaming => "Streaming",
+            Origin::Fallback => "Streaming (plano B AAC-LC)",
+            Origin::Offline => "Download offline",
+            Origin::PcFile => "Arquivo do PC",
+        }
+    }
+}
+
+/// itag e taxa média (kbps) de uma URL de stream do googlevideo (`itag`, `clen`,
+/// `dur`). Só os números saem daqui; a URL assinada nunca é guardada nem registrada.
+pub fn stream_facts(url: &str) -> (Option<u32>, Option<u32>) {
+    let Ok(u) = reqwest::Url::parse(url) else { return (None, None) };
+    let (mut itag, mut clen, mut dur) = (None, None, None);
+    for (k, v) in u.query_pairs() {
+        match k.as_ref() {
+            "itag" => itag = v.parse::<u32>().ok().filter(|n| *n > 0 && *n < 10_000),
+            "clen" => clen = v.parse::<u64>().ok(),
+            "dur" => dur = v.parse::<f64>().ok().filter(|d| d.is_finite() && *d > 0.0),
+            _ => {}
+        }
+    }
+    (itag, kbps(clen, dur))
+}
+
+/// Tamanho (bytes) e duração (s) → kbps; nada se faltar um dos dois.
+fn kbps(bytes: Option<u64>, secs: Option<f64>) -> Option<u32> {
+    let (b, s) = (bytes?, secs?);
+    (b > 0 && s >= 1.0).then(|| (b as f64 * 8.0 / s / 1000.0).round().min(100_000.0) as u32)
+}
+
+/// Extensão do arquivo como contêiner (minúscula, curta).
+fn extension_of(path: &std::path::Path) -> Option<String> {
+    path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).filter(|e| e.len() <= 8)
+}
+
+/// Ganho linear → dB (0 para ganho unitário ou inválido).
+fn gain_db(g: f32) -> f32 {
+    if g.is_finite() && g > 0.0 {
+        20.0 * g.log10()
+    } else {
+        0.0
+    }
+}
+
+/// Fila guardada para o "Desfazer" (sem pedidos do Song Request).
+struct UndoSnapshot {
+    queue: Queue,
+    playlist_id: Option<String>,
+    position: Duration,
+    playing: bool,
+    continuation: Option<String>,
+    list_continuation: Option<String>,
+    rest: Option<Continuation>,
+    collection_shuffle: bool,
+    automix: Option<PlayTarget>,
+    automix_from: Option<String>,
+    at: Instant,
+}
+
+/// Aviso de fila substituída que a UI mostra com "Desfazer".
+#[derive(Debug, Clone, PartialEq)]
+pub struct UndoOffer {
+    /// Muda a cada substituição (a UI mostra um aviso novo por número).
+    pub seq: u64,
+    /// Faixas da fila anterior.
+    pub tracks: usize,
+    pub until: Instant,
+}
+
+/// Fila sem os itens do Song Request (pedidos do chat, pool, reserva): eles são do
+/// provedor, já podem ter sido concluídos no serviço e nunca voltam por um "Desfazer".
+/// A atual, se era um pedido, dá lugar à faixa seguinte da fila normal (do início).
+/// Devolve a fila limpa e se a atual foi trocada; `None` se não sobra nada.
+fn strip_requests(q: &Queue) -> Option<(Queue, bool)> {
+    let mut out = q.clone();
+    let cur = q.index;
+    let kept: Vec<usize> = (0..q.items.len()).filter(|&i| q.items[i].request.is_none()).collect();
+    if kept.is_empty() {
+        return None;
+    }
+    let (index, moved) = match cur {
+        Some(c) if q.items.get(c).is_some_and(|t| t.request.is_none()) => (kept.iter().position(|&i| i == c), false),
+        Some(c) => (kept.iter().position(|&i| i > c).or(Some(kept.len() - 1)), true),
+        None => (None, false),
+    };
+    let items: Vec<Track> = kept.iter().map(|&i| q.items[i].clone()).collect();
+    let unshuffled = q.unshuffled().map(|u| u.iter().filter(|t| t.request.is_none()).cloned().collect::<Vec<_>>());
+    out.restore(items, index, unshuffled, q.repeat);
+    Some((out, moved))
+}
+
 /// Timer de desligamento: pausa num horário ou ao fim da faixa atual.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SleepTimer {
@@ -245,6 +380,9 @@ pub enum PlayerCmd {
     /// pendentes, que o próximo ciclo do Nightbot repõe) e começa já. Troca manual:
     /// a faixa interrompida não gera `Finished`.
     PlayRequest(Box<Track>),
+    /// v2.0: volta a fila substituída pelo último clique ([`UNDO_TTL`]); a UI
+    /// chama `sr_leave_for_catalog` antes, como em toda reprodução do catálogo.
+    UndoQueue,
     /// Pré-resolução especulativa (só a URL, sem baixar) das primeiras faixas de
     /// um álbum/playlist aberto: o clique em "Reproduzir" não espera o yt-dlp.
     Prewarm(Vec<String>),
@@ -293,6 +431,10 @@ pub struct PlayerView {
     /// Espelho do controle de volume da UI (0..1), gravado com a fila.
     pub volume: f32,
     pub muted: bool,
+    /// v2.0: ficha técnica da faixa atual (inspetor de áudio).
+    pub tech: Option<TechInfo>,
+    /// v2.0: fila substituída há pouco que ainda pode ser desfeita.
+    pub undo: Option<UndoOffer>,
 }
 
 impl PlayerView {
@@ -312,6 +454,7 @@ struct Prepared {
     gain: f32,
     meta: Option<PlayerMeta>,
     local: bool,
+    tech: TechInfo,
 }
 
 enum Msg {
@@ -383,6 +526,8 @@ impl PlayerHandle {
         engine.set_eq(settings.eq);
         engine.set_reconnect(settings.reconnect_secs);
         engine.set_pause_on_device_loss(settings.pause_on_device_loss);
+        engine.set_channels(settings.balance_fraction(), settings.mono);
+        engine.set_preserve_pitch(settings.preserve_pitch);
         let (tx, rx) = unbounded_channel();
         let view = Arc::new(Mutex::new(PlayerView::default()));
         let (events, _) = broadcast::channel(32);
@@ -426,6 +571,10 @@ impl PlayerHandle {
             radio_seeded: None,
             prewarm_task: None,
             prefetched: HashMap::new(),
+            techs: HashMap::new(),
+            undo: None,
+            undo_seq: 0,
+            sleep_fading: false,
             #[cfg(test)]
             fetches: Vec::new(),
         };
@@ -485,6 +634,9 @@ struct PreloadSlot {
     /// gapless/crossfade zerava o selo "Offline" e a "Próxima" com a pré-carga
     /// pronta herdava o selo da faixa anterior.
     local: bool,
+    /// 2.0.0: duração conhecida da faixa pré-carregada (a "Próxima" pelo caminho
+    /// rápido a publica na hora, em vez de manter a da anterior).
+    hint: Option<Duration>,
 }
 
 /// Reprodução em andamento para `stats/playback` e `stats/watchtime`.
@@ -558,6 +710,13 @@ struct Ctl {
     prewarm_task: Option<tokio::task::AbortHandle>,
     /// `player` (normalização/telemetria) já buscado pela pré-resolução, por videoId.
     prefetched: HashMap<String, (PlayerMeta, Instant)>,
+    /// v2.0: ficha técnica por slot (atual e pré-carga), publicada quando ele começa.
+    techs: HashMap<u64, TechInfo>,
+    /// v2.0: fila anterior à última substituição ("Desfazer").
+    undo: Option<Box<UndoSnapshot>>,
+    undo_seq: u64,
+    /// v2.0: o fade do timer de desligamento está em andamento.
+    sleep_fading: bool,
     /// Buscas de fila pedidas à API, em ordem (os testes não rodam as tarefas).
     #[cfg(test)]
     fetches: Vec<String>,
@@ -601,6 +760,13 @@ impl Ctl {
                 return true;
             }
         }
+        self.sleep_fade();
+        let undo_expired = self.view().undo.as_ref().is_some_and(|u| Instant::now() >= u.until);
+        if undo_expired {
+            self.undo = None;
+            self.view().undo = None;
+            return true;
+        }
         if self.current.is_some() && self.engine.status().state == PlaybackState::Playing {
             if self.preload.is_none() {
                 self.preload_next();
@@ -610,9 +776,43 @@ impl Ctl {
         false
     }
 
+    /// v2.0: o timer está a menos de [`SLEEP_FADE`] de pausar → fade-out até lá
+    /// (no tempo real: com velocidade 2×, o fim da faixa chega na metade do tempo).
+    /// Timer cancelado, adiado ou seek para trás → o volume volta.
+    fn sleep_fade(&mut self) {
+        let left = match self.sleep {
+            Some(SleepTimer::At(at)) => Some(at.saturating_duration_since(Instant::now())),
+            Some(SleepTimer::EndOfTrack) => {
+                let st = self.engine.status();
+                let playing = self.current.is_some_and(|c| c.id == st.track) && st.state == PlaybackState::Playing;
+                let speed = self.engine.speed().max(0.1) as f64;
+                st.duration
+                    .filter(|_| playing)
+                    .map(|d| Duration::from_secs_f64(d.saturating_sub(st.position).as_secs_f64() / speed))
+            }
+            None => None,
+        };
+        match left.filter(|l| *l <= SLEEP_FADE) {
+            Some(l) if !self.sleep_fading => {
+                self.sleep_fading = true;
+                self.engine.fade_to(0.0, l.as_secs_f32().max(0.05));
+            }
+            None if self.sleep_fading => {
+                self.sleep_fading = false;
+                self.engine.fade_to(1.0, SLEEP_FADE_UNDO_SECS);
+            }
+            _ => {}
+        }
+    }
+
     fn set_sleep(&mut self, t: Option<SleepTimer>) {
         self.sleep = t;
         self.view().sleep = t;
+        if t.is_none() && self.sleep_fading {
+            // Timer cumprido (já pausou/parou: a volta é imediata, nada soa) ou cancelado.
+            self.sleep_fading = false;
+            self.engine.fade_to(1.0, SLEEP_FADE_UNDO_SECS);
+        }
         if t == Some(SleepTimer::EndOfTrack) {
             // Sem transição gapless: a faixa termina e o player para.
             self.reset_preload();
@@ -643,10 +843,26 @@ impl Ctl {
         let resolver = self.resolver.clone();
         let session = self.api.session();
         let quality = self.settings.quality;
+        // 2.0.0: e o loudness dela (sem ele, a "Próxima" manual antes da pré-carga
+        // esperava a ida ao `player` com a URL já pronta).
+        let want_lufs = self.settings.normalize && self.resolver.known_loudness(&track.video_id).is_none() && !self.prefetched.contains_key(&track.video_id);
+        let (api, tx) = (self.api.clone(), self.tx.clone());
         tokio::spawn(async move {
-            match resolver.resolve(&track.video_id, quality, session.as_deref()).await {
+            let meta = async {
+                if want_lufs {
+                    tokio::time::timeout(META_TIMEOUT * 2, api.player_meta(&track.video_id)).await.ok().and_then(Result::ok)
+                } else {
+                    None
+                }
+            };
+            let (resolved, meta) = tokio::join!(resolver.resolve(&track.video_id, quality, session.as_deref()), meta);
+            match resolved {
                 Ok(_) => tracing::debug!("URL da próxima aquecida"),
                 Err(e) => tracing::debug!("aquecimento da próxima: {}", redact::error(&e)),
+            }
+            if let Some(meta) = meta {
+                resolver.remember_loudness(&track.video_id, meta.loudness_lufs);
+                let _ = tx.send(Msg::Prefetched { video_id: track.video_id.clone(), meta });
             }
         });
     }
@@ -818,6 +1034,12 @@ impl Ctl {
                 self.engine.set_eq(s.eq);
                 self.engine.set_reconnect(s.reconnect_secs);
                 self.engine.set_pause_on_device_loss(s.pause_on_device_loss);
+                self.engine.set_channels(s.balance_fraction(), s.mono);
+                self.engine.set_preserve_pitch(s.preserve_pitch);
+                if self.engine.ducked() {
+                    // "Modo Falar" ligado com outra porcentagem: vale já.
+                    self.engine.set_duck(Some(s.duck_factor()));
+                }
                 let autoplay_on = s.autoplay && !self.settings.autoplay;
                 if s.crossfade_secs != self.settings.crossfade_secs || s.crossfade_playlists != self.settings.crossfade_playlists {
                     // A pré-carga já pedida leva o crossfade antigo: refaz.
@@ -865,9 +1087,14 @@ impl Ctl {
                 let pos = st.position.as_millis() as i64 + ms;
                 let max = st.duration.map_or(i64::MAX, |d| d.as_millis() as i64 - 500).max(0);
                 self.engine.seek(Duration::from_millis(pos.clamp(0, max) as u64));
+                self.sleep_fade();
             }
-            PlayerCmd::SeekTo(pos) => self.engine.seek(pos),
+            PlayerCmd::SeekTo(pos) => {
+                self.engine.seek(pos);
+                self.sleep_fade();
+            }
             PlayerCmd::Restore(saved) => self.restore(*saved),
+            PlayerCmd::UndoQueue => self.undo_queue(),
             PlayerCmd::Sleep(t) => self.set_sleep(t),
             PlayerCmd::Requests(reqs) => self.set_requests(reqs),
             PlayerCmd::PlayRequest(t) => self.play_request(*t),
@@ -882,10 +1109,13 @@ impl Ctl {
             t.abort();
         }
         let quality = self.settings.quality;
+        // 2.0.0: com a URL em cache mas o loudness desconhecido (normalização ligada), o
+        // clique ainda esperaria o `player`: entra também.
+        let need_lufs = |v: &str| self.settings.normalize && self.resolver.known_loudness(v).is_none() && !self.prefetched.contains_key(v);
         let ids: Vec<String> = ids
             .into_iter()
             .filter(|v| crate::util::validate::is_video_id(v))
-            .filter(|v| !self.offline.is_downloaded(v) && !self.resolver.is_cached(v, quality))
+            .filter(|v| !self.offline.is_downloaded(v) && (!self.resolver.is_cached(v, quality) || need_lufs(v)))
             .take(PREWARM_MAX)
             .collect();
         if ids.is_empty() {
@@ -914,6 +1144,7 @@ impl Ctl {
                     Err(e) => tracing::debug!("pré-resolução especulativa: {}", redact::error(&e)),
                 }
                 if let Some(meta) = meta {
+                    resolver.remember_loudness(&id, meta.loudness_lufs);
                     let _ = tx.send(Msg::Prefetched { video_id: id, meta });
                 }
             }
@@ -1046,6 +1277,9 @@ impl Ctl {
 
     fn play_item(&mut self, item: MediaItem) {
         let target = item.play.clone().unwrap_or_default();
+        if Track::from_item(&item).is_some() || target.playlist_id.is_some() {
+            self.save_undo();
+        }
         if let Some(track) = Track::from_item(&item) {
             self.new_queue();
             let epoch = self.queue_epoch;
@@ -1080,6 +1314,7 @@ impl Ctl {
         if !t.is_some() {
             return;
         }
+        self.save_undo();
         self.new_queue();
         let epoch = self.queue_epoch;
         self.engine.stop();
@@ -1096,6 +1331,7 @@ impl Ctl {
         if tracks.is_empty() {
             return;
         }
+        self.save_undo();
         self.new_queue();
         self.automix_from = playlist_id.filter(|p| !p.is_empty());
         self.collection_shuffle = shuffle;
@@ -1113,6 +1349,98 @@ impl Ctl {
         }
         let idx = self.view().queue.index.unwrap_or(0);
         self.play_index(idx);
+    }
+
+    /// v2.0: guarda a fila atual antes de um clique substituí-la (um nível; sem
+    /// pedidos do Song Request). Só vale a pena com 2+ faixas da fila normal.
+    fn save_undo(&mut self) {
+        let snap = {
+            let v = self.view();
+            if v.queue.len() > UNDO_MAX_TRACKS {
+                None
+            } else {
+                strip_requests(&v.queue).filter(|(q, _)| q.len() >= 2).map(|(queue, moved)| (queue, moved, v.playlist_id.clone()))
+            }
+        };
+        let Some((queue, moved, playlist_id)) = snap else {
+            self.undo = None;
+            self.view().undo = None;
+            return;
+        };
+        let st = self.engine.status();
+        let on_current = self.current.is_some_and(|c| c.id == st.track);
+        // Era um pedido tocando: a fila volta na faixa seguinte, do começo.
+        let position = if moved || !on_current { self.view().resume_at.filter(|_| !moved).unwrap_or_default() } else { st.position };
+        let playing = (on_current && matches!(st.state, PlaybackState::Playing | PlaybackState::Buffering | PlaybackState::Loading))
+            || self.loading.is_some();
+        let tracks = queue.len();
+        self.undo = Some(Box::new(UndoSnapshot {
+            queue,
+            playlist_id,
+            position,
+            playing,
+            continuation: self.continuation.clone(),
+            list_continuation: self.list_continuation.clone(),
+            rest: self.rest.clone(),
+            collection_shuffle: self.collection_shuffle,
+            automix: self.automix.clone(),
+            automix_from: self.automix_from.clone(),
+            at: Instant::now(),
+        }));
+        self.undo_seq += 1;
+        self.view().undo = Some(UndoOffer { seq: self.undo_seq, tracks, until: Instant::now() + UNDO_TTL });
+    }
+
+    /// v2.0: volta a fila guardada por [`Self::save_undo`]: mesmas faixas, ordem,
+    /// aleatório/repetir, origem e continuações; tocando = retoma na posição,
+    /// pausada/parada = fica parada nela (como a fila restaurada ao abrir o app).
+    /// Pedidos já concluídos no Nightbot nunca voltam (não estão no retrato).
+    fn undo_queue(&mut self) {
+        let Some(s) = self.undo.take().filter(|s| s.at.elapsed() < UNDO_TTL) else {
+            self.view().undo = None;
+            return;
+        };
+        self.new_queue();
+        self.ended = false;
+        self.pending_seek = None;
+        if let Some(t) = self.resolve_task.take() {
+            t.abort();
+        }
+        self.loading = None;
+        let index = s.queue.index;
+        {
+            let mut v = self.view();
+            v.queue = s.queue;
+            v.playlist_id = s.playlist_id;
+            v.loading = false;
+            v.undo = None;
+            v.resume_at = None;
+        }
+        self.continuation = s.continuation;
+        self.list_continuation = s.list_continuation;
+        self.rest = s.rest;
+        self.collection_shuffle = s.collection_shuffle;
+        self.automix = s.automix;
+        self.automix_from = s.automix_from;
+        let Some(i) = index else {
+            self.engine.stop();
+            return;
+        };
+        if s.playing {
+            self.play_index(i);
+            if let Some(l) = self.loading.filter(|_| s.position >= Duration::from_secs(1)) {
+                self.pending_seek = Some((l.id, s.position));
+            }
+        } else {
+            // A fila nova tocava: para (sem `Finished`, como toda troca manual).
+            let was_playing = self.engine.status().state != PlaybackState::Stopped;
+            self.engine.stop();
+            self.view().resume_at = (s.position >= Duration::from_secs(1)).then_some(s.position);
+            if was_playing {
+                let _ = self.events.send(PlayerEvent::Stopped);
+            }
+        }
+        tracing::info!("fila anterior restaurada (Desfazer)");
     }
 
     fn insert_track(&mut self, track: Track, next: bool) {
@@ -1536,6 +1864,7 @@ impl Ctl {
     }
 
     fn play_index(&mut self, idx: usize) {
+        super::trace::mark("clique");
         let Some(track) = self.view().queue.items.get(idx).cloned() else { return };
         self.ended = false;
         self.view().resume_at = None;
@@ -1554,9 +1883,9 @@ impl Ctl {
         // Caminho rápido: a faixa já está pré-carregada (download em andamento).
         if let Some(p) = &self.preload {
             if p.idx == idx && p.ready {
-                let (id, local) = (p.id, p.local);
+                let (id, local, hint) = (p.id, p.local, p.hint);
                 self.preload = None;
-                self.engine.play_preloaded(id);
+                self.engine.play_preloaded(id, hint);
                 self.current = Some(Slot { id, idx });
                 self.loading = None;
                 {
@@ -1565,6 +1894,9 @@ impl Ctl {
                     v.loading = false;
                     v.local = local;
                 }
+                // 2.0.0: o `Started` desta faixa chega com a pré-carga já zerada e não
+                // publica nada: sem isto o inspetor ficava com a ficha da anterior.
+                self.publish_tech(id);
                 self.announce(idx);
                 self.preload_next();
                 return;
@@ -1599,16 +1931,35 @@ impl Ctl {
             .filter(|(_, at)| at.elapsed() < PREFETCH_TTL)
             .map(|(m, _)| m);
         let task = tokio::spawn(async move {
+            super::trace::mark("resolve");
             let video_id = track.video_id.clone();
-            // 0) v1.6: arquivo do PC (aberto/arrastado). Sem rede, sem `player`, sem
-            // normalização (não há LUFS do YouTube para ele).
+            // 0) v1.6: arquivo do PC (aberto/arrastado). Sem rede, sem `player`.
+            // v2.0: normalização pelas tags ReplayGain/R128 do próprio arquivo (antes
+            // tocava sempre com ganho 1,0); sem tags, sem ajuste.
             if let Some(path) = track.local_path.as_deref() {
                 let path = std::path::PathBuf::from(path);
-                let result = tokio::task::spawn_blocking(move || super::local::check_playable(&path))
-                    .await
-                    .map_err(anyhow::Error::from)
-                    .and_then(|r| r)
-                    .map(|path| Prepared { source: MediaSource::File(path), duration: track.duration, gain: 1.0, meta: None, local: true });
+                let normalize = settings.normalize;
+                let duration = track.duration;
+                let result = tokio::task::spawn_blocking(move || {
+                    let path = super::local::check_playable(&path)?;
+                    let loud = super::decoder::guarded("ler ReplayGain", || Ok(super::replaygain::read(&path))).ok().flatten();
+                    let gain = super::replaygain::gain_for(loud, normalize);
+                    let size = std::fs::metadata(&path).ok().map(|m| m.len());
+                    let tech = TechInfo {
+                        origin: Origin::PcFile,
+                        itag: None,
+                        container: extension_of(&path),
+                        bitrate_kbps: kbps(size, duration.map(|d| d.as_secs_f64())),
+                        loudness: loud.map(|l| l.lufs),
+                        loudness_source: loud.map_or("sem tags de loudness", |l| l.scheme.label()),
+                        gain_db: gain_db(gain),
+                        normalize,
+                    };
+                    Ok(Prepared { source: MediaSource::File(path), duration, gain, meta: None, local: true, tech })
+                })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r);
                 let _ = tx.send(Msg::Resolved { id, idx, preload, video_id, result });
                 return;
             }
@@ -1616,13 +1967,19 @@ impl Ctl {
             // v1.8.0: no plano B (o arquivo baixado não abriu) vai direto ao stream
             // AAC-LC — antes o "plano B" abria o mesmo arquivo de novo.
             if let Some((path, lufs)) = offline.local_file(&video_id).filter(|_| !fallback) {
-                let result = Ok(Prepared {
-                    source: MediaSource::File(path),
-                    duration: track.duration,
-                    gain: normalization_gain(lufs, settings.normalize),
-                    meta: None,
-                    local: true,
-                });
+                let gain = normalization_gain(lufs, settings.normalize);
+                let size = std::fs::metadata(&path).ok().map(|m| m.len());
+                let tech = TechInfo {
+                    origin: Origin::Offline,
+                    itag: None,
+                    container: extension_of(&path),
+                    bitrate_kbps: kbps(size, track.duration.map(|d| d.as_secs_f64())),
+                    loudness: lufs,
+                    loudness_source: if lufs.is_some() { "YouTube (salva no download)" } else { "sem dados de loudness" },
+                    gain_db: gain_db(gain),
+                    normalize: settings.normalize,
+                };
+                let result = Ok(Prepared { source: MediaSource::File(path), duration: track.duration, gain, meta: None, local: true, tech });
                 let _ = tx.send(Msg::Resolved { id, idx, preload, video_id: video_id.clone(), result });
                 if settings.report_history && api.logged_in() {
                     if let Ok(meta) = api.player_meta(&video_id).await {
@@ -1632,38 +1989,73 @@ impl Ctl {
                 return;
             }
             // 2) Stream: yt-dlp (ou cache) e `player` em paralelo.
+            // 2.0.0: o `player` só segura o som quando o ganho depende dele — normalização
+            // ligada e loudness ainda desconhecido. Pré-buscado ou guardado no SQLite
+            // (`Resolver::known_loudness`), a URL em cache toca na hora e os metadados da
+            // telemetria do histórico chegam depois (`Msg::Meta`). Antes, com a URL já
+            // pronta, o som esperava ~210 ms pela ida ao `player` (medido em 04/12/2026).
             let session = api.session();
-            let meta_fut = async {
-                if !want_meta {
-                    return None;
-                }
-                if prefetched.is_some() {
-                    return prefetched;
-                }
-                match tokio::time::timeout(META_TIMEOUT, api.player_meta(&video_id)).await {
-                    Ok(Ok(m)) => Some(m),
-                    Ok(Err(e)) => {
-                        tracing::debug!("player {video_id}: {}", redact::error(&e));
-                        None
+            let known = prefetched.as_ref().map(|m| m.loudness_lufs).or_else(|| resolver.known_loudness(&video_id));
+            let wait_meta = want_meta && prefetched.is_none() && settings.normalize && known.is_none();
+            let fetch_meta = {
+                let (api, resolver, video_id) = (api.clone(), resolver.clone(), video_id.clone());
+                async move {
+                    let r = tokio::time::timeout(META_TIMEOUT, api.player_meta(&video_id)).await;
+                    super::trace::mark("meta");
+                    match r {
+                        Ok(Ok(m)) => {
+                            resolver.remember_loudness(&video_id, m.loudness_lufs);
+                            Some(m)
+                        }
+                        Ok(Err(e)) => {
+                            tracing::debug!("player {video_id}: {}", redact::error(&e));
+                            None
+                        }
+                        Err(_) => None,
                     }
-                    Err(_) => None,
                 }
             };
             let resolve = async {
-                if fallback {
+                let r = if fallback {
                     tracing::info!("{video_id}: tocando pelo plano B (AAC-LC 140)");
                     resolver.resolve_fallback(&video_id, session.as_deref()).await
                 } else {
                     resolver.resolve(&video_id, settings.quality, session.as_deref()).await
-                }
+                };
+                super::trace::mark("url");
+                r
             };
-            let (resolved, meta) = tokio::join!(resolve, meta_fut);
-            let result = resolved.map(|r| Prepared {
-                gain: normalization_gain(meta.as_ref().and_then(|m| m.loudness_lufs), settings.normalize),
-                source: MediaSource::Url(r.url),
-                duration: r.duration,
-                meta,
-                local: false,
+            let (resolved, meta, lufs) = if wait_meta {
+                let (r, m) = tokio::join!(resolve, fetch_meta);
+                let lufs = m.as_ref().and_then(|m| m.loudness_lufs);
+                (r, m, lufs)
+            } else {
+                let r = resolve.await;
+                if want_meta && prefetched.is_none() {
+                    // Telemetria do histórico (com login) sem segurar o som.
+                    let tx = tx.clone();
+                    tokio::spawn(async move {
+                        if let Some(meta) = fetch_meta.await {
+                            let _ = tx.send(Msg::Meta { id, meta });
+                        }
+                    });
+                }
+                (r, prefetched, known.flatten())
+            };
+            let result = resolved.map(|r| {
+                let gain = normalization_gain(lufs, settings.normalize);
+                let (itag, bitrate_kbps) = stream_facts(&r.url);
+                let tech = TechInfo {
+                    origin: if fallback { Origin::Fallback } else { Origin::Streaming },
+                    itag,
+                    container: Some(r.ext.clone()).filter(|e| !e.is_empty() && e.len() <= 8),
+                    bitrate_kbps,
+                    loudness: lufs,
+                    loudness_source: if lufs.is_some() { "YouTube (endpoint player)" } else { "indisponível" },
+                    gain_db: gain_db(gain),
+                    normalize: settings.normalize,
+                };
+                Prepared { gain, source: MediaSource::Url(r.url), duration: r.duration, meta, local: false, tech }
             });
             let _ = tx.send(Msg::Resolved { id, idx, preload, video_id, result });
         });
@@ -1684,6 +2076,8 @@ impl Ctl {
                     self.engine.preload(id, r.source, hint, r.gain, crossfade);
                     p.ready = true;
                     p.local = r.local;
+                    p.hint = hint;
+                    self.techs.insert(id, r.tech);
                     if let Some(m) = r.meta {
                         self.metas.insert(id, m);
                     }
@@ -1706,9 +2100,12 @@ impl Ctl {
             Ok(r) => {
                 let hint = r.duration.or_else(|| self.view().queue.items.get(idx).and_then(|t| t.duration));
                 self.view().local = r.local;
+                self.techs.insert(id, r.tech);
+                self.publish_tech(id);
                 if let Some(m) = r.meta {
                     self.metas.insert(id, m);
                 }
+                super::trace::mark("pronto");
                 self.engine.load(id, r.source, hint, r.gain);
                 if let Some((sid, pos)) = self.pending_seek.take() {
                     if sid == id && pos > Duration::from_millis(500) {
@@ -1759,15 +2156,25 @@ impl Ctl {
             return;
         }
         let id = self.new_id();
-        self.preload = Some(PreloadSlot { id, idx: next, ready: false, local: false });
+        self.preload = Some(PreloadSlot { id, idx: next, ready: false, local: false, hint: None });
         self.spawn_resolve(id, next, true, track);
     }
 
     fn reset_preload(&mut self) {
         if let Some(p) = self.preload.take() {
             self.metas.remove(&p.id);
+            self.techs.remove(&p.id);
             self.engine.clear_preload();
         }
+    }
+
+    /// v2.0: a ficha técnica do slot `id` vira a da faixa atual (inspetor); as dos
+    /// slots que já não são atual nem pré-carga saem.
+    fn publish_tech(&mut self, id: u64) {
+        let keep = [Some(id), self.preload.as_ref().map(|p| p.id)];
+        self.techs.retain(|k, _| keep.contains(&Some(*k)));
+        let tech = self.techs.get(&id).cloned();
+        self.view().tech = tech;
     }
 
     fn on_audio(&mut self, ev: AudioEvent) {
@@ -1789,6 +2196,7 @@ impl Ctl {
                         v.queue.index = Some(idx);
                         v.local = local;
                     }
+                    self.publish_tech(id);
                     self.fail_streak = 0;
                     self.start_telemetry(id);
                     self.announce(idx);
@@ -2683,6 +3091,124 @@ mod tests {
         }
     }
 
+    fn chat_req(id: &str, req: &str) -> Track {
+        let mut t = t(id);
+        t.request = Some(crate::models::SongRequest { id: req.into(), user: Some("fulano".into()), source: crate::models::RequestSource::Queue });
+        t
+    }
+
+    /// v2.0: um clique que substitui a fila guarda a anterior; "Desfazer" devolve as
+    /// mesmas faixas na mesma ordem, repetir, origem e a faixa atual — sem pedidos
+    /// do Song Request (já podem ter sido concluídos no Nightbot) e sem `Finished`.
+    #[test]
+    fn v20_undo_restores_the_replaced_queue_without_requests() {
+        let rt = rt();
+        let _g = rt.enter();
+        let mut r = rig(&rt, true, "undo");
+        let cat = ids('a', 30);
+        r.ctl.on_cmd(PlayerCmd::PlayTracks { tracks: cat.iter().map(|i| t(i)).collect(), start: 4, shuffle: false, playlist_id: Some("PLminha".into()) });
+        r.start();
+        r.ctl.on_cmd(PlayerCmd::Requests(vec![chat_req("r0000000001", "nb1")]));
+        r.ctl.view().queue.repeat = Repeat::All;
+        assert_eq!(r.ctl.view().queue.len(), 31, "pedido logo depois da atual");
+        while r.events.try_recv().is_ok() {}
+
+        // Clique acidental numa música da Início: a fila de 30 vira 1.
+        r.ctl.on_cmd(PlayerCmd::PlayTracks { tracks: vec![t("zzzzzzzzzz1")], start: 0, shuffle: false, playlist_id: None });
+        let offer = r.ctl.view().undo.clone().expect("aviso de Desfazer");
+        assert_eq!(offer.tracks, 30, "o pedido do chat não conta");
+        assert!(offer.until > Instant::now() + UNDO_TTL - Duration::from_secs(1));
+        r.start();
+        assert_eq!(r.queue(), ["zzzzzzzzzz1"]);
+
+        r.ctl.on_cmd(PlayerCmd::UndoQueue);
+        assert_eq!(r.queue(), cat, "mesmas faixas, mesma ordem, sem o pedido");
+        let v = r.ctl.view();
+        assert_eq!(v.queue.index, Some(4), "volta na mesma faixa");
+        assert_eq!(v.queue.repeat, Repeat::All);
+        assert_eq!(v.undo, None, "um nível só");
+        drop(v);
+        assert_eq!(r.ctl.automix_from.as_deref(), Some("PLminha"), "origem para o automix");
+        let mut finished = 0;
+        while let Ok(ev) = r.events.try_recv() {
+            finished += matches!(ev, PlayerEvent::Finished(_)) as usize;
+        }
+        assert_eq!(finished, 0, "substituir e desfazer nunca são fim natural");
+        // Desfazer de novo não faz nada.
+        r.ctl.on_cmd(PlayerCmd::UndoQueue);
+        assert_eq!(r.queue(), cat);
+    }
+
+    /// v2.0: o retrato vence em [`UNDO_TTL`]; uma fila de 1 faixa (ou só de pedidos)
+    /// não vira aviso; a faixa atual que era pedido dá lugar à seguinte da fila normal.
+    #[test]
+    fn v20_undo_expires_and_skips_trivial_or_request_only_queues() {
+        let rt = rt();
+        let _g = rt.enter();
+        let mut r = rig(&rt, true, "undo-ttl");
+        r.ctl.on_cmd(PlayerCmd::PlayTracks { tracks: vec![t("a0000000000")], start: 0, shuffle: false, playlist_id: None });
+        r.start();
+        r.ctl.on_cmd(PlayerCmd::PlayTracks { tracks: vec![t("b0000000000"), t("b0000000001")], start: 0, shuffle: false, playlist_id: None });
+        assert!(r.ctl.view().undo.is_none(), "fila de 1 faixa não vale um aviso");
+        r.start();
+        r.ctl.on_cmd(PlayerCmd::PlayTracks { tracks: vec![t("c0000000000")], start: 0, shuffle: false, playlist_id: None });
+        assert!(r.ctl.view().undo.is_some());
+        r.ctl.undo.as_mut().unwrap().at = Instant::now() - UNDO_TTL - Duration::from_secs(1);
+        r.ctl.on_cmd(PlayerCmd::UndoQueue);
+        assert!(r.ctl.view().undo.is_none(), "vencido: some sem restaurar");
+        assert_eq!(r.queue(), ["c0000000000"]);
+
+        let mut q = Queue::default();
+        q.set(vec![t("x0000000000"), t("x0000000001"), chat_req("r0000000001", "nb1"), t("x0000000002")], Some(2));
+        let (clean, moved) = strip_requests(&q).unwrap();
+        assert!(moved, "a atual era um pedido");
+        assert_eq!(clean.items.iter().map(|t| t.video_id.as_str()).collect::<Vec<_>>(), ["x0000000000", "x0000000001", "x0000000002"]);
+        assert_eq!(clean.index, Some(2), "segue na faixa que viria depois do pedido");
+        let mut only = Queue::default();
+        only.set(vec![chat_req("r0000000001", "nb1"), chat_req("r0000000002", "nb2")], Some(0));
+        assert!(strip_requests(&only).is_none(), "só pedidos: nada para desfazer");
+    }
+
+    /// v2.0: o timer de desligamento abaixa o volume nos últimos [`SLEEP_FADE`] antes
+    /// de pausar; cancelar (ou o timer cumprido) devolve o volume.
+    #[test]
+    fn v20_sleep_timer_fades_out_and_cancel_restores() {
+        let rt = rt();
+        let _g = rt.enter();
+        let mut r = rig(&rt, true, "sleep-fade");
+        r.ctl.on_cmd(PlayerCmd::Sleep(Some(SleepTimer::At(Instant::now() + Duration::from_secs(60)))));
+        r.ctl.on_tick();
+        assert_eq!(r.ctl.engine.fade_target(), 1.0, "longe do horário: nada");
+        r.ctl.on_cmd(PlayerCmd::Sleep(Some(SleepTimer::At(Instant::now() + Duration::from_secs(5)))));
+        r.ctl.on_tick();
+        assert_eq!(r.ctl.engine.fade_target(), 0.0, "a 5 s: fade-out até o horário");
+        assert!(r.ctl.sleep_fading);
+        r.ctl.on_cmd(PlayerCmd::Sleep(None));
+        assert_eq!(r.ctl.engine.fade_target(), 1.0, "cancelado: volume de volta");
+        // Adiado para depois da janela: o fade em andamento é desfeito no tique.
+        r.ctl.on_cmd(PlayerCmd::Sleep(Some(SleepTimer::At(Instant::now() + Duration::from_secs(3)))));
+        r.ctl.on_tick();
+        assert_eq!(r.ctl.engine.fade_target(), 0.0);
+        r.ctl.on_cmd(PlayerCmd::Sleep(Some(SleepTimer::At(Instant::now() + Duration::from_secs(600)))));
+        r.ctl.on_tick();
+        assert_eq!(r.ctl.engine.fade_target(), 1.0, "adiado: volta");
+        // No horário: pausa e o fade volta a 1 (silencioso; vale para o próximo play).
+        r.ctl.on_cmd(PlayerCmd::Sleep(Some(SleepTimer::At(Instant::now()))));
+        r.ctl.on_tick();
+        assert_eq!(r.ctl.view().sleep, None);
+        assert_eq!(r.ctl.engine.fade_target(), 1.0);
+    }
+
+    /// v2.0: itag e taxa média saem da URL do googlevideo (só os números).
+    #[test]
+    fn v20_stream_facts_from_url() {
+        let url = "https://rr1---sn-x.googlevideo.com/videoplayback?expire=1&itag=251&clen=3500000&dur=212.5&sig=SEGREDO";
+        assert_eq!(stream_facts(url), (Some(251), Some(132)));
+        assert_eq!(stream_facts("https://x.googlevideo.com/videoplayback?itag=abc"), (None, None));
+        assert_eq!(stream_facts("não é url"), (None, None));
+        assert_eq!(kbps(Some(1000), Some(0.5)), None, "duração curta demais");
+    }
+
     impl Rig {
         /// A faixa em carregamento resolveu e começou a soar (o caminho de sucesso
         /// de `on_resolved`, sem o motor).
@@ -3267,18 +3793,106 @@ mod tests {
             gain: 1.0,
             meta: None,
             local,
+            tech: TechInfo::default(),
         };
-        r.ctl.preload = Some(PreloadSlot { id: 900, idx: 1, ready: false, local: false });
+        r.ctl.preload = Some(PreloadSlot { id: 900, idx: 1, ready: false, local: false, hint: None });
         r.ctl.on_resolved(900, 1, true, v[1].clone(), Ok(prepared(true)));
         r.ctl.on_audio(AudioEvent::Started(900)); // transição gapless concluída
         assert_eq!(r.ctl.view().queue.index, Some(1));
         assert!(r.ctl.view().local, "gapless para a faixa baixada mantém o selo Offline");
         // A 3ª vem da rede e já está pré-carregada: "Próxima" pelo caminho rápido.
-        r.ctl.preload = Some(PreloadSlot { id: 901, idx: 2, ready: false, local: false });
+        r.ctl.preload = Some(PreloadSlot { id: 901, idx: 2, ready: false, local: false, hint: None });
         r.ctl.on_resolved(901, 2, true, v[2].clone(), Ok(prepared(false)));
         r.ctl.on_cmd(PlayerCmd::Next);
         assert_eq!(r.ctl.view().queue.index, Some(2));
         assert!(!r.ctl.view().local, "a faixa da rede não herda o selo da anterior");
+    }
+
+    /// 2.0.0 (hipótese 4.2 confirmada): "Próxima" para uma faixa já pré-carregada
+    /// (caminho rápido `play_preloaded`) não publicava a ficha técnica — o inspetor
+    /// mostrava formato, itag, taxa e LUFS da anterior a faixa inteira (o `Started`
+    /// seguinte chega com a pré-carga já zerada) — e a duração continuava a da anterior
+    /// até o decodificador abrir a nova. Agora as duas valem desde a troca.
+    #[test]
+    fn v200_preloaded_next_publishes_tech_and_duration() {
+        let rt = rt();
+        let _g = rt.enter();
+        let mut r = rig(&rt, false, "preloaded-tech");
+        let v = ids('p', 3);
+        r.ctl.on_cmd(PlayerCmd::PlayTracks { tracks: v.iter().map(|i| t(i)).collect(), start: 0, shuffle: false, playlist_id: None });
+        let tech = |itag: u32, kbps: u32| TechInfo { origin: Origin::Streaming, itag: Some(itag), container: Some("m4a".into()), bitrate_kbps: Some(kbps), ..Default::default() };
+        let prepared = |secs: u64, tech: TechInfo| Prepared {
+            source: MediaSource::File(std::env::temp_dir().join("ytm-nao-existe.m4a")),
+            duration: Some(Duration::from_secs(secs)),
+            gain: 1.0,
+            meta: None,
+            local: false,
+            tech,
+        };
+        // A 1ª abre pelo caminho normal: 5 min, AAC 140.
+        let l = r.ctl.loading.expect("carregando a 1ª");
+        r.ctl.on_resolved(l.id, l.idx, false, v[0].clone(), Ok(prepared(300, tech(140, 128))));
+        assert_eq!(r.ctl.view().tech.as_ref().and_then(|t| t.itag), Some(140));
+        assert_eq!(r.ctl.engine.status().duration, Some(Duration::from_secs(300)));
+        // A 2ª já pré-carregada nos últimos segundos da 1ª: 3 min 20 s, Opus 251.
+        r.ctl.preload = Some(PreloadSlot { id: 910, idx: 1, ready: false, local: false, hint: None });
+        r.ctl.on_resolved(910, 1, true, v[1].clone(), Ok(prepared(200, tech(251, 135))));
+        r.ctl.on_cmd(PlayerCmd::Next);
+        assert_eq!(r.ctl.current.map(|c| c.id), Some(910), "caminho rápido (pré-carga)");
+        let t = r.ctl.view().tech.clone();
+        assert_eq!(t.as_ref().and_then(|t| t.itag), Some(251), "ficha da faixa nova logo na troca: {t:?}");
+        assert_eq!(t.as_ref().and_then(|t| t.bitrate_kbps), Some(135));
+        assert_eq!(r.ctl.engine.status().duration, Some(Duration::from_secs(200)), "duração da faixa nova, não a da anterior");
+        // O `Started` da nova (o decodificador abriu) não troca nada.
+        r.ctl.on_audio(AudioEvent::Started(910));
+        assert_eq!(r.ctl.view().tech.as_ref().and_then(|t| t.itag), Some(251));
+        // Pré-carga sem duração conhecida: "desconhecida" (0), nunca a da anterior.
+        r.ctl.preload = Some(PreloadSlot { id: 911, idx: 2, ready: false, local: false, hint: None });
+        let mut p = prepared(0, tech(140, 128));
+        p.duration = None;
+        r.ctl.on_resolved(911, 2, true, v[2].clone(), Ok(p));
+        r.ctl.on_cmd(PlayerCmd::Next);
+        assert_eq!(r.ctl.current.map(|c| c.id), Some(911));
+        assert_ne!(r.ctl.engine.status().duration, Some(Duration::from_secs(200)), "não herda a duração da anterior");
+    }
+
+    /// 2.0.0 (latência): com a URL em cache e o loudness já conhecido (guardado no
+    /// SQLite), a faixa fica pronta sem a ida ao `player` e com o ganho certo; sem o
+    /// loudness, a normalização ainda espera o `player` (aqui sem rede: ganho 1,0).
+    /// Medido: o som saía ~210 ms depois do clique só por essa espera.
+    #[test]
+    fn v200_known_loudness_skips_the_player_wait() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let _g = rt.enter();
+        let mut r = rig(&rt, false, "lufs");
+        r.ctl.settings.normalize = true;
+        let q = r.ctl.settings.quality;
+        let url = "https://rr1---sn-teste.googlevideo.com/videoplayback?itag=251&expire=4102444800";
+        let (known, unknown) = ("lufsknown01", "lufsunkno01");
+        for v in [known, unknown] {
+            r.ctl.resolver.cache_for_test(v, q, url);
+        }
+        r.ctl.resolver.remember_loudness(known, Some(-8.0));
+        let mut wait = |id: u64| loop {
+            let msg = rt.block_on(tokio::time::timeout(Duration::from_secs(10), r._rx.recv())).expect("resolvido a tempo").expect("canal");
+            if let Msg::Resolved { id: got, result, .. } = msg {
+                if got == id {
+                    break result.expect("pronta");
+                }
+            }
+        };
+        let t0 = Instant::now();
+        r.ctl.spawn_resolve(501, 0, false, t(known));
+        let p = wait(501);
+        let fast = t0.elapsed();
+        assert_eq!(p.tech.loudness, Some(-8.0), "loudness do cache local");
+        assert!((p.gain - crate::audio::engine::normalization_gain(Some(-8.0), true)).abs() < 1e-6, "ganho da normalização: {}", p.gain);
+        assert!(fast < Duration::from_millis(150), "sem esperar o player: {fast:?}");
+        // Loudness desconhecido: espera o `player` (sem rede aqui → sem ajuste).
+        r.ctl.spawn_resolve(502, 0, false, t(unknown));
+        let p = wait(502);
+        assert_eq!(p.tech.loudness, None);
+        assert_eq!(p.gain, 1.0);
     }
 
     /// v1.8.0 (hipótese 2.2 confirmada): "Pular"/"Bloquear…"/"Pular e remover do

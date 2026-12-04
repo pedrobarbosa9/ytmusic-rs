@@ -42,6 +42,11 @@ fn source(t: &Track) -> Option<&'static str> {
 
 /// Conteúdo do JSON. `updated_at` (ms Unix) permite ao overlay extrapolar a posição.
 pub fn json_for(track: Option<&Track>, state: PlaybackState, position: Duration, duration: Option<Duration>, now_ms: u64) -> String {
+    serde_json::to_string_pretty(&status_value(track, state, position, duration, now_ms)).unwrap_or_default()
+}
+
+/// v2.0: o mesmo conteúdo como valor (o servidor acrescenta `colors` da capa).
+pub fn status_value(track: Option<&Track>, state: PlaybackState, position: Duration, duration: Option<Duration>, now_ms: u64) -> serde_json::Value {
     let state_s = match (track, state) {
         (None, _) | (_, PlaybackState::Stopped) => "stopped",
         (_, PlaybackState::Paused) => "paused",
@@ -64,7 +69,70 @@ pub fn json_for(track: Option<&Track>, state: PlaybackState, position: Duration,
             "updated_at": now_ms,
         }),
     };
-    serde_json::to_string_pretty(&v).unwrap_or_default()
+    v
+}
+
+fn rgb(c: egui::Color32) -> String {
+    format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b())
+}
+
+fn mix(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
+    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8;
+    egui::Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
+}
+
+/// Saturação (0–1) de uma cor.
+fn saturation(c: egui::Color32) -> f32 {
+    let (mx, mn) = (c.r().max(c.g()).max(c.b()) as f32, c.r().min(c.g()).min(c.b()) as f32);
+    if mx <= 0.0 {
+        0.0
+    } else {
+        (mx - mn) / mx
+    }
+}
+
+/// v2.0 (`?cores=capa` no overlay): fundo e destaque tirados da cor dominante da
+/// capa, para o modelo escuro e o claro, **sempre** com o texto legível: fundo com
+/// título ≥ 7:1 e texto secundário ≥ 4,5:1, destaque (barra/pílula) ≥ 3:1 sobre o
+/// fundo. Capa sem cor (cinza, branca, preta) não inventa destaque: só o fundo
+/// ganha o tom, e o destaque fica o do modelo. Nada da imagem sai daqui além de 4 cores.
+pub fn overlay_colors(jpeg: &[u8]) -> Option<serde_json::Value> {
+    use crate::ui::theme::contrast_ratio;
+    use egui::Color32;
+    let img = image::load_from_memory(jpeg).ok()?.thumbnail(64, 64).to_rgba8();
+    let (w, h) = img.dimensions();
+    let ci = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
+    let dom = crate::ui::thumbs::dominant_colors(&ci)[0];
+    let colorful = saturation(dom) >= 0.25;
+    let variant = |base: Color32, text: Color32, dim: Color32| {
+        let mut bg = mix(base, dom, 0.45);
+        for _ in 0..16 {
+            if contrast_ratio(text, bg) >= 7.0 && contrast_ratio(dim, bg) >= 4.5 {
+                break;
+            }
+            bg = mix(bg, base, 0.3);
+        }
+        let accent = colorful.then(|| {
+            // Clareia (fundo escuro) ou escurece (fundo claro) até 3:1 sobre o fundo.
+            let mut a = dom;
+            for _ in 0..16 {
+                if contrast_ratio(a, bg) >= 3.0 {
+                    break;
+                }
+                a = mix(a, text, 0.25);
+            }
+            a
+        });
+        let mut v = json!({ "bg": rgb(bg) });
+        if let Some(a) = accent.filter(|a| contrast_ratio(*a, bg) >= 3.0) {
+            v["accent"] = json!(rgb(a));
+        }
+        v
+    };
+    // As mesmas cores do CSS do overlay (`--bg`/texto/`--dim` de cada modelo).
+    let dark = variant(Color32::from_rgb(15, 15, 18), Color32::WHITE, Color32::from_rgb(188, 188, 189));
+    let light = variant(Color32::WHITE, Color32::from_rgb(17, 17, 17), Color32::from_rgb(97, 97, 97));
+    Some(json!({ "dark": dark, "light": light }))
 }
 
 pub fn write_json(path: &Path, text: &str) {
@@ -180,5 +248,37 @@ mod tests {
         let jpg = to_jpeg(png).unwrap();
         assert!(jpg.starts_with(&[0xFF, 0xD8, 0xFF]));
         assert!(to_jpeg(b"lixo".to_vec()).is_err());
+    }
+
+    /// v2.0: `?cores=capa` — capa colorida vira fundo + destaque com contraste
+    /// garantido nos dois modelos; capa cinza não inventa destaque.
+    #[test]
+    fn v20_overlay_colors_from_cover_keep_contrast() {
+        use crate::ui::theme::contrast_ratio;
+        let jpeg = |r: u8, g: u8, b: u8| {
+            let img = image::RgbImage::from_pixel(96, 96, image::Rgb([r, g, b]));
+            let mut out = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90).encode_image(&img).unwrap();
+            out
+        };
+        let hex = |v: &serde_json::Value| {
+            let s = v.as_str().unwrap();
+            assert!(s.len() == 7 && s.starts_with('#'), "{s}");
+            let n = u32::from_str_radix(&s[1..], 16).unwrap();
+            egui::Color32::from_rgb((n >> 16) as u8, (n >> 8) as u8, n as u8)
+        };
+        for (r, g, b) in [(220, 30, 40), (250, 230, 40), (20, 60, 200), (30, 200, 90)] {
+            let c = overlay_colors(&jpeg(r, g, b)).expect("cores");
+            let (dbg, lbg) = (hex(&c["dark"]["bg"]), hex(&c["light"]["bg"]));
+            assert!(contrast_ratio(egui::Color32::WHITE, dbg) >= 7.0, "escuro: título legível ({r},{g},{b})");
+            assert!(contrast_ratio(egui::Color32::from_rgb(17, 17, 17), lbg) >= 7.0, "claro: título legível ({r},{g},{b})");
+            for (mode, bg) in [("dark", dbg), ("light", lbg)] {
+                let a = hex(&c[mode]["accent"]);
+                assert!(contrast_ratio(a, bg) >= 3.0, "{mode}: destaque visível sobre o fundo ({r},{g},{b})");
+            }
+        }
+        let gray = overlay_colors(&jpeg(128, 128, 128)).unwrap();
+        assert!(gray["dark"].get("accent").is_none() && gray["light"].get("accent").is_none(), "capa sem cor: destaque do modelo");
+        assert!(overlay_colors(b"nao e imagem").is_none());
     }
 }

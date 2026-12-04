@@ -447,22 +447,27 @@ fn default_head(channels: u8) -> Vec<u8> {
 
 /// WebM (Opus) → Ogg Opus com metadados.
 pub fn webm_to_ogg_opus(src: Vec<u8>, tags: &TrackTags) -> Result<Vec<u8>> {
-    use symphonia::core::codecs::CODEC_TYPE_OPUS;
+    use symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
     use symphonia::core::formats::{FormatOptions, FormatReader};
     use symphonia::core::io::MediaSourceStream;
     let mss = MediaSourceStream::new(Box::new(std::io::Cursor::new(src)), Default::default());
-    let mut reader = symphonia::default::formats::MkvReader::try_new(mss, &FormatOptions::default()).context("WebM inválido")?;
-    let track = reader.tracks().iter().find(|t| t.codec_params.codec == CODEC_TYPE_OPUS).context("o WebM não tem faixa Opus")?;
-    let id = track.id;
-    let head = match track.codec_params.extra_data.as_deref() {
+    let mut reader = symphonia::default::formats::MkvReader::try_new(mss, FormatOptions::default()).context("WebM inválido")?;
+    let (id, params) = reader
+        .tracks()
+        .iter()
+        .find_map(|t| t.codec_params.as_ref().and_then(|c| c.audio()).filter(|a| a.codec == CODEC_ID_OPUS).map(|a| (t.id, a.clone())))
+        .context("o WebM não tem faixa Opus")?;
+    // O `OpusHead` vai inteiro (com o pre-skip): quem toca o .opus corta o atraso.
+    let head = match params.extra_data.as_deref() {
         Some(h) if h.starts_with(b"OpusHead") => h.to_vec(),
-        _ => default_head(track.codec_params.channels.map_or(2, |c| c.count() as u8)),
+        _ => default_head(params.channels.as_ref().map_or(2, |c| c.count() as u8)),
     };
     let mut packets = Vec::new();
     loop {
         match reader.next_packet() {
-            Ok(p) if p.track_id() == id => packets.push(p.data.to_vec()),
-            Ok(_) => {}
+            Ok(Some(p)) if p.track_id == id => packets.push(p.data.to_vec()),
+            Ok(Some(_)) => {}
+            Ok(None) => break,
             Err(symphonia::core::errors::Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
             Err(e) => bail!("WebM: {e}"),
         }
@@ -697,17 +702,13 @@ pub(crate) mod tests {
         println!("{} → {} bytes (+{})", src.len(), out.len(), out.len() - src.len());
         // O áudio continua decodificável do começo ao fim, com os mesmos quadros.
         let frames = |bytes: Vec<u8>| -> (u64, u64) {
-            use symphonia::core::formats::FormatOptions;
             use symphonia::core::io::MediaSourceStream;
-            use symphonia::core::meta::MetadataOptions;
             let mss = MediaSourceStream::new(Box::new(std::io::Cursor::new(bytes)), Default::default());
-            let mut hint = symphonia::core::probe::Hint::new();
-            hint.with_extension("m4a");
-            let mut f = symphonia::default::get_probe().format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default()).unwrap().format;
-            let track = f.default_track().unwrap().clone();
-            let mut dec = crate::audio::decoder::codecs().make(&track.codec_params, &Default::default()).unwrap();
+            let mut f = crate::audio::decoder::probe(mss, "m4a").unwrap();
+            let (_, params, ..) = crate::audio::decoder::audio_track(f.as_ref()).unwrap();
+            let mut dec = crate::audio::decoder::codecs().make_audio_decoder(&params, &Default::default()).unwrap();
             let (mut n, mut packets) = (0u64, 0u64);
-            while let Ok(p) = f.next_packet() {
+            while let Ok(Some(p)) = f.next_packet() {
                 n += dec.decode(&p).map(|b| b.frames() as u64).unwrap_or(0);
                 packets += 1;
             }

@@ -34,6 +34,8 @@ pub enum PlayerAction {
     NowPlaying,
     /// v1.6: velocidade escolhida no ⋮.
     Speed(f32),
+    /// v2.0: liga/desliga o "Modo Falar" (⋮ ou o 🎤 aceso ao lado do volume).
+    ToggleDuck,
 }
 
 /// Opções do timer de desligamento (minutos).
@@ -131,7 +133,13 @@ pub struct BarState<'a> {
     pub now_playing: bool,
     /// v1.6: níveis do visualizador (barras discretas no rodapé da barra).
     pub viz: Option<&'a [f32]>,
+    /// v2.0: "Modo Falar" ligado (🎤 aceso ao lado do volume).
+    pub ducked: bool,
 }
+
+/// v2.0: item do ⋮ e dica do 🎤 aceso.
+pub const DUCK_ON: &str = "🎤  Modo Falar (abaixar a música)";
+pub const DUCK_OFF: &str = "🎤  Sair do Modo Falar";
 
 pub const SOURCE_OFFLINE: &str = "⬇ Offline";
 pub const SOURCE_STREAM: &str = "📶 Streaming";
@@ -337,6 +345,7 @@ pub fn show(
                 let mut sleep_pick = None;
                 let mut speed_pick = None;
                 let mut mini = false;
+                let mut duck = false;
                 let mut like_pick = None;
                 kebab(ui, k, ui.scope_id().with("bar-menu"), true, |ui| {
                     if compact && !t.is_local() {
@@ -360,6 +369,10 @@ pub fn show(
                         mini = true;
                         close_menus(ui);
                     }
+                    if ui.button(if bar.ducked { DUCK_OFF } else { DUCK_ON }).clicked() {
+                        duck = true;
+                        close_menus(ui);
+                    }
                 })
                 .on_hover_text("Mais opções");
                 if let Some(s) = like_pick {
@@ -372,6 +385,8 @@ pub fn show(
                     action = Some(PlayerAction::Speed(s));
                 } else if mini {
                     action = Some(PlayerAction::ToggleMini);
+                } else if duck {
+                    action = Some(PlayerAction::ToggleDuck);
                 }
             });
         });
@@ -423,7 +438,10 @@ pub fn show(
                 action = Some(PlayerAction::Shuffle);
             }
             ui.add_space(6.0);
-            ui.spacing_mut().slider_width = if narrow { 64.0 } else { 100.0 };
+            // v2.0: Modo Falar ligado = 🎤 aceso no lugar de parte do volume (a área
+            // da direita não cresce; o controle encolhe 34 px enquanto o modo vale).
+            let duck_w = if bar.ducked { 34.0 } else { 0.0 };
+            ui.spacing_mut().slider_width = if narrow { 64.0 } else { 100.0 } - duck_w;
             let before = st.volume;
             let slider = ui.name_inputs("Volume", |ui| super::widgets::slider(ui, egui::Slider::new(&mut st.volume, 0.0..=1.0).show_value(false)));
             if slider.changed() && st.volume != before {
@@ -438,6 +456,13 @@ pub fn show(
             if mute.clicked() {
                 st.muted = !st.muted;
                 action = Some(PlayerAction::Volume(st.effective_volume()));
+            }
+            if bar.ducked {
+                let r = toggle_button(ui, "🎤", 14.0, true).on_hover_text("Modo Falar ligado: clique (ou T) para a música voltar");
+                r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Sair do Modo Falar"));
+                if r.clicked() {
+                    action = Some(PlayerAction::ToggleDuck);
+                }
             }
         });
     });

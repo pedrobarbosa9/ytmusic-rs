@@ -232,7 +232,7 @@ fn filter_bar(ui: &mut Ui, tracks: &[crate::models::Track], focus: bool) -> (std
             f.sort = TrackSort::Duration;
         }
     }
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
         if f.open {
             // v1.7.1: `name_inputs` pula campo com `hint_text` (o egui trata o
@@ -243,7 +243,7 @@ fn filter_bar(ui: &mut Ui, tracks: &[crate::models::Track], focus: bool) -> (std
                         .id(id.with("edit"))
                         .hint_text(FILTER_HINT_ENTER)
                         .margin(egui::vec2(8.0, 7.0))
-                        .desired_width(300.0)
+                        .desired_width((ui.available_width() - 40.0).clamp(120.0, 300.0))
                         .char_limit(80),
                 )
                 .accessible_name("Filtrar a lista");
@@ -322,6 +322,8 @@ pub fn virtual_track_list(
     if enter && !order.is_empty() {
         out.push(Action::PlayTracks { tracks: order.iter().map(|&j| tracks[j].clone()).collect(), start: 0, shuffle: false, playlist_id: None });
     }
+    #[cfg(test)]
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique(TEST_LIST_WIDTH), (ui.available_width(), ui.clip_rect().width())));
     widgets::virtual_rows(ui, order.len(), TRACK_ROW_H, |ui, k, rect| {
         let i = order[k];
         let t = &tracks[i];
@@ -440,16 +442,26 @@ pub fn fit_count(widths: &[f32], width: f32) -> usize {
     k.max(1).min(widths.len())
 }
 
+/// Testes de layout: (fim do texto, topo dos botões, topo pela regra antiga — base da
+/// capa, largura usada, largura visível) do último cabeçalho desenhado.
+#[cfg(test)]
+pub const TEST_HEADER_LAYOUT: &str = "test-header-layout";
+/// Testes de layout: (largura das linhas da lista, largura visível).
+#[cfg(test)]
+pub const TEST_LIST_WIDTH: &str = "test-list-width";
+
 fn collection_header(ui: &mut Ui, p: &Page, h: &PageHeader, browse: Option<BrowseTarget>, cx: &mut Ctx, out: &mut Vec<Action>) {
     let width = ui.available_width();
     let cover = 240.0_f32.min(width * 0.3);
-    let (rect, _) = ui.allocate_exact_size(vec2(width, cover.max(200.0)), Sense::hover());
-    let img = Rect::from_min_size(rect.min, vec2(cover, cover));
+    // 2.0.0: a altura só é reservada no fim, depois de saber onde o texto termina.
+    let top = ui.cursor().min;
+    let img = Rect::from_min_size(top, vec2(cover, cover));
     thumb(ui, cx.thumbs, h.thumbnail.as_deref(), img, 8);
 
     let x = img.right() + 28.0;
-    let w = rect.right() - x;
-    let mut y = rect.top() + 4.0;
+    let right = top.x + width;
+    let w = right - x;
+    let mut y = top.y + 4.0;
     y = text_line(ui, pos2(x, y), &h.title, theme::font_bold(32.0), theme::text(), w).bottom() + 8.0;
     if let Some(artist) = &h.strapline {
         let r = text_line(ui, pos2(x, y), artist, theme::font_bold(16.0), theme::text(), w);
@@ -483,11 +495,25 @@ fn collection_header(ui: &mut Ui, p: &Page, h: &PageHeader, browse: Option<Brows
         }
     }
 
-    // Botões de ação, alinhados à base da capa. Em janela estreita os que não cabem
-    // vão para um ⋮ no fim da linha (antes ficavam cortados em 900 px).
-    let buttons = Rect::from_min_size(pos2(x, img.bottom() - 40.0), vec2(w, 40.0));
+    // Botões de ação, alinhados à base da capa — ou logo abaixo do texto, quando ele
+    // passa dela (2.0.0: com o painel aberto em 900 px a capa encolhia até ~100 px e os
+    // botões caíam em cima do artista, do selo colaborativo e dos subtítulos). Em janela
+    // estreita os que não cabem vão para um ⋮ no fim da linha.
+    // 2.0.0: se nem o 1º botão + ⋮ cabem à direita da capa (painel aberto na janela
+    // mínima), a linha de botões vai para baixo da capa, com a largura toda.
     let btns = header_buttons(p, h, browse, cx);
-    let fit = fitting_buttons(ui, &btns, w);
+    let first_w = btns.first().map_or(0.0, |b| pill_width(ui, &b.label));
+    let below = btns.len() > 1 && w < first_w + HEADER_GAP + HEADER_MORE_W;
+    let buttons = if below {
+        Rect::from_min_size(pos2(top.x, img.bottom().max(y) + 12.0), vec2(width, 40.0))
+    } else {
+        Rect::from_min_size(pos2(x, (img.bottom() - 40.0).max(y + 4.0)), vec2(w, 40.0))
+    };
+    let rect = Rect::from_min_max(top, pos2(right, buttons.bottom().max(img.bottom())));
+    ui.allocate_rect(rect, Sense::hover());
+    #[cfg(test)]
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique(TEST_HEADER_LAYOUT), (y, buttons.top(), img.bottom() - 40.0, width, ui.clip_rect().width())));
+    let fit = fitting_buttons(ui, &btns, buttons.width());
     let mut bui = ui.new_child(egui::UiBuilder::new().max_rect(buttons));
     bui.set_clip_rect(buttons.expand(6.0).intersect(ui.clip_rect()));
     bui.horizontal(|ui| {

@@ -35,9 +35,12 @@ Detalhes: `docs/ai/technical-map.md` §2 (`ui/`), §3 (`Action`, `DialogAction`,
 - Links externos só por `YtmApp::open_external` (allowlist + `ShellExecuteW`, erro visível); `ctx.open_url` não faz nada (recurso `links` desligado). Widget extra numa linha de `egui::Grid` vai na célula da ÚLTIMA coluna (`with_layout(left_to_right(Center))`): coluna do meio herda a largura do frame anterior (40 px).
 - Sliders sempre por `widgets::slider` (o egui estende o preenchimento pelo `corner_radius` de 18 dos botões); valor ao lado em caixa de largura fixa. `TextEdit` em formulários com id fixo (`Id::unique`).
 
+- 2.0.0: estado de widget por página só funciona porque `pages::show` desenha o conteúdo em `push_id(("page-content", st.id))` (o conteúdo da `ScrollArea` não herda o id dela). Linha de faixa: larguras só por `widgets::row_columns` (nunca frações de uma largura que pode ser negativa); cabeçalho de coleção reserva a altura depois de saber onde o texto termina.
+- 2.0.0: campos de texto têm o fundo `surface` (`text_edit_bg_color`); com o `extreme_bg` (= fundo do modal) eles sumiam nos temas escuros.
+
 - Menu de música: `widgets::song_menu_items(ui, track, extra, rows, out)` — passe o `RowLikes` da tela (logado ganha "Não gostei"); a barra do player passa `RowLikes::NONE` (tem os polegares).
 - Barra de tarefas (`os::taskbar`) e "impedir suspensão" (`os::power`) não passam pela UI: estado publicado pela thread `ytm-os`; nada de chamar `ITaskbarList3` fora da thread da janela.
 
 ## Testes
 - `egui_kittest` 0.37 (`cargo test layout_`, `v11_`, `v112_`, `v113_`, `v12_`, `v13_`, `v131_`, `v132_`, `v133_`, `v134_`, `v135_`, `v14_`, `v15_`); spinners repintam sempre: `run_steps`, não `run`. `click()` é clique de ponteiro (precisa estar visível): use `click_accesskit()`; eventos por `h.event(…)` (1 frame de 0,25 s por evento: duplo clique = os 2 cliques em `h.input_mut().events` + `h.step()`).
-- Sem mouse real: nunca cliques por PostMessage nem captura de tela inteira; auditoria visual só por `--shots` (PrintWindow).
+- Sem mouse real: nunca cliques por PostMessage nem captura de tela inteira; auditoria visual só por `--shots` (PrintWindow). v2.0: `--shots <pasta> v20` (roteiro da 2.0; `ShotStep::SettingsAnchor` rola até a seção pelo título) e `scripts/readme-images.ps1` (imagens do README; recusa captura preta). 2.0.0: o roteiro `v20` cobre 900×560 a 2560×1440, escalas de 125% a 200% (`ShotStep::Zoom`) e limpa os avisos antes de cada captura (`ShotStep::ClearToasts`). Com o monitor em repouso o PrintWindow devolve preto: capture com a tela ligada.

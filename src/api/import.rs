@@ -40,6 +40,11 @@ impl Entry {
 }
 
 fn clean_field(s: &str) -> String {
+    // v2.0: o `'` que a exportação põe antes de = + - @ (proteção contra fórmula de planilha).
+    let s = match s.trim_start().strip_prefix('\'') {
+        Some(r) if r.starts_with(['=', '+', '-', '@']) => r,
+        _ => s,
+    };
     let s: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
     s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(150).collect()
 }

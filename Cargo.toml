@@ -1,6 +1,6 @@
 [package]
 name = "ytmusic-rs"
-version = "1.8.1"
+version = "2.0.0"
 edition = "2021"
 description = "Cliente desktop nativo e leve para o YouTube Music (InnerTube WEB_REMIX)"
 license = "Apache-2.0"
@@ -46,10 +46,15 @@ rfd = "0.15"
 # Áudio: symphonia decodifica (AAC-LC/M4A, Vorbis/Ogg, MP3, FLAC; Opus em WebM/Ogg pelo recurso `opus`), rodio/cpal só faz a saída
 rodio = { version = "0.20", default-features = false }
 # v1.6: `wav` + `pcm` para tocar arquivos WAV do PC (sub-crates do próprio symphonia).
-symphonia = { version = "0.5", default-features = false, features = ["aac", "isomp4", "mkv", "ogg", "vorbis", "mp3", "flac", "wav", "pcm"] }
-# Opus (qualidade Economia, itag 250/249): libopus estático (compilado com o cmake do
-# VS Build Tools, CRT estático). Sem o recurso, Economia volta ao AAC-LC.
-symphonia-adapter-libopus = { version = "0.2.9", optional = true }
+# v2.0: 0.6.1 — no fuzzing (protos/symphonia06) o 0.5.5 entrava em pânico ou pedia
+# alocações gigantes com M4A/WebM corrompidos; o 0.6.1 recusou todos com erro limpo.
+symphonia = { version = "0.6.1", default-features = false, features = ["aac", "isomp4", "mkv", "ogg", "vorbis", "mp3", "flac", "wav", "pcm"] }
+# Opus (qualidade Economia/Alta, itag 251/250/249): libopus estático (compilado com o
+# cmake do VS Build Tools, CRT estático). Sem o recurso, Economia volta ao AAC-LC.
+# v2.0: adaptador 0.3 (symphonia 0.6); como o 0.2, corta o pre-skip do `OpusHead` no
+# 1º pacote — o leitor WebM do symphonia não o informa (o `symphonia-opus` em Rust
+# puro, avaliado no protótipo, ainda depende disso: ver docs/v2/relatorio-2.0.md).
+symphonia-adapter-libopus = { version = "0.3.0", optional = true }
 
 # Janela de login efêmera (processo filho isolado)
 wry = "0.50"

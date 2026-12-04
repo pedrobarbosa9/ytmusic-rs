@@ -75,6 +75,18 @@ struct Mock {
     fail_promote: Option<u16>,
     /// v1.8.0: próximo `promote`/`skip` responde erro (status) sem mexer na fila.
     fail_claim_skip: Option<u16>,
+    /// v2.0: comandos do canal e mensagens enviadas ao chat.
+    commands: Vec<Value>,
+    chat: Vec<(String, Instant)>,
+    /// v2.0: escopos que o servidor exige de verdade (403 nos comandos/chat sem
+    /// eles); `scopes` é só o que `GET /1/me` informa.
+    enforce: Option<Vec<&'static str>>,
+    /// v2.0: próximas respostas forçadas em `/1/commands*` (pop = a próxima).
+    fail_commands: Vec<Fail>,
+    /// v2.0: atraso de cada `PUT /1/commands/:id` (resposta atrasada).
+    commands_delay: Duration,
+    /// v2.0: próximo `channel/send` recusado com este status.
+    fail_chat: Option<u16>,
 }
 
 impl Mock {
@@ -101,7 +113,18 @@ impl Mock {
             autodj_on_empty: false,
             fail_promote: None,
             fail_claim_skip: None,
+            commands: Vec::new(),
+            chat: Vec::new(),
+            enforce: None,
+            fail_commands: Vec::new(),
+            commands_delay: Duration::ZERO,
+            fail_chat: None,
         }
+    }
+
+    /// Escopos efetivos do token (os informados, salvo `enforce`).
+    fn has_scope(&self, s: &str) -> bool {
+        self.enforce.as_ref().unwrap_or(&self.scopes).contains(&s)
     }
 
     /// Mutação: com `lag_reads`, as próximas leituras veem o estado de antes.
@@ -173,7 +196,13 @@ fn serve(state: Arc<Mutex<Mock>>) -> String {
                 let body = String::from_utf8_lossy(&body).into_owned();
                 let delay = {
                     let m = state.lock().unwrap();
-                    if path.starts_with("/1/song_requests/queue") && method == "GET" { m.queue_delay } else { Duration::ZERO }
+                    if path.starts_with("/1/song_requests/queue") && method == "GET" {
+                        m.queue_delay
+                    } else if path.starts_with("/1/commands/") && method == "PUT" {
+                        m.commands_delay
+                    } else {
+                        Duration::ZERO
+                    }
                 };
                 std::thread::sleep(delay);
                 let reply = route(&mut state.lock().unwrap(), &method, &path, &auth, &body);
@@ -323,6 +352,55 @@ fn route(m: &mut Mock, method: &str, path: &str, auth: &str, body: &str) -> Repl
             }
         }
         ("GET", "/1/song_requests/playlist") => Reply::Json(200, json!({"status": 200, "playlist": m.playlist})),
+        (_, p) if p.starts_with("/1/commands") && !m.has_scope("commands") => Reply::Json(403, json!({"status": 403, "message": "Forbidden"})),
+        (_, "/1/channel/send") if !m.has_scope("channel_send") => Reply::Json(403, json!({"status": 403, "message": "Forbidden"})),
+        (_, p) if p.starts_with("/1/commands") && !m.fail_commands.is_empty() => match m.fail_commands.pop() {
+            Some(Fail::Status(code)) => Reply::Json(code, json!({"status": code, "message": "falha simulada"})),
+            Some(Fail::Malformed) => Reply::Raw(200, "{\"commands\": [{\"_id\": "),
+            _ => Reply::Drop,
+        },
+        ("GET", "/1/commands") => Reply::Json(200, json!({"status": 200, "_total": m.commands.len(), "commands": m.commands})),
+        ("POST", "/1/commands") => {
+            let name = form_value(body, "name").unwrap_or_default();
+            let msg = form_value(body, "message").unwrap_or_default();
+            if m.commands.iter().any(|c| c["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(&name))) {
+                Reply::Json(400, json!({"status": 400, "message": "command already exists"}))
+            } else if msg.chars().count() > 400 || name.is_empty() {
+                Reply::Json(400, json!({"status": 400, "message": "invalid command"}))
+            } else {
+                let id = format!("cmdnovo{:04}", m.commands.len() + 1);
+                let c = json!({"_id": id, "name": name, "message": msg,
+                    "coolDown": form_value(body, "coolDown").and_then(|v| v.parse::<u64>().ok()),
+                    "userLevel": form_value(body, "userLevel")});
+                m.commands.push(c.clone());
+                Reply::Json(200, json!({"status": 200, "command": c}))
+            }
+        }
+        ("PUT", p) if p.starts_with("/1/commands/") => {
+            let id = &p["/1/commands/".len()..];
+            let msg = form_value(body, "message").unwrap_or_default();
+            match m.commands.iter_mut().find(|c| c["_id"] == id) {
+                Some(c) if msg.chars().count() <= 400 => {
+                    c["message"] = json!(msg);
+                    Reply::Json(200, json!({"status": 200, "command": c.clone()}))
+                }
+                Some(_) => Reply::Json(400, json!({"status": 400, "message": "message too long"})),
+                None => Reply::Json(404, json!({"status": 404, "message": "command not found"})),
+            }
+        }
+        ("POST", "/1/channel/send") if m.fail_chat.is_some() => {
+            let code = m.fail_chat.take().unwrap_or(500);
+            Reply::Json(code, json!({"status": code, "message": "falha simulada"}))
+        }
+        ("POST", "/1/channel/send") => {
+            // Documentado: 1 pedido a cada 5 s.
+            if m.chat.last().is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(5)) {
+                Reply::Json(429, json!({"status": 429, "message": "Too Many Requests"}))
+            } else {
+                m.chat.push((form_value(body, "message").unwrap_or_default(), Instant::now()));
+                Reply::Json(200, json!({"status": 200}))
+            }
+        }
         ("GET", "/1/me") => Reply::Json(
             200,
             json!({"status": 200, "authorization": {"scopes": m.scopes}, "user": {"displayName": "MeuCanal", "name": "meucanal"}}),
@@ -966,7 +1044,7 @@ fn nightbot_oauth_loopback_end_to_end() {
     let port = free_port();
     let redirect = format!("http://127.0.0.1:{port}/callback");
     let connect = |timeout: Duration| {
-        rt.block_on(super::oauth::connect_via(&api, &fake_browser, &authorize, timeout, "cid", "segredo-123", &redirect))
+        rt.block_on(super::oauth::connect_via(&api, &fake_browser, &authorize, timeout, "cid", "segredo-123", &redirect, super::api::SCOPES))
     };
 
     let t0 = Instant::now();
@@ -1014,7 +1092,7 @@ fn nightbot_oauth_loopback_end_to_end() {
     assert!(err.to_string().contains("negada") && t0.elapsed() < Duration::from_secs(5), "negação: {err}");
     assert_eq!(mock.lock().unwrap().token_bodies.len(), 1, "nenhuma troca de código depois da 1ª");
     // Redirect URI que não é loopback: recusado antes de abrir o navegador.
-    let bad = rt.block_on(super::oauth::connect_via(&api, &fake_browser, &authorize, Duration::from_secs(1), "cid", "s", "https://exemplo.com/cb"));
+    let bad = rt.block_on(super::oauth::connect_via(&api, &fake_browser, &authorize, Duration::from_secs(1), "cid", "s", "https://exemplo.com/cb", super::api::SCOPES));
     assert!(bad.unwrap_err().to_string().contains("127.0.0.1"));
 }
 
@@ -2172,3 +2250,510 @@ fn nightbot_v18_autodj_current_is_replaced_by_the_next_request() {
     d.wait("d4 substitui o AutoDJ", |d| d.current().as_deref() == Some("d4"));
 }
 
+// ---- v2.0: música atual no chat (comando e anúncio) com o servidor simulado ----
+
+const NOW_SCOPES: [&str; 5] = ["song_requests", "song_requests_queue", "song_requests_playlist", "commands", "channel_send"];
+
+fn now_settings(command: bool, announce: bool) -> Settings {
+    Settings {
+        nightbot_now_command: command,
+        nightbot_announce: announce,
+        nightbot_announce_gap_secs: crate::nightbot::now_command::MIN_ANNOUNCE_GAP_SECS,
+        ..settings(NightbotFallback::Radio, false)
+    }
+}
+
+fn now_mock(commands: Vec<Value>) -> Mock {
+    let mut m = Mock::new();
+    m.scopes = NOW_SCOPES.to_vec();
+    m.commands = commands;
+    m
+}
+
+fn third_party() -> Value {
+    json!({"_id": "cmd0001", "name": "!uptime", "message": "$(twitch $(channel) \"{{uptimeLength}}\")", "coolDown": 5, "userLevel": "everyone"})
+}
+
+fn song(video: &str, title: &str) -> Track {
+    Track { video_id: video.into(), title: title.into(), artist: "Banda".into(), ..Default::default() }
+}
+
+impl Rig {
+    fn command_message(&self, name: &str) -> Option<String> {
+        let m = self.mock.lock().unwrap();
+        m.commands.iter().find(|c| c["name"] == name).and_then(|c| c["message"].as_str().map(str::to_owned))
+    }
+    fn now(&self) -> crate::nightbot::now_command::NowStatus {
+        self.handle.status().now
+    }
+}
+
+/// Primeira música cria `!musica` (uma vez só, sem duplicar), as seguintes só
+/// reescrevem a mensagem; pulos rápidos ficam só com a última; parar escreve
+/// "nada tocando"; o comando de terceiros nunca muda; título hostil neutralizado.
+#[test]
+fn nightbot_v20_now_command_first_next_skipped_and_stopped() {
+    use crate::nightbot::now_command::{NowState, NOTHING};
+    let r = rig(now_mock(vec![third_party()]), auth("tok1", "ref1"), now_settings(true, false));
+    r.play(song(VA, "Primeira $(urlfetch https://evil.example)"));
+    r.wait("comando criado", |r| r.command_message("!musica").is_some_and(|m| m.contains("Primeira")));
+    let msg = r.command_message("!musica").unwrap();
+    assert!(!msg.contains("$(") && msg.starts_with("Tocando agora: Banda — Primeira $ (urlfetch"), "{msg}");
+    assert!(msg.ends_with(&format!("https://youtu.be/{VA}")), "{msg}");
+    r.wait("id publicado", |r| r.now().command_id.is_some_and(|id| id.starts_with("cmdnovo")));
+    assert!(matches!(r.now().command, NowState::Synced { .. }));
+    // Pulos rápidos: B e logo C — o servidor termina com C.
+    r.play(song(VB, "Segunda"));
+    r.play(song(VC, "Terceira"));
+    r.wait("última faixa no comando", |r| r.command_message("!musica").is_some_and(|m| m.contains("Terceira")));
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(r.count(" /1/commands/cmdnovo0002") <= 2, "pulos rápidos não viram rajada: {:?}", r.mock.lock().unwrap().log);
+    r.events.send(PlayerEvent::Stopped).unwrap();
+    r.wait("nada tocando", |r| r.command_message("!musica").as_deref() == Some(NOTHING));
+    assert_eq!(r.count("POST /1/commands"), 1, "o comando nunca é duplicado");
+    assert_eq!(r.command_message("!uptime").as_deref(), Some("$(twitch $(channel) \"{{uptimeLength}}\")"), "comando de terceiros intacto");
+    assert!(r.handle.status().error.is_none());
+}
+
+/// Já existe um `!musica` que não é do app: nada é alterado nem criado até o
+/// usuário escolher "Usar este comando"; aí ele passa a ser atualizado.
+#[test]
+fn nightbot_v20_now_command_never_touches_an_existing_command_until_adopted() {
+    use crate::nightbot::now_command::NowState;
+    let theirs = json!({"_id": "cmd0042", "name": "!Musica", "message": "comando do moderador", "coolDown": 5, "userLevel": "everyone"});
+    let r = rig(now_mock(vec![theirs]), auth("tok1", "ref1"), now_settings(true, false));
+    r.play(song(VA, "Faixa A"));
+    r.wait("conflito avisado", |r| matches!(r.now().command, NowState::Conflict(_)));
+    assert_eq!(r.command_message("!Musica").as_deref(), Some("comando do moderador"));
+    assert_eq!(r.count("POST /1/commands"), 0);
+    assert_eq!(r.count("PUT /1/commands/cmd0042"), 0);
+    r.handle.send(NbCmd::NowAdopt);
+    r.wait("comando escolhido atualizado", |r| r.command_message("!Musica").is_some_and(|m| m.contains("Faixa A")));
+    assert_eq!(r.now().command_id.as_deref(), Some("cmd0042"));
+    assert_eq!(r.count("POST /1/commands"), 0, "nada duplicado");
+}
+
+/// Sem o escopo `commands` (conexão antiga): nenhum endpoint de comando é chamado,
+/// a tela pede reconexão e o Song Request segue funcionando (nada de `broken`).
+/// Com o servidor sem informar os escopos, o 403 dá o mesmo aviso.
+#[test]
+fn nightbot_v20_missing_scope_asks_to_reconnect_and_keeps_song_requests() {
+    use crate::nightbot::now_command::NowState;
+    let mut m = Mock::new();
+    m.queue = vec![item("q1", VA, Some("fã"))];
+    let r = rig(m, auth("tok1", "ref1"), now_settings(true, false));
+    r.wait("pedido entregue", |r| r.last_sent().is_some_and(|v| v == [VA]));
+    r.play(song(VB, "Faixa"));
+    r.wait("pede a permissão", |r| r.now().command == NowState::NeedsScope("commands"));
+    assert_eq!(r.count(" /1/commands"), 0, "nenhuma chamada sem a permissão");
+    assert!(r.handle.status().error.is_none(), "a conexão dos pedidos continua boa");
+    // Servidor que não informa os escopos: tenta e o 403 vira o mesmo aviso.
+    let mut m = Mock::new();
+    m.scopes = Vec::new();
+    m.enforce = Some(vec!["song_requests", "song_requests_queue", "song_requests_playlist"]);
+    let r = rig(m, auth("tok1", "ref1"), now_settings(true, false));
+    r.play(song(VB, "Faixa"));
+    r.wait("403 = falta permissão", |r| r.now().command == NowState::NeedsScope("commands"));
+    assert!(r.handle.status().error.is_none());
+    assert!(r.saved.lock().unwrap().is_empty(), "403 não renova o token");
+}
+
+/// Token expirado (401): renova uma vez e grava; 5xx e queda: tenta de novo
+/// depois; 429: espera o Retry-After; comando apagado no painel (404): recria.
+#[test]
+fn nightbot_v20_now_command_recovers_from_401_5xx_429_and_404() {
+    let mut m = now_mock(vec![third_party()]);
+    m.valid_token = "tok-novo".into(); // o token do app expirou no servidor
+    // `pop` = a última primeiro: 503 (espera 5 s), depois 429 (Retry-After 2 s).
+    m.fail_commands = vec![Fail::Status(429), Fail::Status(503)];
+    let mut s = now_settings(true, false);
+    s.nightbot_now_command_id = "cmdapagado".into(); // id salvo de um comando apagado no painel
+    let r = rig(m, auth("tok1", "ref1"), s);
+    r.mock.lock().unwrap().valid_refresh = "ref1".into();
+    r.play(song(VA, "Resiliente"));
+    let t0 = Instant::now();
+    while !r.command_message("!musica").is_some_and(|m| m.contains("Resiliente")) {
+        assert!(t0.elapsed() < Duration::from_secs(15), "recuperou; log = {:?}; {:?}", r.mock.lock().unwrap().log, r.now());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(t0.elapsed() >= Duration::from_secs(6), "esperou o 5xx (5 s) e o 429 (2 s), sem rajada");
+    assert!(!r.saved.lock().unwrap().is_empty(), "token renovado e gravado");
+    let log = r.mock.lock().unwrap().log.clone();
+    assert!(log.iter().any(|l| l == "PUT /1/commands/cmdapagado"), "{log:?}");
+    assert_eq!(r.count("POST /1/commands"), 1, "recriado uma vez: {log:?}");
+    assert!(r.now().command_id.is_some_and(|id| id != "cmdapagado"));
+    assert!(r.handle.status().error.is_none());
+}
+
+/// Resposta atrasada: o `PUT` da faixa A demora; a B chega no meio. O servidor
+/// termina com B (A nunca sobrescreve a mais nova).
+#[test]
+fn nightbot_v20_late_response_never_overwrites_a_newer_song() {
+    let mut m = now_mock(vec![json!({"_id": "cmd0007", "name": "!musica", "message": "-", "coolDown": 5, "userLevel": "everyone"})]);
+    m.commands_delay = Duration::from_millis(1200);
+    let mut s = now_settings(true, false);
+    s.nightbot_now_command_id = "cmd0007".into();
+    let r = rig(m, auth("tok1", "ref1"), s);
+    r.play(song(VA, "Antiga"));
+    std::thread::sleep(Duration::from_millis(300)); // o PUT de A está no ar
+    r.play(song(VB, "Nova"));
+    r.wait("termina com a nova", |r| r.command_message("!musica").is_some_and(|m| m.contains("Nova")));
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(r.command_message("!musica").unwrap().contains("Nova"), "nada chega depois para sobrescrever");
+}
+
+/// Desligar para de atualizar (cancelamento); desconectar não chama a API.
+#[test]
+fn nightbot_v20_disable_and_disconnect_stop_future_updates() {
+    use crate::nightbot::now_command::NowState;
+    let r = rig(now_mock(Vec::new()), auth("tok1", "ref1"), now_settings(true, false));
+    r.play(song(VA, "Antes"));
+    r.wait("sincronizado", |r| r.command_message("!musica").is_some_and(|m| m.contains("Antes")));
+    r.handle.send(NbCmd::Settings(Box::new(now_settings(false, false))));
+    r.wait("desligado", |r| r.now().command == NowState::Off);
+    let calls = r.count(" /1/commands") + r.count(" /1/commands/cmdnovo0001");
+    r.play(song(VB, "Depois"));
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(r.command_message("!musica").unwrap().contains("Antes"), "desligado não escreve mais");
+    assert_eq!(r.count(" /1/commands") + r.count(" /1/commands/cmdnovo0001"), calls);
+    r.handle.send(NbCmd::Settings(Box::new(now_settings(true, false))));
+    r.handle.send(NbCmd::Disconnect);
+    r.play(song(VC, "Desconectado"));
+    r.wait("avisa desconectado", |r| matches!(&r.now().command, NowState::Failed(e) if e.contains("desconectado")));
+    assert!(!r.command_message("!musica").unwrap().contains("Desconectado"));
+}
+
+/// Mensagem longa: cortada em 400 (o servidor aceita) com reticências.
+#[test]
+fn nightbot_v20_long_titles_fit_the_400_char_limit() {
+    let r = rig(now_mock(Vec::new()), auth("tok1", "ref1"), now_settings(true, false));
+    r.play(song(VA, &"Título muito longo ".repeat(60)));
+    r.wait("aceito", |r| r.command_message("!musica").is_some());
+    let m = r.command_message("!musica").unwrap();
+    assert_eq!(m.chars().count(), crate::nightbot::now_command::MAX_MESSAGE);
+    assert!(m.ends_with('…'));
+}
+
+/// Anúncio: só depois de "firmar" (300 ms nos testes, 10 s no app), uma vez por
+/// música; trocas rápidas dentro do intervalo = só a última; 429 = uma nova
+/// tentativa depois; o anúncio é independente do comando.
+#[test]
+fn nightbot_v20_announcements_settle_skip_fast_changes_and_retry_429_once() {
+    use crate::nightbot::now_command::NowState;
+    let mut m = now_mock(Vec::new());
+    m.fail_chat = Some(429);
+    let r = rig(m, auth("tok1", "ref1"), now_settings(false, true));
+    let chat = |r: &Rig| r.mock.lock().unwrap().chat.iter().map(|(m, _)| m.clone()).collect::<Vec<_>>();
+    r.play(song(VA, "Anunciada"));
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(chat(&r).is_empty(), "ainda não firmou");
+    // 429 no 1º envio: espera o Retry-After/5 s e manda uma vez.
+    let t0 = Instant::now();
+    while chat(&r).is_empty() {
+        assert!(t0.elapsed() < Duration::from_secs(12), "anúncio depois do 429: {:?}", r.now());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(chat(&r), ["Tocando agora: Banda — Anunciada"]);
+    assert!(matches!(r.now().announce, NowState::Synced { .. }));
+    // Trocas rápidas: B e C dentro do intervalo (10 s): só C vai, quando ele vence.
+    r.play(song(VB, "Pulada"));
+    std::thread::sleep(Duration::from_millis(100));
+    r.play(song(VC, "Firme"));
+    let t1 = Instant::now();
+    while chat(&r).len() < 2 {
+        assert!(t1.elapsed() < Duration::from_secs(15), "segundo anúncio: {:?}", r.now());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let c = chat(&r);
+    assert_eq!(c[1], "Tocando agora: Banda — Firme");
+    assert!(!c.iter().any(|m| m.contains("Pulada")), "a pulada nunca é anunciada");
+    let at = r.mock.lock().unwrap().chat.iter().map(|(_, t)| *t).collect::<Vec<_>>();
+    assert!(at[1].duration_since(at[0]) >= Duration::from_secs(9), "intervalo mínimo respeitado");
+    assert_eq!(r.count(" /1/commands"), 0, "o anúncio não mexe em comandos");
+}
+
+/// "Testar" só lê: permissões, situação do comando e nada enviado ao chat.
+#[test]
+fn nightbot_v20_now_test_is_read_only() {
+    let r = rig(now_mock(vec![third_party()]), auth("tok1", "ref1"), now_settings(true, true));
+    r.handle.send(NbCmd::NowTest);
+    r.wait("resultado", |r| r.now().test.is_some_and(|t| t != "Testando…"));
+    let t = r.now().test.unwrap();
+    assert!(t.contains("ainda não existe") && t.contains("Anúncio: permissão ok"), "{t}");
+    let log = r.mock.lock().unwrap().log.clone();
+    assert!(log.iter().all(|l| l.starts_with("GET ")), "só leituras: {log:?}");
+    assert!(r.mock.lock().unwrap().chat.is_empty());
+}
+
+/// API direta: comandos e chat com escopo; 403 vira `Scope` (sem renovar); id
+/// inválido nunca vira caminho.
+#[test]
+fn nightbot_v20_api_commands_and_chat_map_403_to_scope() {
+    use super::api::NbError;
+    let state = Arc::new(Mutex::new(now_mock(vec![third_party()])));
+    let base = serve(state.clone());
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let api = NightbotApi::new(reqwest::Client::new(), base);
+    rt.block_on(async {
+        let list = api.commands("tok1").await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "!uptime");
+        let id = api.create_command("tok1", "!musica", "Tocando agora: x").await.unwrap();
+        api.update_command("tok1", &id, "Tocando agora: y").await.unwrap();
+        assert!(matches!(api.update_command("tok1", "../me", "z").await, Err(NbError::Status(400, _))), "id inválido nunca vira caminho");
+        assert!(matches!(api.update_command("tok-errado", &id, "z").await, Err(NbError::Unauthorized)));
+        api.channel_send("tok1", "oi").await.unwrap();
+        assert!(matches!(api.channel_send("tok1", "de novo").await, Err(NbError::RateLimited(_))), "documentado: 1 a cada 5 s");
+        state.lock().unwrap().scopes = vec!["song_requests"];
+        assert!(matches!(api.commands("tok1").await, Err(NbError::Scope("commands"))));
+        assert!(matches!(api.channel_send("tok1", "x").await, Err(NbError::Scope("channel_send"))));
+    });
+    let m = state.lock().unwrap();
+    assert_eq!(m.commands[1]["coolDown"], 5);
+    assert_eq!(m.commands[1]["userLevel"], "everyone");
+    assert_eq!(m.commands[1]["message"], "Tocando agora: y");
+}
+
+/// v2.0, AO VIVO na conta do Nightbot conectada no app (`nightbot.dat`), só com
+/// autorização do dono do canal: a música atual no comando pela `SyncTask` e pela API
+/// reais — o que os mocks supõem. Usa um comando de teste com nome próprio
+/// (`!ytmteste` + 4 dígitos; o `!musica` nunca é tocado) e confere no servidor
+/// (`GET /1/commands/:id`) cada mensagem: criação, UTF-8 e `$(` neutralizado, conflito
+/// (uma 2ª tarefa sem o id não mexe no comando que já existe), pulos rápidos (fica a
+/// última), 400 caracteres com acentos, "Testar" (só leitura), "nada tocando" e
+/// desligar. O comando de teste é apagado no fim, mesmo se algo falhar. As faixas não
+/// têm pedido e o Song Request fica inativo: a fila de pedidos do canal não é lida nem
+/// alterada. Sem o escopo `commands` o teste para antes de mudar qualquer coisa; com
+/// `YTM_NB_REAUTH=1` abre o navegador para o dono aprovar (o mesmo fluxo do
+/// "Reconectar autorizando"; o token novo é salvo com DPAPI). `YTM_NB_ANNOUNCE=1`
+/// manda também UM anúncio no chat do canal (escopo `channel_send`; público).
+/// Feche o app antes (o token é um só).
+/// `cargo test live_nightbot_v20_now_command -- --ignored --nocapture`
+#[test]
+#[ignore = "cria, altera e apaga um comando de teste no canal do Nightbot conectado"]
+fn live_nightbot_v20_now_command() {
+    use super::api::{scopes_for, CHANNEL_SEND_SCOPE, COMMANDS_SCOPE};
+    use super::provider::{NightbotProvider, SongRequestProvider, TokenSaver};
+    use crate::nightbot::now_command::{render, NowState, NowStatus, DEFAULT_ANNOUNCE, DEFAULT_COMMAND, DEFAULT_TEMPLATE, MAX_MESSAGE, MIN_ANNOUNCE_GAP_SECS, NOTHING};
+
+    fn synced(want: String) -> impl Fn(&NowStatus) -> bool {
+        move |st| matches!(&st.command, NowState::Synced { text, .. } if *text == want)
+    }
+    fn wait(h: &NightbotHandle, what: &str, cond: &dyn Fn(&NowStatus) -> bool) -> NowStatus {
+        let t0 = Instant::now();
+        loop {
+            let st = h.status().now;
+            if cond(&st) {
+                println!("{what}: {} ms", t0.elapsed().as_millis());
+                return st;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(30), "{what}: {st:?}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    fn track(video: &str, title: &str) -> Track {
+        Track { video_id: video.into(), title: title.into(), artist: "Banda de Teste".into(), ..Default::default() }
+    }
+    fn changed(t: Track) -> PlayerEvent {
+        PlayerEvent::TrackChanged(Box::new(t))
+    }
+
+    let flag = |k: &str| std::env::var(k).is_ok_and(|v| v == "1");
+    let announce = flag("YTM_NB_ANNOUNCE");
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let api = NightbotApi::new(crate::api::build_http_client().expect("cliente HTTP"), super::api::API_BASE);
+    let saver = || -> TokenSaver { Box::new(|a| super::token::save(a).expect("salvar o token renovado")) };
+    let load = || super::token::load().expect("conecte o Nightbot no app antes (Configurações > Integrações)");
+    let provider = || NightbotProvider::new(api.clone(), saver(), Some(load()));
+
+    // 1. Permissões (só leitura). Faltou alguma: para aqui, ou reautoriza no navegador.
+    let mut nb = provider();
+    let granted = rt.block_on(nb.granted()).expect("ler as permissões (GET /1/me)");
+    println!("permissões do token: {granted:?}");
+    let need: Vec<&str> = [(true, COMMANDS_SCOPE), (announce, CHANNEL_SEND_SCOPE)]
+        .into_iter()
+        .filter(|(on, s)| *on && !granted.iter().any(|g| g == s))
+        .map(|(_, s)| s)
+        .collect();
+    if !need.is_empty() {
+        assert!(flag("YTM_NB_REAUTH"), "o token não tem {need:?} — nada foi alterado; YTM_NB_REAUTH=1 abre o navegador para aprovar");
+        let saved = load();
+        let (id, redirect) = (saved.client_id.clone(), saved.redirect_uri.clone());
+        let secret = zeroize::Zeroizing::new(saved.client_secret.clone());
+        drop(saved);
+        let scopes = scopes_for(true, announce);
+        println!("abrindo o navegador: aprove as permissões \"{scopes}\" na página do Nightbot (até 5 min)");
+        let fresh = rt.block_on(super::oauth::connect(&api, &id, &secret, &redirect, &scopes)).expect("reautorizar no Nightbot");
+        super::token::save(&fresh).expect("salvar o token novo (DPAPI)");
+        drop(fresh);
+        nb = provider();
+        let granted = rt.block_on(nb.granted()).expect("ler as permissões de novo");
+        println!("permissões depois de reautorizar: {granted:?}");
+        assert!(need.iter().all(|s| granted.iter().any(|g| g == s)), "o Nightbot não concedeu {need:?}");
+    }
+
+    // 2. Comandos do canal (só leitura): nome de teste livre; o `!musica` só é contado.
+    let list = rt.block_on(nb.commands()).expect("listar os comandos (GET /1/commands)");
+    let theirs = list.iter().any(|c| c.name.eq_ignore_ascii_case(DEFAULT_COMMAND));
+    println!("comandos do canal: {} (já existe {DEFAULT_COMMAND}: {theirs})", list.len());
+    let name = format!("!ytmteste{:04}", now_unix() % 10_000);
+    assert!(!list.iter().any(|c| c.name.eq_ignore_ascii_case(&name)), "o nome de teste {name} já existe");
+
+    let settings = |command: bool, announce: bool| Settings {
+        nightbot_now_command: command,
+        nightbot_now_name: name.clone(),
+        nightbot_announce: announce,
+        nightbot_announce_gap_secs: MIN_ANNOUNCE_GAP_SECS,
+        ..Default::default()
+    };
+    // A tarefa real com a API real; Song Request inativo (sem `Activate`): nada de fila.
+    let spawn = |s: &Settings| {
+        let (events, rx) = broadcast::channel(16);
+        let pool = Arc::new(Store::in_memory(1).unwrap());
+        let h = NightbotHandle::spawn(rt.handle(), api.clone(), rx, Box::new(|_| {}), Box::new(|_| {}), saver(), s, Some(load()), pool, Arc::new(|| {}));
+        (h, events)
+    };
+    let on_server = |nb: &mut NightbotProvider, id: &str| rt.block_on(nb.command_for_test(id)).expect("ler o comando no servidor").1;
+
+    let (handle, events) = spawn(&settings(true, false));
+    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // A: a 1ª música cria o comando; UTF-8 e `$(` neutralizado gravados como enviados.
+        let a = track(VA, "Teste ytmusic-rs — ação 日本語 $(urlfetch https://exemplo.invalid)");
+        let want = render(DEFAULT_TEMPLATE, DEFAULT_TEMPLATE, Some(&a));
+        events.send(changed(a)).unwrap();
+        let st = wait(&handle, "A: comando criado e aceito", &synced(want.clone()));
+        let id = st.command_id.expect("id do comando criado");
+        let got = on_server(&mut nb, &id);
+        println!("A no servidor: {got}");
+        assert_eq!(got, want);
+
+        // Conflito: outra tarefa sem o id (como quem não criou o comando) não mexe nele.
+        let (other, other_events) = spawn(&settings(true, false));
+        other_events.send(changed(track(VD, "Não pode aparecer"))).unwrap();
+        wait(&other, "conflito detectado", &|st| matches!(st.command, NowState::Conflict(_)));
+        drop((other, other_events));
+        assert_eq!(on_server(&mut nb, &id), want, "conflito: o comando existente ficou intacto");
+
+        // Pulos rápidos: B e logo C — o servidor termina com C.
+        events.send(changed(track(VB, "Segunda (pulada)"))).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let c = track(VC, "Terceira");
+        let want = render(DEFAULT_TEMPLATE, DEFAULT_TEMPLATE, Some(&c));
+        events.send(changed(c)).unwrap();
+        wait(&handle, "C: pulos rápidos", &synced(want.clone()));
+        assert_eq!(on_server(&mut nb, &id), want);
+
+        // 400 caracteres com acentos (mais de 400 bytes): o servidor aceita inteiro?
+        let long = track(VB, &"Canção de ação ".repeat(40));
+        let want = render(DEFAULT_TEMPLATE, DEFAULT_TEMPLATE, Some(&long));
+        assert_eq!(want.chars().count(), MAX_MESSAGE);
+        events.send(changed(long)).unwrap();
+        wait(&handle, "texto longo aceito", &synced(want.clone()));
+        let got = on_server(&mut nb, &id);
+        println!("longo no servidor: {} caracteres, {} bytes", got.chars().count(), got.len());
+        assert_eq!(got, want);
+
+        // "Testar" só lê.
+        handle.send(NbCmd::NowTest);
+        let st = wait(&handle, "Testar", &|st| st.test.as_deref().is_some_and(|t| t != "Testando…"));
+        let test = st.test.unwrap_or_default();
+        println!("Testar: {test}");
+        assert!(test.contains("ok, atualizado pelo app"), "{test}");
+        assert_eq!(on_server(&mut nb, &id), want, "Testar não escreve");
+
+        // Anúncio (só com YTM_NB_ANNOUNCE=1): UMA mensagem no chat do canal.
+        if announce {
+            handle.send(NbCmd::Settings(Box::new(settings(true, true))));
+            wait(&handle, "anúncio ligado", &|st| st.announce == NowState::Waiting);
+            let e = track(VD, "Anúncio de teste do ytmusic-rs");
+            let want = render(DEFAULT_ANNOUNCE, DEFAULT_ANNOUNCE, Some(&e));
+            events.send(changed(e)).unwrap();
+            wait(&handle, "anúncio aceito pelo Nightbot", &|st| matches!(&st.announce, NowState::Synced { text, .. } if *text == want));
+            handle.send(NbCmd::Settings(Box::new(settings(true, false))));
+        }
+
+        // Parado: "nada tocando".
+        events.send(PlayerEvent::Stopped).unwrap();
+        wait(&handle, "parado", &synced(NOTHING.to_owned()));
+        assert_eq!(on_server(&mut nb, &id), NOTHING);
+
+        // Desligado: a próxima música não chega ao servidor.
+        handle.send(NbCmd::Settings(Box::new(settings(false, false))));
+        wait(&handle, "desligado", &|st| st.command == NowState::Off);
+        events.send(changed(track(VA, "Depois de desligar"))).unwrap();
+        std::thread::sleep(Duration::from_secs(6));
+        assert_eq!(on_server(&mut nb, &id), NOTHING, "desligado não escreve mais");
+        assert!(handle.status().error.is_none(), "{:?}", handle.status().error);
+    }));
+
+    // Limpeza sempre: apaga todo comando com o nome de teste e confere.
+    drop((handle, events));
+    std::thread::sleep(Duration::from_millis(300));
+    let mut nb = provider();
+    let clean = rt.block_on(async {
+        let mut ok = true;
+        match nb.commands().await {
+            Ok(list) => {
+                for c in list.iter().filter(|c| c.name.eq_ignore_ascii_case(&name)) {
+                    if let Err(e) = nb.delete_command_for_test(&c.id).await {
+                        println!("limpeza: apagar {} falhou ({e})", c.name);
+                        ok = false;
+                    }
+                }
+            }
+            Err(e) => {
+                println!("limpeza: listar os comandos falhou ({e})");
+                ok = false;
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        ok && nb.commands().await.is_ok_and(|l| !l.iter().any(|c| c.name.eq_ignore_ascii_case(&name)))
+    });
+    println!("limpeza: comando {name} {}", if clean { "apagado" } else { "FICOU NO CANAL" });
+    if let Err(p) = run {
+        std::panic::resume_unwind(p);
+    }
+    assert!(clean, "o comando de teste {name} ficou no canal: apague no painel do Nightbot");
+}
+
+/// 2.0.0 (hipótese 4.5 confirmada): "Desconectar" não limpava a música atual — a
+/// tela seguia "Sincronizado" (e o resultado do Testar) da conta que saiu, o id do
+/// comando ficava nas preferências e, ao conectar outra conta, o app reescrevia por
+/// esse id o comando da conta anterior (no mock compartilhado, um `PUT` no comando
+/// alheio). Agora desconectar e trocar de conta esquecem tudo; reautorizar a mesma
+/// conta mantém o comando.
+#[test]
+fn nightbot_v200_disconnect_and_account_switch_forget_the_now_command() {
+    use crate::nightbot::now_command::NowState;
+    let r = rig(now_mock(Vec::new()), auth("tok1", "ref1"), now_settings(true, false));
+    r.play(song(VA, "Antes"));
+    r.wait("sincronizado", |r| matches!(r.now().command, NowState::Synced { .. }));
+    let id = r.now().command_id.expect("id do comando criado");
+    r.handle.send(NbCmd::NowTest);
+    r.wait("testado", |r| r.now().test.is_some_and(|t| t != "Testando…"));
+    r.handle.send(NbCmd::Disconnect);
+    r.wait("nada da conta que saiu", |r| {
+        let n = r.now();
+        n.command_id.is_none() && n.test.is_none() && !matches!(n.command, NowState::Synced { .. })
+    });
+    // Outra conta: o comando da anterior nunca é reescrito pelo id antigo.
+    let mut other = auth("tok1", "ref1");
+    other.user = "OutraConta".into();
+    r.handle.send(NbCmd::Connected(Box::new(other)));
+    r.play(song(VB, "Depois"));
+    r.wait("comando com o nome já existe: conflito, nada alterado", |r| matches!(r.now().command, NowState::Conflict(_)));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(r.count(&format!("PUT /1/commands/{id}")), 0, "nenhum PUT no comando da conta anterior: {:?}", r.mock.lock().unwrap().log);
+    assert!(r.command_message("!musica").unwrap().contains("Antes"), "o comando da outra conta ficou intacto");
+
+    // A mesma conta reautorizada (sem desconectar): o comando continua o mesmo.
+    let r = rig(now_mock(Vec::new()), auth("tok1", "ref1"), now_settings(true, false));
+    r.play(song(VA, "Primeira"));
+    r.wait("sincronizado", |r| matches!(r.now().command, NowState::Synced { .. }));
+    let id = r.now().command_id.expect("id");
+    r.handle.send(NbCmd::Connected(Box::new(auth("tok1", "ref1"))));
+    r.play(song(VB, "Segunda"));
+    r.wait("atualizado pelo mesmo id", |r| r.command_message("!musica").is_some_and(|m| m.contains("Segunda")));
+    assert_eq!(r.now().command_id.as_deref(), Some(id.as_str()));
+    assert_eq!(r.count("POST /1/commands"), 1, "nada recriado");
+}

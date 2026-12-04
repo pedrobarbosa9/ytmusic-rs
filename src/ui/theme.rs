@@ -805,6 +805,9 @@ pub fn apply(ctx: &egui::Context, p: Palette) {
     v.window_stroke = Stroke::new(1.0_f32, p.window_stroke);
     v.window_corner_radius = CornerRadius::same(12);
     v.extreme_bg_color = p.window;
+    // v2.0: campo de texto com o fundo dos controles. Com o do modal (`extreme_bg`) e sem
+    // borda nos temas escuros, o campo desfocado sumia: só o texto, desalinhado do rótulo.
+    v.text_edit_bg_color = Some(p.surface);
     v.faint_bg_color = p.faint;
     v.override_text_color = Some(p.text);
     v.selection.bg_fill = p.selection;

@@ -23,6 +23,8 @@ pub enum CollectionOp {
     PlayNext,
     Enqueue,
     AddToPlaylist,
+    /// v2.0: exportar para M3U8/CSV/TXT (sem mexer na playlist).
+    Export,
 }
 
 #[derive(Debug, Clone)]
@@ -171,6 +173,20 @@ pub enum Action {
     OpenImportList,
     /// Exporta uma playlist fixada (`None` = todas as baixadas) para uma pasta escolhida.
     ExportOffline { playlist_id: Option<String>, title: String },
+    // ---- v2.0 ----
+    /// "Modo Falar": abaixa a música para a % das Configurações (alterna).
+    ToggleDuck,
+    /// "Desfazer" depois de um clique substituir a fila (aviso, Ctrl+Z, paleta).
+    UndoQueue,
+    /// Inspetor de áudio ("Stats for Nerds"): abre/fecha o painel técnico.
+    ToggleAudioInspector,
+    /// Saída mono (alterna) e balanço (% −100…100), salvos como nas Configurações.
+    ToggleMono,
+    SetBalance(i8),
+    /// Exporta a fila atual (A seguir) para M3U8/CSV/TXT.
+    ExportQueue,
+    /// Liga/desliga "Preservar o tom ao mudar a velocidade" (salvo).
+    TogglePreservePitch,
 }
 
 impl Action {

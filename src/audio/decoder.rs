@@ -17,14 +17,15 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use crossbeam_channel::{Receiver, SendTimeoutError, Sender};
-use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL};
+use symphonia::core::audio::Channels;
+use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
+use symphonia::core::codecs::registry::CodecRegistry;
 use symphonia::core::errors::Error as SymError;
-use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
+use symphonia::core::formats::probe::Hint;
+use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
-use symphonia::core::probe::Hint;
-use symphonia::core::units::{Time, TimeBase};
+use symphonia::core::units::{Time, TimeBase, Timestamp};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::engine::{AudioEvent, Chunk, MediaSource, PlaybackState, Shared};
@@ -86,25 +87,30 @@ struct Fade {
     eof: bool,
 }
 
-struct ActiveTrack {
+pub(crate) struct ActiveTrack {
     id: u64,
     stream: Arc<StreamFile>,
     epoch: u64,
     duration_hint: Option<Duration>,
     gain: f32,
     format: Box<dyn FormatReader>,
-    decoder: Box<dyn Decoder>,
+    decoder: Box<dyn AudioDecoder>,
     track_id: u32,
     time_base: Option<TimeBase>,
     rate: u32,
     channels: u16,
     dur_ms: u64,
-    /// Após um seek: descarta pacotes que terminam antes deste timestamp.
-    skip_until: Option<u64>,
-    sbuf: Option<SampleBuffer<f32>>,
-    sbuf_frames: usize,
-    sbuf_channels: usize,
+    /// Após um seek: descarta pacotes que terminam antes deste timestamp (na base de
+    /// tempo da trilha; no symphonia 0.6 pode ser negativo — atraso do codificador).
+    skip_until: Option<i64>,
+    /// PCM intercalado do pacote decodificado (reaproveitado entre pacotes).
+    ibuf: Vec<f32>,
     eof: bool,
+    /// v2.0: arquivo com mais de 2 canais — coeficientes (esquerda, direita) de
+    /// cada canal, na ordem intercalada (vazio = estéreo/mono, sem mixagem).
+    downmix: Vec<(f32, f32)>,
+    /// Layout para o qual `downmix` foi calculado.
+    downmix_layout: Channels,
 }
 
 struct DecoderThread {
@@ -385,6 +391,13 @@ impl DecoderThread {
     /// Envia com espera interrompível: comandos continuam sendo atendidos
     /// enquanto o canal está cheio (ex.: pausado). Retorna `false` no shutdown.
     fn send_chunk(&mut self, mut chunk: Chunk) -> bool {
+        // v2.0: duração na fila da saída (inspetor de áudio): soma antes de enviar
+        // (a saída desconta ao receber) e devolve se o bloco não chegar a ir.
+        let ms = chunk.duration_ms() as i64;
+        if chunk.start_frame == 0 && !chunk.end {
+            super::trace::mark("pcm");
+        }
+        self.ctx.shared.queued_ms.fetch_add(ms, AcqRel);
         loop {
             match self.ctx.chunk_tx.send_timeout(chunk, Duration::from_millis(60)) {
                 Ok(()) => return true,
@@ -392,14 +405,19 @@ impl DecoderThread {
                     chunk = c;
                     while let Ok(cmd) = self.ctx.cmd_rx.try_recv() {
                         if !self.handle(cmd) {
+                            self.ctx.shared.queued_ms.fetch_sub(ms, AcqRel);
                             return false;
                         }
                     }
                     if chunk.gen != self.gen {
+                        self.ctx.shared.queued_ms.fetch_sub(ms, AcqRel);
                         return true; // bloco obsoleto (seek/load/stop)
                     }
                 }
-                Err(SendTimeoutError::Disconnected(_)) => return false,
+                Err(SendTimeoutError::Disconnected(_)) => {
+                    self.ctx.shared.queued_ms.fetch_sub(ms, AcqRel);
+                    return false;
+                }
             }
         }
     }
@@ -446,15 +464,62 @@ fn sanitize(data: &mut [f32]) {
 }
 
 /// Codecs do symphonia + Opus (libopus estático, recurso `opus`).
-pub(crate) fn codecs() -> &'static symphonia::core::codecs::CodecRegistry {
-    static REG: std::sync::OnceLock<symphonia::core::codecs::CodecRegistry> = std::sync::OnceLock::new();
+pub(crate) fn codecs() -> &'static CodecRegistry {
+    static REG: std::sync::OnceLock<CodecRegistry> = std::sync::OnceLock::new();
     REG.get_or_init(|| {
-        let mut reg = symphonia::core::codecs::CodecRegistry::new();
+        let mut reg = CodecRegistry::new();
         symphonia::default::register_enabled_codecs(&mut reg);
         #[cfg(feature = "opus")]
-        reg.register_all::<symphonia_adapter_libopus::OpusDecoder>();
+        reg.register_audio_decoder::<symphonia_adapter_libopus::OpusDecoder>();
         reg
     })
+}
+
+/// Sondagem comum (v2.0, symphonia 0.6): extensão como dica, opções padrão (o
+/// gapless agora é do decodificador — `AudioDecoderOptions::gapless`, ligado por
+/// padrão — e não mais do leitor).
+pub(crate) fn probe(mss: MediaSourceStream<'static>, ext: &str) -> symphonia::core::errors::Result<Box<dyn FormatReader>> {
+    let mut hint = Hint::new();
+    if !ext.is_empty() {
+        hint.with_extension(ext);
+    }
+    symphonia::default::get_probe().probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
+}
+
+/// Trilha de áudio: id, parâmetros, base de tempo, frames e duração (na base).
+pub(crate) type AudioTrack = (u32, symphonia::core::codecs::audio::AudioCodecParameters, Option<TimeBase>, Option<u64>, Option<symphonia::core::units::Duration>);
+
+/// A trilha de áudio padrão do arquivo e os parâmetros dela.
+pub(crate) fn audio_track(format: &dyn FormatReader) -> Option<AudioTrack> {
+    let t = format.default_track(TrackType::Audio)?;
+    let params = t.codec_params.as_ref()?.audio()?.clone();
+    Some((t.id, params, t.time_base, t.num_frames, t.duration))
+}
+
+/// Duração pelos dados do contêiner: base de tempo + duração, ou frames ÷ taxa.
+pub(crate) fn track_duration(tb: Option<TimeBase>, dur: Option<symphonia::core::units::Duration>, frames: Option<u64>, rate: u32) -> Option<Duration> {
+    if let (Some(tb), Some(d)) = (tb, dur) {
+        if let Some(t) = tb.calc_time(Timestamp::new(d.get().min(i64::MAX as u64) as i64)) {
+            let s = t.as_secs_f64();
+            if s.is_finite() && s >= 0.0 {
+                return Some(Duration::from_secs_f64(s));
+            }
+        }
+    }
+    match frames {
+        Some(n) if rate > 0 => Some(Duration::from_secs_f64(n as f64 / rate as f64)),
+        _ => None,
+    }
+}
+
+/// Todas as etiquetas de uma revisão de metadados (do arquivo e por trilha).
+pub(crate) fn tags_of(rev: &symphonia::core::meta::MetadataRevision) -> impl Iterator<Item = &symphonia::core::meta::Tag> {
+    rev.media.tags.iter().chain(rev.per_track.iter().flat_map(|t| t.metadata.tags.iter()))
+}
+
+/// Duração em ms pelo contêiner, senão a dica do controlador.
+fn duration_ms(tb: Option<TimeBase>, dur: Option<symphonia::core::units::Duration>, frames: Option<u64>, rate: u32, hint: Option<Duration>) -> u64 {
+    track_duration(tb, dur, frames, rate).or(hint).map_or(0, |d| d.as_millis() as u64)
 }
 
 fn open_track(
@@ -466,7 +531,9 @@ fn open_track(
     shared: &Arc<Shared>,
 ) -> Result<ActiveTrack> {
     let s2 = stream.clone();
-    guarded("abrir", || open_track_inner(id, s2, epoch, duration_hint, gain, shared)).map_err(|e| {
+    let r = guarded("abrir", || open_track_inner(id, s2, epoch, duration_hint, gain, shared));
+    super::trace::mark("sonda");
+    r.map_err(|e| {
         // Download quebrado (403, HTML, queda) explica melhor que "malformado".
         match stream.download_error() {
             Some(dl) if e.to_string().contains("arquivo malformado") => anyhow!("{dl}"),
@@ -485,15 +552,8 @@ fn open_track_inner(
 ) -> Result<ActiveTrack> {
     let reader = stream.reader(shared.clone(), epoch).context("abrindo cache de áudio")?;
     let mss = MediaSourceStream::new(Box::new(reader), Default::default());
-    let mut hint = Hint::new();
-    hint.with_extension("m4a");
-    let probed = match symphonia::default::get_probe().format(
-        &hint,
-        mss,
-        &FormatOptions { enable_gapless: true, ..Default::default() },
-        &MetadataOptions::default(),
-    ) {
-        Ok(p) => p,
+    let format = match probe(mss, "m4a") {
+        Ok(f) => f,
         // A sondagem para no primeiro erro de leitura e diz "formato não suportado":
         // um 403 do googlevideo no início do download apareceria como formato inválido.
         Err(e) => match stream.download_error() {
@@ -501,28 +561,31 @@ fn open_track_inner(
             None => return Err(anyhow!(e).context(UNSUPPORTED_FORMAT)),
         },
     };
-    let format = probed.format;
-    let track = format
-        .tracks()
-        .iter()
-        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
-        .ok_or_else(|| anyhow!("nenhuma trilha de áudio decodificável"))?;
-    let params = track.codec_params.clone();
+    let (track_id, params, time_base, num_frames, track_dur) =
+        audio_track(format.as_ref()).ok_or_else(|| anyhow!("nenhuma trilha de áudio decodificável"))?;
+    // Gapless pelo decodificador (padrão do 0.6): atraso e preenchimento do
+    // codificador marcados pelo contêiner saem cortados; o pre-skip do Opus, o
+    // adaptador da libopus corta no 1º pacote (como no 0.5).
     let decoder = codecs()
-        .make(&params, &DecoderOptions::default())
+        .make_audio_decoder(&params, &AudioDecoderOptions::default())
         .context("codec não suportado (AAC/M4A ou Opus/WebM)")?;
 
     // Taxa/canais 0 (cabeçalho malformado) não podem chegar ao reamostrador.
     let rate = params.sample_rate.filter(|r| *r > 0).unwrap_or(44_100);
-    let channels = params.channels.map(|c| c.count() as u16).filter(|c| *c > 0).unwrap_or(2);
-    let dur_ms = match (params.n_frames, params.time_base) {
-        (Some(n), Some(tb)) => {
-            let t = tb.calc_time(n);
-            (t.seconds as f64 * 1000.0 + t.frac * 1000.0) as u64
-        }
-        (Some(n), None) => n.saturating_mul(1000) / rate as u64,
-        _ => duration_hint.map_or(0, |d| d.as_millis() as u64),
-    };
+    let channels = params.channels.as_ref().map(|c| c.count() as u16).filter(|c| *c > 0).unwrap_or(2);
+    // v2.0: dados reais para o inspetor de áudio (nada de URL nem caminho).
+    let codec = codecs().get_audio_decoder(params.codec).map_or_else(|| "desconhecido".to_owned(), |d| d.codec.info.short_name.to_owned());
+    shared.remember_source(
+        id,
+        super::engine::SourceInfo {
+            codec,
+            rate,
+            channels,
+            bits_per_sample: params.bits_per_sample,
+            download: (!stream.is_local()).then(|| Arc::downgrade(&stream)),
+        },
+    );
+    let dur_ms = duration_ms(time_base, track_dur, num_frames, rate, duration_hint);
 
     Ok(ActiveTrack {
         id,
@@ -530,35 +593,105 @@ fn open_track_inner(
         epoch,
         duration_hint,
         gain,
-        track_id: track.id,
-        time_base: params.time_base,
+        track_id,
+        time_base,
         format,
         decoder,
         rate,
         channels,
         dur_ms,
         skip_until: None,
-        sbuf: None,
-        sbuf_frames: 0,
-        sbuf_channels: 0,
+        ibuf: Vec::new(),
         eof: false,
+        downmix: Vec::new(),
+        downmix_layout: Channels::None,
     })
 }
 
-fn ts_to_frames(time_base: Option<TimeBase>, rate: u32, ts: u64) -> u64 {
-    match time_base {
-        Some(tb) => {
-            let t = tb.calc_time(ts);
-            ((t.seconds as f64 + t.frac) * rate as f64) as u64
+/// v2.0: mixagem para estéreo de arquivos com mais de 2 canais (5.1/7.1 em FLAC,
+/// WAV, AAC). Até a v1.8 só os dois primeiros canais tocavam: o centro (voz, em
+/// filmes e mixagens 5.1) sumia. Coeficientes no estilo ITU-R BS.775 (centro e
+/// surround a −3 dB, LFE fora) e normalizados pela energia do lado mais carregado
+/// (−3 dB num 5.1), para não estourar o limitador com canais pouco correlacionados.
+/// Ordem = bits do `Position` (a mesma do PCM intercalado do symphonia). Canais
+/// sem posição (`Discrete`, ambisônicos, rótulos próprios): os dois primeiros são
+/// esquerda e direita e o resto entra no meio a −6 dB.
+pub(crate) fn downmix_matrix(layout: &Channels) -> Vec<(f32, f32)> {
+    use symphonia::core::audio::Position as P;
+    const H: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    let left = P::FRONT_LEFT | P::REAR_LEFT | P::FRONT_LEFT_CENTER | P::SIDE_LEFT | P::TOP_FRONT_LEFT | P::TOP_REAR_LEFT
+        | P::TOP_SIDE_LEFT | P::BOTTOM_FRONT_LEFT | P::FRONT_LEFT_WIDE;
+    let right = P::FRONT_RIGHT | P::REAR_RIGHT | P::FRONT_RIGHT_CENTER | P::SIDE_RIGHT | P::TOP_FRONT_RIGHT | P::TOP_REAR_RIGHT
+        | P::TOP_SIDE_RIGHT | P::BOTTOM_FRONT_RIGHT | P::FRONT_RIGHT_WIDE;
+    let mut m: Vec<(f32, f32)> = match layout {
+        Channels::Positioned(pos) => pos
+            .iter()
+            .map(|c| {
+                if c == P::FRONT_LEFT {
+                    (1.0, 0.0)
+                } else if c == P::FRONT_RIGHT {
+                    (0.0, 1.0)
+                } else if c == P::LFE1 || c == P::LFE2 {
+                    (0.0, 0.0)
+                } else if c == P::FRONT_CENTER {
+                    (H, H) // centro da frente (voz) a −3 dB nos dois lados
+                } else if left.contains(c) {
+                    (H, 0.0)
+                } else if right.contains(c) {
+                    (0.0, H)
+                } else {
+                    (H * H, H * H) // outros centros (trás, alto): −6 dB em cada lado
+                }
+            })
+            .collect(),
+        other => (0..other.count()).map(|i| match i {
+            0 => (1.0, 0.0),
+            1 => (0.0, 1.0),
+            _ => (H * H, H * H),
+        }).collect(),
+    };
+    let energy = |side: fn(&(f32, f32)) -> f32| m.iter().map(|c| side(c) * side(c)).sum::<f32>().sqrt();
+    let norm = energy(|c| c.0).max(energy(|c| c.1));
+    if norm > 1.0 {
+        for c in &mut m {
+            c.0 /= norm;
+            c.1 /= norm;
         }
-        None => ts,
+    }
+    m
+}
+
+/// Aplica [`downmix_matrix`] a `src` intercalado (`m.len()` canais), somando em `out` (estéreo).
+fn downmix_into(src: &[f32], m: &[(f32, f32)], out: &mut Vec<f32>) {
+    let ch = m.len().max(1);
+    for frame in src.chunks_exact(ch) {
+        let (mut l, mut r) = (0.0f32, 0.0f32);
+        for (s, (cl, cr)) in frame.iter().zip(m) {
+            l += s * cl;
+            r += s * cr;
+        }
+        out.push(l);
+        out.push(r);
     }
 }
 
-fn secs_to_ts(at: &ActiveTrack, secs: f64) -> u64 {
-    match at.time_base {
-        Some(tb) if tb.numer > 0 => (secs * tb.denom as f64 / tb.numer as f64) as u64,
-        _ => (secs * at.rate as f64) as u64,
+/// Timestamp do contêiner → frame na taxa da faixa. Negativo (atraso do
+/// codificador, que o symphonia 0.6 marca assim) = 0.
+fn ts_to_frames(time_base: Option<TimeBase>, rate: u32, ts: i64) -> u64 {
+    if ts <= 0 {
+        return 0;
+    }
+    match time_base {
+        Some(tb) => tb.calc_time(Timestamp::new(ts)).map_or(0, |t| (t.as_secs_f64() * rate as f64).max(0.0) as u64),
+        None => ts as u64,
+    }
+}
+
+fn secs_to_ts(at: &ActiveTrack, secs: f64) -> i64 {
+    let time = Time::try_from_secs_f64(secs.max(0.0)).unwrap_or(Time::ZERO);
+    match at.time_base.and_then(|tb| tb.calc_timestamp(time)) {
+        Some(ts) => ts.get(),
+        None => (secs * at.rate as f64) as i64,
     }
 }
 
@@ -567,11 +700,11 @@ fn seek_track(at: &mut ActiveTrack, shared: &Arc<Shared>, pos: Duration) -> Resu
 }
 
 fn seek_track_inner(at: &mut ActiveTrack, shared: &Arc<Shared>, pos: Duration) -> Result<()> {
-    let time = Time::new(pos.as_secs(), pos.subsec_nanos() as f64 / 1e9);
+    let time = Time::try_from_secs_f64(pos.as_secs_f64()).unwrap_or(Time::ZERO);
     match at.format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(at.track_id) }) {
         Ok(seeked) => {
             at.decoder.reset();
-            at.skip_until = Some(seeked.required_ts);
+            at.skip_until = Some(seeked.required_ts.get());
             at.eof = false;
             Ok(())
         }
@@ -601,7 +734,11 @@ fn decode_chunk_inner(at: &mut ActiveTrack, gen: u64) -> Result<Step> {
 
     loop {
         let packet = match at.format.next_packet() {
-            Ok(p) => p,
+            Ok(Some(p)) => p,
+            Ok(None) => {
+                at.eof = true;
+                break;
+            }
             Err(SymError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                 at.eof = true;
                 break;
@@ -613,12 +750,12 @@ fn decode_chunk_inner(at: &mut ActiveTrack, gen: u64) -> Result<Step> {
             Err(SymError::IoError(e)) => return Err(anyhow!(e).context("leitura do stream")),
             Err(e) => return Err(anyhow!(e).context("demux")),
         };
-        if packet.track_id() != at.track_id {
+        if packet.track_id != at.track_id {
             continue;
         }
-        let ts = packet.ts();
+        let ts = packet.pts.get();
         if let Some(skip) = at.skip_until {
-            if ts.saturating_add(packet.dur()) <= skip {
+            if ts.saturating_add(packet.dur.get().min(i64::MAX as u64) as i64) <= skip {
                 continue;
             }
             at.skip_until = None;
@@ -636,16 +773,16 @@ fn decode_chunk_inner(at: &mut ActiveTrack, gen: u64) -> Result<Step> {
             }
             Err(e) => return Err(anyhow!(e).context("decodificação")),
         };
-        let spec = *decoded.spec();
         let frames = decoded.frames();
         if frames == 0 {
-            continue;
+            continue; // pacote todo cortado (atraso/preenchimento do codificador)
         }
-        let ch = spec.channels.count();
-        if ch == 0 || spec.rate == 0 {
+        let (rate, layout) = (decoded.spec().rate(), decoded.spec().channels());
+        let ch = layout.count();
+        if ch == 0 || rate == 0 {
             continue; // pacote malformado: sem canais/taxa não há como tocar
         }
-        if !data.is_empty() && (ch as u16 != at.channels || spec.rate != at.rate) {
+        if !data.is_empty() && (ch as u16 != at.channels || rate != at.rate) {
             // Mudança de formato no meio do bloco (raro): termina o bloco aqui, com
             // o formato das amostras que ele já tem (antes saía rotulado com o novo:
             // estéreo lido como mono, taxa errada). O pacote atual é perdido (~23 ms);
@@ -653,20 +790,22 @@ fn decode_chunk_inner(at: &mut ActiveTrack, gen: u64) -> Result<Step> {
             break;
         }
         at.channels = ch as u16;
-        at.rate = spec.rate;
-
-        if at.sbuf.is_none() || decoded.capacity() > at.sbuf_frames || ch != at.sbuf_channels {
-            at.sbuf = Some(SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));
-            at.sbuf_frames = decoded.capacity();
-            at.sbuf_channels = ch;
+        at.rate = rate;
+        if ch > 2 && (at.downmix_layout != *layout || at.downmix.len() != ch) {
+            // v2.0: mais de 2 canais = mixagem para estéreo (antes só L/R tocavam).
+            at.downmix = downmix_matrix(layout);
+            at.downmix_layout = layout.clone();
         }
         if start_frame.is_none() {
             start_frame = Some(ts_to_frames(at.time_base, at.rate, ts));
         }
-        let sbuf = at.sbuf.as_mut().expect("sample buffer");
-        sbuf.copy_interleaved_ref(decoded);
-        data.extend_from_slice(sbuf.samples());
-        if data.len() / ch >= TARGET_FRAMES {
+        decoded.copy_to_vec_interleaved(&mut at.ibuf);
+        if ch > 2 {
+            downmix_into(&at.ibuf, &at.downmix, &mut data);
+        } else {
+            data.extend_from_slice(&at.ibuf);
+        }
+        if data.len() / ch.min(2) >= TARGET_FRAMES {
             break;
         }
     }
@@ -679,7 +818,7 @@ fn decode_chunk_inner(at: &mut ActiveTrack, gen: u64) -> Result<Step> {
         gen,
         track: at.id,
         rate: at.rate,
-        channels: at.channels,
+        channels: at.channels.min(2),
         start_frame: start_frame.unwrap_or(0),
         dur_ms: at.dur_ms,
         end: false,
@@ -719,7 +858,12 @@ pub(crate) mod tests {
             0x1A45DFA3,
             &cat(&[uint(0x4286, 1), uint(0x42F7, 1), uint(0x42F2, 4), uint(0x42F3, 8), el(0x4282, b"webm"), uint(0x4287, 4), uint(0x4285, 2)]),
         );
-        let info = el(0x1549A966, &cat(&[uint(0x2AD7B1, 1_000_000), el(0x4489, &1000f64.to_be_bytes())]));
+        // MuxingApp/WritingApp são obrigatórios no Matroska e o symphonia 0.6 os exige
+        // (os WebM do YouTube trazem "google/video-file").
+        let info = el(
+            0x1549A966,
+            &cat(&[uint(0x2AD7B1, 1_000_000), el(0x4489, &1000f64.to_be_bytes()), el(0x4D80, b"ytmusic-rs teste"), el(0x5741, b"ytmusic-rs teste")]),
+        );
         let mut head = b"OpusHead".to_vec();
         head.extend_from_slice(&[1, 2]);
         head.extend_from_slice(&312u16.to_le_bytes());
@@ -807,7 +951,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(bad.parent().unwrap());
     }
 
-    /// Auditoria v1.7.1: arquivo malformado que faz o symphonia entrar em pânico
+    /// Auditoria v1.7.1: arquivo malformado que fazia o symphonia 0.5.5 entrar em pânico
     /// (em release também) vira `AudioEvent::Error` da faixa, e a **mesma** thread
     /// `ytm-decoder` continua viva e toca o arquivo seguinte. Antes a thread morria e
     /// o player ficava "carregando" até reiniciar o app. Sem saída de áudio: os
@@ -846,8 +990,13 @@ pub(crate) mod tests {
             }
         };
         match ev {
-            // "arquivo malformado" = o pânico do symphonia foi contido (não um erro comum de sondagem).
-            AudioEvent::Error(1, msg) => assert!(msg.contains(UNSUPPORTED_FORMAT) && msg.contains("arquivo malformado"), "{msg}"),
+            // Até a v1.8 (symphonia 0.5.5) este arquivo dava pânico, contido por
+            // `guarded` ("arquivo malformado"). v2.0 (0.6.1): o leitor recusa com erro
+            // limpo. O que importa nos dois casos: erro da faixa e a thread viva.
+            AudioEvent::Error(1, msg) => {
+                assert!(!msg.is_empty());
+                assert!(!msg.contains("arquivo malformado"), "symphonia 0.6.1 não entra mais em pânico com este arquivo: {msg}");
+            }
             other => panic!("esperava erro da faixa 1: {other:?}"),
         }
         // A mesma thread abre e decodifica o próximo arquivo.
@@ -862,6 +1011,95 @@ pub(crate) mod tests {
 
     /// Auditoria v1.7.1: WAV float com NaN/±Inf (arquivo do PC) não leva amostra
     /// não finita adiante (reamostrador, EQ, limitador e o próprio dispositivo).
+    /// Para as amostras de audição (`output::listening`): abre um arquivo do PC pelo
+    /// caminho real do decodificador e entrega os blocos.
+    pub(crate) fn open_for_listening(sf: Arc<StreamFile>, shared: &Arc<Shared>) -> ActiveTrack {
+        open_track(1, sf, 0, None, 1.0, shared).expect("arquivo de áudio que o app toca")
+    }
+
+    pub(crate) fn next_for_listening(at: &mut ActiveTrack) -> Option<Chunk> {
+        match decode_chunk(at, 0).ok()? {
+            Step::Chunk(c) => Some(c),
+            Step::Eof => None,
+        }
+    }
+
+    /// Fechamento da 2.0 (symphonia 0.6.1): WAV truncado (gravação interrompida,
+    /// cabeçalho dizendo mais do que o arquivo tem) ainda toca o que existe — o 0.6
+    /// devolve `UnexpectedEof` no meio do `next_packet` e isso é fim do áudio, não erro.
+    #[test]
+    fn v20_truncated_wav_plays_what_it_has() {
+        let full = crate::audio::local::tests::wav_bytes(48_000, 2.0, "Cortado", "Teste");
+        let cut = &full[..full.len() * 6 / 10];
+        let p = temp_file("cortado.wav", cut);
+        let shared = Arc::new(Shared::for_tests());
+        let sf = StreamFile::local(p.clone()).unwrap();
+        let mut at = open_track(1, sf, 0, None, 1.0, &shared).expect("abre mesmo truncado");
+        let mut frames = 0usize;
+        while let Step::Chunk(c) = decode_chunk(&mut at, 0).expect("sem erro até o fim") {
+            frames += c.data.len() / c.channels as usize;
+        }
+        let expected = (cut.len() - 44 - 8 * 2 - 16) / 4; // ~ bytes de PCM ÷ 4 (estéreo 16 bits)
+        assert!(frames.abs_diff(expected) < 1200, "{frames} frames (esperado ~{expected})");
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    /// v2.0: WAV 5.1 (6 canais, máscara padrão FL FR FC LFE RL RR) sai em estéreo:
+    /// o centro (voz) aparece igual nos dois lados, o LFE fica de fora e nada estoura.
+    /// Até a v1.8 só FL/FR tocavam — o centro sumia. O inspetor registra 6 canais.
+    #[test]
+    fn v20_surround_wav_is_downmixed_to_stereo() {
+        use symphonia::core::audio::Position as P;
+        let m = downmix_matrix(&Channels::Positioned(P::FRONT_LEFT | P::FRONT_RIGHT | P::FRONT_CENTER | P::LFE1 | P::REAR_LEFT | P::REAR_RIGHT));
+        assert_eq!(m.len(), 6);
+        assert_eq!(m[3], (0.0, 0.0), "LFE fora");
+        assert!((m[2].0 - m[2].1).abs() < 1e-6 && m[2].0 > 0.0, "centro igual nos dois lados");
+        assert_eq!(m[4].1, 0.0, "surround esquerdo só na esquerda");
+        let energy: f32 = m.iter().map(|c| c.0 * c.0).sum::<f32>().sqrt();
+        assert!((energy - 1.0).abs() < 1e-5, "normalizado pela energia: {energy}");
+
+        // Só o centro (0,5) e o LFE (0,9) com sinal.
+        let frames = 4800;
+        let mut data = Vec::with_capacity(frames * 6 * 2);
+        for _ in 0..frames {
+            for ch in 0..6 {
+                let v: f32 = match ch { 2 => 0.5, 3 => 0.9, _ => 0.0 };
+                data.extend_from_slice(&((v * 32767.0) as i16).to_le_bytes());
+            }
+        }
+        let mut wav = b"RIFF".to_vec();
+        wav.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&6u16.to_le_bytes());
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&(48_000u32 * 12).to_le_bytes());
+        wav.extend_from_slice(&12u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&data);
+        let p = temp_file("surround.wav", &wav);
+        let shared = Arc::new(Shared::for_tests());
+        let mut at = open_track(7, StreamFile::local(p.clone()).unwrap(), 0, None, 1.0, &shared).expect("WAV 5.1 abre");
+        let info = shared.sources.lock().unwrap().iter().find(|(i, _)| *i == 7).map(|(_, s)| s.clone()).expect("inspetor");
+        assert_eq!((info.codec.starts_with("pcm"), info.channels, info.rate), (true, 6, 48_000));
+        assert!(info.download.is_none(), "arquivo do disco");
+        let mut seen = 0;
+        while let Step::Chunk(c) = decode_chunk(&mut at, 0).unwrap() {
+            assert_eq!(c.channels, 2, "saída estéreo");
+            for f in c.data.as_chunks::<2>().0 {
+                assert!((f[0] - f[1]).abs() < 1e-6, "centro igual nos dois lados");
+                assert!((f[0] - 0.25).abs() < 0.01, "−3 dB do centro e −3 dB da normalização: {}", f[0]);
+            }
+            seen += c.data.len() / 2;
+        }
+        assert_eq!(seen, frames);
+        drop(at);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
     #[test]
     fn v171_float_wav_with_nan_and_inf_decodes_to_finite_samples() {
         let samples: Vec<f32> = (0..4800).map(|i| match i % 5 { 0 => f32::NAN, 1 => f32::INFINITY, 2 => f32::NEG_INFINITY, 3 => 1e30, _ => 0.25 }).collect();
@@ -1094,16 +1332,11 @@ mod live_tests {
             // Os tags são lidos pelo symphonia (o mesmo que tocaria o arquivo).
             let src = std::fs::File::open(&p).unwrap();
             let mss = MediaSourceStream::new(Box::new(src), Default::default());
-            let mut probed = symphonia::default::get_probe().format(&Hint::new(), mss, &FormatOptions::default(), &MetadataOptions::default()).unwrap();
+            let mut format = probe(mss, "").unwrap();
             let mut tags: Vec<String> = Vec::new();
-            if let Some(m) = probed.metadata.get() {
-                if let Some(r) = m.current() {
-                    tags.extend(r.tags().iter().map(|t| format!("{:?}={}", t.std_key, t.value)));
-                }
-            }
-            if let Some(r) = probed.format.metadata().current() {
-                tags.extend(r.tags().iter().map(|t| format!("{:?}={}", t.std_key, t.value)));
-                assert!(!r.visuals().is_empty(), "{n}: capa visível ao symphonia");
+            if let Some(r) = format.metadata().current() {
+                tags.extend(tags_of(r).map(|t| format!("{:?}={}", t.std, t.raw.value)));
+                assert!(!r.media.visuals.is_empty(), "{n}: capa visível ao symphonia");
             }
             println!("{n}: {tags:?}");
             assert!(tags.iter().any(|t| t.contains("TrackTitle")), "{n}: título lido");

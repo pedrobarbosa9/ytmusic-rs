@@ -227,6 +227,9 @@ fn palette_harness() -> Harness<'static, PalState> {
         has_track: true,
         logged_in: true,
         now_playing_open: false,
+        ducked: false,
+        can_undo: false,
+        inspector_open: false,
     });
     let mut pal = PaletteUi::default();
     pal.open_with(cmds);
