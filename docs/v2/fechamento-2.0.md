@@ -584,3 +584,23 @@ como na 1.8.1).
   [v2.0.0](https://github.com/pedrobarbosa9/ytmusic-rs/releases/tag/v2.0.0) com o
   zip e o `.sha256`. A conferência depois da publicação entra num commit seguinte,
   só de documentação, no fim desta seção.
+
+### Conferência depois da publicação (04/12/2026)
+
+- Release [v2.0.0](https://github.com/pedrobarbosa9/ytmusic-rs/releases/tag/v2.0.0)
+  publicada às 12:12 UTC: pública, não é rascunho nem pré-release, e é a `latest` da
+  API (antes era a v1.8.1, que continua publicada como estava).
+- Tag `v2.0.0` anotada no GitHub apontando para `76a68a5` (o commit desta versão); o
+  `main` remoto no mesmo commit (push sem force, `145c9ab..76a68a5`).
+- Assets: `ytmusic-rs-v2.0.0-windows-x64.zip` (76.022.531 bytes, `digest` da API
+  `sha256:a7a2e65b…3d41`) e o `.sha256` (99 bytes). Baixados de novo numa pasta vazia:
+  o SHA-256 do zip baixado é igual ao do `.sha256` publicado e ao do pacote local; o
+  exe de dentro é o 2.0.0 (`FileVersion`/`ProductVersion`) e o layout é o esperado.
+- Atualizador do app contra a release real: `live_update_check` encontra a v2.0.0
+  com os dois assets e o `digest`; `live_update_prepare_real_release` baixa pelo
+  cliente de produção (allowlist em cada salto, CDN do GitHub), confere o SHA-256 com o
+  `.sha256` e com o `digest` da API e extrai os 6 arquivos do pacote (111,7 s).
+- Não verificado aqui: a atualização de ponta a ponta a partir de uma v1.8.1 instalada
+  (troca do exe e reinício) — coberta pelos testes `update_apply_*` e
+  `update_mock_downloads_verifies_extracts_and_swaps_exe_to_old` (servidor simulado,
+  pasta temporária), não executada contra a instalação real do usuário.
