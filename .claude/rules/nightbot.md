@@ -60,6 +60,7 @@ Detalhes: `docs/ai/technical-map.md` §2 (`nightbot/`), §3 (`SongRequestProvide
 ## Arquivos do OBS (`now_playing.*`)
 - Sempre por `util::fsx::write_atomic`: destino que é link simbólico ou pasta = recusa; temporário `create_new` na mesma pasta → `rename`; escrita direta (OBS segurando o arquivo) só depois de conferir de novo. `remove_plain` nunca apaga através de link.
 - JSON por `serde_json`; capa só de URL da allowlist, ≤ 4 MB, recodificada em JPEG.
+- 2.0.2: capa só pelo `ext::obs::CoverSlot` (arquivo e servidor): `begin` na troca invalida a anterior na hora, resultado de download só com a geração atual (conferida sob a trava junto com a gravação), servidor entrega só a capa da faixa pedida (`?v=`) ou da atual; o overlay usa só a `cover_url` do `status.json`. Nunca mande a capa por outro caminho nem ignore o `v`.
 
 ## Validação
 - `cargo test nightbot` (mock com estado: refresh de uso único sob carga, 429, JSON quebrado, conexão derrubada, pool) e `cargo test nightbot_oauth_loopback`.

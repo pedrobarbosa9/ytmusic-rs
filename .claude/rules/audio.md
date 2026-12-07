@@ -21,6 +21,7 @@ Detalhes: `docs/ai/technical-map.md` §2 (`audio/`), §3 (`PlayerCmd`, `PlayerEv
 - Álbuns (`OLAK5uy_…`) tocam **gapless** sempre (fora do aleatório); playlists em ordem também, a menos que `crossfade_playlists` esteja ligado (v1.5). Crossfade só quando `crossfade_secs_for` pede: `crossfade_secs` > 0 (máx. 12) **e** (aleatório ligado, `playlist_id` `RD…` ou playlist com a opção), nunca com repetir faixa nem na fila avulsa sem origem. No decodificador, crossfade sem pedido na pré-carga não existe, e a janela é limitada à metade da faixa que sai (`crossfade_window_ms`).
 - Falha ao abrir a próxima no início do crossfade: a atual segue até o fim e o controlador resolve a próxima de novo; nunca interromper a faixa atual.
 - Seek/Load/Stop/PlayPreloaded descartam o `Fade`.
+- 2.0.2: o decodificador entra na pré-carga ~2,7 s antes do `Started` (fila da saída; com crossfade, até 12 s). Mexeu na fila: `keep_preload` antes de `reset_preload` (mesma próxima = só o índice). Pré-carga pronta descartada = `Orphan` até o próximo `load`/`stop`/`play_preloaded` — todo `engine.stop` do controlador por `stop_engine` — e o `Started` dela é seguido (`follow_orphan`); nunca ignore um `Started`/`Finished` de uma faixa que o motor ainda pode tocar. `PlayPreloaded{gen, id}` com a pré-carga já ativa reabre do início (nunca silêncio).
 
 ## Formatos e plano B
 - Perfis de `format_for` (§7): Alta `774/141/251/140`, Média `251/140`, Economia `250/249/…`; só formatos progressivos e `DECODABLE`; nunca HE-AAC (itag 139); offline sempre AAC/M4A.

@@ -345,7 +345,7 @@ impl AudioEngine {
         self.shared.duration_ms.store(duration_hint.map_or(0, |d| d.as_millis() as u64), Release);
         self.shared.track.store(id, Release);
         self.shared.set_state(PlaybackState::Loading);
-        let _ = self.cmd_tx.send(DecoderCmd::PlayPreloaded { gen });
+        let _ = self.cmd_tx.send(DecoderCmd::PlayPreloaded { gen, id });
         self.wake_output();
     }
 

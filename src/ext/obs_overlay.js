@@ -30,6 +30,25 @@
   var np = $("np"), cover = $("cover"), title = $("title"), artist = $("artist"), req = $("req");
   var bar = $("bar"), cur = $("cur"), tot = $("tot");
   var st = null, at = 0, lastId = null;
+  // 2.0.2: capa só pela `cover_url` que o status anuncia para a faixa atual
+  // (`/cover.jpg?v=<videoId>&r=<geração>`: endereço novo a cada capa). Antes o
+  // overlay pedia `/cover.jpg` no instante em que o título mudava e recebia a capa
+  // da faixa anterior (ou nada), que ficava até a troca seguinte.
+  var coverUrl, coverOk = /^\/cover\.jpg\?v=[A-Za-z0-9_%-]{1,96}&r=[0-9]{1,20}$/;
+  function setCover(d) {
+    var url = d && d.cover_state === "ready" && coverOk.test(d.cover_url || "") ? d.cover_url : null;
+    if (url === coverUrl) { return; }
+    coverUrl = url;
+    if (url) {
+      cover.className = "";
+      cover.src = url;
+    } else {
+      // Sem src o Chromium tira a imagem anterior na hora (com src novo ela
+      // continuaria na tela até a nova carregar).
+      cover.removeAttribute("src");
+      cover.className = "sem";
+    }
+  }
   function fmt(s) {
     s = Math.max(0, Math.floor(s));
     var h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), x = s % 60;
@@ -42,7 +61,7 @@
     var hidden = on && hideAfter > 0 && pausedSince > 0 && Date.now() - pausedSince >= hideAfter * 1000;
     np.className = on && !hidden ? "on" + (d.state === "paused" ? " pausa" : "") : "";
     paint(on ? d : null);
-    if (!on) { st = null; lastId = null; return; }
+    if (!on) { st = null; lastId = null; setCover(null); return; }
     st = d;
     at = Date.now();
     if (d.video_id !== lastId) {
@@ -50,13 +69,14 @@
       title.textContent = d.title || "";
       artist.textContent = d.artist || "";
       req.textContent = d.requested_by ? "Pedido por " + d.requested_by : "";
-      cover.className = "";
-      cover.src = "/cover.jpg?v=" + encodeURIComponent(d.video_id || "");
+      setCover(null); // a capa anterior sai junto com o título anterior
       np.classList.add("troca");
       setTimeout(function () { np.classList.remove("troca"); }, 600);
     }
+    setCover(d);
   }
-  cover.onerror = function () { cover.className = "sem"; };
+  // Falhou (a faixa mudou entre o status e a capa): o próximo status tenta de novo.
+  cover.onerror = function () { cover.className = "sem"; coverUrl = null; };
   function tick() {
     if (st && st.duration > 0) {
       var p = st.position + (st.state === "playing" ? (Date.now() - at) / 1000 : 0);
@@ -75,7 +95,10 @@
     fetch("/status.json", { cache: "no-store" })
       .then(function (r) { return r.ok ? r.json() : null; })
       .then(apply, function () { apply(null); })
-      .then(function () { setTimeout(poll, 1000); });
+      .then(function () {
+        // Capa da faixa nova ainda baixando: confere de novo logo.
+        setTimeout(poll, st && st.cover_state === "pending" ? 250 : 1000);
+      });
   }
   requestAnimationFrame(tick);
   poll();

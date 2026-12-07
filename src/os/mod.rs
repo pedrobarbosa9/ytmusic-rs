@@ -31,7 +31,8 @@ use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender};
 use eframe::egui;
 
 use crate::api::innertube::InnerTube;
-use crate::audio::controller::{PlayerCmd, PlayerHandle};
+use crate::audio::controller::{PlayerCmd, PlayerEvent, PlayerHandle};
+use crate::ext::obs::{self, CoverJob, CoverSlot};
 use crate::audio::PlaybackState;
 use crate::cache::store::Store;
 use crate::models::{LikeStatus, Settings, Track};
@@ -57,6 +58,9 @@ pub enum OsCmd {
     Settings(Box<Settings>),
     /// v2.0: liga/desliga o "Modo Falar" (atalho global, bandeja).
     ToggleDuck,
+    /// 2.0.2: a faixa mudou ou o player parou (evento do controlador): sincroniza
+    /// SMTC, Discord e OBS já, sem esperar o tique de 1 s.
+    PlayerChanged,
 }
 
 /// Avisos para a UI (processados no próximo frame visível).
@@ -99,6 +103,10 @@ pub struct OsCtx {
 pub fn spawn(ctx: OsCtx) -> (OsHandle, mpsc::Receiver<UiNotice>) {
     let (tx, rx) = unbounded();
     let (ntx, nrx) = mpsc::channel();
+    // 2.0.2: `TrackChanged`/`Stopped` acordam a `ytm-os` na hora. Antes a troca só era
+    // vista no tique seguinte (até 1 s): o `now_playing.json` e a capa do OBS chegavam
+    // atrasados em relação ao `now_playing.txt` e ao `status.json` do servidor.
+    ctx.rt.spawn(wake_on_track_change(ctx.player.subscribe(), tx.clone()));
     let handle = OsHandle { tx };
     let h = handle.clone();
     let spawned = std::thread::Builder::new().name("ytm-os".into()).spawn(move || Bridge::new(ctx, h, ntx).run(rx));
@@ -106,6 +114,23 @@ pub fn spawn(ctx: OsCtx) -> (OsHandle, mpsc::Receiver<UiNotice>) {
         tracing::warn!("thread do SO não iniciou: {e}");
     }
     (handle, nrx)
+}
+
+/// 2.0.2: [`OsCmd::PlayerChanged`] a cada `TrackChanged`/`Stopped` (ou eventos
+/// perdidos por atraso); termina quando o player ou a `ytm-os` acabam.
+async fn wake_on_track_change(mut events: tokio::sync::broadcast::Receiver<PlayerEvent>, wake: Sender<OsCmd>) {
+    use tokio::sync::broadcast::error::RecvError;
+    loop {
+        match events.recv().await {
+            Ok(PlayerEvent::TrackChanged(_) | PlayerEvent::Stopped) | Err(RecvError::Lagged(_)) => {
+                if wake.send(OsCmd::PlayerChanged).is_err() {
+                    return;
+                }
+            }
+            Ok(PlayerEvent::Finished(_) | PlayerEvent::Unavailable(_)) => {}
+            Err(RecvError::Closed) => return,
+        }
+    }
 }
 
 /// Estado já publicado no SMTC/Discord (só reenvia o que mudou).
@@ -132,19 +157,18 @@ struct Bridge {
     ticks: u64,
     /// v1.6: posição de retomada das faixas longas (quando gravar: [`ResumeTracker`]).
     resume: ResumeTracker,
-    /// v1.7: servidor local do OBS (só com a opção) e a capa atual que ele serve.
+    /// v1.7: servidor local do OBS (só com a opção) e a capa atual (2.0.2: ligada à
+    /// faixa, também para o arquivo — [`CoverSlot`]).
     obs_server: Option<crate::ext::obs_server::ObsServer>,
     obs_cover: Arc<std::sync::Mutex<CoverSlot>>,
+    /// 2.0.2: compactar o heap e gravar a fila depois de uma troca de faixa (no
+    /// máximo 1×/s, mesmo com a `ytm-os` acordada a cada `TrackChanged`).
+    idle_due: bool,
+    idle_at: Option<Instant>,
 }
 
-/// Capa da faixa atual para o servidor do OBS (`generation` descarta tarefas antigas).
-#[derive(Default)]
-struct CoverSlot {
-    generation: u64,
-    jpeg: Option<Arc<Vec<u8>>>,
-    /// v2.0: cores da capa para o overlay (`?cores=capa`).
-    colors: Option<serde_json::Value>,
-}
+/// 2.0.2: intervalo mínimo entre duas rodadas de [`Bridge::idle_work`].
+const IDLE_EVERY: Duration = Duration::from_secs(1);
 
 impl Bridge {
     fn new(ctx: OsCtx, handle: OsHandle, notices: mpsc::Sender<UiNotice>) -> Self {
@@ -176,6 +200,8 @@ impl Bridge {
             resume: ResumeTracker::default(),
             obs_server: None,
             obs_cover: Arc::new(std::sync::Mutex::new(CoverSlot::default())),
+            idle_due: false,
+            idle_at: None,
         }
     }
 
@@ -191,24 +217,22 @@ impl Bridge {
             set_state(ServerState::Off);
             return;
         };
-        let player = self.ctx.player.clone();
+        let (player, player2) = (self.ctx.player.clone(), self.ctx.player.clone());
         let cover = self.obs_cover.clone();
         let slot = self.obs_cover.clone();
+        // Uma trava por vez (view do player, depois a capa): nunca aninhadas.
         let src = Source {
             status: Arc::new(move || {
                 let status = player.engine().status();
                 let track = player.view().current().cloned();
                 let duration = status.duration.or(track.as_ref().and_then(|t| t.duration));
-                let mut v = crate::ext::obs::status_value(track.as_ref(), status.state, status.position, duration, unix_ms());
-                // v2.0: cores da capa (só o overlay do servidor; o arquivo não muda).
-                if let Some(c) = slot.lock().unwrap_or_else(|p| p.into_inner()).colors.clone() {
-                    if track.is_some() {
-                        v["colors"] = c;
-                    }
-                }
-                serde_json::to_string(&v).unwrap_or_default()
+                let s = slot.lock().unwrap_or_else(|p| p.into_inner());
+                obs::server_status(track.as_ref(), status.state, status.position, duration, unix_ms(), &s)
             }),
-            cover: Arc::new(move || cover.lock().unwrap_or_else(|p| p.into_inner()).jpeg.clone()),
+            cover: Arc::new(move |v| {
+                let current = if v.is_none() { player2.view().current().map(|t| t.video_id.clone()) } else { None };
+                cover.lock().unwrap_or_else(|p| p.into_inner()).serve(v, current.as_deref())
+            }),
         };
         match ObsServer::start(port, src) {
             Ok(s) => {
@@ -223,39 +247,45 @@ impl Bridge {
         }
     }
 
-    /// Capa da faixa nova para os arquivos e/ou o servidor do OBS.
+    /// Capa da faixa nova para os arquivos e/ou o servidor do OBS. 2.0.2: a anterior
+    /// deixa de valer na hora (o servidor responde "pendente" e o arquivo sai, a menos
+    /// que a capa seja a mesma), um só download serve os dois e o resultado de uma
+    /// faixa que já não é a atual é descartado (geração conferida sob a trava, junto
+    /// com a gravação do arquivo).
     fn refresh_obs_cover(&self, track: Option<&Track>) {
         let (files, server) = (self.ctx.settings.obs_files, self.obs_server.is_some());
-        let generation = {
+        let job = {
             let mut slot = self.obs_cover.lock().unwrap_or_else(|p| p.into_inner());
-            slot.generation += 1;
-            slot.jpeg = None;
-            slot.colors = None;
-            slot.generation
+            let job = slot.begin(track);
+            if files && job != CoverJob::Keep {
+                crate::util::fsx::remove_plain(&obs::cover_path());
+            }
+            job
         };
+        let CoverJob::Fetch { generation, url } = job else { return };
         if !files && !server {
             return;
         }
         let (http, store) = (self.ctx.api.http().clone(), self.ctx.store.clone());
-        let thumb = track.and_then(|t| t.thumbnail.clone());
         let slot = self.obs_cover.clone();
         self.ctx.rt.spawn(async move {
-            if files {
-                crate::ext::obs::write_cover(http.clone(), store.clone(), thumb.clone(), crate::ext::obs::cover_path()).await;
-            }
-            if server {
-                let jpg = crate::ext::obs::cover_jpeg(&http, &store, thumb.as_deref()).await.map(Arc::new);
-                // v2.0: cores da capa uma vez por faixa (fora do pedido HTTP do OBS).
-                let colors = match jpg.clone() {
-                    Some(j) => tokio::task::spawn_blocking(move || crate::ext::obs::overlay_colors(&j)).await.ok().flatten(),
-                    None => None,
-                };
+            let jpg = obs::cover_jpeg(&http, &store, Some(&url)).await.map(Arc::new);
+            // v2.0: cores da capa uma vez por faixa (fora do pedido HTTP do OBS).
+            let colors = match jpg.clone().filter(|_| server) {
+                Some(j) => tokio::task::spawn_blocking(move || obs::overlay_colors(&j)).await.ok().flatten(),
+                None => None,
+            };
+            let _ = tokio::task::spawn_blocking(move || {
                 let mut s = slot.lock().unwrap_or_else(|p| p.into_inner());
-                if s.generation == generation {
-                    s.jpeg = jpg;
-                    s.colors = colors;
+                if !s.is_current(generation) {
+                    return; // a faixa mudou durante o download
                 }
-            }
+                if files {
+                    obs::store_cover_file(&obs::cover_path(), jpg.as_deref().map(Vec::as_slice));
+                }
+                s.finish(generation, jpg, colors);
+            })
+            .await;
         });
     }
 
@@ -316,11 +346,16 @@ impl Bridge {
                 let on = p.engine().toggle_duck(self.ctx.settings.duck_factor());
                 self.notify(UiNotice::Duck(on));
             }
+            OsCmd::PlayerChanged => {} // o `sync` logo depois publica a faixa nova
             OsCmd::Settings(s) => {
                 self.discord.configure(s.discord_rpc, &discord::effective_app_id(&s.discord_app_id));
                 if self.ctx.settings.obs_files && !s.obs_files {
-                    crate::util::fsx::remove_plain(&crate::ext::obs::json_path());
-                    crate::util::fsx::remove_plain(&crate::ext::obs::cover_path());
+                    crate::util::fsx::remove_plain(&obs::json_path());
+                    crate::util::fsx::remove_plain(&obs::cover_path());
+                }
+                if self.ctx.settings.obs_files != s.obs_files || self.ctx.settings.obs_server != s.obs_server {
+                    // Arquivo ou servidor recém-ligado: a capa é buscada de novo no `sync`.
+                    self.obs_cover.lock().unwrap_or_else(|p| p.into_inner()).invalidate();
                 }
                 self.published = Published::default();
                 self.ctx.settings = *s;
@@ -393,14 +428,9 @@ impl Bridge {
             }
             self.refresh_obs_cover(track.as_ref());
             self.published = Published { video_id: vid.clone(), ..Default::default() };
-            // Momento ocioso: devolve ao sistema as páginas livres do heap (JSON, capas e
-            // blocos de áudio transitórios da faixa anterior; ver `sysinfo::compact_heap`).
-            crate::util::sysinfo::compact_heap();
-            // A fila mudou de faixa: grava o estado (sobrevive a logoff/queda).
-            if track.is_some() && self.ctx.persist {
-                self.ctx.store.save_player(&self.ctx.player.snapshot());
-            }
+            self.idle_due = true;
         }
+        self.idle_work(track.is_some());
         let state = status.state;
         let expected = match (self.published.state, self.published.at) {
             (Some(PlaybackState::Playing), Some(at)) => self.published.position + at.elapsed(),
@@ -414,8 +444,8 @@ impl Bridge {
             }
             self.discord.update(track.as_ref(), state, status.position, duration);
             if self.ctx.settings.obs_files {
-                let text = crate::ext::obs::json_for(track.as_ref(), state, status.position, duration, unix_ms());
-                crate::ext::obs::write_json(&crate::ext::obs::json_path(), &text);
+                let text = obs::json_for(track.as_ref(), state, status.position, duration, unix_ms());
+                obs::write_json(&obs::json_path(), &text);
             }
             self.published.state = Some(state);
             self.published.position = status.position;
@@ -424,6 +454,24 @@ impl Bridge {
         self.power.update(self.ctx.settings.keep_awake, state);
         taskbar::publish(taskbar::state_for(state, track.is_some(), status.position, duration));
         self.track_resume(track.as_ref(), &status, duration);
+    }
+}
+
+impl Bridge {
+    /// Depois de uma troca de faixa, no máximo 1×/s (o tique seguinte completa):
+    /// momento ocioso para devolver ao sistema as páginas livres do heap (JSON, capas
+    /// e blocos de áudio transitórios da faixa anterior; ver `sysinfo::compact_heap`)
+    /// e gravar a fila (sobrevive a logoff/queda).
+    fn idle_work(&mut self, has_track: bool) {
+        if !self.idle_due || self.idle_at.is_some_and(|t| t.elapsed() < IDLE_EVERY) {
+            return;
+        }
+        self.idle_due = false;
+        self.idle_at = Some(Instant::now());
+        crate::util::sysinfo::compact_heap();
+        if has_track && self.ctx.persist {
+            self.ctx.store.save_player(&self.ctx.player.snapshot());
+        }
     }
 }
 
@@ -557,4 +605,24 @@ mod tests {
         assert!(r.observe(Some(("longaaaaaaa", at(30), Some(HOUR))), PlaybackState::Stopped, t0).is_empty());
         assert!(r.observe(None, PlaybackState::Stopped, t0).is_empty());
     }
+    /// 2.0.2: a troca de faixa acorda a `ytm-os` na hora (antes: até 1 s depois, no
+    /// tique) — `now_playing.json`, capa do OBS, SMTC e Discord saem junto com o
+    /// `now_playing.txt`. `Finished`/`Unavailable` não acordam (o `TrackChanged`
+    /// seguinte acorda); o fim do player encerra a tarefa.
+    #[test]
+    fn v202_track_change_wakes_the_os_thread_at_once() {
+        use crate::models::Track;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (events, rx) = tokio::sync::broadcast::channel(8);
+        let (wake, woke) = unbounded();
+        let task = rt.spawn(wake_on_track_change(rx, wake));
+        let t = || Box::new(Track { video_id: "kpop0000001".into(), ..Default::default() });
+        for ev in [PlayerEvent::Finished(t()), PlayerEvent::TrackChanged(t()), PlayerEvent::Unavailable(t()), PlayerEvent::Stopped] {
+            events.send(ev).unwrap();
+        }
+        drop(events);
+        rt.block_on(task).unwrap();
+        assert_eq!(woke.try_iter().collect::<Vec<_>>(), [OsCmd::PlayerChanged, OsCmd::PlayerChanged]);
+    }
+
 }

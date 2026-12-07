@@ -211,6 +211,16 @@ const UNAVAILABLE_TTL: Duration = Duration::from_secs(30 * 60);
 const TRANSIENT_TTL: Duration = Duration::from_secs(120);
 /// Falhas lembradas (videoId, quando, indisponível).
 const FAILED_CAP: usize = 64;
+/// 2.0.2: pré-cargas descartadas lembradas ([`Orphan`]).
+const ORPHANS_CAP: usize = 4;
+
+/// 2.0.2: identidade de um item da fila: videoId + id do pedido do Song Request
+/// (o mesmo vídeo pedido duas vezes são dois itens).
+type TrackKey = (String, Option<String>);
+
+fn track_key(t: &Track) -> TrackKey {
+    (t.video_id.clone(), t.request.as_ref().map(|r| r.id.clone()))
+}
 
 /// A falha é da faixa (indisponível/irrecuperável) e não da rede ou da falta do
 /// yt-dlp? Erros de rede, proxy, certificado e tempo esgotado podem passar sozinhos
@@ -545,6 +555,7 @@ impl PlayerHandle {
             current: None,
             loading: None,
             preload: None,
+            orphans: VecDeque::new(),
             queue_epoch: 0,
             more_epoch: 0,
             fail_streak: 0,
@@ -637,6 +648,31 @@ struct PreloadSlot {
     /// 2.0.0: duração conhecida da faixa pré-carregada (a "Próxima" pelo caminho
     /// rápido a publica na hora, em vez de manter a da anterior).
     hint: Option<Duration>,
+    /// 2.0.2: qual item da fila foi pré-carregado (o índice muda quando a fila mexe).
+    key: TrackKey,
+    /// 2.0.2: crossfade pedido ao motor junto com a pré-carga (pronta).
+    crossfade: Duration,
+}
+
+impl PreloadSlot {
+    fn new(id: u64, idx: usize, track: &Track) -> Self {
+        Self { id, idx, ready: false, local: false, hint: None, key: track_key(track), crossfade: Duration::ZERO }
+    }
+}
+
+/// 2.0.2: pré-carga já entregue ao motor e descartada depois por `reset_preload`
+/// (a fila mudou). Nos últimos ~3 s da faixa o decodificador já pode estar nela —
+/// ele chega ao fim do arquivo antes de a saída tocar os blocos que tem na fila
+/// (32 × ~85 ms) — e aí o `ClearPreload` não alcança mais. Antes o `Started` dela
+/// era ignorado: o som ia para a faixa seguinte e a UI, o SMTC e o OBS continuavam
+/// na anterior (e o `Finished` dela também se perdia). Vale até o motor trocar de
+/// faixa por comando (`load`/`stop`/`play_preloaded`).
+struct Orphan {
+    id: u64,
+    key: TrackKey,
+    local: bool,
+    tech: Option<TechInfo>,
+    meta: Option<PlayerMeta>,
 }
 
 /// Reprodução em andamento para `stats/playback` e `stats/watchtime`.
@@ -659,6 +695,8 @@ struct Ctl {
     current: Option<Slot>,
     loading: Option<Slot>,
     preload: Option<PreloadSlot>,
+    /// 2.0.2: pré-cargas descartadas que o motor ainda pode começar ([`Orphan`]).
+    orphans: VecDeque<Orphan>,
     /// Muda a cada fila nova: respostas antigas são descartadas.
     queue_epoch: u64,
     /// Muda a cada pedido de "mais faixas" (chip/continuação/automix).
@@ -893,7 +931,7 @@ impl Ctl {
 
     fn restore(&mut self, saved: SavedPlayer) {
         self.new_queue();
-        self.engine.stop();
+        self.stop_engine();
         self.loading = None;
         self.ended = false;
         let n = saved.tracks.len();
@@ -1017,7 +1055,9 @@ impl Ctl {
                     v.queue.repeat = v.queue.repeat.cycle();
                 }
                 // A pré-carga depende do modo (repetir faixa pré-carrega a mesma).
-                self.reset_preload();
+                if !self.keep_preload() {
+                    self.reset_preload();
+                }
                 self.preload_next();
             }
             PlayerCmd::QueueChip(i) => self.apply_chip(i),
@@ -1073,7 +1113,7 @@ impl Ctl {
                 }
                 self.loading = None;
                 self.pending_seek = None;
-                self.engine.stop();
+                self.stop_engine();
                 self.current = None;
                 {
                     let mut v = self.view();
@@ -1255,9 +1295,32 @@ impl Ctl {
                 l.idx = i;
             }
         }
-        self.reset_preload();
+        if !self.keep_preload() {
+            self.reset_preload();
+        }
         self.preload_next();
         self.maybe_extend();
+    }
+
+    /// 2.0.2: a fila mexeu, mas a próxima continua sendo a faixa pré-carregada (pedido
+    /// novo do chat no fim da fila, outro item movido) e o crossfade pedido não mudou:
+    /// a pré-carga fica, só com o índice novo. Antes ela era sempre refeita — e, nos
+    /// últimos segundos da faixa, o decodificador já estava nela ([`Orphan`]).
+    fn keep_preload(&mut self) -> bool {
+        let crossfade = self.crossfade_for();
+        let Some(p) = self.preload.as_ref() else { return false };
+        if p.ready && p.crossfade != crossfade {
+            return false;
+        }
+        let next = {
+            let v = self.view();
+            v.queue.auto_next().filter(|&i| v.queue.items.get(i).is_some_and(|t| track_key(t) == p.key))
+        };
+        let Some(i) = next else { return false };
+        if let Some(p) = self.preload.as_mut() {
+            p.idx = i;
+        }
+        true
     }
 
     fn reset_sources(&mut self) {
@@ -1317,7 +1380,7 @@ impl Ctl {
         self.save_undo();
         self.new_queue();
         let epoch = self.queue_epoch;
-        self.engine.stop();
+        self.stop_engine();
         self.loading = None;
         {
             let mut v = self.view();
@@ -1423,7 +1486,7 @@ impl Ctl {
         self.automix = s.automix;
         self.automix_from = s.automix_from;
         let Some(i) = index else {
-            self.engine.stop();
+            self.stop_engine();
             return;
         };
         if s.playing {
@@ -1434,7 +1497,7 @@ impl Ctl {
         } else {
             // A fila nova tocava: para (sem `Finished`, como toda troca manual).
             let was_playing = self.engine.status().state != PlaybackState::Stopped;
-            self.engine.stop();
+            self.stop_engine();
             self.view().resume_at = (s.position >= Duration::from_secs(1)).then_some(s.position);
             if was_playing {
                 let _ = self.events.send(PlayerEvent::Stopped);
@@ -1472,7 +1535,7 @@ impl Ctl {
         }
         self.loading = None;
         self.pending_seek = None;
-        self.engine.stop();
+        self.stop_engine();
         self.current = None;
         self.ended = true;
         {
@@ -1885,6 +1948,7 @@ impl Ctl {
             if p.idx == idx && p.ready {
                 let (id, local, hint) = (p.id, p.local, p.hint);
                 self.preload = None;
+                self.orphans.clear();
                 self.engine.play_preloaded(id, hint);
                 self.current = Some(Slot { id, idx });
                 self.loading = None;
@@ -1912,7 +1976,7 @@ impl Ctl {
             v.queue.index = Some(idx);
             v.loading = true;
         }
-        self.engine.stop();
+        self.stop_engine();
         self.spawn_resolve(id, idx, false, track);
     }
 
@@ -2072,11 +2136,14 @@ impl Ctl {
             let Some(p) = self.preload.as_mut().filter(|p| p.id == id) else { return };
             match result {
                 Ok(r) => {
-                    let hint = r.duration.or_else(|| self.view.lock().ok()?.queue.items.get(idx).and_then(|t| t.duration));
+                    // 2.0.2: `p.idx` (a fila pode ter mexido com a pré-carga mantida).
+                    let at = p.idx;
+                    let hint = r.duration.or_else(|| self.view.lock().ok()?.queue.items.get(at).and_then(|t| t.duration));
                     self.engine.preload(id, r.source, hint, r.gain, crossfade);
                     p.ready = true;
                     p.local = r.local;
                     p.hint = hint;
+                    p.crossfade = crossfade;
                     self.techs.insert(id, r.tech);
                     if let Some(m) = r.meta {
                         self.metas.insert(id, m);
@@ -2106,6 +2173,7 @@ impl Ctl {
                     self.metas.insert(id, m);
                 }
                 super::trace::mark("pronto");
+                self.orphans.clear();
                 self.engine.load(id, r.source, hint, r.gain);
                 if let Some((sid, pos)) = self.pending_seek.take() {
                     if sid == id && pos > Duration::from_millis(500) {
@@ -2156,16 +2224,102 @@ impl Ctl {
             return;
         }
         let id = self.new_id();
-        self.preload = Some(PreloadSlot { id, idx: next, ready: false, local: false, hint: None });
+        self.preload = Some(PreloadSlot::new(id, next, &track));
         self.spawn_resolve(id, next, true, track);
     }
 
     fn reset_preload(&mut self) {
         if let Some(p) = self.preload.take() {
-            self.metas.remove(&p.id);
-            self.techs.remove(&p.id);
+            let meta = self.metas.remove(&p.id);
+            let tech = self.techs.remove(&p.id);
             self.engine.clear_preload();
+            if p.ready {
+                // 2.0.2: o motor já recebeu esta pré-carga e pode estar tocando-a.
+                if self.orphans.len() >= ORPHANS_CAP {
+                    self.orphans.pop_front();
+                }
+                self.orphans.push_back(Orphan { id: p.id, key: p.key, local: p.local, tech, meta });
+            }
         }
+    }
+
+    /// 2.0.2: o motor vai trocar de faixa por comando (`load`/`stop`/`play_preloaded`):
+    /// nenhuma pré-carga descartada antes pode começar depois disso.
+    fn stop_engine(&mut self) {
+        self.orphans.clear();
+        self.engine.stop();
+    }
+
+    /// 2.0.2: índice do item `key` na fila (de preferência depois da atual).
+    fn find_key(&self, key: &TrackKey) -> Option<usize> {
+        let v = self.view();
+        let after = v.queue.index.map_or(0, |i| i + 1);
+        let hit = |t: &Track| track_key(t) == *key;
+        let found = v.queue.items.iter().enumerate().skip(after).find(|(_, t)| hit(t));
+        found.or_else(|| v.queue.items.iter().enumerate().find(|(_, t)| hit(t))).map(|(i, _)| i)
+    }
+
+    /// 2.0.2: começou uma pré-carga que já tinha sido descartada ([`Orphan`]). A
+    /// anterior terminou sozinha (o decodificador chegou ao fim dela) e o som manda:
+    /// se a faixa ainda está na fila, vira a atual (logo depois da anterior: o que foi
+    /// inserido entre as duas toca em seguida); se saiu da fila (pedido removido ou
+    /// sorteado do pool trocado por um pedido do chat), segue já para a próxima de
+    /// verdade. Com o timer "fim da faixa", para.
+    fn follow_orphan(&mut self, o: Orphan) {
+        let prev_secs = self.engine.status().duration.map_or(0.0, |d| d.as_secs_f64());
+        self.end_telemetry(prev_secs, true);
+        if let Some(old) = self.current.take() {
+            self.metas.remove(&old.id);
+            self.announce_finished(old.idx);
+        }
+        let found = self.find_key(&o.key);
+        if self.sleep == Some(SleepTimer::EndOfTrack) {
+            tracing::info!("timer de desligamento: fim da faixa");
+            self.set_sleep(None);
+            self.reset_preload();
+            self.stop_engine();
+            if let Some(i) = found {
+                self.view().queue.index = Some(i);
+            }
+            let _ = self.events.send(PlayerEvent::Stopped);
+            return;
+        }
+        let Some(mut idx) = found else {
+            tracing::info!("a faixa que começou saiu da fila: seguindo para a próxima");
+            let next = self.view().queue.auto_next();
+            match next {
+                Some(i) => self.play_index(i),
+                None => self.end_queue(),
+            }
+            return;
+        };
+        tracing::info!("a fila mudou com a próxima faixa já no decodificador: seguindo o som");
+        // A pré-carga refeita depois do descarte é desta mesma faixa ou da que vinha
+        // depois da anterior: refeita de novo a partir desta. O decodificador está no
+        // começo desta faixa, então o `ClearPreload` chega a tempo: nada mais a seguir.
+        self.reset_preload();
+        self.orphans.clear();
+        {
+            let mut v = self.view();
+            if let Some(cur) = v.queue.index.filter(|&c| idx > c + 1) {
+                v.queue.move_item(idx, cur + 1);
+                idx = cur + 1;
+            }
+            v.queue.index = Some(idx);
+            v.local = o.local;
+        }
+        if let Some(m) = o.meta {
+            self.metas.insert(o.id, m);
+        }
+        if let Some(t) = o.tech {
+            self.techs.insert(o.id, t);
+        }
+        self.current = Some(Slot { id: o.id, idx });
+        self.publish_tech(o.id);
+        self.fail_streak = 0;
+        self.start_telemetry(o.id);
+        self.announce(idx);
+        self.preload_next();
     }
 
     /// v2.0: a ficha técnica do slot `id` vira a da faixa atual (inspetor); as dos
@@ -2190,6 +2344,8 @@ impl Ctl {
                         self.announce_finished(old.idx);
                     }
                     self.preload = None;
+                    // Pré-cargas descartadas antes desta nunca mais começam.
+                    self.orphans.clear();
                     self.current = Some(Slot { id, idx });
                     {
                         let mut v = self.view();
@@ -2204,6 +2360,11 @@ impl Ctl {
                 } else if self.current.is_some_and(|c| c.id == id) {
                     self.fail_streak = 0;
                     self.start_telemetry(id);
+                } else if let Some(i) = self.orphans.iter().position(|o| o.id == id) {
+                    // 2.0.2: a fila mudou com esta pré-carga já no decodificador.
+                    if let Some(o) = self.orphans.remove(i) {
+                        self.follow_orphan(o);
+                    }
                 }
             }
             AudioEvent::Finished(id) => {
@@ -2250,6 +2411,11 @@ impl Ctl {
             AudioEvent::Error(id, msg) => {
                 if self.preload.as_ref().is_some_and(|p| p.id == id) {
                     self.preload = None;
+                    return;
+                }
+                // 2.0.2: pré-carga descartada que não abriu: a atual segue até o fim.
+                if self.orphans.iter().any(|o| o.id == id) {
+                    self.orphans.retain(|o| o.id != id);
                     return;
                 }
                 let was_current = self.current.is_some_and(|c| c.id == id);
@@ -2354,7 +2520,7 @@ impl Ctl {
         let track = self.view().queue.items.get(idx).cloned();
         self.error(msg);
         if missing_tool {
-            self.engine.stop();
+            self.stop_engine();
             return;
         }
         if let Some(t) = track {
@@ -2365,7 +2531,7 @@ impl Ctl {
         }
         self.fail_streak += 1;
         if self.fail_streak >= MAX_FAIL_STREAK {
-            self.engine.stop();
+            self.stop_engine();
             self.error(format!(
                 "{} faixas seguidas não tocaram (indisponíveis ou sem conexão): reprodução parada. Dê play para tentar a próxima.",
                 self.fail_streak
@@ -2379,7 +2545,7 @@ impl Ctl {
             None => {
                 // Fim da fila: como uma faixa que terminou sem próxima, o próximo
                 // pedido/sorteado entregue começa sozinho (`set_requests` ocioso).
-                self.engine.stop();
+                self.stop_engine();
                 self.ended = true;
                 let _ = self.events.send(PlayerEvent::Stopped);
             }
@@ -2450,6 +2616,30 @@ pub(crate) mod driver {
             self.ctl.current = Some(Slot { id: l.id, idx: l.idx });
             self.ctl.announce(l.idx);
             true
+        }
+
+        /// 2.0.2: a próxima (`auto_next`) pré-carregada e já entregue ao motor, como a
+        /// ~20 s do fim da atual. Devolve o id para [`Self::started`].
+        pub(crate) fn preload_ready(&mut self) -> u64 {
+            let next = self.ctl.view().queue.auto_next().expect("sem próxima");
+            let track = self.ctl.view().queue.items[next].clone();
+            let id = self.ctl.new_id();
+            self.ctl.preload = Some(PreloadSlot::new(id, next, &track));
+            let prepared = Prepared {
+                source: MediaSource::File(std::env::temp_dir().join("ytm-nao-existe.m4a")),
+                duration: None,
+                gain: 1.0,
+                meta: None,
+                local: false,
+                tech: TechInfo::default(),
+            };
+            self.ctl.on_resolved(id, next, true, track.video_id, Ok(prepared));
+            id
+        }
+
+        /// 2.0.2: o som chegou à faixa `id` do motor (transição gapless/crossfade).
+        pub(crate) fn started(&mut self, id: u64) {
+            self.ctl.on_audio(AudioEvent::Started(id));
         }
 
         /// A faixa atual tocou até o fim sozinha (sem pré-carga: a seguinte carrega).
@@ -3224,6 +3414,28 @@ mod tests {
             self.ctl.view().queue.items.iter().map(|t| t.video_id.clone()).collect()
         }
 
+        /// Slot de pré-carga (ainda resolvendo) para o item `idx` da fila.
+        fn preload_at(&mut self, id: u64, idx: usize) {
+            let t = self.ctl.view().queue.items[idx].clone();
+            self.ctl.preload = Some(PreloadSlot::new(id, idx, &t));
+        }
+
+        /// 2.0.2: a próxima (`auto_next`) pré-carregada e já entregue ao motor, como
+        /// a ~20 s do fim da atual. Devolve o id do slot.
+        fn ready_preload(&mut self) -> u64 {
+            let next = self.ctl.view().queue.auto_next().expect("sem próxima");
+            let id = self.ctl.new_id();
+            self.preload_at(id, next);
+            let vid = self.ctl.view().queue.items[next].video_id.clone();
+            self.ctl.on_resolved(id, next, true, vid, Ok(missing_file()));
+            assert!(self.ctl.preload.as_ref().is_some_and(|p| p.id == id && p.ready));
+            id
+        }
+
+        fn current_video(&self) -> Option<String> {
+            self.ctl.view().current().map(|t| t.video_id.clone())
+        }
+
         /// A faixa em carregamento não resolve (a escolhida e o plano B AAC-LC
         /// falham com `msg`), como uma faixa indisponível no yt-dlp.
         fn fail_loading(&mut self, msg: &str) {
@@ -3795,13 +4007,13 @@ mod tests {
             local,
             tech: TechInfo::default(),
         };
-        r.ctl.preload = Some(PreloadSlot { id: 900, idx: 1, ready: false, local: false, hint: None });
+        r.preload_at(900, 1);
         r.ctl.on_resolved(900, 1, true, v[1].clone(), Ok(prepared(true)));
         r.ctl.on_audio(AudioEvent::Started(900)); // transição gapless concluída
         assert_eq!(r.ctl.view().queue.index, Some(1));
         assert!(r.ctl.view().local, "gapless para a faixa baixada mantém o selo Offline");
         // A 3ª vem da rede e já está pré-carregada: "Próxima" pelo caminho rápido.
-        r.ctl.preload = Some(PreloadSlot { id: 901, idx: 2, ready: false, local: false, hint: None });
+        r.preload_at(901, 2);
         r.ctl.on_resolved(901, 2, true, v[2].clone(), Ok(prepared(false)));
         r.ctl.on_cmd(PlayerCmd::Next);
         assert_eq!(r.ctl.view().queue.index, Some(2));
@@ -3835,7 +4047,7 @@ mod tests {
         assert_eq!(r.ctl.view().tech.as_ref().and_then(|t| t.itag), Some(140));
         assert_eq!(r.ctl.engine.status().duration, Some(Duration::from_secs(300)));
         // A 2ª já pré-carregada nos últimos segundos da 1ª: 3 min 20 s, Opus 251.
-        r.ctl.preload = Some(PreloadSlot { id: 910, idx: 1, ready: false, local: false, hint: None });
+        r.preload_at(910, 1);
         r.ctl.on_resolved(910, 1, true, v[1].clone(), Ok(prepared(200, tech(251, 135))));
         r.ctl.on_cmd(PlayerCmd::Next);
         assert_eq!(r.ctl.current.map(|c| c.id), Some(910), "caminho rápido (pré-carga)");
@@ -3847,7 +4059,7 @@ mod tests {
         r.ctl.on_audio(AudioEvent::Started(910));
         assert_eq!(r.ctl.view().tech.as_ref().and_then(|t| t.itag), Some(251));
         // Pré-carga sem duração conhecida: "desconhecida" (0), nunca a da anterior.
-        r.ctl.preload = Some(PreloadSlot { id: 911, idx: 2, ready: false, local: false, hint: None });
+        r.preload_at(911, 2);
         let mut p = prepared(0, tech(140, 128));
         p.duration = None;
         r.ctl.on_resolved(911, 2, true, v[2].clone(), Ok(p));
@@ -3933,6 +4145,124 @@ mod tests {
         c.events();
         c.ctl.on_cmd(PlayerCmd::Next);
         assert!(c.events().is_empty() && c.ctl.current.is_some() && !c.ctl.ended, "catálogo: comportamento de antes");
+    }
+
+    /// Faixa "pronta" que o motor real não consegue abrir (os testes não tocam som).
+    fn missing_file() -> Prepared {
+        Prepared {
+            source: MediaSource::File(std::env::temp_dir().join("ytm-nao-existe.m4a")),
+            duration: None,
+            gain: 1.0,
+            meta: None,
+            local: false,
+            tech: TechInfo::default(),
+        }
+    }
+
+    /// 2.0.2 (Song Request, causa-raiz da UI/OBS presos na faixa anterior): a próxima
+    /// já está pré-carregada no motor e um pedido novo do chat chega nos últimos
+    /// segundos (o ciclo do Nightbot reenvia a lista). Antes toda mudança da lista
+    /// refazia a pré-carga; nos ~3 s finais o decodificador já estava nela e o
+    /// `Started` dela era ignorado: o som ia do Pantera para o K-pop e a tela, o SMTC
+    /// e o overlay continuavam no Pantera. Agora a pré-carga fica (a próxima é a mesma)
+    /// e a transição gapless atualiza tudo na hora.
+    #[test]
+    fn v202_request_arriving_in_the_last_seconds_keeps_the_preload_and_the_ui_follows() {
+        use crate::models::RequestSource::Queue;
+        let rt = rt();
+        let _g = rt.enter();
+        let mut r = rig(&rt, false, "v202-keep");
+        let (a, b, c) = (request("q1", "pantera0001", Queue), request("q2", "kpop0000001", Queue), request("q3", "novo0000001", Queue));
+        r.ctl.on_cmd(PlayerCmd::Requests(vec![a.clone(), b.clone()]));
+        r.start();
+        let id = r.ready_preload();
+        r.events();
+        // Pedido novo no fim da lista (e a mesma lista de novo no ciclo seguinte).
+        r.ctl.on_cmd(PlayerCmd::Requests(vec![a.clone(), b.clone(), c.clone()]));
+        r.ctl.on_cmd(PlayerCmd::Requests(vec![a.clone(), b.clone(), c.clone()]));
+        assert_eq!(r.ctl.preload.as_ref().map(|p| (p.id, p.idx, p.ready)), Some((id, 1, true)), "a próxima não mudou: pré-carga mantida");
+        assert!(r.ctl.orphans.is_empty());
+        r.ctl.on_audio(AudioEvent::Started(id)); // transição gapless
+        assert_eq!(r.current_video().as_deref(), Some("kpop0000001"), "a UI mostra o que está soando");
+        assert_eq!(r.ctl.current.map(|s| (s.id, s.idx)), Some((id, 1)));
+        assert_eq!(r.events(), ["Finished:pantera0001", "TrackChanged:kpop0000001"], "fim natural da anterior, depois a nova");
+        assert_eq!(r.queue(), ["pantera0001", "kpop0000001", "novo0000001"]);
+        // Pedido inserido antes da pré-carga (moderador reordenou no Nightbot): a
+        // próxima mudou, a pré-carga é refeita para a nova próxima.
+        let mut r = rig(&rt, false, "v202-keep-reorder");
+        r.ctl.on_cmd(PlayerCmd::Requests(vec![a.clone(), b.clone()]));
+        r.start();
+        let id = r.ready_preload();
+        r.ctl.on_cmd(PlayerCmd::Requests(vec![a.clone(), c.clone(), b.clone()]));
+        assert!(r.ctl.preload.as_ref().is_none_or(|p| p.id != id), "próxima nova: pré-carga refeita");
+        assert_eq!(r.ctl.orphans.iter().map(|o| o.id).collect::<Vec<_>>(), [id], "a antiga ainda pode começar no motor");
+    }
+
+    /// 2.0.2: a próxima mudou nos últimos segundos com o decodificador já na
+    /// pré-carga antiga (pedido do chat que fura o sorteado do pool, "Tocar a
+    /// seguir", timer "fim da faixa"). O `Started` dela não é mais ignorado: o som
+    /// manda. Ainda na fila = vira a atual (a inserida vem logo depois); fora da fila
+    /// = segue já para a próxima de verdade; o timer para. Depois de um comando ao
+    /// motor (outra faixa escolhida), um `Started` atrasado não muda nada.
+    #[test]
+    fn v202_started_of_a_dropped_preload_follows_the_audio() {
+        use crate::models::RequestSource::{Pool, Queue};
+        let rt = rt();
+        let _g = rt.enter();
+        // (1) Sorteado do pool trocado por um pedido do chat: saiu da fila.
+        let mut r = rig(&rt, false, "v202-gone");
+        let (a, p, c) = (request("q1", "pantera0001", Queue), request("pool.1", "pool0000001", Pool), request("q2", "kpop0000001", Queue));
+        r.ctl.on_cmd(PlayerCmd::Requests(vec![a.clone(), p.clone()]));
+        r.start();
+        let id = r.ready_preload();
+        r.events();
+        r.ctl.on_cmd(PlayerCmd::Requests(vec![a.clone(), c.clone()]));
+        assert!(r.ctl.preload.as_ref().is_none_or(|x| x.id != id));
+        r.ctl.on_audio(AudioEvent::Started(id)); // o decodificador já estava no sorteado
+        assert_eq!(r.events(), ["Finished:pantera0001"], "a anterior terminou sozinha");
+        assert_eq!(r.loading_video().as_deref(), Some("kpop0000001"), "segue para o pedido do chat");
+        assert_eq!(r.current_video().as_deref(), Some("kpop0000001"));
+        r.start();
+        assert_eq!(r.events(), ["TrackChanged:kpop0000001"], "o sorteado trocado nunca vira a atual");
+
+        // (2) "Tocar a seguir" nos últimos segundos: a pré-carga continua na fila.
+        let mut r = rig(&rt, false, "v202-moved");
+        let v = ids('m', 3);
+        r.ctl.on_cmd(PlayerCmd::PlayTracks { tracks: v.iter().map(|i| t(i)).collect(), start: 0, shuffle: false, playlist_id: None });
+        r.start();
+        let id = r.ready_preload();
+        r.events();
+        r.ctl.on_cmd(PlayerCmd::PlayNext(Box::new(t("inserida001"))));
+        r.ctl.on_audio(AudioEvent::Started(id));
+        assert_eq!(r.queue(), [v[0].as_str(), &v[1], "inserida001", &v[2]], "a que soa vem antes da inserida");
+        assert_eq!((r.ctl.view().queue.index, r.ctl.current.map(|s| s.id)), (Some(1), Some(id)));
+        assert_eq!(r.current_video(), Some(v[1].clone()));
+        assert_eq!(r.events(), [format!("Finished:{}", v[0]), format!("TrackChanged:{}", v[1])]);
+        assert!(r.ctl.orphans.is_empty());
+
+        // (3) Outra faixa escolhida depois do descarte: o `Started` atrasado é velho.
+        let mut r = rig(&rt, false, "v202-stale");
+        r.ctl.on_cmd(PlayerCmd::PlayTracks { tracks: v.iter().map(|i| t(i)).collect(), start: 0, shuffle: false, playlist_id: None });
+        r.start();
+        let id = r.ready_preload();
+        r.ctl.on_cmd(PlayerCmd::PlayNext(Box::new(t("inserida001"))));
+        r.ctl.on_cmd(PlayerCmd::PlayIndex(3));
+        r.events();
+        r.ctl.on_audio(AudioEvent::Started(id));
+        assert_eq!(r.loading_video(), Some(v[2].clone()), "a escolhida segue carregando");
+        assert!(r.events().is_empty(), "nada de Finished/TrackChanged");
+
+        // (4) Timer "fim da faixa" ligado nos últimos segundos: para depois da atual.
+        let mut r = rig(&rt, false, "v202-sleep");
+        r.ctl.on_cmd(PlayerCmd::PlayTracks { tracks: v.iter().map(|i| t(i)).collect(), start: 0, shuffle: false, playlist_id: None });
+        r.start();
+        let id = r.ready_preload();
+        r.events();
+        r.ctl.on_cmd(PlayerCmd::Sleep(Some(SleepTimer::EndOfTrack)));
+        r.ctl.on_audio(AudioEvent::Started(id));
+        assert_eq!(r.events(), [format!("Finished:{}", v[0]), "Stopped".to_owned()]);
+        assert!(r.ctl.current.is_none() && r.ctl.sleep.is_none());
+        assert_eq!(r.ctl.view().queue.index, Some(1), "o próximo play começa a seguinte");
     }
 
     /// v1.8.0: a fila terminou (pedido pulado no fim) antes de o rádio chegar: quando

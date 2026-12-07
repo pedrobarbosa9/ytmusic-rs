@@ -6,7 +6,10 @@
 //!
 //! - `GET /status.json` — o mesmo JSON do `now_playing.json`, calculado na hora
 //!   (posição atual + `updated_at` para o overlay extrapolar);
-//! - `GET /cover.jpg` — a capa da faixa atual (JPEG, da memória);
+//! - `GET /cover.jpg` — a capa da faixa atual (JPEG, da memória). 2.0.2: com
+//!   `?v=<videoId>` (o `cover_url` do `status.json`), só a capa **dessa** faixa;
+//!   sem `v`, só a da faixa que está tocando — nunca a da anterior (404 enquanto a
+//!   nova baixa);
 //! - `GET /overlay.html` — modelos prontos (`?modelo=cartao|barra`, `&tema=claro`;
 //!   v2.0: `&autohide=N` some após N s pausado, `&cores=capa` usa as cores da capa
 //!   que o `status.json` traz em `colors` — tudo no próprio script, sem rota nova).
@@ -71,13 +74,17 @@ fn overlay() -> &'static (String, String) {
     })
 }
 
+/// 2.0.2: capa pelo `v` da query de `/cover.jpg` ([`Source::cover`]).
+pub type CoverFn = dyn Fn(Option<&str>) -> Option<Arc<Vec<u8>>> + Send + Sync;
+
 /// De onde vêm os dados (a thread `ytm-os` liga ao player; os testes, a valores fixos).
 #[derive(Clone)]
 pub struct Source {
     /// JSON do estado atual (o mesmo formato de [`super::obs::json_for`]).
     pub status: Arc<dyn Fn() -> String + Send + Sync>,
-    /// Capa JPEG da faixa atual.
-    pub cover: Arc<dyn Fn() -> Option<Arc<Vec<u8>>> + Send + Sync>,
+    /// Capa JPEG: recebe o `v` da query de `/cover.jpg` (cru, sem decodificar) e
+    /// devolve só a capa dessa faixa (sem `v`: a da faixa atual).
+    pub cover: Arc<CoverFn>,
 }
 
 /// Situação do servidor, mostrada nas Configurações.
@@ -262,6 +269,17 @@ fn reason(code: u16) -> &'static str {
     }
 }
 
+/// 2.0.2: valor cru de `v` na query da linha de pedido (`/cover.jpg?v=…&r=…`).
+/// Só caracteres de `encodeURIComponent` de um videoId (`[A-Za-z0-9_%-]`, ≤ 96);
+/// outro valor = `Some("")`, que não casa com faixa nenhuma (404).
+pub fn cover_version(head: &str) -> Option<&str> {
+    let target = head.split("\r\n").next()?.split(' ').nth(1)?;
+    let (_, query) = target.split_once('?')?;
+    let v = query.split('&').find_map(|kv| kv.strip_prefix("v="))?;
+    let ok = v.len() <= 96 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'%');
+    Some(if ok { v } else { "" })
+}
+
 /// Resposta completa (cabeçalhos de segurança sempre).
 pub fn response(code: u16, ctype: &str, csp: &str, body: &[u8], head: bool) -> Vec<u8> {
     let allow = if code == 405 { "Allow: GET, HEAD\r\n" } else { "" };
@@ -282,12 +300,14 @@ pub fn response(code: u16, ctype: &str, csp: &str, body: &[u8], head: bool) -> V
 /// Resposta para um pedido já lido (sem tocar em socket; usada pelo `handle` e nos testes).
 pub fn respond(head: &str, port: u16, src: &Source) -> Vec<u8> {
     const NONE: &str = "default-src 'none'; frame-ancestors 'none'";
+    // A capa pedida (`?v=`) vem da linha de pedido; o `head` do `Verdict` é o método HEAD.
+    let version = cover_version(head);
     match classify(head, port) {
         Verdict::Reject(code) => response(code, "text/plain; charset=utf-8", NONE, reason(code).as_bytes(), false),
         Verdict::Ok { route: Route::Status, head } => {
             response(200, "application/json; charset=utf-8", NONE, (src.status)().as_bytes(), head)
         }
-        Verdict::Ok { route: Route::Cover, head } => match (src.cover)() {
+        Verdict::Ok { route: Route::Cover, head } => match (src.cover)(version) {
             Some(jpg) => response(200, "image/jpeg", NONE, &jpg, head),
             None => response(404, "text/plain; charset=utf-8", NONE, b"Not Found", head),
         },
@@ -337,7 +357,7 @@ mod tests {
     fn src() -> Source {
         Source {
             status: Arc::new(|| r#"{"title":"Música","state":"playing"}"#.to_owned()),
-            cover: Arc::new(|| Some(Arc::new(vec![0xFF, 0xD8, 0xFF, 0xE0]))),
+            cover: Arc::new(|_| Some(Arc::new(vec![0xFF, 0xD8, 0xFF, 0xE0]))),
         }
     }
 
@@ -413,8 +433,100 @@ mod tests {
         let r = respond("POST /status.json HTTP/1.1\r\nHost: 127.0.0.1:1234", 1234, &s);
         assert!(header_block(&r).contains("Allow: GET, HEAD"));
         // Sem capa = 404.
-        let none = Source { cover: Arc::new(|| None), ..src() };
+        let none = Source { cover: Arc::new(|_| None), ..src() };
         assert!(header_block(&respond("GET /cover.jpg HTTP/1.1\r\nHost: 127.0.0.1:1234", 1234, &none)).starts_with("HTTP/1.1 404"));
+    }
+
+    /// 2.0.2: `v` cru da query de `/cover.jpg` (sem decodificar; caractere fora de
+    /// um videoId codificado = valor que não casa com nada).
+    #[test]
+    fn v202_obs_cover_version_from_the_request_line() {
+        let h = "\r\nHost: 127.0.0.1:1";
+        assert_eq!(cover_version(&format!("GET /cover.jpg?v=dQw4w9WgXcQ&r=7 HTTP/1.1{h}")), Some("dQw4w9WgXcQ"));
+        assert_eq!(cover_version(&format!("GET /cover.jpg?r=7&v=local%3A3f9a HTTP/1.1{h}")), Some("local%3A3f9a"));
+        assert_eq!(cover_version(&format!("GET /cover.jpg HTTP/1.1{h}")), None);
+        assert_eq!(cover_version(&format!("GET /cover.jpg?r=7 HTTP/1.1{h}")), None);
+        assert_eq!(cover_version(&format!("GET /cover.jpg?v=<b>&r=1 HTTP/1.1{h}")), Some(""));
+        assert_eq!(cover_version(&format!("GET /cover.jpg?v={}&r=1 HTTP/1.1{h}", "a".repeat(97))), Some(""));
+    }
+
+    /// 2.0.2 (capa atrasada no overlay), de ponta a ponta no servidor real em
+    /// loopback com a fonte da `ytm-os` (`CoverSlot` + faixa atual lida na hora):
+    /// faixa nova = `pending` até a capa dela ficar pronta, depois `cover_url` própria
+    /// (videoId + geração: endereço novo, nada de cache do Chromium); o endereço da
+    /// capa anterior dá 404 depois da troca e o `/cover.jpg` sem `v` nunca entrega a
+    /// capa de outra faixa. O overlay só carrega a `cover_url` e tira a imagem antiga
+    /// na troca.
+    #[test]
+    fn v202_obs_server_cover_follows_the_current_track() {
+        use crate::audio::PlaybackState;
+        use crate::ext::obs::{server_status, CoverJob, CoverSlot};
+        use crate::models::Track;
+        let thumb = |n: u8| format!("https://i.ytimg.com/vi/capa{n}/hqdefault.jpg");
+        let track = |id: &str, n: u8| Track { video_id: id.into(), title: format!("Faixa {id}"), thumbnail: Some(thumb(n)), ..Default::default() };
+        let slot = Arc::new(Mutex::new(CoverSlot::default()));
+        let current: Arc<Mutex<Track>> = Arc::new(Mutex::new(track("pantera0001", 1)));
+        let (s1, s2, c1, c2) = (slot.clone(), slot.clone(), current.clone(), current.clone());
+        let src = Source {
+            status: Arc::new(move || {
+                let t = c1.lock().unwrap().clone();
+                server_status(Some(&t), PlaybackState::Playing, Duration::ZERO, None, 0, &s1.lock().unwrap())
+            }),
+            cover: Arc::new(move |v| {
+                let cur = c2.lock().unwrap().video_id.clone();
+                s2.lock().unwrap().serve(v, Some(&cur))
+            }),
+        };
+        let server = ObsServer::start(0, src).unwrap();
+        let port = server.port();
+        let get = |path: &str| {
+            let r = fetch(port, req(&format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}")).as_bytes());
+            let text = String::from_utf8_lossy(&r).to_string();
+            let code: u16 = text[9..12].parse().unwrap();
+            let body = r[r.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4..].to_vec();
+            (code, body)
+        };
+        let status = || -> serde_json::Value { serde_json::from_slice(&get("/status.json").1).unwrap() };
+        let begin = |t: &Track| match slot.lock().unwrap().begin(Some(t)) {
+            CoverJob::Fetch { generation, .. } => generation,
+            other => panic!("{other:?}"),
+        };
+        let (ja, jb) = (Arc::new(vec![0xFF, 0xD8, 0xFF, 0xA1]), Arc::new(vec![0xFF, 0xD8, 0xFF, 0xB2]));
+
+        // Pantera tocando com a capa pronta.
+        let ga = begin(&current.lock().unwrap().clone());
+        assert_eq!(status()["cover_state"], "pending");
+        assert_eq!(get("/cover.jpg").0, 404, "ainda baixando");
+        slot.lock().unwrap().finish(ga, Some(ja.clone()), None);
+        let s = status();
+        let url_a = s["cover_url"].as_str().expect("cover_url").to_owned();
+        assert_eq!(url_a, format!("/cover.jpg?v=pantera0001&r={ga}"));
+        let (code, body) = get(&url_a);
+        assert_eq!((code, body.as_slice()), (200, ja.as_slice()));
+
+        // O áudio e o título vão para o K-pop antes de a `ytm-os` ver a troca.
+        *current.lock().unwrap() = track("kpop0000001", 2);
+        let s = status();
+        assert_eq!((s["title"].as_str(), s["cover_state"].as_str()), (Some("Faixa kpop0000001"), Some("pending")));
+        assert!(s.get("cover_url").is_none());
+        assert_eq!(get("/cover.jpg?v=kpop0000001&r=1").0, 404, "a capa do Pantera nunca sai como a do K-pop");
+        assert_eq!(get("/cover.jpg").0, 404);
+        // A `ytm-os` vê a troca: a capa anterior sai na hora, a nova baixa.
+        let gb = begin(&current.lock().unwrap().clone());
+        assert_eq!(get(&url_a).0, 404, "endereço da capa anterior não vale mais");
+        slot.lock().unwrap().finish(ga, Some(ja.clone()), None); // download atrasado do Pantera: descartado
+        assert_eq!(status()["cover_state"], "pending");
+        slot.lock().unwrap().finish(gb, Some(jb.clone()), None);
+        let url_b = status()["cover_url"].as_str().expect("cover_url").to_owned();
+        assert!(url_b != url_a && url_b.ends_with(&format!("&r={gb}")));
+        assert_eq!(get(&url_b).1, jb.as_slice());
+        assert_eq!(get("/cover.jpg").1, jb.as_slice(), "sem `v` (fonte de imagem do OBS): a da faixa atual");
+        drop(server);
+
+        // O overlay usa só a `cover_url` e tira a imagem anterior na troca.
+        assert!(JS.contains("d.cover_url") && JS.contains("cover_state === \"ready\""), "capa só quando pronta");
+        assert!(JS.contains("cover.removeAttribute(\"src\")"), "a capa anterior sai da tela na troca");
+        assert!(!JS.contains("encodeURIComponent(d.video_id"), "nada de montar /cover.jpg pelo videoId");
     }
 
     fn fetch(port: u16, raw: &[u8]) -> Vec<u8> {

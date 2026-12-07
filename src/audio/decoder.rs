@@ -38,7 +38,8 @@ const TARGET_FRAMES: usize = 4096;
 pub(crate) enum DecoderCmd {
     Load { id: u64, src: MediaSource, gen: u64, epoch: u64, duration_hint: Option<Duration>, gain: f32 },
     Preload { id: u64, src: MediaSource, epoch: u64, duration_hint: Option<Duration>, gain: f32, crossfade: Duration },
-    PlayPreloaded { gen: u64 },
+    /// `id` = a pré-carga pedida (2.0.2: ela pode já ser a faixa ativa).
+    PlayPreloaded { gen: u64, id: u64 },
     ClearPreload,
     Seek { gen: u64, pos: Duration },
     Stop,
@@ -198,14 +199,25 @@ impl DecoderThread {
                     }
                 }
             }
-            DecoderCmd::PlayPreloaded { gen } => {
+            DecoderCmd::PlayPreloaded { gen, id } => {
                 self.gen = gen;
-                self.active = None;
                 self.fading = None;
-                if let Some(p) = self.pending.take() {
+                if let Some(at) = self.active.take_if(|a| a.id == id) {
+                    // 2.0.2: a troca gapless/crossfade já aconteceu aqui (a saída ainda
+                    // tocava o fim da anterior, ~3 s): a faixa recomeça do início na
+                    // geração nova, reaberta do mesmo arquivo (o seek para 0 não volta
+                    // em WebM sem índice). Antes a ativa era descartada e, sem nada
+                    // pendente, a "Próxima" nesses segundos parava o som com a faixa
+                    // nova na tela.
+                    let p = Pending { id, stream: at.stream.clone(), epoch: at.epoch, duration_hint: at.duration_hint, gain: at.gain, crossfade: Duration::ZERO };
                     self.activate(p);
                 } else {
-                    self.ctx.shared.set_state(PlaybackState::Stopped);
+                    self.active = None;
+                    if let Some(p) = self.pending.take() {
+                        self.activate(p);
+                    } else {
+                        self.ctx.shared.set_state(PlaybackState::Stopped);
+                    }
                 }
             }
             DecoderCmd::ClearPreload => self.pending = None,
@@ -949,6 +961,59 @@ pub(crate) mod tests {
         drop(cmd_tx);
         let _ = std::fs::remove_dir_all(good.parent().unwrap());
         let _ = std::fs::remove_dir_all(bad.parent().unwrap());
+    }
+
+    /// 2.0.2: "Próxima" nos ~3 s finais de uma faixa com a seguinte pré-carregada.
+    /// O decodificador já tinha passado para ela (fim do arquivo da anterior; a saída
+    /// ainda tocava os blocos dela) e o controlador, sem o `Started`, usa o caminho
+    /// rápido. Antes o `PlayPreloaded` descartava a ativa e, sem nada pendente,
+    /// parava: silêncio com a faixa nova na tela. Agora ela recomeça do início.
+    #[test]
+    fn v202_play_preloaded_after_the_gapless_switch_restarts_the_track() {
+        let a = temp_file("v202-a.webm", &synthetic_webm(false));
+        let b = temp_file("v202-b.webm", &synthetic_webm(false));
+        let shared = Arc::new(Shared::for_tests());
+        let (cmd_tx, cmd_rx) = unbounded();
+        // Canal pequeno: o decodificador espera a "saída" (o teste) e atende comandos.
+        let (chunk_tx, chunk_rx) = bounded(2);
+        let (ev_tx, _ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        spawn(DecoderCtx {
+            cmd_rx,
+            chunk_tx,
+            shared: shared.clone(),
+            events: ev_tx,
+            rt: rt.handle().clone(),
+            http: reqwest::Client::new(),
+            tmp_dir: std::env::temp_dir(),
+        });
+        let epoch = shared.epoch.fetch_add(1, AcqRel) + 1;
+        let gen = shared.gen.fetch_add(1, AcqRel) + 1;
+        cmd_tx.send(DecoderCmd::Load { id: 1, src: MediaSource::File(a.clone()), gen, epoch, duration_hint: None, gain: 1.0 }).unwrap();
+        cmd_tx
+            .send(DecoderCmd::Preload { id: 2, src: MediaSource::File(b.clone()), epoch, duration_hint: None, gain: 1.0, crossfade: Duration::ZERO })
+            .unwrap();
+        // Lê como a saída até o 1º bloco da faixa 2: o decodificador já está nela.
+        let first = loop {
+            let c = chunk_rx.recv_timeout(Duration::from_secs(10)).expect("blocos das faixas 1 e 2");
+            assert!(!c.end, "gapless: nenhum bloco de fim entre as faixas");
+            if c.track == 2 {
+                break c;
+            }
+        };
+        let gen2 = shared.gen.fetch_add(1, AcqRel) + 1;
+        cmd_tx.send(DecoderCmd::PlayPreloaded { gen: gen2, id: 2 }).unwrap();
+        let again = loop {
+            let c = chunk_rx.recv_timeout(Duration::from_secs(10)).expect("a faixa 2 recomeça (antes: parava em silêncio)");
+            if c.gen == gen2 {
+                break c;
+            }
+        };
+        assert_eq!((again.track, again.end), (2, false));
+        assert_eq!(again.start_frame, first.start_frame, "do início, não de onde o decodificador estava");
+        drop(cmd_tx);
+        let _ = std::fs::remove_dir_all(a.parent().unwrap());
+        let _ = std::fs::remove_dir_all(b.parent().unwrap());
     }
 
     /// Auditoria v1.7.1: arquivo malformado que fazia o symphonia 0.5.5 entrar em pânico

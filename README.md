@@ -18,7 +18,7 @@ próprio e se integra ao Windows — sem navegador embutido, sem Electron.
 — um `.zip` portátil para Windows 10/11 x64, com o `.sha256` ao lado.
 
 **Estado do projeto:** em desenvolvimento ativo. Este documento descreve a versão
-2.0.1; o histórico de cada versão está nas
+2.0.2; o histórico de cada versão está nas
 [Releases](https://github.com/pedrobarbosa9/ytmusic-rs/releases).
 
 ## Sumário
@@ -301,7 +301,11 @@ Em **Configurações › Integrações › Música atual no chat**:
     contraste garantido).
 
   O servidor só atende o próprio computador (`127.0.0.1`), só leitura, sem cache.
-  Quem quiser montar o próprio overlay lê `/status.json` e `/cover.jpg`.
+  Quem quiser montar o próprio overlay lê `/status.json` e a capa pelo endereço que
+  ele anuncia em `cover_url` (`/cover.jpg?v=<faixa>&r=<n>`, presente quando
+  `cover_state` é `ready`; `pending` = a capa da faixa nova ainda está chegando,
+  `none` = sem capa). O endereço muda a cada capa e nunca devolve a da música
+  anterior.
 
 ### Áudio separado para o VOD
 

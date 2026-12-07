@@ -2031,6 +2031,46 @@ fn nightbot_v18_e2e_current_song_follows_the_real_player() {
     assert!(d.notice().is_none());
 }
 
+/// 2.0.2 — o caso relatado (Pantera → K-pop) de ponta a ponta com a `SyncTask` e o
+/// controlador reais: a próxima já está pré-carregada no motor quando um pedido novo
+/// do chat chega (o ciclo reenvia a lista) nos últimos segundos da atual. Antes a
+/// pré-carga era refeita e o `Started` dela ignorado: o som ia para b2 e o app, o
+/// overlay e o Nightbot continuavam em a1 (que nem era concluído). Agora a troca vale
+/// na hora: b2 é a atual no app e no Nightbot, a1 saiu por fim natural (pool) e o
+/// pedido novo continua na fila.
+#[test]
+fn nightbot_v202_request_arriving_during_the_gapless_transition_keeps_everything_in_sync() {
+    let crt = ctl_rt();
+    let _g = crt.enter();
+    let mut mock = Mock::new();
+    mock.queue = vec![item("a1", VA, Some("Fulano")), item("b2", VB, Some("Ciclano"))];
+    let mut d = duo(&crt, player_open(mock), settings(NightbotFallback::Radio, false), "v202");
+    let mut events = d.ctl.subscribe();
+    d.wait("1º pedido começa sozinho", |d| d.loading().as_deref() == Some(VA));
+    d.start();
+    d.wait("a1 é a música atual no Nightbot", |d| d.current().as_deref() == Some("a1"));
+    let pre = d.ctl.preload_ready(); // b2 pré-carregado a ~20 s do fim de a1
+    // Pedido novo do chat nos últimos segundos de a1 (o decodificador já está em b2).
+    d.mock.lock().unwrap().queue.push(item("c3", VC, Some("Beltrano")));
+    d.wait("o pedido novo chega ao player", |d| d.ctl.queue().iter().any(|v| v == VC));
+    while events.try_recv().is_ok() {}
+    d.ctl.started(pre); // a saída começa a tocar b2
+    assert_eq!(d.ctl.current().map(|t| t.video_id).as_deref(), Some(VB), "o app mostra o que está soando");
+    let mut seen = Vec::new();
+    while let Ok(ev) = events.try_recv() {
+        seen.push(match ev {
+            PlayerEvent::Finished(t) => format!("Finished:{}", t.video_id),
+            PlayerEvent::TrackChanged(t) => format!("TrackChanged:{}", t.video_id),
+            other => format!("{other:?}"),
+        });
+    }
+    assert_eq!(seen, [format!("Finished:{VA}"), format!("TrackChanged:{VB}")], "now_playing.txt/OBS/SMTC recebem a troca na hora");
+    d.wait("b2 é a atual no Nightbot", |d| d.current().as_deref() == Some("b2"));
+    d.wait("a1 terminou sozinho: entra no pool", |d| d.pool.pool_list().iter().any(|e| e.video_id == VA));
+    assert_eq!(d.queue_ids(), ["c3"], "o pedido novo segue esperando a vez");
+    assert_eq!(d.ctl.queue().iter().filter(|v| *v == VB).count(), 1);
+}
+
 /// v1.8.0 — leitura atrasada da fila (o mock devolve o estado de antes da última
 /// mutação na leitura seguinte). Antes: (1) a conferência logo depois do `skip`
 /// desligava a música atual na sessão inteira; (2) o `claim` do pedido seguinte relia
