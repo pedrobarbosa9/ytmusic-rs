@@ -138,7 +138,7 @@ pub struct BarState<'a> {
     /// v2.1.0: a tela Tocando agora (larga) já mostra faixa, progresso e controles:
     /// aqui ficam só Gostei, ⋮, volume e ⌃.
     pub immersive: bool,
-    /// v2.1.0: o seletor Áudio | Vídeo da tela já troca a versão (esconde Música | Vídeo).
+    /// v2.1.0: o seletor Música | Vídeo da tela já troca a versão (esconde o daqui).
     pub hide_switch: bool,
 }
 
@@ -277,9 +277,13 @@ fn likes_and_menu(ui: &mut Ui, bar: &BarState<'_>, t: &Track, compact: bool, rec
 fn right_side(ui: &mut Ui, bar: &BarState<'_>, st: &mut PlayerUi, rect: Rect, narrow: bool, action: &mut Option<PlayerAction>) {
     ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            // v1.6: ⌃ abre a tela Tocando agora (F); com ela aberta o painel some.
-            let r = super::now_playing::chevron_button(ui, !bar.now_playing, bar.now_playing, super::now_playing::OPEN)
-                .on_hover_text(if bar.now_playing { "Fechar Tocando agora (F)" } else { "Tocando agora: capa e letra em tela cheia (F)" });
+            // v1.6: ⌃ abre a tela Tocando agora (F) e ⌄ a recolhe; com ela aberta o painel some.
+            let (name, tip) = if bar.now_playing {
+                (super::now_playing::COLLAPSE, "Recolher (F ou Esc)")
+            } else {
+                (super::now_playing::OPEN, "Expandir: capa, vídeo, letra e fila (F)")
+            };
+            let r = super::now_playing::chevron_button(ui, !bar.now_playing, true, name).on_hover_text(tip);
             if r.clicked() {
                 *action = Some(PlayerAction::NowPlaying);
             }
@@ -338,9 +342,26 @@ fn right_side(ui: &mut Ui, bar: &BarState<'_>, st: &mut PlayerUi, rect: Rect, na
     });
 }
 
+/// v2.1.2: a barra inteira abre e recolhe a tela Tocando agora, como no site. Fica atrás dos
+/// controles (que são registrados depois e ganham o clique) e fora do Tab: quem usa o teclado
+/// tem o F e o botão ⌃.
+fn background(ui: &mut Ui, bar: &BarState<'_>, rect: Rect, action: &mut Option<PlayerAction>) -> bool {
+    if bar.track.is_none() {
+        return false;
+    }
+    let resp = ui.interact(rect, ui.scope_id().with("bar-background"), Sense::CLICK);
+    if resp.clicked() {
+        *action = Some(PlayerAction::NowPlaying);
+    }
+    let over = resp.hovered();
+    resp.on_hover_cursor(CursorIcon::PointingHand);
+    over
+}
+
 /// v2.1.0: barra com a tela Tocando agora larga aberta: o que a tela não tem, uma vez só.
 fn immersive(ui: &mut Ui, bar: &BarState<'_>, st: &mut PlayerUi, action: &mut Option<PlayerAction>) {
     let full = ui.max_rect();
+    background(ui, bar, full, action);
     let cy = full.center().y;
     ui.painter().hline(full.x_range(), full.top() + 0.5, egui::Stroke::new(1.0_f32, theme::separator()));
     let mut x = full.left() + 24.0;
@@ -434,6 +455,7 @@ pub fn show(
 
     let row = Rect::from_min_max(pos2(full.left(), full.top() + 6.0), full.max);
     let cy = row.center().y;
+    let over_bar = background(ui, bar, Rect::from_min_max(pos2(full.left(), progress_rect.bottom()), full.max), &mut action);
 
     // --- Controles (esquerda, como no YouTube Music) ---
     let controls = Rect::from_min_size(pos2(row.left() + 12.0, cy - 22.0), vec2(170.0, 44.0));
@@ -499,6 +521,10 @@ pub fn show(
     if let Some(t) = track {
         let img = Rect::from_min_size(info.min, vec2(48.0, 48.0));
         thumb(ui, thumbs, t.thumbnail.as_deref(), img, 3);
+        if over_bar && ui.rect_contains_pointer(img) {
+            ui.painter().rect_filled(img, 3, theme::scrim_strong());
+            super::now_playing::paint_chevron(ui, img.center(), !bar.now_playing, theme::on_dark());
+        }
         let switch_w = if t.counterpart.is_some() && !bar.hide_switch && center_w >= 420.0 { 132.0 } else { 0.0 };
         // Estreito: só o ⋮ (Gostei/Não gostei continuam no menu e no atalho L).
         // Arquivo do PC (v1.6): não existe no YouTube, então nada de polegares.

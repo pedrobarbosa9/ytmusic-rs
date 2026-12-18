@@ -70,6 +70,9 @@ pub(crate) struct Chunk {
     pub end: bool,
     /// Ganho de normalização da faixa (linear; 1.0 = sem ajuste).
     pub gain: f32,
+    /// v2.1.2: já leva a faixa que sai do crossfade, compensada para `gain`: ele vale desde
+    /// a 1ª amostra, sem a rampa da troca gapless.
+    pub mixed: bool,
     pub data: Vec<f32>,
 }
 

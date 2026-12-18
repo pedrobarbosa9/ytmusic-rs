@@ -273,7 +273,11 @@ impl Wsola {
             self.out_pos += 1;
             return Some(f);
         }
-        if (self.end as f64) < self.nominal + (self.n + self.tol) as f64 {
+        // v2.1.2: abaixo de 1×, a continuação natural da janela anterior (a referência da
+        // busca) termina depois da janela nominal. Sem esperar por ela, até ¼ da referência
+        // a 0,5× vinha zerado e a correlação escolhia a emenda com dados que não existiam.
+        let reference = self.prev.map_or(0, |p| p + (self.hop + self.n) as u64);
+        if (self.end as f64) < (self.nominal + (self.n + self.tol) as f64).max(reference as f64) {
             return None;
         }
         self.next_window(speed);
@@ -422,6 +426,36 @@ mod tests {
         let step = out.windows(2).map(|p| (p[1][0] - p[0][0]).abs()).fold(0.0f32, f32::max);
         let natural = 2.0 * std::f32::consts::PI * 440.0 / RATE as f32 * 0.5;
         assert!(step < natural * 1.5, "degrau {step} (o seno anda até {natural} por amostra)");
+    }
+
+    /// v2.1.2: abaixo de 1×, a continuação natural da janela anterior (a referência da
+    /// correlação) passa do fim da janela nominal. O `pull` esperava só a nominal, e o
+    /// fim da referência vinha zerado: a busca comparava com um trecho em silêncio.
+    #[test]
+    fn v212_wsola_never_correlates_with_missing_input() {
+        for input in [percussion(2.0), voice(2.0), sine(440.0, 2.0)] {
+            for speed in [0.5f32, 0.6, 0.75, 0.9, 1.0, 1.5] {
+                let mut w = Wsola::new(RATE);
+                let mut it = input.iter();
+                let mut windows = 0;
+                loop {
+                    let (prev, due) = (w.prev, w.out_pos >= w.ready);
+                    match w.pull(speed) {
+                        Some(_) if due => {
+                            windows += 1;
+                            let last = prev.unwrap() + (w.hop + (w.n / DECIMATE - 1) * DECIMATE) as u64;
+                            assert!(last < w.end, "{speed}×, janela {windows}: lê até {last}, só entrou até {}", w.end);
+                        }
+                        Some(_) => {}
+                        None => match it.next() {
+                            Some(f) => w.push(*f),
+                            None => break,
+                        },
+                    }
+                }
+                assert!(windows > 50);
+            }
+        }
     }
 
     // ---- Investigação de qualidade (fechamento da 2.0) ----------------------

@@ -239,16 +239,51 @@ pub fn normalized(entries: &[Entry]) -> String {
     entries.iter().map(Entry::label).collect::<Vec<_>>().join("\n")
 }
 
-/// Lê o `.csv`/`.txt` escolhido (≤ [`MAX_FILE_BYTES`]) e devolve (nome, texto
-/// normalizado). O caminho vem do seletor de arquivos do Windows.
-pub fn read_file(path: &std::path::Path) -> anyhow::Result<(String, String)> {
+/// v2.1.2: álbum de cada música de um CSV, pela chave (artista, título). O texto que o
+/// usuário revisa só tem "Artista - Música"; sem isto a coluna do álbum se perdia entre
+/// ler o arquivo e buscar, e [`score`] descontava como "versão" uma palavra que era do
+/// nome do álbum ("Ao Vivo", "Acústico", "Live at…").
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Albums(std::collections::HashMap<(String, String), String>);
+
+impl Albums {
+    fn key(e: &Entry) -> (String, String) {
+        (fold(&e.artist), fold(&e.title))
+    }
+
+    pub fn of(entries: &[Entry]) -> Self {
+        Self(entries.iter().filter_map(|e| Some((Self::key(e), e.album.clone()?))).collect())
+    }
+
+    /// Repõe o álbum nas linhas que continuam na lista (as editadas ficam sem).
+    pub fn restore(&self, entries: &mut [Entry]) {
+        for e in entries.iter_mut().filter(|e| e.album.is_none()) {
+            e.album = self.0.get(&Self::key(e)).cloned();
+        }
+    }
+}
+
+/// O que o `.csv`/`.txt` escolhido trouxe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListFile {
+    pub name: String,
+    /// "Artista - Música" por linha.
+    pub text: String,
+    pub albums: Albums,
+}
+
+/// Lê o `.csv`/`.txt` escolhido (≤ [`MAX_FILE_BYTES`]). O caminho vem do seletor de
+/// arquivos do Windows.
+pub fn read_file(path: &std::path::Path) -> anyhow::Result<ListFile> {
     let meta = std::fs::metadata(path)?;
     anyhow::ensure!(meta.is_file(), "não é um arquivo");
     anyhow::ensure!(meta.len() <= MAX_FILE_BYTES, "arquivo grande demais (máximo de {} MB)", MAX_FILE_BYTES / 1_048_576);
     let text = decode_text(&std::fs::read(path)?);
     let (entries, _) = parse(&text);
     let name = path.file_name().map(|n| n.to_string_lossy().chars().filter(|c| !c.is_control()).take(80).collect()).unwrap_or_default();
-    Ok((name, normalized(&entries)))
+    // Cada álbum na chave com que a linha volta do texto revisado.
+    let back: Vec<Entry> = entries.iter().filter_map(|e| Some(Entry { album: e.album.clone(), ..parse_line(&e.label())? })).collect();
+    Ok(ListFile { name, text: normalized(&entries), albums: Albums::of(&back) })
 }
 
 /// Minúsculas, sem acentos comuns.
@@ -449,7 +484,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("lista.txt");
         std::fs::write(&f, "1. A - B\n").unwrap();
-        assert_eq!(read_file(&f).unwrap(), ("lista.txt".into(), "A - B".into()));
+        let got = read_file(&f).unwrap();
+        assert_eq!((got.name.as_str(), got.text.as_str(), got.albums), ("lista.txt", "A - B", Albums::default()));
         std::fs::write(&f, vec![b'a'; MAX_FILE_BYTES as usize + 1]).unwrap();
         assert!(read_file(&f).is_err());
         assert!(read_file(&dir).is_err(), "pasta");
@@ -503,6 +539,35 @@ mod tests {
             println!("{name}: {} entradas em {took:?}", v.len());
             assert!(took < std::time::Duration::from_millis(400), "{name}: {took:?}");
         }
+    }
+
+    /// v2.1.2: a coluna do álbum de um CSV chega à nota da busca, mesmo passando pelo texto
+    /// editável "Artista - Música". Sem ela, a faixa de um disco ao vivo perdia 0,3 por ser
+    /// "ao vivo" e a de estúdio ganhava.
+    #[test]
+    fn v212_import_keeps_the_album_of_a_csv() {
+        let dir = std::env::temp_dir().join(format!("ytm-import-album-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("exportify.csv");
+        std::fs::write(
+            &f,
+            "Track Name,Album Name,Artist Name(s)\nLove of My Life,Live at Wembley,Queen\n\"Hey Jude - Remastered 2015\",1 (One),The Beatles\nImagine,,John Lennon\n",
+        )
+        .unwrap();
+        let file = read_file(&f).unwrap();
+        assert_eq!(file.text, "Queen - Love of My Life\nThe Beatles - Hey Jude - Remastered 2015\nJohn Lennon - Imagine");
+        // O usuário tira uma linha e acrescenta outra antes de buscar.
+        let edited = format!("{}\nAdele - Hello", file.text.replace("John Lennon - Imagine\n", ""));
+        let (mut entries, _) = parse(&edited);
+        assert!(entries.iter().all(|e| e.album.is_none()), "o texto não tem álbum");
+        file.albums.restore(&mut entries);
+        let albums: Vec<_> = entries.iter().map(|e| e.album.as_deref()).collect();
+        assert_eq!(albums, [Some("Live at Wembley"), Some("1 (One)"), None, None]);
+        let items = [item("Love of My Life", "Queen", ItemKind::Song, "aaaaaaaaaaa"), item("Love of My Life (Live)", "Queen", ItemKind::Song, "bbbbbbbbbbb")];
+        let live = |e: &Entry| score(e, &items[1].title, "Queen", true);
+        let plain = Entry { album: None, ..entries[0].clone() };
+        assert!(live(&entries[0]) > live(&plain) + 0.25, "sem o álbum, \"Live\" era descontado");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Busca real (anônima) de uma lista típica. `cargo test live_import -- --ignored --nocapture`

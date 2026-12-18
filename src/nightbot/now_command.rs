@@ -200,7 +200,27 @@ pub struct NowSync {
     pub announce_halted: bool,
 }
 
+/// v2.1.2: o que o botão "Testar" deve conferir — as opções que estão **na tela**, que
+/// podem ainda não ter sido salvas.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NowDraft {
+    pub command: bool,
+    pub name: String,
+    pub announce: bool,
+}
+
+impl NowDraft {
+    pub fn of(s: &Settings) -> Self {
+        Self { command: s.nightbot_now_command, name: s.nightbot_now_name.trim().to_owned(), announce: s.nightbot_announce }
+    }
+}
+
 impl NowSync {
+    /// O rascunho é o que está valendo (já salvo)?
+    pub fn is_saved(&self, d: &NowDraft) -> bool {
+        self.command == d.command && self.announce == d.announce && self.name.eq_ignore_ascii_case(&d.name)
+    }
+
     pub fn from_settings(s: &Settings) -> Self {
         let mut n = Self { id: Some(s.nightbot_now_command_id.clone()).filter(|i| !i.is_empty()), ..Default::default() };
         n.apply(s);

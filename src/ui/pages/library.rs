@@ -354,12 +354,13 @@ pub fn show(ui: &mut Ui, st: &PageState, tab: LibraryTab, cx: &mut Ctx, out: &mu
             }
             // Listas verticais (artistas, histórico) virtualizadas.
             let width = ui.available_width();
-            widgets::virtual_rows(ui, sec.items.len(), ROW_H, |ui, i, rect| {
+            let shown = widgets::virtual_rows(ui, sec.items.len(), ROW_H, |ui, i, rect| {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                     let rows = super::super::likes::RowLikes::new(cx.likes, cx.logged_in);
                     widgets::list_row(ui, &sec.items[i], cx.thumbs, cx.playing, width, rows, out);
                 });
             });
+            widgets::prefetch_rows(ui, cx.thumbs, shown, sec.items.len(), 48.0, |i| sec.items[i].thumbnail.as_deref());
         } else {
             let rows = super::super::likes::RowLikes::new(cx.likes, cx.logged_in);
             widgets::sections(ui, (st.id, si), std::slice::from_ref(sec), cx.thumbs, cx.playing, rows, out);

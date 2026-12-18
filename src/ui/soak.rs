@@ -199,6 +199,8 @@ pub struct Sample {
     pub compacted: usize,
     pub textures: usize,
     pub pending_thumbs: usize,
+    /// v2.1.2: pré-busca de capas e tempo até a capa aparecer, desde o início.
+    pub covers: crate::ui::thumbs::ThumbStats,
     pub loaded_pages: usize,
     pub covers_disk_kb: u64,
     /// Lado do atlas de fontes do egui (largura x altura em px).
@@ -362,6 +364,16 @@ impl Soak {
             if v.max_textures <= crate::ui::thumbs::MAX_TEXTURES { "" } else { " ACIMA DO TETO" }
         ));
         let mib = |b: u64| b as f64 / 1048576.0;
+        let c = s.covers;
+        self.lines.push(format!(
+            "          v2.1.2: capas prontas ao aparecer {} | esperaram {} (média {:.0} ms, pior {:.0} ms) | decodificadas na RAM {:.1} MB (teto {:.0})",
+            c.instant,
+            c.waited,
+            c.wait.as_secs_f64() * 1000.0 / c.waited.max(1) as f64,
+            c.worst.as_secs_f64() * 1000.0,
+            mib(c.decoded as u64),
+            mib(crate::ui::thumbs::MAX_DECODED as u64),
+        ));
         self.lines.push(match v.video {
             None => format!("          v2.1.0: vídeo desligado | threads de vídeo criadas {}{}", v.video_threads, if v.video_threads == 0 { "" } else { " (ESPERADO 0)" }),
             Some(w) => format!(
@@ -484,8 +496,7 @@ impl Soak {
 }
 
 pub fn sample_now(
-    textures: usize,
-    pending: usize,
+    covers: crate::ui::thumbs::ThumbStats,
     loaded_pages: usize,
     covers_bytes: u64,
     font_atlas: [usize; 2],
@@ -502,8 +513,9 @@ pub fn sample_now(
         compacted,
         font_atlas,
         mem: process_memory(),
-        textures,
-        pending_thumbs: pending,
+        textures: covers.textures,
+        pending_thumbs: covers.pending,
+        covers,
         loaded_pages,
         covers_disk_kb: covers_bytes / 1024,
     }

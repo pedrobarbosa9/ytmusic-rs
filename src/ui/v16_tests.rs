@@ -94,7 +94,7 @@ fn np_harness(w: f32, h: f32) -> Harness<'static, NpState> {
                     transport: None,
                     video: Default::default(),
                 };
-                now_playing::show(ui, &mut s.np, view, &mut s.thumbs, &mut s.actions);
+                now_playing::show(ui, &mut s.np, view, &mut |_, _, _, _| {}, &mut s.thumbs, &mut s.actions);
             });
         },
         state,

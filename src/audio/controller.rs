@@ -2551,14 +2551,10 @@ impl Ctl {
                         return;
                     }
                     match next {
+                        // Também a própria faixa (repetir sem pré-carga pronta): recomeça.
                         Some(i) => {
                             self.current = None;
-                            if i == c.idx {
-                                // Repetir faixa sem pré-carga pronta: recomeça.
-                                self.play_index(i);
-                            } else {
-                                self.play_index(i);
-                            }
+                            self.play_index(i);
                         }
                         None => {
                             self.current = None;

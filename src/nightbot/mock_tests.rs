@@ -12,7 +12,8 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast;
 
 use super::api::{ClientCreds, NightbotApi};
-use super::sync::{NbCmd, NightbotHandle};
+use super::now_command::NowDraft;
+use super::sync::{NativeSong, NbCmd, NightbotHandle};
 use super::token::NightbotAuth;
 use crate::audio::controller::PlayerEvent;
 use crate::cache::store::Store;
@@ -754,7 +755,7 @@ fn nightbot_pool_finished_vs_skipped_and_live_priority() {
     // v1.8.0: depois dos 2 skips o Nightbot ficou sem atual (player fechado, sem
     // AutoDJ): a API não começa a fila, então c3 toca aqui e sai por DELETE (antes o
     // app tentava promote+skip, levava 400 e desligava a música atual na sessão).
-    r.wait("aviso: Nightbot sem atual", |r| r.handle.status().notice_text(Instant::now()).is_some_and(|n| n.contains("sem música atual")));
+    r.wait("Nightbot sem atual", |r| r.handle.status().native == NativeSong::Idle);
     r.finish(&live);
     r.handle.send(NbCmd::Settings(Box::new(settings(NightbotFallback::Radio, false))));
     r.play(plain("pMt0tVdInfc"));
@@ -1401,7 +1402,8 @@ fn nightbot_v18_closed_player_no_current_song_calls_and_recovers_when_it_opens()
     r.wait("pedidos entregues", |r| r.last_sent().is_some_and(|v| v.len() == 2));
     let reqs = r.last_tracks();
     r.play(reqs[0].clone());
-    r.wait("aviso na tela", |r| r.handle.status().notice_text(Instant::now()).is_some_and(|n| n.contains("sem música atual")));
+    r.wait("situação nas Configurações", |r| r.handle.status().native == NativeSong::Idle);
+    assert!(r.handle.status().notice.is_none(), "v2.1.2: nada na tela Song Request");
     r.play(reqs[1].clone());
     r.wait("a1 concluído por DELETE", |r| r.log_has("DELETE /1/song_requests/queue/a1"));
     std::thread::sleep(Duration::from_millis(400));
@@ -1968,7 +1970,8 @@ fn nightbot_v18_e2e_closed_player_requests_play_and_leave_by_delete() {
     let mut d = duo(&crt, mock, settings(NightbotFallback::Radio, false), "closed");
     d.wait("1º pedido começa sozinho", |d| d.loading().as_deref() == Some(VA));
     d.start();
-    d.wait("aviso: Nightbot sem atual", |d| d.notice().is_some_and(|n| n.contains("sem música atual")));
+    d.wait("Nightbot sem atual", |d| d.nb.status().native == NativeSong::Idle);
+    assert!(d.notice().is_none(), "v2.1.2: nada na tela Song Request");
     d.ctl.finish();
     d.start();
     d.wait("a1 (fim natural) sai por DELETE", |d| d.mock.lock().unwrap().log.iter().any(|l| l == "DELETE /1/song_requests/queue/a1"));
@@ -2173,7 +2176,7 @@ fn nightbot_v18_skip_400_race_does_not_disable_current_song() {
     d.wait("1º pedido", |d| d.loading().as_deref() == Some(VA));
     d.mock.lock().unwrap().fail_claim_skip = Some(400);
     d.start();
-    d.wait("aviso: sem atual", |d| d.notice().is_some_and(|n| n.contains("sem música atual")));
+    d.wait("sem atual", |d| d.nb.status().native == NativeSong::Idle);
     assert_eq!(d.current().as_deref(), Some("p0"));
     d.ctl.cmd(PlayerCmd::Next);
     d.start();
@@ -2516,13 +2519,38 @@ fn nightbot_v20_announcements_settle_skip_fast_changes_and_retry_429_once() {
 #[test]
 fn nightbot_v20_now_test_is_read_only() {
     let r = rig(now_mock(vec![third_party()]), auth("tok1", "ref1"), now_settings(true, true));
-    r.handle.send(NbCmd::NowTest);
+    r.handle.send(NbCmd::NowTest(Box::new(NowDraft { command: true, name: "!musica".into(), announce: true })));
     r.wait("resultado", |r| r.now().test.is_some_and(|t| t != "Testando…"));
     let t = r.now().test.unwrap();
     assert!(t.contains("ainda não existe") && t.contains("Anúncio: permissão ok"), "{t}");
     let log = r.mock.lock().unwrap().log.clone();
     assert!(log.iter().all(|l| l.starts_with("GET ")), "só leituras: {log:?}");
     assert!(r.mock.lock().unwrap().chat.is_empty());
+}
+
+/// v2.1.2: marcar o comando, reconectar e testar **antes** de salvar: o teste vale para o
+/// que está na tela (nome incluído) e lembra de salvar. Antes respondia "Ligue o comando".
+#[test]
+fn nightbot_v212_now_test_uses_the_options_on_screen() {
+    let r = rig(now_mock(vec![third_party()]), auth("tok1", "ref1"), now_settings(false, false));
+    let test = |d: NowDraft| {
+        r.handle.send(NbCmd::NowTest(Box::new(d)));
+        std::thread::sleep(Duration::from_millis(50));
+        r.wait("resultado", |r| r.now().test.is_some_and(|t| t != "Testando…"));
+        r.now().test.unwrap()
+    };
+    let draft = |command, name: &str, announce| NowDraft { command, name: name.into(), announce };
+    let t = test(draft(true, "!tocando", false));
+    assert!(t.contains("Comando !tocando: ainda não existe") && t.contains("Clique em Salvar"), "{t}");
+    let t = test(draft(false, "!musica", true));
+    assert!(t.contains("Anúncio: permissão ok") && !t.contains("Comando"), "{t}");
+    let t = test(draft(true, "musica", false));
+    assert!(t.contains("o nome começa com !"), "{t}");
+    // O que já está salvo (tudo desligado) continua respondendo como antes.
+    assert_eq!(test(draft(false, "!musica", false)), "Ligue o comando ou o anúncio para testar.");
+    assert!(matches!(r.now().command, crate::nightbot::now_command::NowState::Off), "testar não liga nada");
+    let log = r.mock.lock().unwrap().log.clone();
+    assert!(log.iter().all(|l| l.starts_with("GET ")), "só leituras: {log:?}");
 }
 
 /// API direta: comandos e chat com escopo; 403 vira `Scope` (sem renovar); id
@@ -2694,7 +2722,7 @@ fn live_nightbot_v20_now_command() {
         assert_eq!(got, want);
 
         // "Testar" só lê.
-        handle.send(NbCmd::NowTest);
+        handle.send(NbCmd::NowTest(Box::new(NowDraft { command: true, name: "!musica".into(), announce: false })));
         let st = wait(&handle, "Testar", &|st| st.test.as_deref().is_some_and(|t| t != "Testando…"));
         let test = st.test.unwrap_or_default();
         println!("Testar: {test}");
@@ -2769,7 +2797,7 @@ fn nightbot_v200_disconnect_and_account_switch_forget_the_now_command() {
     r.play(song(VA, "Antes"));
     r.wait("sincronizado", |r| matches!(r.now().command, NowState::Synced { .. }));
     let id = r.now().command_id.expect("id do comando criado");
-    r.handle.send(NbCmd::NowTest);
+    r.handle.send(NbCmd::NowTest(Box::new(NowDraft { command: true, name: "!musica".into(), announce: false })));
     r.wait("testado", |r| r.now().test.is_some_and(|t| t != "Testando…"));
     r.handle.send(NbCmd::Disconnect);
     r.wait("nada da conta que saiu", |r| {

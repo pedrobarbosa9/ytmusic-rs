@@ -75,12 +75,13 @@ pub fn show(
         ui.add_space(8.0);
         let width = ui.available_width();
         let items = &res.items;
-        widgets::virtual_rows(ui, items.len(), ROW_H, |ui, i, rect| {
+        let shown = widgets::virtual_rows(ui, items.len(), ROW_H, |ui, i, rect| {
             ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                 let rows = super::super::likes::RowLikes::new(cx.likes, cx.logged_in);
                 widgets::list_row(ui, &items[i], cx.thumbs, cx.playing, width, rows, out);
             });
         });
+        widgets::prefetch_rows(ui, cx.thumbs, shown, items.len(), 48.0, |i| items[i].thumbnail.as_deref());
     }
     load_more_sentinel(ui, res.continuation.is_some(), loading_more, more_error, out);
 }

@@ -110,7 +110,7 @@ enum AppMsg {
     /// v1.6: dispositivos de saída para a paleta de comandos.
     Devices(Vec<String>),
     /// v1.7: arquivo da importação lido (nome, texto normalizado); `None` = cancelado.
-    ImportFile(anyhow::Result<Option<(String, String)>>),
+    ImportFile(anyhow::Result<Option<crate::api::import::ListFile>>),
     /// v1.7: resultado da busca de uma linha da importação.
     ImportFound { generation: u64, index: usize, found: Option<crate::api::import::Match>, failed: bool },
     ImportDone { generation: u64 },
@@ -263,6 +263,9 @@ mod frame_cost_tests;
 #[cfg(test)]
 #[path = "v211_app_tests.rs"]
 mod v211_app_tests;
+#[cfg(all(test, windows))]
+#[path = "v212_app_tests.rs"]
+mod v212_app_tests;
 
 /// v2.1.0: passo `Video(true)` do soak em andamento.
 struct SoakVideo {
@@ -389,7 +392,7 @@ pub struct YtmApp {
     pub(crate) video: crate::video::Video,
     /// v2.1.0: "Vídeo" escolhido na tela Tocando agora (vale nesta sessão).
     pub(crate) show_video: bool,
-    /// v2.1.0: versão em vídeo aberta pelo seletor Áudio | Vídeo ("Áudio" volta à música).
+    /// v2.1.0: versão em vídeo aberta pelo seletor Música | Vídeo ("Música" volta a ela).
     video_from: Option<String>,
     /// v2.1.0: mini-player pedido com o vídeo em tela cheia (abre no quadro seguinte).
     mini_after_full: bool,
@@ -914,7 +917,7 @@ impl YtmApp {
     /// depois 4 por vez). Os resultados chegam um a um por `AppMsg::ImportFound`.
     fn start_import_search(&mut self) {
         let Some(Dialog::Import(p)) = &mut self.dialog else { return };
-        let (entries, _) = crate::api::import::parse(&p.text);
+        let entries = p.entries();
         if entries.is_empty() {
             p.error = Some("Nenhuma música reconhecida na lista".into());
             return;
@@ -1487,9 +1490,10 @@ impl YtmApp {
                 AppMsg::ImportFile(result) => {
                     let Some(Dialog::Import(p)) = &mut self.dialog else { continue };
                     match result {
-                        Ok(Some((name, text))) => {
-                            p.text = text;
-                            p.source = Some(name);
+                        Ok(Some(file)) => {
+                            p.text = file.text;
+                            p.source = Some(file.name);
+                            p.albums = file.albums;
                             p.error = None;
                             p.recount();
                             if p.count == 0 {
@@ -2094,6 +2098,23 @@ impl YtmApp {
         now_playing::VideoView { available: true, on, frame: self.video.texture(ctx, &t.video_id), phase: self.video.phase() }
     }
 
+    /// v2.1.2: capas das próximas faixas na RAM: a da barra e, com a tela Tocando agora
+    /// aberta, a grande da seguinte.
+    fn prefetch_upcoming(&mut self, ctx: &egui::Context) {
+        let next: Vec<String> = {
+            let v = self.player.view();
+            let from = v.queue.index.map_or(0, |i| i + 1);
+            v.queue.items.iter().skip(from).take(2).filter_map(|t| t.thumbnail.clone()).collect()
+        };
+        let ppp = ctx.pixels_per_point();
+        for (i, url) in next.iter().enumerate() {
+            self.thumbs.prefetch(ctx, url, (48.0 * ppp).round() as u32, super::thumbs::Shape::Square);
+            if i == 0 && self.np.open && self.np.cover_px > 0 {
+                self.thumbs.prefetch(ctx, url, self.np.cover_px, super::thumbs::Shape::Square);
+            }
+        }
+    }
+
     /// Entra/sai da tela cheia do vídeo.
     fn set_video_full(&mut self, ctx: &egui::Context, on: bool) {
         if on != self.np.full {
@@ -2107,7 +2128,19 @@ impl YtmApp {
         }
     }
 
-    /// Áudio | Vídeo da tela Tocando agora.
+    /// v2.1.2: Música | Vídeo da barra: troca a versão que toca e guarda a escolha, para a
+    /// tela Tocando agora abrir no mesmo lado do seletor.
+    fn switch_version(&mut self) {
+        let to = {
+            let v = self.player.view();
+            v.current().filter(|t| !t.is_video).and_then(|t| t.counterpart.as_ref()).map(|c| c.track.video_id.clone())
+        };
+        self.show_video = to.is_some() && self.settings.video_enabled;
+        self.video_from = to;
+        self.player.send(PlayerCmd::SwitchCounterpart);
+    }
+
+    /// Música | Vídeo da tela Tocando agora.
     fn set_show_video(&mut self, on: bool) {
         let Some(t) = self.player.view().current().cloned() else { return };
         self.show_video = on && self.settings.video_enabled;
@@ -2348,6 +2381,7 @@ impl YtmApp {
         nightbot.blocked = self.store.blacklist_list();
         nightbot.test = nb.test;
         nightbot.now = nb.now;
+        nightbot.native = nb.native;
         let themes = theme::available(&theme::themes_dir()).into_iter().map(|e| (e.id, e.name)).collect();
         let system = dialogs::SystemPanel {
             devices: if cfg!(test) { Vec::new() } else { crate::audio::output::output_devices() },
@@ -2570,7 +2604,9 @@ impl YtmApp {
             }
             Action::SkipCurrent => self.player.send(PlayerCmd::Next),
             Action::OpenLyrics => {
-                if self.mini.is_none() {
+                if self.np.open {
+                    self.np.tab = PanelTab::Lyrics;
+                } else if self.mini.is_none() {
                     self.panel.open = true;
                     self.panel.tab = PanelTab::Lyrics;
                 }
@@ -3381,7 +3417,14 @@ impl YtmApp {
                     AppMsg::Nightbot(r)
                 }));
             }
-            DialogAction::NightbotNowTest => self.nightbot.send(NbCmd::NowTest),
+            DialogAction::NightbotNowTest => {
+                // v2.1.2: testa o que está marcado na tela, salvo ou não.
+                let s = match &self.dialog {
+                    Some(Dialog::Settings { draft, .. }) => draft,
+                    _ => &self.settings,
+                };
+                self.nightbot.send(NbCmd::NowTest(Box::new(nightbot::now_command::NowDraft::of(s))));
+            }
             DialogAction::NightbotNowAdopt => self.nightbot.send(NbCmd::NowAdopt),
             DialogAction::NightbotCancel => {
                 // Abortar a tarefa derruba o listener loopback junto (porta liberada na hora).
@@ -3468,7 +3511,7 @@ impl YtmApp {
             }
             LoginAction::FromBrowser(browser) => {
                 let ytdlp = self.resolver.ytdlp_path();
-                self.login.busy = Some(format!("Lendo cookies do {browser}…"));
+                self.login.busy = Some(format!("Lendo cookies do {}…", auth::import::browser_name(&browser)));
                 self.login.error = None;
                 self.login_task = Some(self.spawn(async move {
                     AppMsg::Login(auth::import::from_browser(ytdlp.as_deref(), &browser).await)
@@ -3736,7 +3779,7 @@ impl YtmApp {
             }
             PlayerAction::Shuffle => self.player.send(PlayerCmd::ToggleShuffle),
             PlayerAction::Repeat => self.player.send(PlayerCmd::CycleRepeat),
-            PlayerAction::SwitchCounterpart => self.player.send(PlayerCmd::SwitchCounterpart),
+            PlayerAction::SwitchCounterpart => self.switch_version(),
             PlayerAction::Next => self.player.send(PlayerCmd::Next),
             PlayerAction::Prev => self.player.send(PlayerCmd::Prev),
             PlayerAction::Seek(pos) => self.player.engine().seek(pos),
@@ -3753,6 +3796,12 @@ impl YtmApp {
 
     /// Atalhos dentro do app (fora de campos de texto).
     fn keyboard(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        // v2.1.2: com um diálogo (ou o login) na frente, as teclas são dele. O egui só tira
+        // o teclado do app quando algum controle tem o foco, e um diálogo aberto com o mouse
+        // não tem nenhum: F, M, S, espaço… e Ctrl+K agiam por trás dele.
+        if self.dialog.is_some() || self.login.open {
+            return;
+        }
         // v1.6: Ctrl+K abre a paleta de qualquer lugar (até com a busca focada).
         if !self.palette.open && self.mini.is_none() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::K)) {
             actions.push(Action::OpenCommandPalette);
@@ -3765,7 +3814,7 @@ impl YtmApp {
         if k.now_playing && self.mini.is_none() {
             actions.push(Action::NowPlaying(None));
         }
-        if k.escape && self.np.open && self.dialog.is_none() {
+        if k.escape && self.np.open {
             // v2.1.0: em tela cheia, o 1º Esc só sai dela.
             actions.push(if self.np.full { Action::VideoFull(Some(false)) } else { Action::NowPlaying(Some(false)) });
         }
@@ -3840,8 +3889,12 @@ impl YtmApp {
             self.cycle_repeat();
         }
         if (k.queue || k.goto_current) && self.mini.is_none() {
-            self.panel.open = true;
-            self.panel.tab = PanelTab::Queue;
+            if self.np.open {
+                self.np.tab = PanelTab::Queue;
+            } else {
+                self.panel.open = true;
+                self.panel.tab = PanelTab::Queue;
+            }
             if k.goto_current {
                 self.panel.queue.scroll_to_current = true;
             }
@@ -4005,7 +4058,8 @@ impl YtmApp {
         }
         let st = self.nav.current();
         let page_ready = st.settled();
-        let lyrics_ready = !(self.np.open || self.panel.open && self.panel.tab == PanelTab::Lyrics) || self.panel.lyrics.ready().is_some();
+        let wants_lyrics = if self.np.open { self.np.tab == PanelTab::Lyrics } else { self.panel.open && self.panel.tab == PanelTab::Lyrics };
+        let lyrics_ready = !wants_lyrics || self.panel.lyrics.ready().is_some();
         // v2.1.0: versões da letra e o quadro do vídeo também precisam ter chegado.
         let alts = &self.panel.alts;
         let versions = !(matches!(alts.roman, Load::Loading) || matches!(alts.trans, Load::Loading));
@@ -4166,7 +4220,36 @@ impl YtmApp {
                         SoakTab::Lyrics => PanelTab::Lyrics,
                         SoakTab::Related => PanelTab::Related,
                     };
+                    self.np.tab = self.panel.tab;
                 }
+                None
+            }
+            ShotStep::DemoLyrics(words) => {
+                // Parado no 4º verso, com ~60% dele cantado.
+                let pos = self.player.engine().status().position.as_millis() as u64;
+                let at = |i: usize| (pos + i as u64 * 5_000).saturating_sub(3 * 5_000 + 3_000);
+                let world = &super::shots::SHOTS_WORLD;
+                let lines = world.iter().enumerate().map(|(i, l)| crate::models::LyricLine { start_ms: Some(at(i)), text: l[0].into() }).collect();
+                let mut lyrics = Lyrics::new(lines, "Versos de demonstração");
+                if words {
+                    // Um tempo por palavra (ou a cada 2 caracteres, sem espaços).
+                    lyrics.words = world
+                        .iter()
+                        .enumerate()
+                        .map(|(i, l)| {
+                            let starts: Vec<usize> = if l[0].contains(' ') {
+                                std::iter::once(0).chain(l[0].match_indices(' ').map(|(p, _)| p + 1)).collect()
+                            } else {
+                                l[0].char_indices().step_by(2).map(|(p, _)| p).collect()
+                            };
+                            let n = starts.len() as u64;
+                            starts.iter().enumerate().map(|(k, p)| crate::models::LyricWord { start_ms: at(i) + k as u64 * 4_600 / n, at: *p as u32 }).collect()
+                        })
+                        .collect();
+                }
+                let column = |k: usize| Load::Ready(world.iter().map(|l| l[k].to_owned()).collect());
+                self.panel.lyrics = Load::Ready(Some(lyrics));
+                self.panel.alts = lyrics_view::Alts { roman: column(1), trans: column(2), lang: self.settings.lyrics_lang.clone() };
                 None
             }
             ShotStep::Settings(to_nightbot) => {
@@ -4514,7 +4597,7 @@ impl YtmApp {
         let mut sampled = false;
         let step = soak.tick(ready, || {
             sampled = true;
-            soak::sample_now(stats.textures, stats.pending, loaded, covers, atlas, seen)
+            soak::sample_now(stats, loaded, covers, atlas, seen)
         });
         if sampled {
             self.soak_seen = soak::Seen::default();
@@ -5168,7 +5251,11 @@ impl eframe::App for YtmApp {
             )
         };
         self.on_track_changed(current.as_ref(), queue_playlist);
-        self.panel.immersive = self.np.open && self.mini.is_none();
+        let np_shown = self.np.open && self.mini.is_none();
+        // Em tela cheia a letra vai por cima do vídeo, qualquer que seja a aba.
+        self.panel.immersive = np_shown && (self.np.full || self.np.tab == PanelTab::Lyrics);
+        self.panel.immersive_related = np_shown && self.np.tab == PanelTab::Related;
+        self.prefetch_upcoming(ctx);
         self.load_panel_data(current.as_ref());
         if let Some((seq, msg)) = error {
             if seq != self.last_error_seq {
@@ -5333,7 +5420,23 @@ impl eframe::App for YtmApp {
                     speed,
                     viz: self.analyzer.as_ref().map(|a| a.levels.as_slice()),
                 };
-                now_playing::show(ui, &mut self.np, view, &mut self.thumbs, &mut actions);
+                let playing = current.as_ref().map(|t| t.video_id.as_str());
+                let queue = &mut self.panel.queue;
+                let (info, related) = (&self.panel.info, &self.panel.related);
+                let (likes, logged_in, player, autoplay) = (&self.likes, self.logged_in, &self.player, self.settings.autoplay);
+                let mut side = |ui: &mut egui::Ui, tab: PanelTab, thumbs: &mut ThumbCache, out: &mut Vec<Action>| {
+                    let view = player.view().clone();
+                    if tab == PanelTab::Related {
+                        return panel::related(ui, info, related, &view, thumbs, playing, out);
+                    }
+                    queue.autoplay = autoplay;
+                    queue.embedded = true;
+                    let like = playing.zip(info.ready().and_then(|i| i.like_status));
+                    let likes = super::queue::QueueLikes { rows: super::likes::RowLikes::new(likes, logged_in), current: like };
+                    super::queue::show(ui, &view, queue, thumbs, Some(&sr), likes, out);
+                    queue.embedded = false;
+                };
+                now_playing::show(ui, &mut self.np, view, &mut side, &mut self.thumbs, &mut actions);
             });
         } else {
             let sidebar_idx = self.nav.current().route.sidebar_index();
@@ -5409,11 +5512,11 @@ impl eframe::App for YtmApp {
         }
 
         let login_action = login::show(ctx, &mut self.login, self.tools.ytdlp.is_some());
-        let (pool, test, now) = {
+        let (pool, test, now, native) = {
             let nb = self.nb_status();
             // `--shots`: a situação de demonstração fica no lugar da real.
             let demo = ctx.data(|d| d.get_temp::<crate::nightbot::now_command::NowStatus>(egui::Id::unique(SHOTS_NOW_DEMO)));
-            (nb.pool, nb.test, demo.unwrap_or(nb.now))
+            (nb.pool, nb.test, demo.unwrap_or(nb.now), nb.native)
         };
         let (flow, package) = (self.update_flow(), self.update_package_size());
         match &mut self.dialog {
@@ -5421,6 +5524,7 @@ impl eframe::App for YtmApp {
                 nightbot.pool = pool;
                 nightbot.test = test;
                 nightbot.now = now;
+                nightbot.native = native;
                 about.flow = flow;
                 about.package = package;
             }

@@ -230,10 +230,9 @@ fn go_to(h: &mut App, index: usize) {
     until(h, "faixa", move |a| a.panel.video_id.as_deref() == Some(id.as_str()));
 }
 
-/// Desligado (padrão): nem seletor, nem thread, nem pedido, nem textura — em nenhuma tela.
+/// Desligado: nem seletor, nem thread, nem pedido, nem textura — em nenhuma tela.
 #[test]
-fn v210_video_disabled_by_default_creates_nothing() {
-    assert!(!crate::models::Settings::default().video_enabled, "desligado por padrão");
+fn v210_video_disabled_creates_nothing() {
     let mut h = harness(1280.0, 720.0);
     h.state_mut().update_settings(|s| s.video_enabled = false);
     let demo = Demo::new(&[VIDEO, OTHER]);
@@ -253,7 +252,7 @@ fn v210_video_disabled_by_default_creates_nothing() {
     assert!(h.ctx.tex_manager().read().allocated().all(|(_, m)| m.name != "video"));
 }
 
-/// Ligado: Áudio | Vídeo mostra o vídeo da faixa numa textura só; fechar a tela, minimizar
+/// Ligado: Música | Vídeo mostra o vídeo da faixa numa textura só; fechar a tela, minimizar
 /// para a bandeja ou o mini-player param tudo; trocar para uma faixa sem vídeo volta à capa.
 #[test]
 fn v210_video_lives_only_while_visible() {
@@ -365,7 +364,7 @@ fn v210_video_full_screen_enters_and_leaves() {
     assert!(!h.state().np.full, "fechar a tela sai da tela cheia");
 }
 
-/// Música com clipe: "Vídeo" troca para a versão em vídeo e "Áudio" volta à música.
+/// Música com clipe: "Vídeo" troca para a versão em vídeo e "Música" volta a ela.
 #[test]
 fn v210_video_switch_uses_the_linked_version() {
     use crate::models::Counterpart;
@@ -385,7 +384,7 @@ fn v210_video_switch_uses_the_linked_version() {
     h.run_steps(1);
     until(&mut h, "versão em vídeo", |a| a.player.view().current().is_some_and(|t| t.video_id == VIDEO && t.is_video));
     until(&mut h, "quadro", |a| a.video.phase() == Phase::Playing);
-    h.get_by_label(now_playing::SHOW_AUDIO).click_accesskit();
+    h.get_by_label(now_playing::SHOW_SONG).click_accesskit();
     h.run_steps(1);
     until(&mut h, "volta à música", |a| a.player.view().current().is_some_and(|t| t.video_id == SONG));
     h.run_steps(2);
@@ -431,11 +430,12 @@ fn v210_now_playing_layout_audit() {
     assert!(problems.is_empty(), "problemas de layout:\n{}", problems.join("\n"));
 }
 
-/// Vídeo (Reprodução) e Letras (Aparência): desligados por padrão, qualidade só com o vídeo
+/// Vídeo (Reprodução) e Letras (Aparência): qualidade só com o vídeo
 /// permitido, idioma só com a tradução ligada, tudo salvo por "Salvar".
 #[test]
 fn v210_settings_video_and_lyrics() {
     let mut h = harness(900.0, 900.0);
+    h.state_mut().settings.video_enabled = false; // quem desligou (o padrão é ligado desde a v2.1.2)
     h.state_mut().handle_action(Action::OpenSettings);
     h.run_steps(3);
     h.get_by_role_and_label(egui::accesskit::Role::Tab, SettingsTab::Playback.label()).click_accesskit();

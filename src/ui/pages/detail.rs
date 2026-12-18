@@ -326,7 +326,7 @@ pub fn virtual_track_list(
     }
     #[cfg(test)]
     ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique(TEST_LIST_WIDTH), (ui.available_width(), ui.clip_rect().width())));
-    widgets::virtual_rows(ui, order.len(), TRACK_ROW_H, |ui, k, rect| {
+    let shown = widgets::virtual_rows(ui, order.len(), TRACK_ROW_H, |ui, k, rect| {
         let i = order[k];
         let t = &tracks[i];
         let is_playing = playing == Some(t.video_id.as_str());
@@ -343,6 +343,9 @@ pub fn virtual_track_list(
         }
         out.extend(acts);
     });
+    if show_thumbs {
+        widgets::prefetch_rows(ui, cx.thumbs, shown, order.len(), 40.0, |k| tracks[order[k]].thumbnail.as_deref());
+    }
 }
 
 pub const COLLAB_MANAGE: &str = "👥  Gerenciar colaboração";

@@ -32,6 +32,9 @@ Detalhes: `docs/ai/technical-map.md` §2 (`audio/`), §3 (`PlayerCmd`, `PlayerEv
 - Seek/Load/Stop/PlayPreloaded descartam o `Fade`.
 - 2.0.2: o decodificador entra na pré-carga ~2,7 s antes do `Started` (fila da saída; com crossfade, até 12 s). Mexeu na fila: `keep_preload` antes de `reset_preload` (mesma próxima = só o índice). Pré-carga pronta descartada = `Orphan` até o próximo `load`/`stop`/`play_preloaded` — todo `engine.stop` do controlador por `stop_engine` — e o `Started` dela é seguido (`follow_orphan`); nunca ignore um `Started`/`Finished` de uma faixa que o motor ainda pode tocar. `PlayPreloaded{gen, id}` com a pré-carga já ativa reabre do início (nunca silêncio).
 
+- **Ganho da normalização na entrada (v2.1.2)**: o `Consumer` aplica o ganho da faixa em cada amostra antes do reamostrador e do `Wsola`, com rampa por `Chunk.gen`; `Chunk.mixed` (crossfade, já com os dois ganhos) entra com ganho 1. Nunca volte a multiplicar na saída: na troca, o resto da faixa anterior ainda no reamostrador saía com o ganho da nova (degrau).
+- `Wsola::pull` só correlaciona com `prev + hop + janela` de entrada pronta (v2.1.2).
+
 ## Formatos e plano B
 - Perfis de `format_for` (§7): Alta `774/141/251/140`, Média `251/140`, Economia `250/249/…`; só formatos progressivos e `DECODABLE`; nunca HE-AAC (itag 139); offline sempre AAC/M4A.
 - Fallback AAC-LC (`FALLBACK_FORMAT` 140, `aac_fallback`) **no máximo 1× por faixa**, só quando o stream escolhido falha na resolução, no download ou antes de 1 s de áudio decodificado.

@@ -142,7 +142,8 @@ pub enum NbCmd<A = NightbotAuth> {
     /// v1.7: "Testar conexão" — confere o token atual no serviço.
     Test,
     /// v2.0: "Testar" da música atual — confere permissões e o comando (só leitura).
-    NowTest,
+    /// v2.1.2: com as opções da tela, salvas ou não.
+    NowTest(Box<now_command::NowDraft>),
     /// v2.0: "Usar este comando" — o comando já existente com o nome configurado
     /// passa a ser atualizado pelo app (escolha explícita do usuário).
     NowAdopt,
@@ -182,6 +183,23 @@ pub struct NbStatus {
     pub test: Option<ConnTest>,
     /// v2.0: música atual no chat (comando e anúncio).
     pub now: NowStatus,
+    /// v2.1.2: o `!currentsong` do serviço acompanha o que toca aqui?
+    pub native: NativeSong,
+}
+
+/// v2.1.2: situação do comando **nativo** do serviço (`!currentsong`). Só aparece em
+/// Configurações › Integrações: a tela Song Request fica com a operação da live. Até a
+/// v2.1.1 era um aviso naquela tela a cada sessão.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NativeSong {
+    #[default]
+    Unknown,
+    /// O player do serviço está fechado: a API não deixa ninguém definir a música atual.
+    Idle,
+    /// O serviço recebeu o pedido de troca e não a fez.
+    Refused,
+    /// O pedido que toca aqui é a música atual de lá.
+    Following,
 }
 
 impl NbStatus {
@@ -288,7 +306,6 @@ impl NightbotHandle {
             claim_pending: None,
             claim_off: false,
             claim_verify: None,
-            idle_noticed: false,
             rules: Rules::from_settings(settings),
             accepted: VecDeque::new(),
             user_last: HashMap::new(),
@@ -485,8 +502,6 @@ struct SyncTask<P: SongRequestProvider> {
     /// antes de desistir na sessão. Antes uma única leitura atrasada bastava para
     /// desligar a música atual até reiniciar o app.
     claim_verify: Option<(SongRequest, u8)>,
-    /// v1.8.0: aviso "serviço sem música atual" já mostrado nesta sessão (um só).
-    idle_noticed: bool,
     /// v1.7: cooldown por pessoa e anti-repetição.
     rules: Rules,
     /// v1.7: pedidos do chat já aprovados pela moderação (não são reavaliados).
@@ -740,6 +755,7 @@ impl<P: SongRequestProvider> SyncTask<P> {
                 self.set_status(|st| {
                     st.user = None;
                     st.error = None;
+                    st.native = NativeSong::Unknown;
                 });
             }
             NbCmd::Remove(t) => {
@@ -820,9 +836,9 @@ impl<P: SongRequestProvider> SyncTask<P> {
                 self.poll_soon();
             }
             NbCmd::Test => self.test_connection().await,
-            NbCmd::NowTest => {
+            NbCmd::NowTest(draft) => {
                 self.set_now(|n| n.test = Some("Testando…".into()));
-                let text = self.now_test().await;
+                let text = self.now_test(&draft).await;
                 self.set_now(|n| n.test = Some(text));
             }
             NbCmd::NowAdopt => self.now_adopt().await,
@@ -1319,8 +1335,10 @@ impl<P: SongRequestProvider> SyncTask<P> {
         }
     }
 
-    /// "Testar": permissões e situação do comando, só com leituras.
-    async fn now_test(&mut self) -> String {
+    /// "Testar": permissões e situação do comando, só com leituras. v2.1.2: vale o que está
+    /// marcado na tela (`d`); antes valia só o salvo, e quem marcava o comando, reconectava
+    /// e testava lia que ele estava desligado.
+    async fn now_test(&mut self, d: &now_command::NowDraft) -> String {
         if !self.provider.ready() {
             return format!("Conecte o {} primeiro.", self.provider.name());
         }
@@ -1330,24 +1348,26 @@ impl<P: SongRequestProvider> SyncTask<P> {
         };
         let has = |s: &str| granted.is_empty() || granted.iter().any(|g| g == s);
         let mut parts: Vec<String> = Vec::new();
-        if self.now.command {
+        if let Some(e) = now_command::validate_command_name(&d.name).err().filter(|_| d.command) {
+            parts.push(format!("Comando: {e}."));
+        } else if d.command {
             if !has(COMMANDS_SCOPE) {
                 parts.push("Comando: falta autorizar a permissão \"commands\" (reconecte).".into());
             } else {
                 match self.provider.commands().await {
                     Err(e) => parts.push(format!("Comando: falhou ({e}).")),
                     Ok(list) => {
-                        let found = list.iter().find(|c| c.name.eq_ignore_ascii_case(&self.now.name));
+                        let found = list.iter().find(|c| c.name.eq_ignore_ascii_case(&d.name));
                         parts.push(match (found, self.now.id.as_deref()) {
                             (Some(c), Some(id)) if c.id == id => format!("Comando {}: ok, atualizado pelo app.", c.name),
                             (Some(c), _) => format!("Comando {}: já existe e não foi criado pelo app (use \"Usar este comando\" ou outro nome).", c.name),
-                            (None, _) => format!("Comando {}: ainda não existe; o app cria na próxima música.", self.now.name),
+                            (None, _) => format!("Comando {}: ainda não existe; o app cria na próxima música.", d.name),
                         });
                     }
                 }
             }
         }
-        if self.now.announce {
+        if d.announce {
             parts.push(if has(CHANNEL_SEND_SCOPE) {
                 "Anúncio: permissão ok (nada foi enviado ao chat).".into()
             } else {
@@ -1355,10 +1375,12 @@ impl<P: SongRequestProvider> SyncTask<P> {
             });
         }
         if parts.is_empty() {
-            "Ligue o comando ou o anúncio para testar.".into()
-        } else {
-            parts.join(" ")
+            return "Ligue o comando ou o anúncio para testar.".into();
         }
+        if !self.now.is_saved(d) {
+            parts.push("Clique em Salvar para começar a valer.".into());
+        }
+        parts.join(" ")
     }
 
     /// "Usar este comando": o já existente com o nome passa a ser do app.
@@ -1592,6 +1614,7 @@ impl<P: SongRequestProvider> SyncTask<P> {
         match self.provider.queue().await {
             Ok(s) if s.current.as_ref().is_some_and(|c| c.id == r.id) => {
                 tracing::info!("pedido marcado como música atual no {name}");
+                self.set_status(|s| s.native = NativeSong::Following);
             }
             Ok(s) => {
                 // v1.8.0: ainda não aparece como atual. Antes isto desligava a tentativa
@@ -1621,6 +1644,7 @@ impl<P: SongRequestProvider> SyncTask<P> {
         let name = self.provider.name();
         if state.current.as_ref().is_some_and(|c| c.id == r.id) {
             tracing::info!("pedido confirmado como música atual no {name} (no {}º ciclo depois do skip)", n + 1);
+            self.set_status(|s| s.native = NativeSong::Following);
             return;
         }
         if !state.queue.iter().any(|q| q.id == r.id) {
@@ -1637,24 +1661,18 @@ impl<P: SongRequestProvider> SyncTask<P> {
         // como antes (`DELETE`, por ainda estar na fila de lá).
         self.claim_off = true;
         tracing::warn!("{name} não marcou o pedido como música atual ({}); tentativa desligada nesta sessão", describe(state, &r.id));
-        self.notice(format!("O {name} não aceitou mostrar o pedido como música atual (o !currentsong pode não mostrar a faixa)"));
+        self.set_status(|s| s.native = NativeSong::Refused);
     }
 
     /// v1.8.0: serviço sem música atual ([`Claim::Idle`]; Nightbot com o player
     /// fechado). A causa-raiz do "o Nightbot não recebe a música atual": antes o app
     /// mandava `promote`+`skip`, o `skip` voltava 400 e a tentativa era desligada na
     /// sessão inteira sem aviso — nem abrindo o player depois ela voltava. Agora:
-    /// nenhuma chamada, um aviso por sessão e **sem** `claim_off` (com o player aberto,
-    /// há uma atual e o próximo pedido volta a ser marcado).
+    /// nenhuma chamada e **sem** `claim_off` (com o player aberto, há uma atual e o próximo
+    /// pedido volta a ser marcado). A situação fica em [`NbStatus::native`].
     fn claim_idle(&mut self) {
-        let name = self.provider.name();
-        tracing::info!("{name} sem música atual (player dele fechado): a API não deixa marcar o pedido como atual");
-        if !self.idle_noticed {
-            self.idle_noticed = true;
-            self.notice(format!(
-                "{name} sem música atual: com o player dele fechado, a API não deixa o app definir uma (o !currentsong não mostra esta faixa; use a Música atual no chat)"
-            ));
-        }
+        tracing::info!("{} sem música atual (player dele fechado): a API não deixa marcar o pedido como atual", self.provider.name());
+        self.set_status(|s| s.native = NativeSong::Idle);
     }
 
     /// Falha ao marcar o pedido como atual: rede/429/5xx = de novo no próximo

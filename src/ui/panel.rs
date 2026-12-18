@@ -30,7 +30,7 @@ impl PanelTab {
     pub fn label(self) -> &'static str {
         match self {
             PanelTab::Queue => "A SEGUIR",
-            PanelTab::Lyrics => "LETRAS",
+            PanelTab::Lyrics => "LETRA",
             PanelTab::Related => "RELACIONADOS",
         }
     }
@@ -73,8 +73,10 @@ pub struct PanelState {
     pub alts: Alts,
     /// Rolagem automática da letra (desliga quando o usuário rola à mão).
     follow: Follow,
-    /// v1.6: a tela Tocando agora está aberta (a letra carrega sem a aba Letras).
+    /// v1.6: a letra está à vista na tela Tocando agora (carrega sem a aba do painel).
     pub immersive: bool,
+    /// v2.1.2: idem para os relacionados.
+    pub immersive_related: bool,
     /// v2.1.1: letra, relacionados ou o `next` falharam por causa da rede: quando
     /// tentar de novo (só com a aba à vista) e quantas vezes já tentou nesta faixa.
     pub retry_at: Option<std::time::Instant>,
@@ -97,6 +99,7 @@ impl Default for PanelState {
             alts: Alts::default(),
             follow: Follow::default(),
             immersive: false,
+            immersive_related: false,
             retry_at: None,
             retries: 0,
             info_failed: false,
@@ -132,7 +135,7 @@ impl PanelState {
     /// Chegou a hora (com a aba à vista)? As partes que falharam voltam a `Idle`.
     /// `true` = o `next` da faixa também precisa ser pedido de novo.
     pub fn retry_due(&mut self) -> bool {
-        let visible = self.lyrics_visible() || (self.open && self.tab == PanelTab::Related);
+        let visible = self.lyrics_visible() || self.related_visible();
         if !visible || !self.retry_at.is_some_and(|at| std::time::Instant::now() >= at) {
             return false;
         }
@@ -155,9 +158,12 @@ impl PanelState {
         (self.open && self.tab == PanelTab::Lyrics) || self.immersive
     }
 
+    fn related_visible(&self) -> bool {
+        (self.open && self.tab == PanelTab::Related) || self.immersive_related
+    }
+
     pub fn wants_related(&self) -> bool {
-        self.open
-            && self.tab == PanelTab::Related
+        self.related_visible()
             && self.related.is_idle()
             && self.info.ready().is_some_and(|i| i.related_id.is_some())
     }
@@ -191,7 +197,7 @@ pub fn show(
     out: &mut Vec<Action>,
 ) {
     ui.add_space(10.0);
-    tabs(ui, st);
+    tabs(ui, &mut st.tab);
     ui.add_space(12.0);
     match st.tab {
         PanelTab::Queue => {
@@ -202,17 +208,18 @@ pub fn show(
             queue::show(ui, view, &mut st.queue, thumbs, st.song_request.as_ref(), likes, out)
         }
         PanelTab::Lyrics => lyrics_tab(ui, st, view, position, offset_ms, prefs, out),
-        PanelTab::Related => related_tab(ui, st, view, thumbs, playing, out),
+        PanelTab::Related => related(ui, &st.info, &st.related, view, thumbs, playing, out),
     }
 }
 
-fn tabs(ui: &mut Ui, st: &mut PanelState) {
+/// A SEGUIR | LETRA | RELACIONADOS (painel lateral e, v2.1.2, tela Tocando agora).
+pub fn tabs(ui: &mut Ui, tab: &mut PanelTab) {
     let w = ui.available_width() / PanelTab::ALL.len() as f32;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         for t in PanelTab::ALL {
             let (rect, resp) = ui.allocate_exact_size(vec2(w, 36.0), Sense::click());
-            let sel = st.tab == t;
+            let sel = *tab == t;
             let color = if sel { theme::text() } else { theme::text_dim() };
             ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, t.label(), theme::font_bold(13.0), color);
             let line = if sel { 2.0 } else { 1.0 };
@@ -220,9 +227,12 @@ fn tabs(ui: &mut Ui, st: &mut PanelState) {
             ui.painter().hline(rect.x_range(), rect.bottom() - line / 2.0, egui::Stroke::new(line, stroke_color));
             // Rótulo acessível (testes de UI e leitores de tela).
             let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, t.label()));
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, sel, t.label()));
+            if resp.has_focus() {
+                ui.painter().rect_stroke(rect.shrink(2.0), 6, egui::Stroke::new(2.0_f32, theme::accent()), egui::StrokeKind::Inside);
+            }
             if resp.clicked() {
-                st.tab = t;
+                *tab = t;
             }
         }
     });
@@ -310,9 +320,10 @@ fn lyrics_tab(ui: &mut Ui, st: &mut PanelState, view: &PlayerView, position: Dur
     }
 }
 
-fn related_tab(
+pub fn related(
     ui: &mut Ui,
-    st: &mut PanelState,
+    info: &Load<WatchInfo>,
+    list: &Load<Related>,
     view: &PlayerView,
     thumbs: &mut ThumbCache,
     playing: Option<&str>,
@@ -321,15 +332,15 @@ fn related_tab(
     if view.current().is_none() {
         return empty(ui, "♪", "Nada tocando", "Toque uma música para ver conteúdo relacionado.", out);
     }
-    if st.info.ready().is_some_and(|i| i.related_id.is_none()) {
+    if info.ready().is_some_and(|i| i.related_id.is_none()) {
         return empty(ui, "♪", "Nada relacionado", "O YouTube Music não sugere nada a partir desta faixa.", out);
     }
-    let rel = match &st.related {
+    let rel = match list {
         Load::Idle | Load::Loading => return widgets::spinner_centered(ui, 40.0),
         Load::Failed(e) => return empty(ui, "⚠", "Não foi possível carregar", &failed_hint(e), out),
         Load::Ready(r) => r,
     };
-    egui::ScrollArea::vertical().id_salt(("related", st.video_id.as_deref().unwrap_or(""))).auto_shrink([false, false]).show(
+    egui::ScrollArea::vertical().id_salt(("related", playing.unwrap_or(""))).auto_shrink([false, false]).show(
         ui,
         |ui| {
             widgets::sections(ui, "related", &rel.sections, thumbs, playing, super::likes::RowLikes::NONE, out);
@@ -405,7 +416,7 @@ mod tests {
     fn tabs_switch_and_synced_line_seeks() {
         let mut h = harness();
         h.run();
-        h.get_by_label("LETRAS").click_accesskit();
+        h.get_by_label("LETRA").click_accesskit();
         // Letra ainda carregando = spinner (repinta sempre): avança frames à mão.
         h.run_steps(3);
         assert_eq!(h.state().panel.tab, PanelTab::Lyrics);

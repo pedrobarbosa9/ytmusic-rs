@@ -4,7 +4,7 @@
 use eframe::egui;
 
 use super::theme;
-use crate::auth::import::BROWSERS;
+use crate::auth::import::{self, browser_name, BROWSERS};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoginAction {
@@ -21,11 +21,26 @@ pub struct LoginUi {
     pub busy: Option<String>,
     pub error: Option<String>,
     pub browser: String,
+    /// v2.1.2: (navegador, cifra os cookies só para si), lido uma vez por escolha.
+    pub app_bound: Option<(String, bool)>,
+}
+
+/// v2.1.2: o que esperar da importação do navegador escolhido.
+fn browser_hint(browser: &str, app_bound: bool) -> String {
+    let name = browser_name(browser);
+    match browser {
+        "firefox" => "Lê o perfil usado por último, mesmo com o Firefox aberto. É preciso estar logado em music.youtube.com nele.".into(),
+        _ if app_bound => format!(
+            "Esta versão do {name} cifra os cookies só para si (App-Bound Encryption) e a importação deve falhar. {}.",
+            import::WORKS_INSTEAD
+        ),
+        _ => format!("Feche o {name} antes de importar: aberto, ele bloqueia o arquivo de cookies. É preciso estar logado em music.youtube.com nele."),
+    }
 }
 
 impl Default for LoginUi {
     fn default() -> Self {
-        Self { open: false, busy: None, error: None, browser: "firefox".into() }
+        Self { open: false, busy: None, error: None, browser: "firefox".into(), app_bound: None }
     }
 }
 
@@ -77,9 +92,9 @@ pub fn show(ctx: &egui::Context, st: &mut LoginUi, ytdlp_available: bool) -> Opt
         ui.label(egui::RichText::new("Alternativas").font(theme::font_bold(14.0)));
         ui.horizontal(|ui| {
             ui.name_inputs("Navegador para importar a sessão", |ui| {
-                egui::ComboBox::from_id_salt("browser-pick").selected_text(&st.browser).width(120.0).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("browser-pick").selected_text(browser_name(&st.browser)).width(120.0).show_ui(ui, |ui| {
                     for b in BROWSERS {
-                        ui.selectable_value(&mut st.browser, (*b).to_owned(), *b);
+                        ui.selectable_value(&mut st.browser, (*b).to_owned(), browser_name(b));
                     }
                 });
             });
@@ -93,14 +108,11 @@ pub fn show(ctx: &egui::Context, st: &mut LoginUi, ytdlp_available: bool) -> Opt
                 action = Some(LoginAction::FromBrowser(st.browser.clone()));
             }
         });
-        ui.label(
-            egui::RichText::new(
-                "O navegador precisa estar logado em music.youtube.com. Firefox é lido diretamente \
-                 (sem cópias em disco); Chrome/Edge recentes usam criptografia por app e podem falhar.",
-            )
-            .size(12.0)
-            .color(theme::text_dim()),
-        );
+        if st.app_bound.as_ref().is_none_or(|(b, _)| *b != st.browser) {
+            st.app_bound = Some((st.browser.clone(), import::app_bound(&st.browser)));
+        }
+        let bound = st.app_bound.as_ref().is_some_and(|(_, b)| *b);
+        ui.label(egui::RichText::new(browser_hint(&st.browser, bound)).font(theme::font(12.0)).color(theme::text_dim()));
         if ui.button("Importar arquivo cookies.txt…").clicked() {
             action = Some(LoginAction::CookiesFile);
         }
@@ -166,6 +178,23 @@ mod tests {
         h.get_by_label("Cancelar").click_accesskit();
         h.run_steps(3);
         assert_eq!(h.state().last, Some(LoginAction::Cancel));
+    }
+
+    /// v2.1.2: a dica muda com o navegador e avisa antes de uma importação que não daria certo.
+    #[test]
+    fn v212_browser_hint_is_honest() {
+        let mut h = harness();
+        h.run();
+        assert!(h.query_by_label_contains("mesmo com o Firefox aberto").is_some());
+        let mut pick = |browser: &str, bound: bool| {
+            h.state_mut().ui.browser = browser.into();
+            h.state_mut().ui.app_bound = Some((browser.into(), bound));
+            h.run();
+            h.query_by_label_contains(if bound { "deve falhar" } else { "Feche o" }).is_some()
+        };
+        assert!(pick("chrome", true) && pick("edge", true), "com a proteção: avisa e indica o que funciona");
+        assert!(pick("chrome", false) && pick("brave", false), "sem ela: fechar o navegador resolve");
+        assert!(browser_hint("edge", true).contains("Entrar com o Google"));
     }
 
     #[test]

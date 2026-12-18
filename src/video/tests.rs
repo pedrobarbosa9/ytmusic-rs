@@ -315,6 +315,13 @@ impl Demo {
     }
 }
 
+/// Faixas cujo decodificador com GPU falha ao abrir.
+static NO_GPU: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+pub(super) fn gpu_refuses(id: &str) -> bool {
+    NO_GPU.lock().unwrap().iter().any(|x| x == id)
+}
+
 // ---- testes ----------------------------------------------------------------------------
 
 #[test]
@@ -792,6 +799,26 @@ fn live_v211_video_start() {
         times.sort_unstable();
         println!("{}: mediana {} ms", if harvest { "formatos junto do áudio" } else { "execução própria (v2.1.0)" }, times[1]);
     }
+}
+
+/// v2.1.2: a GPU que recusa já na criação do decodificador (não no meio do vídeo) também
+/// leva ao software, na mesma faixa e sem aviso. Antes era falha permanente.
+#[test]
+fn v212_gpu_that_refuses_to_open_falls_back_to_software() {
+    let w = Arc::new(World { files: vec![("sem-gpu".into(), movie(4, 128, 128))], current: Mutex::new("sem-gpu".into()), playing: true.into(), slot: 1.into(), ..Default::default() });
+    NO_GPU.lock().unwrap().push("sem-gpu".into());
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let clock: ClockFn = Arc::new(|_| Some(Clock { pos_ms: 1_000, playing: true, speed: 1.0, slot: 1 }));
+    let mut v = Video::new(rt.handle().clone(), Arc::new(Fake(w.clone())), clock, Arc::new(|| {}));
+    v.show(Some(("sem-gpu", 480)));
+    let t = Instant::now();
+    while v.phase() != Phase::Playing {
+        assert!(!matches!(v.phase(), Phase::Unavailable(_)), "{:?}", v.phase());
+        assert!(t.elapsed() < Duration::from_secs(8), "{:?}", v.phase());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!v.stats().hardware && v.stats().shown > 0);
+    assert_eq!(w.resolved.load(Ordering::SeqCst), 1, "sem recomeçar a faixa");
 }
 
 /// Vídeo real do YouTube (rede + yt-dlp): `cargo test live_video -- --ignored --nocapture`

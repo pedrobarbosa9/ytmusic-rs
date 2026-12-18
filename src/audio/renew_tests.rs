@@ -159,6 +159,17 @@ fn v211_limited_url_never_mixes_files() {
     assert!(r.out.is_err() && r.renewals == 5 && r.log.len() < 40, "{} pedidos", r.log.len());
 }
 
+/// v2.1.2: a busca que devolve a mesma URL limitada não volta ao pedido de 10 MB, que já
+/// levou 403: cada busca custava uma ida e volta a mais ao servidor.
+#[test]
+fn v212_same_limited_url_is_not_asked_for_everything_again() {
+    let r = run(vec![MINUTE], 1, 0, |b, _| Ok(url(b, 0)));
+    assert!(r.out.is_err());
+    assert_eq!(r.renewals, 5);
+    let big = r.log.iter().filter(|l| l.2 - l.1 >= 256 * 1024).count();
+    assert_eq!(big, 1, "só o 1º pedido é grande: {:?}", r.log);
+}
+
 /// Faixa descartada ("Próxima") durante a busca: ela é abortada na hora (o yt-dlp morre).
 #[test]
 fn v211_limited_url_search_dies_with_the_track() {

@@ -54,7 +54,7 @@ fn v16_f_opens_now_playing_and_sync_offset_is_saved_per_track() {
     h.get_by_label("Terceiro verso");
     // Barra lateral/busca somem; a barra do player fica.
     assert!(h.query_by_label("Buscar").is_none(), "sem barra superior na tela imersiva");
-    h.get_by_label(now_playing::OPEN);
+    h.get_by_label(now_playing::COLLAPSE);
 
     let id = current_id(&h);
     h.get_by_label(now_playing::SYNC_LATER).click_accesskit();

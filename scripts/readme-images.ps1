@@ -1,5 +1,5 @@
-# Gera as imagens do README a partir de capturas reais do app (roteiros --shots v20 e
-# v21; a Tocando agora vem do v21, com uma letra em dominio publico)
+# Gera as imagens do README e do guia a partir de capturas reais do app (roteiro
+# --shots readme: letra em dominio publico, pedidos ficticios, sem conta)
 # e as copia para docs\img. Rode com a tela LIGADA e desbloqueada: com o monitor em
 # repouso o DWM nao compoe a janela OpenGL e o PrintWindow devolve uma imagem preta
 # (o script recusa capturas assim, em vez de copiar lixo para o repositorio).
@@ -16,11 +16,7 @@ if (-not (Test-Path $Exe)) { throw "Executavel nao encontrado: $Exe (rode cargo 
 $out = Join-Path $env:TEMP "ytm-readme-shots"
 $data = Join-Path $env:TEMP "ytm-readme-shots-data"
 Remove-Item -Recurse -Force $out -ErrorAction SilentlyContinue
-& powershell -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'capture-shots.ps1') -Exe $Exe -OutDir $out -DataDir $data -Script v20
-$out21 = "$out-v21"
-Remove-Item -Recurse -Force $out21 -ErrorAction SilentlyContinue
-& powershell -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'capture-shots.ps1') -Exe $Exe -OutDir $out21 -DataDir $data -Script v21
-Copy-Item (Join-Path $out21 '*.png') $out -Force
+& powershell -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'capture-shots.ps1') -Exe $Exe -OutDir $out -DataDir $data -Script readme
 Add-Type -AssemblyName System.Drawing
 
 # Captura "vazia": quase todos os pixels de uma amostra iguais ao primeiro.
@@ -39,16 +35,13 @@ function Test-Blank($path) {
     } finally { $bmp.Dispose() }
 }
 
-# 2.0.0: todas em 1280x720 (em 900x560 a Tocando agora corta o topo da letra e as
-# Configuracoes mostram menos da secao).
+# Todas em 1280x720 (o mini-player, no tamanho dele).
 $map = [ordered]@{
-    'inicio.png'              = '1280x720-padrao-inicio.png'
-    'tocando-agora.png'       = '1280x720-padrao-readme-tocando-agora.png'
-    'song-request.png'        = '1280x720-padrao-song-request.png'
-    'configuracoes-audio.png' = '1280x720-padrao-config-canais-velocidade.png'
-    'inspetor.png'            = '1280x720-padrao-inspetor.png'
-    'musica-atual.png'        = '1280x720-padrao-config-musica-atual.png'
-    'mini-player.png'         = '1280x720-padrao-mini.png'
+    'inicio.png'        = 'readme-inicio.png'
+    'tocando-agora.png' = 'readme-tocando-agora.png'
+    'song-request.png'  = 'readme-song-request.png'
+    'configuracoes.png' = 'readme-configuracoes.png'
+    'mini-player.png'   = 'readme-mini-player.png'
 }
 $dest = Join-Path $root 'docs\img'
 New-Item -ItemType Directory -Force $dest | Out-Null
@@ -61,4 +54,4 @@ foreach ($k in $map.Keys) {
     Copy-Item (Join-Path $out $map[$k]) (Join-Path $dest $k) -Force
     "{0,-26} <- {1}" -f $k, $map[$k]
 }
-"Imagens em $dest. Confira cada uma antes de versionar; as demais capturas (temas Claro e Alto Contraste) ficam em $out."
+"Imagens em $dest. Confira cada uma antes de versionar."

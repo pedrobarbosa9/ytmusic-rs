@@ -300,8 +300,8 @@ impl DecoderThread {
         let ch = chunk.channels.max(1) as usize;
         let frames = chunk.data.len() / ch;
         let step = f.track.rate.max(1) as f64 / chunk.rate.max(1) as f64;
-        // O ganho da faixa nova vai no bloco (aplicado na saída): a antiga é
-        // compensada aqui para manter a normalização dela durante a transição.
+        // O ganho da faixa nova vai no bloco (a saída o aplica a todas as amostras dele,
+        // desde a primeira: `mixed`): a antiga é compensada aqui para manter a dela.
         let ratio = f.track.gain / chunk.gain.max(1e-6);
         let mut out = Vec::with_capacity(frames * 2);
         for i in 0..frames {
@@ -344,6 +344,7 @@ impl DecoderThread {
         }
         chunk.data = out;
         chunk.channels = 2;
+        chunk.mixed = true;
         if f.done >= f.total {
             self.fading = None;
         }
@@ -394,6 +395,7 @@ impl DecoderThread {
             dur_ms: finished.dur_ms,
             end: true,
             gain: finished.gain,
+            mixed: false,
             data: Vec::new(),
         };
         self.send_chunk(end);
@@ -563,7 +565,7 @@ fn open_track_inner(
 ) -> Result<ActiveTrack> {
     let reader = stream.reader(shared.clone(), epoch).context("abrindo cache de áudio")?;
     let mss = MediaSourceStream::new(Box::new(reader), Default::default());
-    let format = match probe(mss, "m4a") {
+    let format = match probe(mss, stream.extension()) {
         Ok(f) => f,
         // A sondagem para no primeiro erro de leitura e diz "formato não suportado":
         // um 403 do googlevideo no início do download apareceria como formato inválido.
@@ -834,6 +836,7 @@ fn decode_chunk_inner(at: &mut ActiveTrack, gen: u64) -> Result<Step> {
         dur_ms: at.dur_ms,
         end: false,
         gain: at.gain,
+        mixed: false,
         data,
     }))
 }

@@ -721,7 +721,7 @@ fn chat_section(ui: &mut Ui, chat: &[usize], view: &PlayerView, nb: &NbStatus, s
         return;
     }
     let items = &view.queue.items;
-    virtual_rows(ui, chat.len(), CHAT_ROW_H, |ui, k, rect| {
+    let shown = virtual_rows(ui, chat.len(), CHAT_ROW_H, |ui, k, rect| {
         let i = chat[k];
         let t = &items[i];
         let Some(req) = t.request.as_ref() else { return };
@@ -778,6 +778,7 @@ fn chat_section(ui: &mut Ui, chat: &[usize], view: &PlayerView, nb: &NbStatus, s
             out.push(Action::QueueRemove(i));
         }
     });
+    super::widgets::prefetch_rows(ui, thumbs, shown, chat.len(), 40.0, |k| items[chat[k]].thumbnail.as_deref());
 }
 
 /// Fila do chat vazia: o que toca a seguir.

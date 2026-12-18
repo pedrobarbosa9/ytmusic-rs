@@ -698,14 +698,14 @@ impl Lyrics {
 /// v2.1.0: estilo da letra na tela Tocando agora (nomes próprios, como no pedido).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LyricsStyle {
-    /// Verso atual em destaque, os outros no tom secundário (como até a v2.0).
+    /// Verso atual em destaque, os outros num tom só, sem enfeite.
     #[default]
     Classic,
-    /// À esquerda, com os versos distantes perdendo opacidade aos poucos.
+    /// À esquerda; o verso atual cresce e os distantes somem aos poucos.
     AppleMusic,
-    /// Halo suave em volta do verso atual.
+    /// Halo de luz largo em volta do verso atual.
     LyricGlow,
-    /// O verso "queima" na cor de destaque e esfria depois de cantado.
+    /// O verso "queima" em degradê e vira brasa depois de cantado.
     Burn,
     /// Só a opacidade muda: cantado forte, por cantar transparente.
     OpacityKaraoke,
@@ -752,12 +752,12 @@ impl LyricsStyle {
     /// O que o estilo faz (dica do seletor).
     pub fn describe(self) -> &'static str {
         match self {
-            LyricsStyle::Classic => "Verso atual em destaque",
-            LyricsStyle::AppleMusic => "À esquerda, com queda gradual de opacidade",
-            LyricsStyle::LyricGlow => "Halo suave em volta do verso atual",
-            LyricsStyle::Burn => "O verso acende na cor de destaque e esfria",
-            LyricsStyle::OpacityKaraoke => "A opacidade acompanha o que já foi cantado",
-            LyricsStyle::Spotlight => "Foco de luz no verso atual",
+            LyricsStyle::Classic => "Só o verso atual em destaque, sem enfeites",
+            LyricsStyle::AppleMusic => "À esquerda: o verso atual cresce e os distantes somem aos poucos",
+            LyricsStyle::LyricGlow => "Um halo de luz em volta do que está sendo cantado",
+            LyricsStyle::Burn => "O verso queima em degradê e vira brasa depois de cantado",
+            LyricsStyle::OpacityKaraoke => "O que já foi cantado fica aceso; o que falta, quase transparente",
+            LyricsStyle::Spotlight => "Palco escuro, com um foco de luz no verso atual",
         }
     }
 }
@@ -1069,8 +1069,9 @@ pub struct Settings {
     pub lyrics_style: LyricsStyle,
     /// v2.1.0: tamanho da letra em degraus da escala de fontes (0 = automático).
     pub lyrics_zoom: i8,
-    /// v2.1.0: permite o modo vídeo (desligado por padrão: nada de vídeo é baixado,
-    /// decodificado nem alocado).
+    /// v2.1.0: permite o modo vídeo. v2.1.2: ligado por padrão (quem já tem a escolha salva
+    /// fica com ela). Permitir não custa nada: toda faixa abre em Música, e o vídeo só é
+    /// baixado e decodificado depois de escolhido na tela Tocando agora.
     pub video_enabled: bool,
     /// v2.1.0: qualidade máxima do vídeo.
     pub video_quality: VideoQuality,
@@ -1423,7 +1424,7 @@ impl Default for Settings {
             lyrics_lang: LYRICS_LANGS[0].0.into(),
             lyrics_style: LyricsStyle::default(),
             lyrics_zoom: 0,
-            video_enabled: false,
+            video_enabled: true,
             video_quality: VideoQuality::default(),
         }
     }

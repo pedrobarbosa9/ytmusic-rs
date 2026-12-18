@@ -221,7 +221,7 @@ fn np_harness(w: f32, h: f32) -> Harness<'static, NpState> {
                     }),
                     video: s.video.clone(),
                 };
-                now_playing::show(ui, &mut s.np, view, &mut s.thumbs, &mut s.actions);
+                now_playing::show(ui, &mut s.np, view, &mut |_, _, _, _| {}, &mut s.thumbs, &mut s.actions);
             });
         },
         state,
@@ -427,7 +427,7 @@ fn v210_transport_sits_under_the_cover() {
     assert!(h.query_by_label(now_playing::SEEK).is_none(), "estreita: controles só na barra");
 }
 
-/// Áudio | Vídeo só aparece quando há vídeo e o recurso está permitido; o quadro usa a
+/// Música | Vídeo só aparece quando há vídeo e o recurso está permitido; o quadro usa a
 /// textura recebida com a proporção certa; indisponível = capa e aviso discreto.
 #[test]
 fn v210_video_switch_frame_and_cover_fallback() {
@@ -466,7 +466,7 @@ fn v210_video_switch_frame_and_cover_fallback() {
         assert!(h.query_by_label("Vídeo da música").is_none(), "capa de volta");
         h.get_by_label_contains("Vídeo indisponível");
         assert!(h.state().actions.is_empty(), "nada interrompe a música");
-        h.get_by_label(now_playing::SHOW_AUDIO).click_accesskit();
+        h.get_by_label(now_playing::SHOW_SONG).click_accesskit();
         h.run_steps(1);
         assert!(h.state().actions.iter().any(|a| matches!(a, Action::ShowVideo(false))));
     }

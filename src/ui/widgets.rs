@@ -35,8 +35,9 @@ pub fn thumb(ui: &Ui, thumbs: &mut ThumbCache, url: Option<&str>, rect: Rect, ra
 }
 
 pub fn thumb_shaped(ui: &Ui, thumbs: &mut ThumbCache, url: Option<&str>, rect: Rect, radius: u8, shape: Shape) {
-    let px = (rect.width() * ui.ctx().pixels_per_point()).round() as u32;
-    match url.and_then(|u| thumbs.get(ui.ctx(), u, px, shape)) {
+    let px = thumb_px(ui, rect.width());
+    // v2.1.2: enquanto a nítida não chega, outra textura da mesma capa no lugar do cinza.
+    match url.and_then(|u| thumbs.get(ui.ctx(), u, px, shape).or_else(|| thumbs.stand_in(u, shape))) {
         Some(tex) => {
             let img = egui::Image::new(egui::load::SizedTexture::new(tex, rect.size())).corner_radius(radius);
             let img = if shape == Shape::Banner { img.fit_to_exact_size(rect.size()) } else { img };
@@ -45,6 +46,58 @@ pub fn thumb_shaped(ui: &Ui, thumbs: &mut ThumbCache, url: Option<&str>, rect: R
         None => {
             ui.painter().rect_filled(rect, radius, theme::placeholder());
         }
+    }
+}
+
+fn thumb_px(ui: &Ui, width: f32) -> u32 {
+    (width * ui.ctx().pixels_per_point()).round() as u32
+}
+
+/// v2.1.2: área em volta da visível cujas capas já são trazidas para a RAM: uma tela
+/// para baixo, meia para cima e meia para cada lado (carrosséis).
+fn prefetch_zone(ui: &Ui) -> Rect {
+    let clip = ui.clip_rect();
+    let screen = ui.ctx().content_rect().size();
+    Rect::from_min_max(clip.min - vec2(screen.x * 0.5, screen.y * 0.5), clip.max + vec2(screen.x * 0.5, screen.y))
+}
+
+/// Capa fora da tela em `rect`: pré-busca se está perto de aparecer.
+pub fn prefetch_thumb(ui: &Ui, thumbs: &mut ThumbCache, url: Option<&str>, rect: Rect) {
+    if let Some(u) = url.filter(|_| prefetch_zone(ui).intersects(rect)) {
+        thumbs.prefetch(ui.ctx(), u, thumb_px(ui, rect.width()), Shape::Square);
+    }
+}
+
+/// Linhas vizinhas das visíveis (`shown`) numa lista virtualizada de `count` linhas com
+/// capas de `side` pontos: uma tela abaixo e meia acima.
+pub fn prefetch_rows<'a>(ui: &Ui, thumbs: &mut ThumbCache, shown: std::ops::Range<usize>, count: usize, side: f32, url: impl Fn(usize) -> Option<&'a str>) {
+    if shown.is_empty() {
+        return;
+    }
+    let page = shown.len();
+    let px = thumb_px(ui, side);
+    let below = shown.end..(shown.end + page).min(count);
+    let above = (shown.start.saturating_sub(page / 2)..shown.start).rev();
+    for u in below.chain(above).filter_map(url) {
+        thumbs.prefetch(ui.ctx(), u, px, Shape::Square);
+    }
+}
+
+/// Seção inteira fora da tela, mas perto: as capas com que ela vai aparecer.
+fn prefetch_section(ui: &Ui, thumbs: &mut ThumbCache, sec: &Section, area: Rect) {
+    if !prefetch_zone(ui).intersects(area) {
+        return;
+    }
+    let per = |cell: f32, gap: f32| ((area.width() + gap) / (cell + gap)).ceil().max(1.0) as usize;
+    let (n, side) = match sec.layout {
+        SectionLayout::Carousel => (per(CARD, 16.0), CARD),
+        SectionLayout::List => (per(ROW_W, 24.0) * ROWS_PER_COLUMN, 48.0),
+        // Grade: as linhas que cabem numa tela.
+        SectionLayout::Grid => (per(CARD, 16.0) * 3, CARD),
+    };
+    let px = thumb_px(ui, side);
+    for u in sec.items.iter().filter(|i| i.kind != ItemKind::Category).take(n).filter_map(|i| i.thumbnail.as_deref()) {
+        thumbs.prefetch(ui.ctx(), u, px, Shape::Square);
     }
 }
 
@@ -319,10 +372,11 @@ pub fn card(ui: &mut Ui, item: &MediaItem, thumbs: &mut ThumbCache, playing: Opt
         return;
     }
     let (rect, resp) = ui.allocate_exact_size(vec2(CARD, CARD + CARD_TEXT_H), Sense::click());
+    let img = Rect::from_min_size(rect.min, vec2(CARD, CARD));
     if !ui.is_rect_visible(rect) {
+        prefetch_thumb(ui, thumbs, item.thumbnail.as_deref(), img);
         return;
     }
-    let img = Rect::from_min_size(rect.min, vec2(CARD, CARD));
     let radius: u8 = if item.kind == ItemKind::Artist { (CARD / 2.0) as u8 } else { 6 };
     thumb(ui, thumbs, item.thumbnail.as_deref(), img, radius);
 
@@ -390,13 +444,14 @@ pub fn list_row(
     out: &mut Vec<Action>,
 ) {
     let (rect, resp) = ui.allocate_exact_size(vec2(width, ROW_H), Sense::click());
+    let img = Rect::from_min_size(rect.min + vec2(4.0, 6.0), vec2(48.0, 48.0));
     if !ui.is_rect_visible(rect) {
+        prefetch_thumb(ui, thumbs, item.thumbnail.as_deref(), img);
         return;
     }
     if resp.hovered() {
         ui.painter().rect_filled(rect, 4, theme::row_hover());
     }
-    let img = Rect::from_min_size(rect.min + vec2(4.0, 6.0), vec2(48.0, 48.0));
     let radius = if item.kind == ItemKind::Artist { 24 } else { 3 };
     thumb(ui, thumbs, item.thumbnail.as_deref(), img, radius);
     let is_playing = playing.is_some() && item.video_id.as_deref() == playing;
@@ -628,13 +683,14 @@ pub fn track_row(
 
 /// Lista virtualizada: aloca a altura total e desenha só as linhas visíveis.
 /// Mesmo princípio de `ScrollArea::show_rows`, mas utilizável dentro de uma
-/// rolagem que também tem cabeçalho/seções.
-pub fn virtual_rows(ui: &mut Ui, count: usize, row_h: f32, mut row: impl FnMut(&mut Ui, usize, Rect)) {
+/// rolagem que também tem cabeçalho/seções. Devolve as linhas desenhadas (para
+/// [`prefetch_rows`]).
+pub fn virtual_rows(ui: &mut Ui, count: usize, row_h: f32, mut row: impl FnMut(&mut Ui, usize, Rect)) -> std::ops::Range<usize> {
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(vec2(width, row_h * count as f32), Sense::hover());
     let clip = ui.clip_rect();
     if count == 0 || !clip.intersects(rect) {
-        return;
+        return 0..0;
     }
     let first = (((clip.top() - rect.top()) / row_h).floor().max(0.0)) as usize;
     let last = ((((clip.bottom() - rect.top()) / row_h).ceil()) as usize).min(count);
@@ -642,6 +698,7 @@ pub fn virtual_rows(ui: &mut Ui, count: usize, row_h: f32, mut row: impl FnMut(&
         let r = Rect::from_min_size(pos2(rect.left(), rect.top() + i as f32 * row_h), vec2(width, row_h));
         row(ui, i, r);
     }
+    first.min(last)..last
 }
 
 /// Linha de chips de filtro. Retorna o `params` do chip clicado.
@@ -701,6 +758,7 @@ pub fn sections(
         let h = section_height(sec, width);
         let probe = Rect::from_min_size(ui.cursor().min, vec2(width, h));
         if !ui.is_rect_visible(probe) {
+            prefetch_section(ui, thumbs, sec, probe);
             ui.allocate_space(vec2(width, h));
             ui.add_space(SECTION_GAP);
             continue;

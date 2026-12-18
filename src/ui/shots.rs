@@ -119,6 +119,8 @@ pub enum ShotStep {
     FullLayout(bool),
     /// v2.1.0 (imagem do README): [`SHOTS_LYRICS`] no lugar da letra da faixa atual.
     PublicDomainLyrics,
+    /// v2.1.2: [`SHOTS_WORLD`] no lugar da letra; `true` = com tempo por palavra.
+    DemoLyrics(bool),
     /// v2.1.0: "Mais" da 1ª seção que tiver (Top músicas, na página de artista).
     MoreSongs,
     /// v2.1.1: estado de erro fictício na tela (`None` = volta ao normal).
@@ -351,6 +353,8 @@ pub enum Script {
     V21,
     /// v2.1.1: `v211` — auditoria em 8 tamanhos, 4 escalas e 5 temas, com os estados de erro.
     V211,
+    /// v2.1.2: `v212` — tela Tocando agora, estilos da letra, Song Request e Configurações.
+    V212(Part),
 }
 
 impl Script {
@@ -360,6 +364,11 @@ impl Script {
             Some("v20") => Script::V20,
             Some("v21") => Script::V21,
             Some("v211") => Script::V211,
+            Some("v212") => Script::V212(Part::All),
+            Some("v212-letras") => Script::V212(Part::Lyrics),
+            Some("v212-config") => Script::V212(Part::Settings),
+            Some("v212-tela") => Script::V212(Part::Screen),
+            Some("readme") => Script::V212(Part::Readme),
             _ => Script::Full,
         }
     }
@@ -593,6 +602,172 @@ pub fn v211_script() -> Vec<ShotStep> {
     s
 }
 
+/// Versos escritos para as capturas dos estilos da letra: CJK, Hangul, cirílico e latim,
+/// com a romanização e a tradução.
+pub const SHOTS_WORLD: [[&str; 3]; 9] = [
+    ["朝の光が窓をたたく", "Asa no hikari ga mado o tataku", "A luz da manhã bate na janela"],
+    ["まだ見ぬ町へ歩き出す", "Mada minu machi e arukidasu", "Saio a pé para uma cidade que ainda não vi"],
+    ["봄바람이 노래를 부르면", "Bombarami noraereul bureumyeon", "Quando a brisa da primavera canta"],
+    ["나는 너에게 달려갈게", "Naneun neoege dallyeogalge", "Eu vou correndo até você"],
+    ["Тихий вечер над рекой", "Tikhiy vecher nad rekoy", "Noite calma sobre o rio"],
+    ["И звезда горит для нас", "I zvezda gorit dlya nas", "E uma estrela brilha para nós"],
+    ["Every road will lead us home", "", "Toda estrada vai nos levar para casa"],
+    ["E o refrão volta devagar", "", ""],
+    ["Até a última canção", "", ""],
+];
+
+/// Parte do roteiro [`v212_script`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    All,
+    /// Os seis estilos da letra.
+    Lyrics,
+    /// Todas as abas das Configurações.
+    Settings,
+    /// Tocando agora (abas e vídeo) e Song Request.
+    Screen,
+    /// `readme`: as imagens do README e do guia (`scripts/readme-images.ps1`).
+    Readme,
+}
+
+/// v2.1.2 (`--shots <pasta> v212`, ou só `v212-letras`, `v212-config`, `v212-tela`): os seis
+/// estilos da letra com verso simples e com tempo por palavra, a tela Tocando agora com o
+/// seletor e as três abas, o Song Request e as Configurações inteiras — em três tamanhos,
+/// nas escalas de DPI e nos temas Padrão e Claro.
+pub fn v212_script(part: Part) -> Vec<ShotStep> {
+    use super::dialogs::SettingsTab;
+    use super::soak::SoakTab;
+    use crate::models::LyricsStyle;
+    use ShotStep::*;
+    let cap = |name: String| [ClearToasts, Capture(name)];
+    let themes = [(0usize, "padrao"), (4, "claro")];
+    let sizes = [(900.0, 560.0), (1280.0, 720.0), (1920.0, 1080.0)];
+    if part == Part::Readme {
+        // Letra em domínio público e pedidos fictícios.
+        let mut s = vec![Size(1280.0, 720.0), Theme(0), Search("故郷 ふるさと 唱歌"), PlayFirstAndPark(40), NowPlaying(true), Panel(Some(SoakTab::Lyrics)), Panel(None)];
+        s.extend([Lyrics { romaji: true, translate: true, style: LyricsStyle::AppleMusic }, PublicDomainLyrics]);
+        s.extend(cap("readme-tocando-agora".into()));
+        s.extend([NowPlaying(false), Lyrics { romaji: false, translate: false, style: LyricsStyle::Classic }, Home]);
+        s.extend(cap("readme-inicio".into()));
+        s.extend([Requests, SongRequest]);
+        s.extend(cap("readme-song-request".into()));
+        s.extend([ClearRequests, Home, Settings(false), SettingsTab(SettingsTab::Playback)]);
+        s.extend(cap("readme-configuracoes".into()));
+        s.extend([CloseDialog, Mini(true)]);
+        s.extend(cap("readme-mini-player".into()));
+        s.push(Mini(false));
+        return s;
+    }
+    let mut s = vec![Size(1280.0, 720.0), Theme(0), Search("lemon 米津玄師"), PlayFirstAndPark(62)];
+    if matches!(part, Part::All | Part::Lyrics) {
+        s.extend([NowPlaying(true), Panel(Some(SoakTab::Lyrics)), Panel(None)]);
+        for (t, theme) in themes {
+            s.push(Theme(t));
+            for words in [false, true] {
+                for style in LyricsStyle::ALL {
+                    s.extend([Lyrics { romaji: true, translate: true, style }, DemoLyrics(words)]);
+                    s.extend(cap(format!("letra-{theme}-{}-{}", if words { "palavra" } else { "verso" }, style.key())));
+                }
+            }
+        }
+        s.push(Theme(3));
+        for style in LyricsStyle::ALL {
+            s.extend([Lyrics { romaji: false, translate: false, style }, DemoLyrics(false)]);
+            s.extend(cap(format!("letra-alto-contraste-{}", style.key())));
+        }
+        s.extend([Theme(0), Lyrics { romaji: false, translate: false, style: LyricsStyle::Classic }, NowPlaying(false)]);
+    }
+    if matches!(part, Part::All | Part::Screen) {
+        for (t, theme) in themes {
+            s.push(Theme(t));
+            for (w, h) in sizes {
+                let tag = format!("{}x{}-{theme}", w as u32, h as u32);
+                s.extend([Size(w, h), NowPlaying(true)]);
+                for (tab, name) in [(SoakTab::Queue, "a-seguir"), (SoakTab::Lyrics, "letra"), (SoakTab::Related, "relacionados")] {
+                    s.extend([Panel(Some(tab)), Panel(None)]);
+                    s.extend(cap(format!("tela-{tag}-{name}")));
+                }
+                s.push(NowPlaying(false));
+                s.extend([Requests, SongRequest]);
+                s.extend(cap(format!("tela-{tag}-song-request")));
+                s.extend([ClearRequests, Home]);
+                s.extend(cap(format!("tela-{tag}-inicio")));
+            }
+        }
+        s.extend([Theme(0), ClipAndPark(75)]);
+        for (t, theme) in themes {
+            for (w, h) in sizes {
+                s.extend([Theme(t), Size(w, h), NowPlaying(true), Panel(Some(SoakTab::Queue)), Panel(None), Video(Some(true))]);
+                s.extend(cap(format!("tela-{}x{}-{theme}-video", w as u32, h as u32)));
+                s.extend([Video(Some(false)), NowPlaying(false)]);
+            }
+        }
+        s.push(Theme(0));
+    }
+    if matches!(part, Part::All | Part::Settings) {
+        let tour = |s: &mut Vec<ShotStep>, tag: &str| {
+            s.push(Settings(false));
+            for (tab, name) in SettingsTab::ALL.into_iter().zip(["geral", "reproducao", "audio", "aparencia", "integracoes", "sistema"]) {
+                s.push(SettingsTab(tab));
+                s.extend(cap(format!("config-{tag}-{name}")));
+            }
+            s.push(CloseDialog);
+        };
+        for (t, theme) in themes {
+            s.push(Theme(t));
+            for (w, h) in sizes {
+                s.push(Size(w, h));
+                tour(&mut s, &format!("{}x{}-{theme}", w as u32, h as u32));
+            }
+        }
+        s.push(Theme(0));
+        for z in [1.25, 1.5, 2.0] {
+            s.extend([Zoom(z), Size(900.0, 560.0)]);
+            tour(&mut s, &format!("escala{}", (z * 100.0).round() as u32));
+        }
+        s.extend([Zoom(1.0), Size(1280.0, 720.0)]);
+        // Partes que só aparecem ligadas ou roladas.
+        for (tab, name, anchors) in SETTINGS_DEEP {
+            s.extend([Settings(true), SettingsTab(tab), NightbotNowDemo, SeedEq]);
+            for a in anchors {
+                s.push(SettingsAnchor(a));
+                let file: String = a.chars().map(plain).collect();
+                s.extend(cap(format!("config-rolada-{name}-{file}")));
+            }
+            s.push(CloseDialog);
+        }
+        s.extend([Settings(true), NightbotForm, SettingsAnchor("Nightbot Song Request")]);
+        s.extend(cap("config-nightbot-desconectado".into()));
+        s.push(CloseDialog);
+    }
+    s
+}
+
+/// Letra para nome de arquivo: minúscula, sem acento, e traço no resto.
+fn plain(c: char) -> char {
+    match c.to_lowercase().next().unwrap_or(c) {
+        'á' | 'ã' | 'â' => 'a',
+        'é' | 'ê' => 'e',
+        'í' => 'i',
+        'ó' | 'õ' => 'o',
+        'ú' => 'u',
+        'ç' => 'c',
+        c if c.is_ascii_alphanumeric() => c,
+        _ => '-',
+    }
+}
+
+/// Seções fotografadas no meio das abas: (aba, nome, títulos).
+const SETTINGS_DEEP: [(super::dialogs::SettingsTab, &str, &[&str]); 4] = {
+    use super::dialogs::{self, SettingsTab as T};
+    [
+        (T::Playback, "reproducao", &[dialogs::VIDEO_TITLE, dialogs::OFFLINE_TITLE]),
+        (T::Audio, "audio", &[dialogs::EQ_TITLE, dialogs::CHANNELS_TITLE, dialogs::DUCK_TITLE]),
+        (T::Appearance, "aparencia", &[dialogs::LYRICS_TITLE, dialogs::HOTKEYS_TITLE, dialogs::SHORTCUTS_TITLE]),
+        (T::Integrations, "integracoes", &[dialogs::NOW_TITLE, dialogs::MODERATION_TITLE, dialogs::OBS_TITLE, dialogs::VOD_TITLE, dialogs::DISCORD_TITLE]),
+    ]
+};
+
 /// Tamanhos da auditoria v2.1.1 (800×600 fica no mínimo da janela: 900×600).
 pub const V211_SIZES: [(f32, f32); 8] =
     [(800.0, 600.0), (900.0, 560.0), (1024.0, 768.0), (1280.0, 720.0), (1366.0, 768.0), (1600.0, 900.0), (1920.0, 1080.0), (2560.0, 1440.0)];
@@ -636,6 +811,7 @@ impl Shots {
                 Script::V20 => v20_script(),
                 Script::V21 => v21_script(),
                 Script::V211 => v211_script(),
+                Script::V212(part) => v212_script(part),
             },
             next: 0,
             last_step: Instant::now(),

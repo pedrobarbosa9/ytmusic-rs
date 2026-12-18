@@ -658,7 +658,7 @@ impl Worker {
                 }
                 let d = match &mut decoder {
                     Some(d) => d,
-                    None => decoder.insert(mf::Decoder::new(init.width, init.height, *hardware)?),
+                    None => decoder.insert(self.decoder(&init, hardware)?),
                 };
                 let mut skipped = 0;
                 let (order, end_ms) = (&c.order, c.end_ms);
@@ -717,6 +717,27 @@ impl Worker {
             let next = queue.front().map_or(250, |q| q.pts - now);
             let ms = if clock.playing { (next as f32 / clock.speed.max(0.1)).clamp(1.0, 250.0) as u64 } else { 100 };
             self.shared.wait(Duration::from_millis(ms));
+        }
+    }
+
+    /// Decodificador para este arquivo. v2.1.2: se com a GPU ele nem abre (driver que
+    /// recusa o formato ou o tamanho), segue em software — antes só a recusa no meio do
+    /// vídeo tinha essa saída, e a da criação virava "vídeo indisponível" até trocar de faixa.
+    #[cfg(windows)]
+    fn decoder(&self, init: &Init, hardware: &mut bool) -> Result<mf::Decoder> {
+        let open = |gpu: bool| {
+            #[cfg(test)]
+            if gpu && tests::gpu_refuses(&self.id) {
+                bail!("o decodificador recusou o formato do vídeo");
+            }
+            mf::Decoder::new(init.width, init.height, gpu)
+        };
+        match open(*hardware) {
+            Err(e) if std::mem::take(hardware) => {
+                tracing::debug!("vídeo: a GPU não abriu o decodificador ({e}); tentando em software");
+                open(false)
+            }
+            r => r,
         }
     }
 

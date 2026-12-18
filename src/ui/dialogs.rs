@@ -3,13 +3,12 @@
 
 use eframe::egui::{self, vec2};
 
+pub use super::settings::{SettingsTab, SHOTS_SETTINGS_ANCHOR};
+#[cfg(test)]
+pub use super::settings::{settings_geometry, SETTINGS_W};
 use super::theme;
 use super::widgets;
-use crate::audio::eq::{EqPreset, BANDS, MAX_TENTHS};
-use crate::models::{
-    AudioQuality, BlockEntry, BlockKind, CloseAction, LyricsStyle, NightbotFallback, OfflineFormat, Privacy, Settings, VideoQuality, LYRICS_LANGS,
-    MAX_CROSSFADE_SECS, MAX_OFFLINE_PARALLEL, MAX_RECONNECT_SECS, MAX_REPEAT_MINUTES, MAX_REQUEST_MINUTES, MAX_USER_COOLDOWN_MINUTES,
-};
+use crate::models::{BlockEntry, BlockKind, OfflineFormat, Privacy, Settings};
 
 // Um diálogo aberto por vez (`Option<Dialog>` no app): o tamanho do maior não pesa.
 #[allow(clippy::large_enum_variant)]
@@ -72,6 +71,8 @@ pub struct ImportPanel {
     pub text: String,
     /// Nome do arquivo aberto (`None` = texto colado).
     pub source: Option<String>,
+    /// v2.1.2: álbuns que vieram no arquivo (o texto editável não os mostra).
+    pub albums: crate::api::import::Albums,
     /// Músicas reconhecidas no texto (recontadas quando o texto muda).
     pub count: usize,
     pub rows: Vec<ImportRow>,
@@ -85,6 +86,13 @@ pub struct ImportPanel {
 impl ImportPanel {
     pub fn recount(&mut self) {
         self.count = crate::api::import::parse(&self.text).0.len();
+    }
+
+    /// As músicas do texto, com os álbuns do arquivo.
+    pub fn entries(&self) -> Vec<crate::api::import::Entry> {
+        let (mut entries, _) = crate::api::import::parse(&self.text);
+        self.albums.restore(&mut entries);
+        entries
     }
 
     /// videoIds marcados, sem repetição, na ordem da lista.
@@ -241,6 +249,8 @@ pub struct NightbotPanel {
     pub blocked: Vec<BlockEntry>,
     /// v2.0: música atual no chat (renovado a cada frame).
     pub now: crate::nightbot::now_command::NowStatus,
+    /// v2.1.2: o que o `!currentsong` do próprio Nightbot mostra agora.
+    pub native: crate::nightbot::sync::NativeSong,
 }
 
 impl NightbotPanel {
@@ -255,6 +265,7 @@ impl NightbotPanel {
             test: None,
             blocked: Vec::new(),
             now: Default::default(),
+            native: Default::default(),
         }
     }
 }
@@ -271,8 +282,8 @@ pub const NOW_ANNOUNCE_GAP: &str = "Intervalo mínimo entre anúncios";
 pub const NOW_TEST: &str = "Testar";
 pub const NOW_REAUTH: &str = "Reconectar autorizando";
 pub const NOW_ADOPT: &str = "Usar este comando";
-pub const NOW_HINT: &str = "O !currentsong do próprio Nightbot só mostra o que o player dele toca — com o player fechado, a API não deixa nenhum app definir a música atual. Este comando é a alternativa: funciona com o player fechado e quem o digitar no chat vê a música que toca aqui. O app envia ao Nightbot só o título, o artista, o álbum, quem pediu e o link do YouTube da música atual.";
-pub const NOW_SCOPES_HINT: &str = "Permissões extras, pedidas só quando você clica em \"Reconectar autorizando\" com o recurso ligado: o comando usa \"commands\" (ver, criar e editar os comandos do canal; o app só mexe no comando acima) e o anúncio usa \"channel_send\" (enviar mensagens como Nightbot). Para parar, desmarque a opção; para revogar o acesso, use Desconectar ou remova o app nas conexões da sua conta do Nightbot.";
+pub const NOW_HINT: &str = "O !currentsong do Nightbot só mostra o que o player dele toca, e a API não deixa outro app mudar isso. Um comando seu (ou um anúncio) conta a música que toca aqui, mesmo com aquele player fechado. Vão ao Nightbot só o título, o artista, o álbum, quem pediu e o link do YouTube.";
+pub const NOW_SCOPES_HINT: &str = "“Reconectar autorizando” pede permissões extras só do que estiver ligado: \"commands\" (o app mexe apenas no comando acima) e \"channel_send\" (enviar mensagens como Nightbot). Para revogar, use Desconectar ou remova o app nas conexões da sua conta do Nightbot.";
 pub const NIGHTBOT_UNBLOCK: &str = "Desbloquear";
 pub const COOLDOWN_LABEL: &str = "Cada pessoa pode pedir 1 música a cada";
 pub const REPEAT_LABEL: &str = "Ignorar música que já tocou nos últimos";
@@ -543,13 +554,13 @@ pub const ADD_FILTER_HINT: &str = "Buscar playlists";
 pub const NEW_PLAYLIST: &str = "➕  Nova playlist";
 
 /// Atalhos dentro do app (mostrados nas Configurações).
-pub const APP_SHORTCUTS: [(&str, &str); 20] = [
+pub const APP_SHORTCUTS: [(&str, &str); 23] = [
     ("Espaço", "Reproduzir/pausar"),
     ("← / →", "Voltar/avançar 5 s"),
     ("↑ / ↓", "Volume +5% / −5%"),
     ("Shift+N / Shift+P", "Próxima/anterior"),
     ("Ctrl+K", "Paleta de comandos"),
-    ("F", "Tocando agora (capa e letra em tela cheia)"),
+    ("F", "Tocando agora (capa, fila, letra e vídeo)"),
     ("F11", "Vídeo em tela cheia (no Tocando agora)"),
     ("Shift+. / Shift+,", "Velocidade um passo acima/abaixo"),
     ("Ctrl+O", "Abrir arquivos de áudio do PC"),
@@ -561,6 +572,9 @@ pub const APP_SHORTCUTS: [(&str, &str); 20] = [
     ("Ctrl+Shift+F", "Filtrar a lista aberta"),
     ("L", "Curtir/descurtir"),
     ("M", "Silenciar"),
+    ("T", "Modo Falar (abaixa a música)"),
+    ("I", "Inspetor de áudio"),
+    ("Ctrl+Z", "Desfazer a última mudança da fila"),
     ("Alt+← / Alt+→", "Navegar"),
     ("Ctrl+M", "Mini-player"),
     ("Esc", "Fechar menus/diálogos"),
@@ -579,11 +593,20 @@ pub const DEFAULT_DEVICE: &str = "Padrão do sistema";
 pub const FOLLOW_SYSTEM_THEME: &str = "Seguir o modo claro/escuro do Windows";
 /// v2.1.0: modo vídeo e letras.
 pub const VIDEO_TITLE: &str = "Vídeo";
-pub const VIDEO_ENABLE: &str = "Permitir reprodução de vídeo (usa mais CPU/GPU e banda)";
+pub const OFFLINE_TITLE: &str = "Modo offline";
+pub const EQ_TITLE: &str = "Equalizador de 10 bandas";
+pub const CHANNELS_TITLE: &str = "Canais";
+pub const HOTKEYS_TITLE: &str = "Atalhos globais";
+pub const SHORTCUTS_TITLE: &str = "Atalhos do teclado (no app)";
+pub const MODERATION_TITLE: &str = "Moderação de pedidos";
+pub const OBS_TITLE: &str = "OBS";
+pub const VOD_TITLE: &str = "Áudio separado para o VOD (Twitch)";
+pub const DISCORD_TITLE: &str = "Discord";
+pub const VIDEO_ENABLE: &str = "Permitir vídeo";
 pub const VIDEO_QUALITY: &str = "Qualidade máxima do vídeo";
 pub const LYRICS_TITLE: &str = "Letras";
-pub const LYRICS_ROMAJI: &str = "Mostrar a romanização sob cada verso (あa Romaji)";
-pub const LYRICS_TRANSLATE: &str = "Mostrar a tradução sob cada verso (文A Translation)";
+pub const LYRICS_ROMAJI: &str = "Romanização sob cada verso (あa Romaji)";
+pub const LYRICS_TRANSLATE: &str = "Tradução sob cada verso (文A Translation)";
 pub const LYRICS_LANG: &str = "Traduzir para";
 pub const VISUALIZER: &str = "Visualizador de áudio (barras do espectro)";
 pub const EQ_ENABLE: &str = "Equalizador";
@@ -612,9 +635,9 @@ pub fn filter_playlists<'a>(playlists: &'a [(String, String)], filter: &str) -> 
     playlists.iter().filter(|(_, name)| f.is_empty() || name.to_lowercase().contains(&f)).collect()
 }
 
-/// Linha "rótulo + controles": os controles sem nome acessível (combos, sliders,
-/// campos) passam a ser rotulados pelo texto da linha (leitores de tela; o
-/// kittest 0.37 recusa entradas sem nome).
+/// Linha "rótulo + controles": os controles sem nome acessível (combos, sliders, campos)
+/// passam a ser rotulados pelo texto da linha (leitores de tela; o kittest 0.37 recusa
+/// entradas sem nome). Nas Configurações, `settings::row`.
 fn labeled_row<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     ui.horizontal(|ui| {
         // v2.1.0: altura dos controles desde o começo: o rótulo fica no meio da linha.
@@ -625,313 +648,25 @@ fn labeled_row<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui
     .inner
 }
 
-/// v2.0 (`--shots`): título da seção que a aba aberta mantém no topo.
-pub const SHOTS_SETTINGS_ANCHOR: &str = "shots-settings-anchor";
-
-fn section(ui: &mut egui::Ui, title: &str) {
-    ui.add_space(14.0);
-    let r = ui.label(egui::RichText::new(title).font(theme::font_bold(15.0)));
-    if ui.ctx().data(|d| d.get_temp::<String>(egui::Id::unique(SHOTS_SETTINGS_ANCHOR))).as_deref() == Some(title) {
-        r.scroll_to_me(Some(egui::Align::Min));
-    }
-    ui.add_space(2.0);
-}
-
 fn hint(ui: &mut egui::Ui, text: impl Into<String>) {
     ui.label(egui::RichText::new(text.into()).font(theme::font(12.0)).color(theme::text_dim()));
 }
 
-/// Categorias das Configurações (menu lateral, como Spotify/Discord/VS Code).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SettingsTab {
-    #[default]
-    General,
-    Playback,
-    Audio,
-    Appearance,
-    Integrations,
-    System,
-}
-
-impl SettingsTab {
-    pub const ALL: [SettingsTab; 6] = [
-        SettingsTab::General,
-        SettingsTab::Playback,
-        SettingsTab::Audio,
-        SettingsTab::Appearance,
-        SettingsTab::Integrations,
-        SettingsTab::System,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            SettingsTab::General => "Geral & Janela",
-            SettingsTab::Playback => "Reprodução & Offline",
-            SettingsTab::Audio => "Áudio & Equalizador",
-            SettingsTab::Appearance => "Aparência & Atalhos",
-            SettingsTab::Integrations => "Integrações",
-            SettingsTab::System => "Sistema & Diagnóstico",
-        }
-    }
-}
-
-/// Largura máxima do modal de Configurações e do menu lateral.
-pub const SETTINGS_W: f32 = 780.0;
-const NAV_W: f32 = 196.0;
-/// Coluna dos valores dos sliders: largura fixa (o número muda, a linha não).
-const VALUE_W: f32 = 70.0;
-pub const AUTOPLAY_TOGGLE: &str = "Reprodução automática (rádio ao tocar uma música avulsa e recomendações no fim da fila)";
-/// v1.5: rótulos das opções novas (os testes de UI clicam por eles).
+/// v1.5: rótulos das opções (os testes de UI clicam por eles).
+pub const AUTOPLAY_TOGGLE: &str = "Reprodução automática";
 pub const CROSSFADE_PLAYLISTS: &str = "Usar crossfade também em playlists ordenadas";
-pub const PAUSE_ON_DEVICE_LOSS: &str = "Pausar reprodução se o dispositivo de saída escolhido desconectar";
+pub const PAUSE_ON_DEVICE_LOSS: &str = "Pausar se a saída escolhida desconectar";
 pub const KEEP_AWAKE: &str = "Impedir a suspensão do Windows enquanto a música toca";
-
-/// Geometria fixa do modal: (largura, altura do painel de conteúdo). Só depende
-/// do tamanho da janela, nunca do conteúdo — nada de auto-resize por frame.
-pub fn settings_geometry(screen: egui::Rect) -> (f32, f32) {
-    let w = (screen.width() - 76.0).clamp(560.0, SETTINGS_W);
-    // Cabeçalho + rodapé + margens do modal ≈ 210 px: em janelas baixas (900×560)
-    // o painel encolhe para o diálogo inteiro caber na tela.
-    let h = (screen.height() - 210.0).clamp(200.0, 470.0);
-    (w, h)
-}
-
-/// Item do menu lateral (com `WidgetInfo` de aba para leitores de tela/kittest).
-fn nav_item(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), egui::Sense::click());
-    if selected {
-        ui.painter().rect_filled(rect, 6, theme::row_active());
-        let bar = egui::Rect::from_min_size(rect.min + vec2(0.0, 7.0), vec2(3.0, rect.height() - 14.0));
-        ui.painter().rect_filled(bar, 2, theme::accent());
-    } else if resp.hovered() {
-        ui.painter().rect_filled(rect, 6, theme::row_hover());
-    }
-    let (font, color) = if selected { (theme::font_bold(14.0), theme::text()) } else { (theme::font(14.0), theme::text_dim()) };
-    ui.painter().text(rect.left_center() + vec2(14.0, 0.0), egui::Align2::LEFT_CENTER, label, font, color);
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, selected, label));
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-/// Valor de slider em caixa de largura fixa (ex.: `format!("{:+5.1} dB", v)`).
-fn slider_value(ui: &mut egui::Ui, text: String) {
-    ui.add_sized(vec2(VALUE_W, 18.0), egui::Label::new(egui::RichText::new(text).font(theme::font(13.0))).truncate());
-}
-
-/// Linha "rótulo + slider + valor fixo": a largura não muda durante o arraste.
-fn slider_row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> String) {
-    labeled_row(ui, label, |ui| {
-        let text = add(ui);
-        slider_value(ui, text);
-    });
-}
-
-/// Erro que impede salvar (atalhos globais inválidos, Discord sem ID, v2.0: nome
-/// ou mensagem da música atual inválidos).
-fn settings_error(draft: &Settings) -> Option<String> {
-    use crate::nightbot::now_command as nc;
-    if draft.nightbot_now_command {
-        if let Err(e) = nc::validate_command_name(draft.nightbot_now_name.trim()) {
-            return Some(format!("Nome do comando do Nightbot: {e}"));
-        }
-        if let Err(e) = nc::validate_template(&draft.nightbot_now_template) {
-            return Some(format!("Mensagem do comando do Nightbot: {e}"));
-        }
-    }
-    if draft.nightbot_announce {
-        if let Err(e) = nc::validate_template(&draft.nightbot_announce_template) {
-            return Some(format!("Mensagem do anúncio do Nightbot: {e}"));
-        }
-    }
-    #[cfg(windows)]
-    if draft.global_hotkeys {
-        if let Err(e) = crate::os::tray::parse_hotkeys(&draft.hotkeys) {
-            return Some(e);
-        }
-    }
-    let id = draft.discord_app_id.trim();
-    let builtin = crate::os::discord::DEFAULT_APP_ID.is_some();
-    if draft.discord_rpc && !(crate::os::discord::valid_app_id(id) || (id.is_empty() && builtin)) {
-        return Some("Discord: informe um Application ID numérico".to_owned());
-    }
-    None
-}
-
-#[allow(clippy::too_many_arguments)]
-fn settings_form(
-    ui: &mut egui::Ui,
-    draft: &mut Settings,
-    storage: &mut StoragePanel,
-    ytdlp: &YtdlpPanel,
-    nightbot: &mut NightbotPanel,
-    themes: &[(String, String)],
-    system: &mut SystemPanel,
-    about: &AboutPanel,
-    tab: &mut SettingsTab,
-) -> Option<DialogAction> {
-    let (width, body_h) = settings_geometry(ui.ctx().content_rect());
-    ui.set_width(width);
-    header(ui, "Configurações");
-    let mut action = None;
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        ui.allocate_ui_with_layout(vec2(NAV_W, body_h), egui::Layout::top_down(egui::Align::Min), |ui| {
-            ui.set_min_size(vec2(NAV_W, body_h));
-            ui.spacing_mut().item_spacing.y = 2.0;
-            for t in SettingsTab::ALL {
-                if nav_item(ui, t.label(), *tab == t).clicked() {
-                    *tab = t;
-                }
-            }
-        });
-        ui.add_space(12.0);
-        let (line, _) = ui.allocate_exact_size(vec2(1.0, body_h), egui::Sense::hover());
-        ui.painter().vline(line.center().x, line.y_range(), egui::Stroke::new(1.0_f32, theme::separator()));
-        ui.add_space(16.0);
-        let content_w = ui.available_width();
-        ui.allocate_ui_with_layout(vec2(content_w, body_h), egui::Layout::top_down(egui::Align::Min), |ui| {
-            ui.set_min_size(vec2(content_w, body_h));
-            ui.set_max_size(vec2(content_w, body_h));
-            egui::ScrollArea::vertical()
-                .id_salt(("settings-tab", *tab as u8))
-                .max_height(body_h)
-                .min_scrolled_height(body_h)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                    ui.spacing_mut().slider_width = 200.0;
-                    ui.set_width(ui.available_width() - 14.0);
-                    ui.label(egui::RichText::new(tab.label()).font(theme::font_bold(18.0)));
-                    ui.add_space(4.0);
-                    action = match *tab {
-                        SettingsTab::General => general_tab(ui, draft, system),
-                        SettingsTab::Playback => playback_tab(ui, draft, storage),
-                        SettingsTab::Audio => audio_section(ui, draft, system),
-                        SettingsTab::Appearance => appearance_tab(ui, draft, themes),
-                        SettingsTab::Integrations => integrations_tab(ui, draft, nightbot, system),
-                        SettingsTab::System => system_tab(ui, draft, ytdlp, about),
-                    };
-                    ui.add_space(8.0);
-                });
-        });
-    });
-    // O rodapé é desenhado em TODO frame, inclusive quando um controle acabou de
-    // mudar (prévia de EQ, autostart…). Antes, o `return` antecipado pulava o
-    // rodapé nesse frame: o modal encolhia, recentralizava e a tela "tremia".
-    let error = settings_error(draft);
-    let (ok, cancel) = settings_footer(ui, error.as_deref());
-    if action.is_some() {
-        action
-    } else if ok && error.is_none() {
-        Some(DialogAction::SaveSettings(Box::new(draft.clone())))
-    } else if cancel {
-        Some(DialogAction::Close)
-    } else {
-        None
-    }
-}
-
-/// Rodapé fixo: altura constante com ou sem erro (o erro fica na mesma linha).
-fn settings_footer(ui: &mut egui::Ui, error: Option<&str>) -> (bool, bool) {
-    ui.add_space(10.0);
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), egui::Sense::hover());
-    ui.painter().hline(rect.x_range(), rect.center().y, egui::Stroke::new(1.0_f32, theme::separator()));
-    ui.add_space(10.0);
-    let mut ok = false;
-    let mut cancel = false;
-    ui.allocate_ui_with_layout(vec2(ui.available_width(), 32.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        let btn = egui::Button::new(egui::RichText::new(SETTINGS_SAVE).color(theme::on_light())).fill(theme::text()).min_size(vec2(110.0, 32.0));
-        if ui.add(btn).clicked() {
-            ok = true;
-        }
-        if ui.add(egui::Button::new("Cancelar").min_size(vec2(90.0, 32.0))).clicked() {
-            cancel = true;
-        }
-        if let Some(e) = error {
-            ui.add(egui::Label::new(egui::RichText::new(e).font(theme::font(13.0)).color(theme::error())).truncate());
-        }
-    });
-    (ok, cancel)
-}
-
-/// Geral & Janela: fechar/minimizar, autostart e atalho. (v1.4: as atualizações
-/// do app foram para Sistema & Diagnóstico, junto do atualizador assistido.)
-fn general_tab(ui: &mut egui::Ui, draft: &mut Settings, system: &mut SystemPanel) -> Option<DialogAction> {
-    let mut action = None;
-    section(ui, "Janela e bandeja do sistema");
-    labeled_row(ui, "Ao fechar (X)", |ui| {
-        egui::ComboBox::from_id_salt("close-action").selected_text(draft.close_action.label()).show_ui(ui, |ui| {
-            for c in CloseAction::ALL {
-                ui.selectable_value(&mut draft.close_action, c, c.label());
-            }
-        });
-    });
-    ui.checkbox(&mut draft.tray_on_minimize, "Minimizar esconde na bandeja");
-    hint(ui, "Oculto na bandeja, a interface não desenha nada (0% de GPU). \"Sair\" fica no menu do ícone.");
-    ui.checkbox(&mut draft.mini_dim, "Mini-player: opacidade reduzida quando sem foco");
-
-    section(ui, "Energia");
-    ui.checkbox(&mut draft.keep_awake, KEEP_AWAKE);
-    hint(ui, "Só enquanto o áudio toca de verdade: pausar ou parar libera na hora. A tela ainda pode apagar.");
-
-    section(ui, "Inicialização");
-    let mut autostart = system.autostart;
-    if ui.checkbox(&mut autostart, AUTOSTART).changed() {
-        system.autostart = autostart;
-        action = Some(DialogAction::SetAutostart(autostart));
-    }
-    if ui.button(START_MENU_SHORTCUT).clicked() {
-        action = Some(DialogAction::CreateStartMenuShortcut);
-    }
-    action
-}
-
-/// "Atualizações do app" (Sistema & Diagnóstico): verificar, aviso automático e o
-/// atualizador assistido quando há versão nova.
-fn update_section(ui: &mut egui::Ui, draft: &mut Settings, about: &AboutPanel) -> Option<DialogAction> {
-    let mut action = None;
-    section(ui, "Atualizações do app");
-    ui.horizontal(|ui| {
-        match &about.update {
-            UpdateState::Checking => {
-                ui.add(egui::Spinner::new().size(16.0));
-                ui.label(egui::RichText::new("Consultando o GitHub…").font(theme::font(13.0)).color(theme::text_dim()));
-            }
-            _ => {
-                if ui.button(CHECK_UPDATE).clicked() {
-                    action = Some(DialogAction::CheckAppUpdate);
-                }
-            }
-        }
-        match &about.update {
-            UpdateState::UpToDate => {
-                ui.label(egui::RichText::new("Você está na versão mais recente").font(theme::font(13.0)).color(theme::offline()));
-            }
-            UpdateState::Available(v) => {
-                ui.label(egui::RichText::new(format!("Versão {v} disponível")).font(theme::font_bold(13.0)).color(theme::accent()));
-            }
-            UpdateState::Idle | UpdateState::Checking | UpdateState::Failed(_) => {}
-        }
-    });
-    if let UpdateState::Failed(e) = &about.update {
-        ui.add(egui::Label::new(egui::RichText::new(e).font(theme::font(12.0)).color(theme::error())).wrap());
-        // v2.0.1: a consulta falhou (ex.: limite da API do GitHub): a página da versão a um clique.
-        if ui.button(OPEN_RELEASES).clicked() {
-            action = Some(DialogAction::OpenReleasesPage);
-        }
-    }
-    if let UpdateState::Available(_) = &about.update {
-        ui.add_space(4.0);
-        if let Some(a) = update_flow(ui, about.package, &about.flow) {
-            action = Some(a);
-        }
-    }
-    ui.checkbox(&mut draft.update_check, UPDATE_TOGGLE);
-    hint(
-        ui,
-        "Consulta api.github.com/repos/pedrobarbosa9/ytmusic-rs/releases/latest (sem dados da conta) — ou, se a API do GitHub limitar a sua rede, a página github.com/pedrobarbosa9/ytmusic-rs/releases/latest — e mostra um aviso. Nada é baixado sozinho: \"Baixar e instalar\" baixa o pacote oficial do GitHub e confere o SHA-256 antes de trocar os arquivos.",
-    );
-    action
-}
+pub const VIDEO_HINT: &str = "Nas faixas com clipe, o seletor Música | Vídeo fica sobre a capa. No modo Música nada de vídeo é baixado nem carregado.";
+/// v2.1.2: por que os atalhos globais nascem desligados (a decisão está em `Settings::global_hotkeys`).
+pub const HOTKEYS_HINT: &str = "Vêm desligados: um atalho global toma a combinação de todos os programas do Windows, e Ctrl+Alt equivale a AltGr em vários teclados. As teclas de mídia já funcionam sem isto.";
+pub const HOTKEYS_TOGGLE: &str = "Ativar atalhos globais";
+/// v2.0: rótulos da seção Canais e do Modo Falar (também na paleta e nos testes).
+pub const BALANCE: &str = "Balanço";
+pub const MONO: &str = "Saída mono";
+pub const PRESERVE_PITCH: &str = "Preservar o tom ao mudar a velocidade";
+pub const PRESERVE_PITCH_HINT: &str = "Ligado (padrão): acelerar ou desacelerar mantém o tom natural da voz e dos instrumentos — ideal para podcasts, entrevistas, lives e audiobooks; em música com muitos ataques pode surgir um leve eco. Desligado: a velocidade muda o tom junto, como uma fita acelerada. Em 1× os dois modos soam iguais e nada é processado.";
+pub const DUCK_TITLE: &str = "Modo Falar";
 
 /// Atualizador assistido (modal do aviso ⬆ e Sistema & Diagnóstico): instalar,
 /// progresso com cancelar, reiniciar, ou o caminho manual.
@@ -1027,974 +762,6 @@ pub fn update_flow(ui: &mut egui::Ui, package: Option<Option<u64>>, flow: &Updat
         }
     }
     action
-}
-
-/// Reprodução & Offline: autoplay, qualidade, normalização, crossfade, rede e downloads.
-fn playback_tab(ui: &mut egui::Ui, draft: &mut Settings, storage: &mut StoragePanel) -> Option<DialogAction> {
-    section(ui, "Reprodução");
-    ui.checkbox(&mut draft.autoplay, AUTOPLAY_TOGGLE);
-    hint(ui, "Desligada: clicar numa música toca só ela, e o fim de um álbum, playlist ou fila para em vez de buscar recomendações. Também fica na aba A seguir.");
-    labeled_row(ui, "Qualidade do áudio", |ui| {
-        egui::ComboBox::from_id_salt("quality").selected_text(draft.quality.label()).width(240.0).show_ui(ui, |ui| {
-            for q in AudioQuality::ALL {
-                let hint = match q {
-                    AudioQuality::High => "Alta — 256 kbps (Premium) ou 128 kbps",
-                    AudioQuality::Medium => "Média — 128 kbps AAC",
-                    AudioQuality::Low if cfg!(feature = "opus") => "Economia — Opus ~70 kbps (metade dos dados)",
-                    AudioQuality::Low => "Economia — menor AAC-LC disponível",
-                };
-                ui.selectable_value(&mut draft.quality, q, hint);
-            }
-        });
-    });
-    ui.checkbox(&mut draft.normalize, "Normalizar o volume entre faixas (loudness do YouTube)");
-    slider_row(ui, "Crossfade", |ui| {
-        widgets::slider(ui, egui::Slider::new(&mut draft.crossfade_secs, 0..=MAX_CROSSFADE_SECS).show_value(false));
-        if draft.crossfade_secs == 0 { "desligado".to_owned() } else { format!("{:>2} s", draft.crossfade_secs) }
-    });
-    ui.add_enabled_ui(draft.crossfade_secs > 0, |ui| ui.checkbox(&mut draft.crossfade_playlists, CROSSFADE_PLAYLISTS));
-    hint(ui, if draft.crossfade_playlists {
-        "No aleatório, no rádio/mix e nas playlists em ordem; álbuns continuam sem lacuna (gapless)."
-    } else {
-        "Só no aleatório e no rádio/mix: álbuns e playlists em ordem continuam sem lacuna (gapless)."
-    });
-    slider_row(ui, "Reconexão em quedas de rede", |ui| {
-        widgets::slider(ui, egui::Slider::new(&mut draft.reconnect_secs, 0..=MAX_RECONNECT_SECS).show_value(false));
-        format!("{:>3} s", draft.reconnect_secs)
-    });
-    hint(ui, "Troca de Wi-Fi ou micro-queda: a música espera a conexão voltar por até esse tempo e retoma do ponto exato do download. 0 = só as 4 tentativas rápidas.");
-    ui.checkbox(&mut draft.report_history, "Registrar o que eu ouço no histórico da minha conta");
-    hint(ui, "Envia stats/playback e stats/watchtime, como o site; alimenta o histórico e as recomendações.");
-
-    section(ui, VIDEO_TITLE);
-    ui.checkbox(&mut draft.video_enabled, VIDEO_ENABLE);
-    ui.add_enabled_ui(draft.video_enabled, |ui| {
-        labeled_row(ui, VIDEO_QUALITY, |ui| {
-            egui::ComboBox::from_id_salt("video-quality").selected_text(draft.video_quality.label()).width(240.0).show_ui(ui, |ui| {
-                for q in VideoQuality::ALL {
-                    ui.selectable_value(&mut draft.video_quality, q, q.label());
-                }
-            });
-        });
-    });
-    hint(ui, "Com a opção ligada, a tela Tocando agora (F) ganha Áudio | Vídeo nas faixas com clipe. O som continua o mesmo, com equalizador e velocidade; o vídeo é baixado só enquanto está na tela. Desligada, nada de vídeo é baixado nem carregado.");
-
-    section(ui, "Modo offline");
-    slider_row(ui, "Espaço máximo", |ui| {
-        let mut gb = draft.offline_limit_mb as f32 / 1024.0;
-        if widgets::slider(ui, egui::Slider::new(&mut gb, 0.5..=64.0).logarithmic(true).show_value(false)).changed() {
-            draft.offline_limit_mb = (gb * 1024.0).round() as u64;
-        }
-        format!("{:>4.1} GB", draft.offline_limit_mb as f32 / 1024.0)
-    });
-    if cfg!(feature = "opus") {
-        labeled_row(ui, "Formato dos novos downloads", |ui| {
-            egui::ComboBox::from_id_salt("offline-format").selected_text(draft.offline_format.label()).width(260.0).show_ui(ui, |ui| {
-                for f in OfflineFormat::ALL {
-                    ui.selectable_value(&mut draft.offline_format, f, f.label());
-                }
-            });
-        });
-        hint(ui, "Opus: Alta = 251 (~160 kbps), Média = 250 (~70 kbps), Economia = 249 (~50 kbps). Os dois formatos tocam no app; os já baixados continuam como estão.");
-    }
-    slider_row(ui, PARALLEL_LABEL, |ui| {
-        widgets::slider(ui, egui::Slider::new(&mut draft.offline_parallel, 1..=MAX_OFFLINE_PARALLEL).show_value(false));
-        match draft.offline_parallel {
-            1 => "1 por vez".to_owned(),
-            n => format!("{n} por vez"),
-        }
-    });
-    hint(ui, "Vale para os próximos downloads. Mais de um ao mesmo tempo termina playlists grandes mais rápido; com internet fraca, use 1.");
-    let mut action = None;
-    let target = draft.offline_format.effective();
-    let other = storage.other_format(target);
-    if storage.m4a_tracks + storage.webm_tracks > 0 && cfg!(feature = "opus") {
-        let name = if target == OfflineFormat::Opus { "Opus" } else { "AAC" };
-        let text = match other {
-            0 => format!("Todas as faixas offline já estão em {name}"),
-            1 => format!("Converter 1 faixa para {name}"),
-            n => format!("Converter {n} faixas para {name}"),
-        };
-        if ui
-            .add_enabled(other > 0, egui::Button::new(text))
-            .on_hover_text("Baixa de novo do YouTube no formato escolhido acima (sem recodificar: nenhuma perda extra). O arquivo antigo só sai quando o novo termina; fixações continuam.")
-            .clicked()
-        {
-            action = Some(DialogAction::ConvertOffline(target));
-        }
-        hint(ui, format!("Guardadas: {} em AAC/M4A, {} em Opus/WebM.", storage.m4a_tracks, storage.webm_tracks));
-    }
-    ui.add_space(4.0);
-    storage_section(ui, draft, storage).or(action)
-}
-
-/// v2.1.0: estilo da letra, romanização e tradução.
-fn lyrics_section(ui: &mut egui::Ui, draft: &mut Settings) {
-    section(ui, LYRICS_TITLE);
-    labeled_row(ui, super::lyrics_view::STYLE, |ui| {
-        egui::ComboBox::from_id_salt("lyrics-style").selected_text(draft.lyrics_style.label()).width(240.0).show_ui(ui, |ui| {
-            for s in LyricsStyle::ALL {
-                ui.selectable_value(&mut draft.lyrics_style, s, s.label()).on_hover_text(s.describe());
-            }
-        });
-    });
-    ui.checkbox(&mut draft.lyrics_romaji, LYRICS_ROMAJI);
-    hint(ui, "Japonês, coreano, chinês, cirílico, grego e outros, feita no próprio PC: nada é enviado.");
-    ui.checkbox(&mut draft.lyrics_translate, LYRICS_TRANSLATE);
-    ui.add_enabled_ui(draft.lyrics_translate, |ui| {
-        labeled_row(ui, LYRICS_LANG, |ui| {
-            let label = |code: &str| LYRICS_LANGS.iter().find(|(c, _)| *c == code).map_or(LYRICS_LANGS[0].1, |(_, n)| *n);
-            egui::ComboBox::from_id_salt("lyrics-lang").selected_text(label(&draft.lyrics_lang)).width(240.0).show_ui(ui, |ui| {
-                for (code, name) in LYRICS_LANGS {
-                    if ui.selectable_label(draft.lyrics_lang == code, name).clicked() {
-                        draft.lyrics_lang = code.to_owned();
-                    }
-                }
-            });
-        });
-    });
-    hint(ui, "Os versos (só o texto) vão ao serviço público MyMemory, que aceita 5.000 caracteres por dia por conexão. Cada letra é pedida uma vez e fica guardada; sem cota ou sem rede, a letra aparece sem a tradução.");
-    ui.add_space(10.0);
-}
-
-/// Aparência & Atalhos: tema, destaque, atalhos globais e tabela dos atalhos do app.
-fn appearance_tab(ui: &mut egui::Ui, draft: &mut Settings, themes: &[(String, String)]) -> Option<DialogAction> {
-    let action = theme_section(ui, draft, themes);
-    lyrics_section(ui, draft);
-
-    section(ui, "Atalhos globais");
-    ui.checkbox(&mut draft.global_hotkeys, "Ativar atalhos globais (funcionam com o app em segundo plano)");
-    ui.add_enabled_ui(draft.global_hotkeys, |ui| {
-        egui::Grid::new("hotkeys").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-            for (label, value) in draft.hotkeys.entries_mut() {
-                let l = ui.label(label).id;
-                ui.add(egui::TextEdit::singleline(value).id(egui::Id::unique(("hotkey", label))).desired_width(200.0).char_limit(48)).labelled_by(l);
-                ui.end_row();
-            }
-        });
-        hint(ui, "Formato: ctrl+alt+KeyP, ctrl+shift+Space, alt+ArrowRight… Vazio = sem atalho. As teclas de mídia do teclado já funcionam sem isso.");
-    });
-
-    section(ui, "Atalhos do teclado (no app)");
-    egui::Grid::new("app-shortcuts").num_columns(2).striped(true).spacing([16.0, 4.0]).show(ui, |ui| {
-        for (keys, what) in APP_SHORTCUTS {
-            ui.label(egui::RichText::new(keys).font(theme::font_bold(13.0)));
-            ui.label(egui::RichText::new(what).font(theme::font(13.0)).color(theme::text_dim()));
-            ui.end_row();
-        }
-    });
-    action
-}
-
-/// Integrações: Nightbot (+ moderação), OBS (arquivos e overlay local), áudio do
-/// VOD e Discord.
-fn integrations_tab(ui: &mut egui::Ui, draft: &mut Settings, nb: &mut NightbotPanel, system: &SystemPanel) -> Option<DialogAction> {
-    let mut action = nightbot_section(ui, draft, nb);
-    if let Some(a) = now_section(ui, draft, nb) {
-        action = Some(a);
-    }
-    if let Some(a) = moderation_section(ui, draft, nb) {
-        action = Some(a);
-    }
-    if let Some(a) = obs_section(ui, draft) {
-        action = Some(a);
-    }
-    if let Some(a) = vod_section(ui, draft, system) {
-        action = Some(a);
-    }
-
-    section(ui, "Discord");
-    ui.checkbox(&mut draft.discord_rpc, "Mostrar o que estou ouvindo no Discord (Rich Presence)");
-    ui.add_enabled_ui(draft.discord_rpc, |ui| {
-        // v1.7.1: `labeled_row` não nomeia campo com `hint_text` (o egui usaria o
-        // placeholder "padrão do ytmusic-rs" como nome): o rótulo vai explícito.
-        ui.horizontal(|ui| {
-            let l = ui.label("Application ID (opcional)");
-            ui.add(
-                egui::TextEdit::singleline(&mut draft.discord_app_id)
-                    .id(egui::Id::unique("discord_app_id"))
-                    .hint_text("padrão do ytmusic-rs")
-                    .desired_width(200.0)
-                    .char_limit(20),
-            )
-            .labelled_by(l.id);
-        });
-        hint(
-            ui,
-            if crate::os::discord::DEFAULT_APP_ID.is_some() {
-                "Vazio = aplicativo do ytmusic-rs. Para outro nome/ícone, crie um app em discord.com/developers e cole o ID. Envia ao Discord local: música, artista, capa e tempo."
-            } else {
-                "Crie um aplicativo em discord.com/developers e cole o ID. Envia ao Discord local: música, artista, capa e tempo."
-            },
-        );
-    });
-    action
-}
-
-/// Saída e equalizador. Devolve a prévia a aplicar (EQ/dispositivo).
-fn audio_section(ui: &mut egui::Ui, draft: &mut Settings, system: &SystemPanel) -> Option<DialogAction> {
-    let mut action = None;
-    section(ui, "Saída");
-    labeled_row(ui, "Saída de áudio", |ui| {
-        let shown = if draft.audio_device.is_empty() { DEFAULT_DEVICE } else { draft.audio_device.as_str() };
-        egui::ComboBox::from_id_salt("audio-device").selected_text(shown).width(280.0).truncate().show_ui(ui, |ui| {
-            if ui.selectable_label(draft.audio_device.is_empty(), DEFAULT_DEVICE).clicked() && !draft.audio_device.is_empty() {
-                draft.audio_device.clear();
-                action = Some(DialogAction::PreviewDevice(String::new()));
-            }
-            for d in &system.devices {
-                if ui.selectable_label(draft.audio_device == *d, d).clicked() && draft.audio_device != *d {
-                    draft.audio_device = d.clone();
-                    action = Some(DialogAction::PreviewDevice(d.clone()));
-                }
-            }
-        });
-    });
-    ui.add_enabled_ui(!draft.audio_device.is_empty(), |ui| ui.checkbox(&mut draft.pause_on_device_loss, PAUSE_ON_DEVICE_LOSS));
-    if draft.audio_device.is_empty() {
-        hint(ui, "Escolha uma saída específica para usar esta opção (o padrão do sistema acompanha o Windows).");
-    } else if !system.devices.contains(&draft.audio_device) {
-        hint(ui, if draft.pause_on_device_loss {
-            "Dispositivo desconectado: a reprodução fica pausada até ele voltar (ou até você escolher outra saída)."
-        } else {
-            "Dispositivo desconectado: o padrão do sistema toca até ele voltar."
-        });
-    } else {
-        hint(ui, "Ex.: fone Bluetooth desligado no meio da música — pausa e avisa em vez de tocar nos alto-falantes.");
-    }
-
-    section(ui, "Equalizador de 10 bandas");
-    let before = draft.eq;
-    ui.horizontal(|ui| {
-        ui.checkbox(&mut draft.eq.enabled, EQ_ENABLE);
-        ui.add_enabled_ui(draft.eq.enabled, |ui| ui.name_inputs("Preset do equalizador", |ui| {
-            egui::ComboBox::from_id_salt("eq-preset").selected_text(draft.eq_preset.label()).width(160.0).show_ui(ui, |ui| {
-                for p in EqPreset::ALL {
-                    if ui.selectable_label(draft.eq_preset == p, p.label()).clicked() {
-                        draft.eq_preset = p;
-                        if let Some((pre, bands)) = p.values() {
-                            draft.eq.preamp = pre;
-                            draft.eq.bands = bands;
-                        }
-                    }
-                }
-            });
-        }));
-    });
-    ui.add_enabled_ui(draft.eq.enabled, |ui| {
-        let max = MAX_TENTHS as f32 / 10.0;
-        slider_row(ui, "Pré-amp", |ui| {
-            let mut db = draft.eq.preamp as f32 / 10.0;
-            if widgets::slider(ui, egui::Slider::new(&mut db, -max..=max).step_by(0.5).show_value(false)).changed() {
-                draft.eq.preamp = (db * 10.0).round() as i16;
-            }
-            format!("{:+5.1} dB", draft.eq.preamp as f32 / 10.0)
-        });
-        ui.add_space(4.0);
-        // Grade fixa: cada banda tem coluna de largura constante e o valor embaixo
-        // em caixa fixa (nada muda de tamanho durante o arraste).
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            ui.spacing_mut().slider_width = 110.0;
-            for (i, hz) in BANDS.iter().enumerate() {
-                ui.allocate_ui_with_layout(vec2(40.0, 160.0), egui::Layout::top_down(egui::Align::Center), |ui| {
-                    ui.set_min_size(vec2(40.0, 160.0));
-                    let mut db = draft.eq.bands[i] as f32 / 10.0;
-                    let s = egui::Slider::new(&mut db, -max..=max).vertical().step_by(0.5).show_value(false);
-                    let r = widgets::slider(ui, s).on_hover_text(format!("{} Hz: {db:+.1} dB", hz));
-                    r.widget_info(|| egui::WidgetInfo::slider(true, db as f64, format!("{} Hz", hz)));
-                    if r.changed() {
-                        draft.eq.bands[i] = (db * 10.0).round() as i16;
-                    }
-                    let v = draft.eq.bands[i] as f32 / 10.0;
-                    ui.add_sized(vec2(40.0, 16.0), egui::Label::new(egui::RichText::new(format!("{v:+.1}")).font(theme::font(12.0))).truncate());
-                    ui.add_sized(vec2(40.0, 16.0), egui::Label::new(egui::RichText::new(band_label(*hz)).font(theme::font(12.0)).color(theme::text_dim())));
-                });
-            }
-        });
-    });
-    if draft.eq != before {
-        if draft.eq.preamp != before.preamp || draft.eq.bands != before.bands {
-            draft.eq_preset = EqPreset::matching(draft.eq.preamp, &draft.eq.bands);
-        }
-        action = Some(DialogAction::PreviewEq(draft.eq));
-    }
-    hint(ui, "O equalizador e a saída mudam na hora; \"Cancelar\" desfaz.");
-
-    // v2.0: balanço L/R e mono (aplicados depois do equalizador, com rampa curta).
-    section(ui, "Canais");
-    let (bal0, mono0) = (draft.balance, draft.mono);
-    slider_row(ui, BALANCE, |ui| {
-        let mut b = draft.balance as f32;
-        let r = widgets::slider(ui, egui::Slider::new(&mut b, -100.0..=100.0).step_by(5.0).show_value(false));
-        if r.changed() {
-            draft.balance = b.round().clamp(-100.0, 100.0) as i8;
-        }
-        if r.double_clicked() {
-            draft.balance = 0;
-        }
-        crate::models::balance_label(draft.balance)
-    });
-    ui.checkbox(&mut draft.mono, MONO);
-    hint(ui, "Mono soma os dois canais (um fone só, perda auditiva de um lado). Duplo clique no balanço volta ao centro.");
-    if (draft.balance, draft.mono) != (bal0, mono0) {
-        action = Some(DialogAction::PreviewChannels { balance: draft.balance, mono: draft.mono });
-    }
-
-    // v2.0: velocidade com o tom preservado (WSOLA).
-    section(ui, "Velocidade");
-    ui.checkbox(&mut draft.preserve_pitch, PRESERVE_PITCH);
-    hint(ui, PRESERVE_PITCH_HINT);
-
-    // v2.0: "Modo Falar" (ducking): abaixa a música enquanto você fala.
-    section(ui, DUCK_TITLE);
-    slider_row(ui, "Volume no Modo Falar", |ui| {
-        let mut p = draft.duck_percent as f32;
-        let (lo, hi) = (crate::models::MIN_DUCK_PERCENT as f32, crate::models::MAX_DUCK_PERCENT as f32);
-        if widgets::slider(ui, egui::Slider::new(&mut p, lo..=hi).step_by(5.0).show_value(false)).changed() {
-            draft.duck_percent = p.round() as u8;
-        }
-        format!("{}%", draft.duck_percent)
-    });
-    hint(ui, DUCK_HINT);
-    action
-}
-
-/// v2.0: rótulos da seção Canais e do Modo Falar (também na paleta e nos testes).
-pub const BALANCE: &str = "Balanço";
-pub const MONO: &str = "Saída mono";
-pub const PRESERVE_PITCH: &str = "Preservar o tom ao mudar a velocidade";
-pub const PRESERVE_PITCH_HINT: &str = "Ligado (padrão): acelerar ou desacelerar mantém o tom natural da voz e dos instrumentos — ideal para podcasts, entrevistas, lives e audiobooks; em música com muitos ataques pode surgir um leve eco. Desligado: a velocidade muda o tom junto, como uma fita acelerada. Em 1× os dois modos soam iguais e nada é processado.";
-pub const DUCK_TITLE: &str = "Modo Falar";
-pub const DUCK_HINT: &str = "Abaixa a música (sem mexer no volume escolhido) até você desligar: T no app, atalho global, bandeja, paleta (Ctrl+K) ou o 🎤 da barra. Mudar o volume durante o modo ajusta a base; ao sair, a música volta ao volume novo.";
-
-/// Tema da interface (troca na hora; "Cancelar" volta ao salvo).
-fn theme_section(ui: &mut egui::Ui, draft: &mut Settings, themes: &[(String, String)]) -> Option<DialogAction> {
-    section(ui, "Tema");
-    let mut action = None;
-    labeled_row(ui, "Tema", |ui| {
-        let current = themes.iter().find(|(id, _)| *id == draft.theme).map_or(draft.theme.as_str(), |(_, n)| n.as_str());
-        egui::ComboBox::from_id_salt("theme").selected_text(current).width(240.0).show_ui(ui, |ui| {
-            for (id, name) in themes {
-                if ui.selectable_label(draft.theme == *id, name).clicked() && draft.theme != *id {
-                    draft.theme = id.clone();
-                    action = Some(DialogAction::PreviewTheme(id.clone()));
-                }
-            }
-        });
-        if ui.button(THEMES_FOLDER).clicked() {
-            action = Some(DialogAction::OpenThemesFolder);
-        }
-    });
-    if ui
-        .checkbox(&mut draft.follow_system_theme, FOLLOW_SYSTEM_THEME)
-        .on_hover_text("Windows no modo claro: tema Claro. No escuro: o tema escolhido acima.")
-        .changed()
-    {
-        action = Some(DialogAction::PreviewAccent);
-    }
-    if draft.follow_system_theme {
-        hint(ui, "Com o Windows no modo claro, o app usa o tema Claro; no modo escuro, o tema escolhido acima (troca sozinho).");
-    }
-    if let Some(a) = accent_picker(ui, draft) {
-        action = Some(a);
-    }
-    ui.horizontal(|ui| {
-        if ui.button(DUPLICATE_THEME).on_hover_text("Cria um .json editável com todas as cores do tema atual (e o destaque escolhido) na pasta de temas").clicked() {
-            action = Some(DialogAction::DuplicateTheme);
-        }
-    });
-    hint(ui, "Temas próprios: arquivos .json em %APPDATA%\\ytmusic-rs\\themes (veja o exemplo criado na pasta).");
-    ui.add_space(10.0);
-    section(ui, "Visualizador");
-    ui.checkbox(&mut draft.visualizer, VISUALIZER);
-    hint(ui, "Barras discretas na barra do player e na tela Tocando agora. Desligado, nada é calculado; minimizado ou na bandeja, também não.");
-    ui.add_space(10.0);
-    action
-}
-
-/// Paleta rápida + seletor de cor + "Cor do tema" (destaque sobre qualquer tema).
-fn accent_picker(ui: &mut egui::Ui, draft: &mut Settings) -> Option<DialogAction> {
-    let mut action = None;
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Cor de destaque");
-        ui.add_space(4.0);
-        let current = theme::parse_hex(&draft.accent);
-        for (name, hex) in theme::ACCENT_SWATCHES {
-            let Some(c) = theme::parse_hex(hex) else { continue };
-            let (rect, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), egui::Sense::click());
-            let selected = draft.accent == hex;
-            ui.painter().circle_filled(rect.center(), 10.0, c);
-            if selected || resp.hovered() {
-                ui.painter().circle_stroke(rect.center(), 11.5, egui::Stroke::new(2.0_f32, theme::text()));
-            }
-            let label = format!("Destaque {name}");
-            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, &label));
-            if resp.on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !selected {
-                draft.accent = hex.to_owned();
-                action = Some(DialogAction::PreviewAccent);
-            }
-        }
-        ui.add_space(6.0);
-        let mut color = current.unwrap_or_else(theme::accent);
-        let r = egui::color_picker::color_edit_button_srgba(ui, &mut color, egui::color_picker::Alpha::Opaque);
-        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ColorWell, true, "Escolher outra cor de destaque"));
-        if r.changed() {
-            draft.accent = theme::to_hex_rgb(color);
-            action = Some(DialogAction::PreviewAccent);
-        }
-        if ui.add_enabled(!draft.accent.is_empty(), egui::Button::new(ACCENT_THEME)).clicked() {
-            draft.accent.clear();
-            action = Some(DialogAction::PreviewAccent);
-        }
-    });
-    action
-}
-
-/// Barra de armazenamento (músicas offline × capas) e limpezas separadas.
-fn storage_section(ui: &mut egui::Ui, draft: &Settings, st: &mut StoragePanel) -> Option<DialogAction> {
-    let mut action = None;
-    let gb = |b: u64| b as f64 / 1_073_741_824.0;
-    let mb = |b: u64| b as f64 / 1_048_576.0;
-    let limit = (draft.offline_limit_mb * 1024 * 1024).max(1);
-    let scale = (limit + crate::cache::store::COVERS_MAX_BYTES) as f32;
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width().min(380.0), 10.0), egui::Sense::hover());
-    let p = ui.painter();
-    p.rect_filled(rect, 5, theme::progress_track());
-    let music_w = rect.width() * (st.offline_bytes as f32 / scale).min(1.0);
-    let covers_w = rect.width() * (st.covers_bytes as f32 / scale).min(1.0);
-    let music = egui::Rect::from_min_size(rect.min, vec2(music_w, rect.height()));
-    let covers = egui::Rect::from_min_size(egui::pos2(rect.left() + music_w, rect.top()), vec2(covers_w.min(rect.width() - music_w), rect.height()));
-    p.rect_filled(music, 5, theme::accent());
-    p.rect_filled(covers, 0, theme::text_dim());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ProgressIndicator, true, "Armazenamento usado"));
-    let legend = |ui: &mut egui::Ui, color: egui::Color32, text: String| {
-        ui.horizontal(|ui| {
-            let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), egui::Sense::hover());
-            ui.painter().rect_filled(r, 2, color);
-            ui.label(egui::RichText::new(text).font(theme::font(12.0)).color(theme::text_dim()));
-        });
-    };
-    legend(
-        ui,
-        theme::accent(),
-        format!(
-            "Músicas offline: {:.2} GB de {:.1} GB ({} faixas, {} não-fixadas)",
-            gb(st.offline_bytes),
-            gb(limit),
-            st.offline_tracks,
-            st.unpinned
-        ),
-    );
-    legend(ui, theme::text_dim(), format!("Cache de capas: {:.0} MB (teto de {:.0} MB, limpa sozinho)", mb(st.covers_bytes), mb(crate::cache::store::COVERS_MAX_BYTES)));
-    ui.horizontal(|ui| {
-        if ui.add_enabled(st.covers_bytes > 0, egui::Button::new(CLEAR_COVERS)).on_hover_text("As capas voltam da internet quando aparecerem de novo").clicked() {
-            action = Some(DialogAction::ClearCoverCache);
-        }
-        let (text, fill, color) = if st.confirm_remove {
-            (format!("Apagar {} faixas avulsas", st.unpinned), theme::danger(), theme::on_dark())
-        } else {
-            (REMOVE_UNPINNED.to_owned(), theme::surface(), theme::text())
-        };
-        let btn = egui::Button::new(egui::RichText::new(text).color(color)).fill(fill);
-        if ui
-            .add_enabled(st.unpinned > 0, btn)
-            .on_hover_text("Apaga as músicas baixadas uma a uma (as de playlists e álbuns fixados ficam)")
-            .clicked()
-        {
-            if st.confirm_remove {
-                st.confirm_remove = false;
-                action = Some(DialogAction::RemoveUnpinnedOffline);
-            } else {
-                st.confirm_remove = true;
-            }
-        }
-    });
-    action
-}
-
-/// Sistema & Diagnóstico: versões e origem dos binários, yt-dlp, logs e resumo.
-fn system_tab(ui: &mut egui::Ui, draft: &mut Settings, ytdlp: &YtdlpPanel, about: &AboutPanel) -> Option<DialogAction> {
-    let mut action = update_section(ui, draft, about);
-    section(ui, "Versões em uso");
-    egui::Grid::new("versions").num_columns(2).striped(true).spacing([16.0, 4.0]).show(ui, |ui| {
-        let mut row = |k: &str, v: &str| {
-            ui.label(egui::RichText::new(k).font(theme::font(13.0)).color(theme::text_dim()));
-            ui.label(egui::RichText::new(v).font(theme::font(13.0)));
-            ui.end_row();
-        };
-        row("ytmusic-rs", crate::api::github::CURRENT);
-        let yt = match (&ytdlp.path, &ytdlp.version) {
-            (None, _) => "não encontrado",
-            (Some(_), None) => "consultando…",
-            (Some(_), Some(v)) => v.as_str(),
-        };
-        row("yt-dlp", yt);
-        if let Some(o) = &ytdlp.origin {
-            row("Origem do yt-dlp", o);
-        }
-        let js = match (&about.js_runtime, about.js_checked) {
-            (Some(v), _) => v.as_str(),
-            (None, false) => "consultando…",
-            (None, true) => "nenhum (deno/node ausente)",
-        };
-        row("Runtime JS", js);
-        if let Some(o) = &about.js_origin {
-            row("Origem do runtime JS", o);
-        }
-        row("libopus", about.libopus.as_deref().unwrap_or("não incluído neste build"));
-    });
-    if ytdlp_section(ui, ytdlp) {
-        action = Some(DialogAction::UpdateYtdlp);
-    }
-    section(ui, "Diagnóstico");
-    ui.horizontal_wrapped(|ui| {
-        if ui.button(OPEN_LOGS).clicked() {
-            action = Some(DialogAction::OpenLogsFolder);
-        }
-        if ui.button(COPY_DIAG).on_hover_text("Versões, preferências técnicas e avisos do log, sem conta, cookies, tokens, IPs nem caminhos pessoais").clicked() {
-            action = Some(DialogAction::CopyDiagnostics);
-        }
-    });
-    hint(ui, "O resumo não leva conta, cookies, tokens, IPs nem caminhos pessoais.");
-    action
-}
-
-/// Nightbot Song Request: conexão OAuth, consulta/limites e arquivo para overlays.
-/// (v1.4: sem "Modo Nightbot" — o Song Request liga pela tela, por contexto.)
-/// Linha de situação de um recurso da música atual (`None` = nada a mostrar).
-fn now_state_line(ui: &mut egui::Ui, state: &crate::nightbot::now_command::NowState) {
-    use crate::nightbot::now_command::NowState as S;
-    let (text, color) = match state {
-        S::Off => return,
-        S::Waiting => ("Aguardando a próxima música.".to_owned(), theme::text_dim()),
-        S::Synced { text, at } => {
-            let ago = at.elapsed().as_secs();
-            let when = if ago < 60 { "agora há pouco".to_owned() } else { format!("há {} min", ago / 60) };
-            let text: String = text.chars().take(120).collect();
-            (format!("Sincronizado {when}: \"{text}\""), theme::offline())
-        }
-        S::Conflict(name) => (format!("Já existe um comando {name} que não foi criado pelo app: ele não é alterado. Use outro nome ou \"{NOW_ADOPT}\"."), theme::error()),
-        S::NeedsScope(scope) => (format!("Falta a permissão \"{scope}\": clique em \"{NOW_REAUTH}\"."), theme::error()),
-        S::Failed(e) => (format!("Falhou: {e}"), theme::error()),
-    };
-    ui.add(egui::Label::new(egui::RichText::new(text).font(theme::font(12.0)).color(color)).wrap());
-}
-
-/// v2.0: música atual no chat (comando personalizado e anúncio), com reautorização
-/// explícita para os escopos extras.
-fn now_section(ui: &mut egui::Ui, draft: &mut Settings, nb: &mut NightbotPanel) -> Option<DialogAction> {
-    use crate::nightbot::now_command as nc;
-    section(ui, NOW_TITLE);
-    hint(ui, NOW_HINT);
-    let mut action = None;
-    ui.add_enabled_ui(nb.user.is_some(), |ui| {
-        let field_w = (ui.available_width() - 190.0).clamp(160.0, 360.0);
-        ui.checkbox(&mut draft.nightbot_now_command, NOW_COMMAND_TOGGLE);
-        if draft.nightbot_now_command {
-            labeled_row(ui, NOW_COMMAND_NAME, |ui| {
-                ui.add(egui::TextEdit::singleline(&mut draft.nightbot_now_name).id(egui::Id::unique("nb-now-name")).desired_width(120.0).char_limit(nc::MAX_COMMAND_NAME));
-            });
-            if let Err(e) = nc::validate_command_name(draft.nightbot_now_name.trim()) {
-                ui.label(egui::RichText::new(e).font(theme::font(12.0)).color(theme::error()));
-            }
-            labeled_row(ui, NOW_COMMAND_MESSAGE, |ui| {
-                ui.add(egui::TextEdit::singleline(&mut draft.nightbot_now_template).id(egui::Id::unique("nb-now-msg")).desired_width(field_w).char_limit(nc::MAX_TEMPLATE));
-            });
-            match nc::validate_template(&draft.nightbot_now_template) {
-                Err(e) => {
-                    ui.add(egui::Label::new(egui::RichText::new(e).font(theme::font(12.0)).color(theme::error())).wrap());
-                }
-                Ok(()) => hint(ui, format!("Marcadores: {}", nc::PLACEHOLDERS.join(" "))),
-            }
-            now_state_line(ui, &nb.now.command);
-            if matches!(nb.now.command, nc::NowState::Conflict(_)) && ui.button(NOW_ADOPT).clicked() {
-                action = Some(DialogAction::NightbotNowAdopt);
-            }
-        }
-        ui.checkbox(&mut draft.nightbot_announce, NOW_ANNOUNCE_TOGGLE);
-        if draft.nightbot_announce {
-            labeled_row(ui, NOW_ANNOUNCE_MESSAGE, |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut draft.nightbot_announce_template).id(egui::Id::unique("nb-now-ann")).desired_width(field_w).char_limit(nc::MAX_TEMPLATE),
-                );
-            });
-            if let Err(e) = nc::validate_template(&draft.nightbot_announce_template) {
-                ui.add(egui::Label::new(egui::RichText::new(e).font(theme::font(12.0)).color(theme::error())).wrap());
-            }
-            slider_row(ui, NOW_ANNOUNCE_GAP, |ui| {
-                widgets::slider(
-                    ui,
-                    egui::Slider::new(&mut draft.nightbot_announce_gap_secs, nc::MIN_ANNOUNCE_GAP_SECS..=nc::MAX_ANNOUNCE_GAP_SECS).step_by(10.0).show_value(false),
-                );
-                let g = draft.nightbot_announce_gap_secs;
-                if g < 60 { format!("{g} s") } else if g.is_multiple_of(60) { format!("{} min", g / 60) } else { format!("{}m{:02}", g / 60, g % 60) }
-            });
-            hint(ui, "Só anuncia depois de 10 s tocando; com trocas rápidas, vai só a última. O Nightbot aceita no máximo 1 mensagem a cada 5 s.");
-            now_state_line(ui, &nb.now.announce);
-        }
-        if draft.nightbot_now_command || draft.nightbot_announce {
-            ui.horizontal(|ui| {
-                let testing = nb.now.test.as_deref() == Some("Testando…");
-                if ui.add_enabled(!testing, egui::Button::new(NOW_TEST)).on_hover_text("Confere as permissões e o comando no Nightbot (sem alterar nada)").clicked() {
-                    action = Some(DialogAction::NightbotNowTest);
-                }
-                let reauth = egui::Button::new(NOW_REAUTH);
-                if ui.add_enabled(!nb.busy, reauth).on_hover_text("Abre a autorização do Nightbot no navegador pedindo as permissões dos recursos ligados").clicked() {
-                    action = Some(DialogAction::NightbotReauthorize {
-                        scopes: crate::nightbot::api::scopes_for(draft.nightbot_now_command, draft.nightbot_announce),
-                    });
-                }
-            });
-            if let Some(t) = &nb.now.test {
-                ui.add(egui::Label::new(egui::RichText::new(t).font(theme::font(12.0)).color(theme::text_dim())).wrap());
-            }
-            hint(ui, NOW_SCOPES_HINT);
-        }
-    });
-    action
-}
-
-fn nightbot_section(ui: &mut egui::Ui, draft: &mut Settings, nb: &mut NightbotPanel) -> Option<DialogAction> {
-    section(ui, "Nightbot Song Request");
-    let mut action = None;
-    match &nb.user {
-        Some(user) => {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(format!("Conectado como {user}")).color(theme::offline()));
-                let testing = matches!(nb.test, Some(crate::nightbot::ConnTest::Running));
-                if ui.add_enabled(!testing, egui::Button::new(NIGHTBOT_TEST)).on_hover_text("Confere o token atual na API do Nightbot e mostra o canal conectado").clicked() {
-                    action = Some(DialogAction::NightbotTest);
-                }
-                if ui.button(NIGHTBOT_DISCONNECT).clicked() {
-                    action = Some(DialogAction::NightbotDisconnect);
-                }
-            });
-            match &nb.test {
-                Some(crate::nightbot::ConnTest::Running) => {
-                    ui.horizontal(|ui| {
-                        ui.add(egui::Spinner::new().size(14.0));
-                        ui.label(egui::RichText::new("Testando a conexão…").font(theme::font(13.0)).color(theme::text_dim()));
-                    });
-                }
-                Some(crate::nightbot::ConnTest::Ok(channel)) => {
-                    ui.label(egui::RichText::new(format!("Conexão ok — canal {channel}")).font(theme::font_bold(13.0)).color(theme::offline()));
-                }
-                Some(crate::nightbot::ConnTest::Failed(e)) => {
-                    ui.add(egui::Label::new(egui::RichText::new(format!("Falhou: {e}")).font(theme::font(13.0)).color(theme::error())).wrap());
-                }
-                None => {}
-            }
-        }
-        None => {
-            hint(
-                ui,
-                "1) Em nightbot.tv/settings/connections, clique em \"New App\" e cole o Redirect URI abaixo (exatamente igual). \
-                 2) Abra o app, clique em \"New Secret\" e cole o Client ID e o Client Secret aqui. \
-                 3) \"Conectar Nightbot\" abre a autorização no seu navegador padrão, onde você já está logado na Twitch/YouTube.",
-            );
-            // Campo + "Colar" cabem na coluna mesmo em 900×560 (o campo encolhe, o botão não).
-            let field_w = (ui.available_width() - 190.0).clamp(160.0, 280.0);
-            let id_issue = credential_issue(NightbotField::ClientId, &draft.nightbot_client_id, "");
-            let secret_issue = credential_issue(NightbotField::ClientSecret, &nb.secret, &draft.nightbot_client_id);
-            let creds_ok = !id_issue.is_some_and(|i| i.0) && !secret_issue.is_some_and(|i| i.0);
-            egui::Grid::new("nightbot-app").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-                let paste = |ui: &mut egui::Ui, field: NightbotField| {
-                    let r = ui.add(egui::Button::new(egui::RichText::new(NIGHTBOT_PASTE).font(theme::font(12.0))).small());
-                    let name = format!("{NIGHTBOT_PASTE} {}", field.label());
-                    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
-                    r.on_hover_text("Cola o texto copiado em outro programa (Ctrl+V também funciona)").clicked().then_some(DialogAction::NightbotPaste(field))
-                };
-                let l = ui.label("Client ID").id;
-                // Ids explícitos e únicos: com ids automáticos o estado de um campo
-                // (cursor, colar) podia cair em outro e a Redirect URI aparecia no Client ID.
-                let id = egui::Id::unique(NIGHTBOT_CLIENT_ID_FIELD);
-                // Campo + "Colar" na mesma célula (a última coluna do Grid recebe a largura
-                // toda; uma coluna do meio herdaria a do frame anterior, 40 px no início).
-                // `with_layout` e não `horizontal`: este força a altura mínima de interação
-                // e descia o campo 5,5 px em relação ao rótulo.
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut draft.nightbot_client_id).id(id).desired_width(field_w).char_limit(CLIENT_ID_MAX)).labelled_by(l);
-                    if let Some(a) = paste(ui, NightbotField::ClientId) {
-                        action = Some(a);
-                    }
-                });
-                ui.end_row();
-                let l = ui.label("Client Secret").id;
-                let id = egui::Id::unique(NIGHTBOT_SECRET_FIELD);
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut nb.secret).id(id).password(true).desired_width(field_w).char_limit(CLIENT_SECRET_MAX)).labelled_by(l);
-                    // O histórico de desfazer do egui guarda o texto sem máscara: zera a cada frame.
-                    if let Some(mut st) = egui::text_edit::TextEditState::load(ui.ctx(), id) {
-                        st.clear_undoer();
-                        st.store(ui.ctx(), id);
-                    }
-                    if let Some(a) = paste(ui, NightbotField::ClientSecret) {
-                        action = Some(a);
-                    }
-                });
-                ui.end_row();
-                // Validação imediata (URL colada por engano, espaços, Secret = ID).
-                for (field, issue) in [
-                    (NightbotField::ClientId, id_issue),
-                    (NightbotField::ClientSecret, secret_issue),
-                ] {
-                    if let Some((blocking, msg)) = issue {
-                        ui.label("");
-                        let color = if blocking { theme::error() } else { theme::text_dim() };
-                        ui.add(egui::Label::new(egui::RichText::new(format!("{}: {msg}", field.label())).font(theme::font(12.0)).color(color)).wrap());
-                        ui.end_row();
-                    }
-                }
-                let l = ui.label("Redirect URI").id;
-                let id = egui::Id::unique(NIGHTBOT_REDIRECT_FIELD);
-                ui.add(egui::TextEdit::singleline(&mut draft.nightbot_redirect).id(id).desired_width(field_w).char_limit(300)).labelled_by(l);
-                ui.end_row();
-            });
-            let redirect_error = crate::nightbot::oauth::validate_redirect(&draft.nightbot_redirect).err();
-            ui.horizontal(|ui| {
-                if ui.add(egui::Button::new(egui::RichText::new(NIGHTBOT_COPY_REDIRECT).strong())).clicked() {
-                    action = Some(DialogAction::CopyNightbotRedirect(draft.nightbot_redirect.trim().to_owned()));
-                }
-                if draft.nightbot_redirect.trim() != crate::models::NIGHTBOT_REDIRECT && ui.button("Usar o padrão").clicked() {
-                    draft.nightbot_redirect = crate::models::NIGHTBOT_REDIRECT.into();
-                }
-            });
-            if let Some(e) = &redirect_error {
-                ui.add(egui::Label::new(egui::RichText::new(e.to_string()).font(theme::font(12.0)).color(theme::error())).wrap());
-            }
-            ui.horizontal(|ui| {
-                if nb.busy {
-                    ui.add(egui::Spinner::new().size(16.0));
-                    ui.label(egui::RichText::new("Autorize no navegador que abriu…").font(theme::font(13.0)).color(theme::text_dim()));
-                    if ui.button(NIGHTBOT_CANCEL).clicked() {
-                        action = Some(DialogAction::NightbotCancel);
-                    }
-                } else {
-                    let ready = !draft.nightbot_client_id.trim().is_empty() && !nb.secret.trim().is_empty() && redirect_error.is_none() && creds_ok;
-                    if ui.add_enabled(ready, egui::Button::new(NIGHTBOT_CONNECT)).clicked() {
-                        action = Some(DialogAction::NightbotConnect {
-                            client_id: draft.nightbot_client_id.trim().to_owned(),
-                            client_secret: nb.secret.trim().to_owned(),
-                            redirect: draft.nightbot_redirect.trim().to_owned(),
-                            scopes: crate::nightbot::api::scopes_for(draft.nightbot_now_command, draft.nightbot_announce),
-                        });
-                    }
-                    if ui.button(NIGHTBOT_CREATE_APP).clicked() {
-                        action = Some(DialogAction::OpenNightbotApps);
-                    }
-                }
-            });
-        }
-    }
-    if let Some(e) = &nb.error {
-        ui.add(egui::Label::new(egui::RichText::new(e).font(theme::font(12.0)).color(theme::error())).wrap());
-    }
-    ui.add_enabled_ui(nb.user.is_some(), |ui| {
-        labeled_row(ui, "Consultar a fila a cada", |ui| {
-            widgets::slider(ui, egui::Slider::new(&mut draft.nightbot_poll_secs, 5..=30).show_value(false));
-            slider_value(ui, format!("{:>2} s", draft.nightbot_poll_secs));
-        });
-        labeled_row(ui, "Sem pedidos", |ui| {
-            let label = |f: NightbotFallback| match f {
-                NightbotFallback::Radio => "continuar a fila/rádio do YouTube Music",
-                NightbotFallback::Playlist => "tocar a playlist reserva do Nightbot",
-            };
-            egui::ComboBox::from_id_salt("nightbot-fallback").selected_text(label(draft.nightbot_fallback)).show_ui(ui, |ui| {
-                for f in [NightbotFallback::Radio, NightbotFallback::Playlist] {
-                    ui.selectable_value(&mut draft.nightbot_fallback, f, label(f));
-                }
-            });
-        });
-        labeled_row(ui, "Pular pedidos com mais de", |ui| {
-            ui.add(egui::DragValue::new(&mut draft.nightbot_max_minutes).range(0..=MAX_REQUEST_MINUTES).suffix(" min"));
-        });
-        hint(ui, "0 = sem limite. Vale para os pedidos do chat (pulados também no Nightbot) e para o pool.");
-        ui.checkbox(&mut draft.nightbot_pool, POOL_TOGGLE);
-        hint(ui, format!("{} (pedidos que tocaram até o fim; pulados não entram)", pool_count_label(nb.pool)));
-        if nb.pool > 0 {
-            let (text, fill, color) = if nb.confirm_clear {
-                (format!("Apagar {} do pool", nb.pool), theme::danger(), theme::on_dark())
-            } else {
-                (POOL_CLEAR.to_owned(), theme::surface(), theme::text())
-            };
-            let btn = egui::Button::new(egui::RichText::new(text).font(theme::font(13.0)).color(color)).fill(fill);
-            if ui.add(btn).clicked() {
-                if nb.confirm_clear {
-                    nb.confirm_clear = false;
-                    action = Some(DialogAction::NightbotPoolClear);
-                } else {
-                    nb.confirm_clear = true;
-                }
-            }
-        }
-    });
-    action
-}
-
-/// v1.7: moderação dos pedidos (cooldown, anti-repetição e blacklist).
-fn moderation_section(ui: &mut egui::Ui, draft: &mut Settings, nb: &NightbotPanel) -> Option<DialogAction> {
-    section(ui, "Moderação de pedidos");
-    let mut action = None;
-    ui.add_enabled_ui(nb.user.is_some(), |ui| {
-        labeled_row(ui, COOLDOWN_LABEL, |ui| {
-            ui.add(egui::DragValue::new(&mut draft.nightbot_user_cooldown_min).range(0..=MAX_USER_COOLDOWN_MINUTES).suffix(" min"));
-        });
-        labeled_row(ui, REPEAT_LABEL, |ui| {
-            ui.add(egui::DragValue::new(&mut draft.nightbot_repeat_min).range(0..=MAX_REPEAT_MINUTES).suffix(" min"));
-        });
-        hint(
-            ui,
-            "0 = desligado. Pedido recusado sai do Nightbot e aparece na tela Song Request com o motivo; o dono do canal fica fora dessas duas regras.",
-        );
-    });
-    let n = nb.blocked.len();
-    ui.label(egui::RichText::new(match n {
-        0 => "Nada bloqueado".to_owned(),
-        1 => "1 bloqueio".to_owned(),
-        n => format!("{n} bloqueios"),
-    }).font(theme::font_bold(13.0)));
-    if n == 0 {
-        hint(ui, "Use \"Pular e bloquear\" na tela Song Request para bloquear uma música ou o artista/canal dela (vale para todos, inclusive o pool).");
-    } else {
-        egui::ScrollArea::vertical().id_salt("nightbot-blocked").max_height(150.0).show(ui, |ui| {
-            for e in &nb.blocked {
-                ui.horizontal(|ui| {
-                    let kind = match e.kind {
-                        BlockKind::Video => "Música",
-                        BlockKind::Artist => "Artista",
-                    };
-                    let r = ui.add(egui::Button::new(egui::RichText::new(NIGHTBOT_UNBLOCK).font(theme::font(12.0))).small());
-                    let name = format!("{NIGHTBOT_UNBLOCK} {}", e.label);
-                    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
-                    if r.clicked() {
-                        action = Some(DialogAction::NightbotUnblock { kind: e.kind, value: e.value.clone() });
-                    }
-                    ui.label(egui::RichText::new(kind).font(theme::font(12.0)).color(theme::text_dim()));
-                    ui.add(egui::Label::new(egui::RichText::new(&e.label).font(theme::font(13.0))).truncate());
-                });
-            }
-        });
-    }
-    action
-}
-
-/// Arquivos do OBS e o servidor local do overlay (v1.7, desligado por padrão).
-fn obs_section(ui: &mut egui::Ui, draft: &mut Settings) -> Option<DialogAction> {
-    let mut action = None;
-    section(ui, "OBS");
-    ui.checkbox(&mut draft.now_playing_file, "Gravar a faixa atual em now_playing.txt (overlays do OBS)");
-    hint(ui, "%APPDATA%\\ytmusic-rs\\now_playing.txt: \"Música - Artista (Pedido por @usuario)\". Feche o player do Nightbot no navegador para não tocar em dobro.");
-    ui.checkbox(&mut draft.obs_files, "Também gravar now_playing.json e now_playing_cover.jpg");
-    hint(ui, "Na mesma pasta, sem abrir porta: título, artista, duração, @usuario, origem (chat/pool) e estado (playing/paused), mais a capa.");
-    ui.add_space(6.0);
-    ui.checkbox(&mut draft.obs_server, OBS_SERVER_TOGGLE);
-    ui.add_enabled_ui(draft.obs_server, |ui| {
-        labeled_row(ui, OBS_PORT, |ui| {
-            ui.add(egui::DragValue::new(&mut draft.obs_server_port).range(1024..=65535).speed(1.0));
-        });
-    });
-    use crate::ext::obs_server::ServerState;
-    let port = draft.obs_server_port;
-    match (draft.obs_server, crate::ext::obs_server::state()) {
-        (true, ServerState::Running(p)) if p == port => {
-            ui.label(egui::RichText::new(format!("No ar em 127.0.0.1:{p} (só este computador)")).font(theme::font(13.0)).color(theme::offline()));
-        }
-        (true, ServerState::Failed(p, e)) if p == port => {
-            ui.add(egui::Label::new(egui::RichText::new(format!("Não foi possível abrir: {e}")).font(theme::font(13.0)).color(theme::error())).wrap());
-        }
-        (true, _) => hint(ui, "Salve para ligar o servidor."),
-        (false, ServerState::Running(_)) => hint(ui, "Salve para desligar o servidor."),
-        (false, _) => hint(ui, "Desligado: nenhuma porta aberta."),
-    }
-    if draft.obs_server {
-        for (name, url) in crate::ext::obs_server::overlay_urls(port) {
-            ui.horizontal(|ui| {
-                let r = ui.add(egui::Button::new(egui::RichText::new(OBS_COPY).font(theme::font(12.0))).small());
-                let label = format!("{OBS_COPY} URL {name}");
-                r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
-                if r.clicked() {
-                    action = Some(DialogAction::CopyObsUrl(url.clone()));
-                }
-                ui.label(egui::RichText::new(name).font(theme::font_bold(13.0)));
-                ui.add(egui::Label::new(egui::RichText::new(&url).font(theme::font(12.0)).color(theme::text_dim())).truncate());
-            });
-        }
-        hint(
-            ui,
-            "No OBS: Fontes › + › Navegador, cole a URL (cartão 600 × 200, barra 1280 × 80). Acrescente &tema=claro para o fundo claro, \
-             &autohide=5 para sumir 5 s depois de pausar e &cores=capa para usar as cores da capa. \
-             Só leitura em 127.0.0.1: capa, título, artista, progresso e quem pediu — nada da conta nem dos tokens.",
-        );
-    }
-    action
-}
-
-/// v1.7: assistente do áudio separado para o VOD da Twitch (música fora da faixa do VOD).
-fn vod_section(ui: &mut egui::Ui, draft: &mut Settings, system: &SystemPanel) -> Option<DialogAction> {
-    let mut action = None;
-    section(ui, "Áudio separado para o VOD (Twitch)");
-    let current = if draft.audio_device.is_empty() { DEFAULT_DEVICE } else { draft.audio_device.as_str() };
-    let cable = virtual_cable_kind(&draft.audio_device);
-    let line = match cable {
-        Some(kind) => format!("Saída atual: {current} ({kind}) — pronta para separar a música"),
-        None => format!("Saída atual: {current}"),
-    };
-    let color = if cable.is_some() { theme::offline() } else { theme::text() };
-    ui.add(egui::Label::new(egui::RichText::new(line).font(theme::font(13.0)).color(color)).wrap());
-    hint(
-        ui,
-        "1) Instale um cabo virtual (VB-Audio Virtual Cable, Voicemeeter ou SteelSeries Sonar). \
-         2) Escolha o cabo como saída do ytmusic-rs aqui (ou em Áudio & Equalizador). \
-         3) No OBS, adicione \"Captura de entrada de áudio\" com o cabo; em Propriedades avançadas de áudio, marque essa fonte só nas faixas da live e desmarque a faixa do VOD (Twitch VOD Track). \
-         4) Para ouvir, ative \"Monitorar e reproduzir\" nessa fonte.",
-    );
-    let cables: Vec<&String> = system.devices.iter().filter(|d| virtual_cable_kind(d).is_some() && **d != draft.audio_device).collect();
-    if cables.is_empty() && cable.is_none() {
-        hint(ui, "Nenhum cabo virtual encontrado entre as saídas do Windows.");
-    }
-    ui.horizontal_wrapped(|ui| {
-        for d in cables {
-            if ui.button(format!("Usar {d}")).clicked() {
-                draft.audio_device = d.clone();
-                action = Some(DialogAction::PreviewDevice(d.clone()));
-            }
-        }
-        if cable.is_some() && ui.button(format!("Voltar para {DEFAULT_DEVICE}")).clicked() {
-            draft.audio_device.clear();
-            action = Some(DialogAction::PreviewDevice(String::new()));
-        }
-    });
-    action
-}
-
-/// Versão do yt-dlp + botão de atualização com retorno na própria tela.
-fn ytdlp_section(ui: &mut egui::Ui, st: &YtdlpPanel) -> bool {
-    section(ui, "Extração de áudio (yt-dlp)");
-    let mut clicked = false;
-    match &st.path {
-        None => hint(ui, "yt-dlp não encontrado: coloque o yt-dlp.exe na pasta bin ao lado do ytmusic-rs.exe."),
-        Some(path) => {
-            let version = st.version.as_deref().unwrap_or("consultando…");
-            let origin = st.origin.as_deref().map(|o| format!(" — {o}")).unwrap_or_default();
-            ui.label(egui::RichText::new(format!("Versão {version}{origin}")).font(theme::font(13.0)));
-            hint(ui, path);
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if st.updating {
-                    ui.add(egui::Spinner::new().size(16.0));
-                    ui.label(egui::RichText::new("Atualizando o yt-dlp…").font(theme::font(13.0)).color(theme::text_dim()));
-                } else if ui.button(UPDATE_YTDLP).on_hover_text("O YouTube muda o player com frequência: atualize se as músicas pararem de tocar.").clicked() {
-                    clicked = true;
-                }
-            });
-            if let Some((ok, msg)) = &st.result {
-                let color = if *ok { theme::offline() } else { theme::error() };
-                ui.add(egui::Label::new(egui::RichText::new(msg).font(theme::font(12.0)).color(color)).wrap());
-            }
-        }
-    }
-    clicked
 }
 
 fn header(ui: &mut egui::Ui, title: &str) {
@@ -2279,7 +1046,7 @@ pub fn show(ctx: &egui::Context, dialog: &mut Dialog, playlists: &[(String, Stri
                 }
             }
             Dialog::Settings { draft, storage, ytdlp, nightbot, themes, system, about, tab } => {
-                action = settings_form(ui, draft, storage, ytdlp, nightbot, themes, system, about, tab)
+                action = super::settings::settings_form(ui, draft, storage, ytdlp, nightbot, themes, system, about, tab)
             }
             Dialog::Close { remember } => {
                 header(ui, CLOSE_TITLE);

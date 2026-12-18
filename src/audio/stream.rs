@@ -228,6 +228,12 @@ impl StreamFile {
         self.keep
     }
 
+    /// v2.1.2: extensão de um arquivo do disco, para a sondagem do formato; vazia num
+    /// download (pode ser M4A ou WebM: quem decide é o conteúdo). Ia sempre `m4a`.
+    pub fn extension(&self) -> &str {
+        self.path.extension().and_then(|e| e.to_str()).filter(|_| self.keep).unwrap_or("")
+    }
+
     /// Erro do download (HTTP 403, conexão perdida...), se houve.
     pub fn download_error(&self) -> Option<String> {
         self.st.lock().unwrap().error.clone()
@@ -392,7 +398,9 @@ async fn download(http: reqwest::Client, mut url: String, file: File, weak: Weak
         }
         // A outra URL chegou enquanto o começo vinha pela limitada.
         if let Some(Ok(new)) = renewal.ready().await {
-            if same_file(&url, &new) {
+            // v2.1.2: a mesma de volta continua limitada; pedir os 10 MB de novo era um 403
+            // certo (uma ida e volta) a cada busca.
+            if new != url && same_file(&url, &new) {
                 (url, chunk) = (new, RANGE_CHUNK);
             }
         }

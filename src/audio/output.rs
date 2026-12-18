@@ -290,6 +290,8 @@ impl Ramp {
     }
 }
 
+/// Rampa do volume/pausa e da normalização entre duas faixas sem lacuna.
+const GAIN_RAMP_SECS: f32 = 0.012;
 /// v2.0: duração do fade-out do áudio que é cortado (seek, troca manual, Stop).
 const DECLICK_SECS: f32 = 0.008;
 /// v2.0: rampa do balanço/mono (arrastar o controle não estala).
@@ -317,8 +319,14 @@ struct Consumer {
 
     gain: f32,
     gain_step: f32,
-    /// Normalização da faixa que está saindo agora (vem em cada bloco).
+    /// Normalização da faixa, aplicada na **entrada**: cada amostra leva o ganho da faixa
+    /// dela pelo WSOLA e pelo reamostrador. Até a v2.1.1 ele entrava no ganho da saída, que
+    /// ainda rampava por ~12 ms enquanto a mistura do crossfade já contava com o novo: um
+    /// degrau em toda troca entre faixas de ganhos diferentes.
     track_gain: f32,
+    track_ramp: Ramp,
+    /// Geração do bloco anterior (bloco de outra = ganho novo na hora: nada a suavizar).
+    track_gen: u64,
     pending_right: Option<f32>,
 
     eq: Equalizer,
@@ -389,8 +397,10 @@ impl Consumer {
             resampler: Hermite::new(),
             beat_frames: 0,
             gain: 0.0,
-            gain_step: 1.0 / (rate * 0.012), // fade de ~12 ms
+            gain_step: 1.0 / (rate * GAIN_RAMP_SECS),
             track_gain: 1.0,
+            track_ramp: Ramp { cur: 1.0 },
+            track_gen: u64::MAX,
             pending_right: None,
             eq: Equalizer::default(),
             eq_gen: u64::MAX,
@@ -481,7 +491,8 @@ impl Consumer {
                             self.shared.pos_frames.store(pos, Release);
                         }
                     }
-                    return Some([l, r]);
+                    let g = self.track_ramp.toward(self.track_gain, 1.0 / (self.in_rate as f32 * GAIN_RAMP_SECS));
+                    return Some([l * g, r * g]);
                 }
                 self.chunk = None;
                 if stale {
@@ -523,6 +534,10 @@ impl Consumer {
                     }
                     self.in_rate = c.rate.max(1);
                     self.track_gain = c.gain;
+                    if c.mixed || c.gen != self.track_gen {
+                        self.track_ramp.cur = c.gain;
+                    }
+                    self.track_gen = c.gen;
                     self.idx = 0;
                     self.frames_in_chunk = 0;
                     self.frames_since_pos = 0;
@@ -651,8 +666,7 @@ impl Consumer {
             self.shared.out_beat.fetch_add(1, Relaxed);
         }
         let paused = self.shared.paused.load(Relaxed);
-        // A rampa de ganho também suaviza a troca de normalização entre faixas.
-        let target = if paused { 0.0 } else { self.shared.volume() * self.track_gain };
+        let target = if paused { 0.0 } else { self.shared.volume() };
         if self.gain < target {
             self.gain = (self.gain + self.gain_step).min(target);
         } else if self.gain > target {
@@ -692,13 +706,13 @@ impl Consumer {
         }
     }
 
-    /// EQ → visualizador → mono/balanço → volume × normalização × Modo Falar ×
-    /// fade do timer → limitador.
+    /// EQ → visualizador → mono/balanço → volume × Modo Falar × fade do timer →
+    /// limitador (a normalização já veio nas amostras, [`Self::pull_input`]).
     #[inline]
     fn finish(&mut self, f: [f32; 2], extra: f32) -> [f32; 2] {
         let [mut l, mut r] = self.eq.process(f);
         if self.viz_on {
-            self.shared.viz.write(self.viz_idx, (l + r) * 0.5 * self.track_gain);
+            self.shared.viz.write(self.viz_idx, (l + r) * 0.5);
             self.viz_idx = self.viz_idx.wrapping_add(1);
         }
         let mono = self.mono.toward(self.mono_target, self.chan_step);
@@ -784,7 +798,7 @@ mod tests {
         let (ev, _evr) = tokio::sync::mpsc::unbounded_channel();
         let mut c = Consumer::new(rx, shared.clone(), ev, 48_000);
         let data: Vec<f32> = (0..8192).map(|i| if i % 3 == 0 { 1.0 } else { -1.0 }).collect();
-        tx.send(Chunk { gen: 0, track: 1, rate: 44_100, channels: 2, start_frame: 0, dur_ms: 0, end: false, gain: 1.585, data }).unwrap();
+        tx.send(Chunk { gen: 0, track: 1, rate: 44_100, channels: 2, start_frame: 0, dur_ms: 0, end: false, gain: 1.585, mixed: false, data }).unwrap();
         let out: Vec<f32> = (&mut c).take(6000).collect();
         assert!(c.eq.is_active(), "configuração lida pelo callback");
         assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.0), "limitador segura o reforço do EQ");
@@ -884,7 +898,7 @@ mod tests {
         let (tx, rx) = crossbeam_channel::bounded(8);
         let (ev, _evr) = tokio::sync::mpsc::unbounded_channel();
         let c = super::Consumer::new(rx, shared.clone(), ev, 48_000);
-        tx.send(Chunk { gen: 0, track: 1, rate: 48_000, channels: 2, start_frame: 0, dur_ms: 0, end: false, gain: 1.0, data: vec![level; 768_000] })
+        tx.send(Chunk { gen: 0, track: 1, rate: 48_000, channels: 2, start_frame: 0, dur_ms: 0, end: false, gain: 1.0, mixed: false, data: vec![level; 768_000] })
             .unwrap();
         (c, shared, tx)
     }
@@ -902,7 +916,7 @@ mod tests {
         let c = super::Consumer::new(rx, shared.clone(), ev, 48_000);
         let data: Vec<f32> =
             (0..48_000 * 10).flat_map(|i| { let v = (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin() * 0.5; [v, v] }).collect();
-        tx.send(Chunk { gen: 0, track: 1, rate: 48_000, channels: 2, start_frame: 0, dur_ms: 0, end: false, gain: 1.0, data }).unwrap();
+        tx.send(Chunk { gen: 0, track: 1, rate: 48_000, channels: 2, start_frame: 0, dur_ms: 0, end: false, gain: 1.0, mixed: false, data }).unwrap();
         (c, shared, tx)
     }
 
@@ -912,6 +926,81 @@ mod tests {
 
     fn max_step(out: &[[f32; 2]]) -> f32 {
         out.windows(2).map(|w| (w[1][0] - w[0][0]).abs().max((w[1][1] - w[0][1]).abs())).fold(0.0, f32::max)
+    }
+
+    /// WAV de 16 bits, estéreo, 48 kHz, com o mesmo valor em todas as amostras.
+    fn flat_wav(name: &str, level: f32, secs: f32) -> std::path::PathBuf {
+        let n = (48_000.0 * secs) as u32;
+        let mut w = b"RIFF".to_vec();
+        w.extend_from_slice(&(36 + n * 4).to_le_bytes());
+        w.extend_from_slice(b"WAVEfmt ");
+        for v in [16u32, 2 << 16 | 1, 48_000, 48_000 * 4, 16 << 16 | 4] {
+            w.extend_from_slice(&v.to_le_bytes());
+        }
+        w.extend_from_slice(b"data");
+        w.extend_from_slice(&(n * 4).to_le_bytes());
+        let v = ((level * 32_767.0) as i16).to_le_bytes();
+        (0..n * 2).for_each(|_| w.extend_from_slice(&v));
+        let p = std::env::temp_dir().join(format!("ytm-{name}-{}.wav", std::process::id()));
+        std::fs::write(&p, w).unwrap();
+        p
+    }
+
+    /// Duas faixas de nível constante com ganhos de normalização diferentes, pelo
+    /// decodificador de verdade (crossfade de 800 ms) e pelo `Consumer` da saída.
+    fn crossfade_output(tag: &str, gains: [f32; 2], speed: f32) -> Vec<f32> {
+        use super::super::decoder::{spawn, DecoderCmd, DecoderCtx};
+        use super::super::engine::{MediaSource, Shared};
+        use std::sync::atomic::Ordering::*;
+        use std::time::Duration;
+        let files = [flat_wav(&format!("{tag}-a"), 0.5, 2.0), flat_wav(&format!("{tag}-b"), 0.5, 2.0)];
+        let shared = std::sync::Arc::new(Shared::for_tests());
+        shared.volume_bits.store(1.0f32.to_bits(), Relaxed);
+        shared.speed_bits.store(speed.to_bits(), Relaxed);
+        shared.set_state(super::PlaybackState::Playing);
+        let (cmd, cmd_rx) = crossbeam_channel::unbounded();
+        let (chunk_tx, chunk_rx) = crossbeam_channel::bounded(512);
+        let (ev, _evr) = tokio::sync::mpsc::unbounded_channel();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let load = |id: usize| MediaSource::File(files[id].clone());
+        cmd.send(DecoderCmd::Load { id: 1, src: load(0), gen: 0, epoch: 0, duration_hint: None, gain: gains[0] }).unwrap();
+        cmd.send(DecoderCmd::Preload { id: 2, src: load(1), epoch: 0, duration_hint: None, gain: gains[1], crossfade: Duration::from_millis(800) }).unwrap();
+        let ctx = DecoderCtx { cmd_rx, chunk_tx, shared: shared.clone(), events: ev.clone(), rt: rt.handle().clone(), http: reqwest::Client::new(), tmp_dir: std::env::temp_dir() };
+        spawn(ctx);
+        // Espera o decodificador terminar as duas faixas: a saída nunca fica sem dados.
+        let t0 = std::time::Instant::now();
+        let mut seen = 0;
+        loop {
+            std::thread::sleep(Duration::from_millis(60));
+            if seen > 0 && chunk_rx.len() == seen {
+                break;
+            }
+            seen = chunk_rx.len();
+            assert!(t0.elapsed() < Duration::from_secs(10), "o decodificador não terminou");
+        }
+        let mut c = super::Consumer::new(chunk_rx, shared, ev, 48_000);
+        // 2 s + 2 s − 0,8 s de transição, sem o último trecho.
+        let out = frames(&mut c, (3.1 / speed * 48_000.0) as usize).iter().map(|f| f[0]).collect();
+        files.iter().for_each(|f| drop(std::fs::remove_file(f)));
+        out
+    }
+
+    /// v2.1.2: crossfade entre faixas com ganhos de normalização diferentes é contínuo.
+    /// A mistura compensava o ganho da que sai supondo que o da nova valia na hora, mas a
+    /// saída ainda rampava de um para o outro por ~12 ms: queda (ou pico) súbita na troca.
+    #[test]
+    fn v212_crossfade_with_different_gains_has_no_step() {
+        for (gains, speed) in [([0.3, 1.0], 1.0), ([1.0, 0.3], 1.0), ([0.3, 1.5], 1.0), ([0.3, 1.0], 1.5), ([1.0, 0.3], 0.75)] {
+            let tag = format!("xf-{}-{}-{}", gains[0], gains[1], speed);
+            let out = crossfade_output(&tag, gains, speed);
+            let after_start = &out[4_800..];
+            let (at, step) = after_start.windows(2).map(|w| (w[1] - w[0]).abs()).enumerate().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+            assert!(step < 0.002, "{gains:?} a {speed}×: degrau de {step:.4} em {:.3} s", (4_800 + at) as f32 / 48_000.0);
+            assert!((out[9_600] - 0.5 * gains[0]).abs() < 0.01 && (out.last().unwrap() - 0.5 * gains[1]).abs() < 0.01, "níveis de antes e depois");
+            // Potência constante: nunca abaixo da mais baixa nem acima da soma das curvas.
+            let (lo, hi) = (gains[0].min(gains[1]) * 0.5, (gains[0].powi(2) + gains[1].powi(2)).sqrt() * 0.5);
+            assert!(after_start.iter().all(|v| *v > lo - 0.01 && *v < hi.max(0.5 * gains[1]) + 0.01), "{gains:?}: fora da curva");
+        }
     }
 
     /// v2.0: seek/troca/Stop não cortam o áudio a seco. O bloco cortado sai em
@@ -927,7 +1016,7 @@ mod tests {
         // Seek: geração nova + bloco do ponto novo.
         let gen = shared.gen.fetch_add(1, AcqRel) + 1;
         shared.pos_frames.store(480_000, Release);
-        tx.send(Chunk { gen, track: 1, rate: 48_000, channels: 2, start_frame: 480_000, dur_ms: 0, end: false, gain: 1.0, data: vec![-0.5; 96_000] })
+        tx.send(Chunk { gen, track: 1, rate: 48_000, channels: 2, start_frame: 480_000, dur_ms: 0, end: false, gain: 1.0, mixed: false, data: vec![-0.5; 96_000] })
             .unwrap();
         let mut out = vec![warm[1999]];
         out.extend(frames(&mut c, 2400));
@@ -947,7 +1036,7 @@ mod tests {
         shared.paused.store(true, Relaxed);
         frames(&mut c, 2000);
         let gen = shared.gen.fetch_add(1, AcqRel) + 1;
-        tx.send(Chunk { gen, track: 1, rate: 48_000, channels: 2, start_frame: 480_000, dur_ms: 0, end: false, gain: 1.0, data: vec![-0.5; 96_000] })
+        tx.send(Chunk { gen, track: 1, rate: 48_000, channels: 2, start_frame: 480_000, dur_ms: 0, end: false, gain: 1.0, mixed: false, data: vec![-0.5; 96_000] })
             .unwrap();
         frames(&mut c, 500);
         shared.paused.store(false, Relaxed);
@@ -972,7 +1061,7 @@ mod tests {
         let warm = frames(&mut c, 9600);
         assert!((warm[9599][0] - 0.5).abs() < 0.02, "DC passa pelo WSOLA: {:?}", warm[9599]);
         let gen = shared.gen.fetch_add(1, AcqRel) + 1;
-        tx.send(Chunk { gen, track: 1, rate: 48_000, channels: 2, start_frame: 480_000, dur_ms: 0, end: false, gain: 1.0, data: vec![-0.5; 96_000] })
+        tx.send(Chunk { gen, track: 1, rate: 48_000, channels: 2, start_frame: 480_000, dur_ms: 0, end: false, gain: 1.0, mixed: false, data: vec![-0.5; 96_000] })
             .unwrap();
         let out = frames(&mut c, 9600);
         let cut = (48_000.0 * super::DECLICK_SECS) as usize + 2;
@@ -1003,7 +1092,7 @@ mod tests {
             let (ev, _evr) = tokio::sync::mpsc::unbounded_channel();
             let c = super::Consumer::new(rx, shared.clone(), ev, 48_000);
             let data: Vec<f32> = (0..96_000).map(|i| if i % 2 == 0 { 0.6 } else { 0.0 }).collect();
-            tx.send(Chunk { gen: 0, track: 1, rate: 48_000, channels: 2, start_frame: 0, dur_ms: 0, end: false, gain: 1.0, data }).unwrap();
+            tx.send(Chunk { gen: 0, track: 1, rate: 48_000, channels: 2, start_frame: 0, dur_ms: 0, end: false, gain: 1.0, mixed: false, data }).unwrap();
             (c, shared, tx)
         };
         let before = frames(&mut c, 2000);
@@ -1075,7 +1164,7 @@ mod tests {
             let mut c = super::Consumer::new(rx, shared.clone(), ev, 48_000);
             let data: Vec<f32> =
                 (0..48_000 * 4).flat_map(|i| { let v = (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin() * 0.5; [v, v] }).collect();
-            tx.send(Chunk { gen: 0, track: 1, rate: 48_000, channels: 2, start_frame: 0, dur_ms: 0, end: false, gain: 1.0, data }).unwrap();
+            tx.send(Chunk { gen: 0, track: 1, rate: 48_000, channels: 2, start_frame: 0, dur_ms: 0, end: false, gain: 1.0, mixed: false, data }).unwrap();
             let out = frames(&mut c, 48_000);
             let s = &out[12_000..44_000];
             let ups = s.windows(2).filter(|w| w[0][0] <= 0.0 && w[1][0] > 0.0).count();
@@ -1152,8 +1241,8 @@ mod tests {
             (from..from + n).flat_map(|i| { let v = (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin() * 0.5; [v, v] }).collect()
         };
         // Faixa 1 (0,5 s) e faixa 2 (4 s) em sequência gapless, fase contínua.
-        tx.send(Chunk { gen: 0, track: 1, rate: 48_000, channels: 2, start_frame: 0, dur_ms: 0, end: false, gain: 1.0, data: sine(0, 24_000) }).unwrap();
-        tx.send(Chunk { gen: 0, track: 2, rate: 48_000, channels: 2, start_frame: 0, dur_ms: 0, end: false, gain: 1.0, data: sine(24_000, 192_000) }).unwrap();
+        tx.send(Chunk { gen: 0, track: 1, rate: 48_000, channels: 2, start_frame: 0, dur_ms: 0, end: false, gain: 1.0, mixed: false, data: sine(0, 24_000) }).unwrap();
+        tx.send(Chunk { gen: 0, track: 2, rate: 48_000, channels: 2, start_frame: 0, dur_ms: 0, end: false, gain: 1.0, mixed: false, data: sine(24_000, 192_000) }).unwrap();
         let natural = 2.0 * std::f32::consts::PI * 440.0 / 48_000.0 * 0.5;
         let mut out = frames(&mut c, 24_000);
         assert!(max_step(&out[1_000..]) < natural * 1.5, "troca gapless sem degrau: {}", max_step(&out[1_000..]));
@@ -1201,8 +1290,8 @@ mod tests {
         let (tx, rx) = crossbeam_channel::bounded(8);
         let (ev, _evr) = tokio::sync::mpsc::unbounded_channel();
         let mut c = super::Consumer::new(rx, shared.clone(), ev, 48_000);
-        tx.send(Chunk { gen: 0, track: 1, rate: 48_000, channels: 2, start_frame: 0, dur_ms: 0, end: false, gain: 1.0, data: vec![0.5; 96_000] }).unwrap();
-        tx.send(Chunk { gen: 0, track: 1, rate: 48_000, channels: 2, start_frame: 48_000, dur_ms: 0, end: true, gain: 1.0, data: Vec::new() }).unwrap();
+        tx.send(Chunk { gen: 0, track: 1, rate: 48_000, channels: 2, start_frame: 0, dur_ms: 0, end: false, gain: 1.0, mixed: false, data: vec![0.5; 96_000] }).unwrap();
+        tx.send(Chunk { gen: 0, track: 1, rate: 48_000, channels: 2, start_frame: 48_000, dur_ms: 0, end: true, gain: 1.0, mixed: false, data: Vec::new() }).unwrap();
         let out = frames(&mut c, 48_000);
         let audible = out.iter().filter(|f| f[0] > 0.25).count();
         assert!(audible.abs_diff(32_000) < 400, "1 s a 1,5× = ~0,667 s de saída: {audible} frames");
@@ -1241,7 +1330,7 @@ mod tests {
             let (ev, _evr) = tokio::sync::mpsc::unbounded_channel();
             let mut c = Consumer::new(rx, shared.clone(), ev, 48_000);
             let data: Vec<f32> = (0..96_000).map(|i| ((i / 2) as f32 * 0.05).sin() * 0.5).collect();
-            tx.send(Chunk { gen: 0, track: 1, rate: 48_000, channels: 2, start_frame: 0, dur_ms: 0, end: false, gain: 1.0, data }).unwrap();
+            tx.send(Chunk { gen: 0, track: 1, rate: 48_000, channels: 2, start_frame: 0, dur_ms: 0, end: false, gain: 1.0, mixed: false, data }).unwrap();
             // 10 000 frames de saída (20 000 amostras intercaladas).
             let out: Vec<f32> = (&mut c).take(20_000).collect();
             assert!(out.iter().all(|s| s.is_finite()));
@@ -1312,7 +1401,7 @@ mod bench {
             let mut start = 0u64;
             while out < total {
                 while tx.len() < 32 {
-                    tx.send(Chunk { gen: 0, track: 1, rate: 44_100, channels: 2, start_frame: start, dur_ms: 0, end: false, gain: 1.0, data: block.clone() })
+                    tx.send(Chunk { gen: 0, track: 1, rate: 44_100, channels: 2, start_frame: start, dur_ms: 0, end: false, gain: 1.0, mixed: false, data: block.clone() })
                         .unwrap();
                     start += 4096;
                 }
@@ -1436,7 +1525,7 @@ mod listening {
     }
 
     fn chunk(gen: u64, track: u64, frames: &[[f32; 2]], gain: f32) -> Chunk {
-        Chunk { gen, track, rate: RATE, channels: 2, start_frame: 0, dur_ms: 0, end: false, gain, data: frames.iter().flat_map(|f| *f).collect() }
+        Chunk { gen, track, rate: RATE, channels: 2, start_frame: 0, dur_ms: 0, end: false, gain, mixed: false, data: frames.iter().flat_map(|f| *f).collect() }
     }
 
     fn run(c: &mut Consumer, secs: f32) -> Vec<[f32; 2]> {

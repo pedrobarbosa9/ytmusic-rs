@@ -40,6 +40,8 @@ pub struct QueueUi {
     pub autoplay: bool,
     /// v1.5: faixas anteriores à vista (cabeçalho recolhível; fechado por padrão).
     pub show_previous: bool,
+    /// v2.1.2: dentro da tela Tocando agora a capa e o título já estão ao lado.
+    pub embedded: bool,
 }
 
 /// Avaliações das linhas da fila (v1.5): a da sessão ([`likes::Likes`]) vence a
@@ -134,7 +136,7 @@ pub fn show(
     if let Some(nb) = nb {
         song_request::queue_card(ui, nb, out);
     }
-    if let Some(cur) = view.current() {
+    if let Some(cur) = view.current().filter(|_| !st.embedded) {
         // Única imagem carregada em alta resolução: a da faixa atual. A capa
         // encolhe com a altura da janela para sempre sobrar espaço para ~4
         // linhas da fila (em 720p/560 px a capa de 260 px escondia a lista).
@@ -219,6 +221,7 @@ pub fn show(
         }
     }
     area.show_rows(ui, ROW_H, rows.len(), |ui, range| {
+        super::widgets::prefetch_rows(ui, thumbs, range.clone(), rows.len(), 40.0, |k| q.items[rows[k]].thumbnail.as_deref());
         for i in range.map(|k| rows[k]) {
             let t = &q.items[i];
             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click_and_drag());

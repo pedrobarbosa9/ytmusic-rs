@@ -36,6 +36,7 @@ mod player_bar;
 mod queue;
 mod router;
 mod search_bar;
+mod settings;
 pub(crate) mod shots;
 mod sidebar;
 mod soak;
