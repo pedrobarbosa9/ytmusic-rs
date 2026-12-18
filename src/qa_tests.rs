@@ -554,7 +554,7 @@ fn download_with(fault: Fault, reconnect: Duration) -> (std::io::Result<Vec<u8>>
     // redirecionamentos (o efeito da allowlist do app ao recusar um destino).
     let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
     let t0 = Instant::now();
-    let sf = crate::audio::stream::StreamFile::start_with(rt.handle(), &http, url, &dir, 1, reconnect).unwrap();
+    let sf = crate::audio::stream::StreamFile::start_with(rt.handle(), &http, url, &dir, 1, reconnect, None).unwrap();
     let mut reader = sf.reader(shared(), 0).unwrap();
     let mut out = Vec::new();
     let r = reader.read_to_end(&mut out).map(|_| out);
@@ -606,7 +606,7 @@ fn qa_chaos_micro_drops_with_concurrent_seeks() {
     let dir = std::env::temp_dir().join(format!("ytm-qa-flappy-{}", std::process::id()));
     let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
     let t0 = Instant::now();
-    let sf = crate::audio::stream::StreamFile::start_with(rt.handle(), &http, url, &dir, 1, Duration::from_secs(20)).unwrap();
+    let sf = crate::audio::stream::StreamFile::start_with(rt.handle(), &http, url, &dir, 1, Duration::from_secs(20), None).unwrap();
     let mut reader = sf.reader(shared(), 0).unwrap();
     let mut rng = Rng(7);
     let mut buf = vec![0u8; 48 * 1024];

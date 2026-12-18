@@ -55,6 +55,8 @@ pub struct CustomCommand {
     pub id: String,
     pub name: String,
 }
+/// Resposta do `/oauth2/token` (poucos KB).
+const MAX_TOKEN_BODY: usize = 64 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(12);
 /// Teto do corpo de uma resposta da API (a fila/playlist cabe em poucos KB).
 const MAX_BODY: usize = 2 * 1024 * 1024;
@@ -376,12 +378,17 @@ impl NightbotApi {
             .map_err(net)?;
         let status = resp.status().as_u16();
         if !(200..300).contains(&status) {
-            let body: Value = resp.json().await.unwrap_or(Value::Null);
+            let raw = crate::util::net::read_capped(resp, MAX_TOKEN_BODY).await.unwrap_or_default();
+            let body: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
             let msg = crate::util::redact::redact(&text(body.get("message").or(body.get("error_description")).or(body.get("error")), 160));
             return Err(if status == 401 { NbError::Unauthorized } else { NbError::Status(status, msg) });
         }
         // O corpo tem os tokens: a cópia em `Vec` é zerada depois do parse.
-        let mut raw = resp.bytes().await.map_err(net)?.to_vec();
+        let mut raw = match crate::util::net::read_capped(resp, MAX_TOKEN_BODY).await {
+            Ok(b) => b,
+            Err(crate::util::net::CappedError::Net(e)) => return Err(net(e)),
+            Err(e) => return Err(NbError::Status(status, e.to_string())),
+        };
         let parsed = serde_json::from_slice::<TokenSet>(&raw);
         raw.zeroize();
         let t = parsed.map_err(|_| NbError::Status(status, "resposta de token inválida".into()))?;

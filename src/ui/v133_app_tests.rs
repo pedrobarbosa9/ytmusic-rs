@@ -5,8 +5,6 @@
 //!
 //! `cargo test v133_ -- --nocapture`
 
-use std::sync::OnceLock;
-
 use eframe::egui::{self, Vec2};
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::Harness;
@@ -16,18 +14,9 @@ use crate::os::{browser, clipboard};
 use crate::ui::actions::Action;
 use crate::ui::dialogs::{self, Dialog};
 
-fn isolate() {
-    static DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
-    DIR.get_or_init(|| {
-        let d = std::env::temp_dir().join(format!("ytm-layout-{}", std::process::id()));
-        std::env::set_var("YTMUSIC_DATA_DIR", &d);
-        d
-    });
-}
-
 /// App com as Configurações abertas na aba Integrações (900×560: a menor janela).
 fn integrations(size: Vec2) -> Harness<'static, YtmApp> {
-    isolate();
+    crate::cache::paths::isolated::this_test();
     let mut h = Harness::builder().with_size(size).build_eframe(|cc| {
         crate::ui::theme::install(&cc.egui_ctx);
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();

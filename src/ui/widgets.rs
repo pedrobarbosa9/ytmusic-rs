@@ -905,7 +905,18 @@ pub fn spinner_centered(ui: &mut Ui, top: f32) {
 }
 
 
+/// v2.1.1: moldura única dos modais (antes, os 6 px de um menu suspenso: texto e
+/// botões encostavam na borda).
+pub const MODAL_MARGIN: egui::Margin = egui::Margin::symmetric(20, 16);
+
+pub fn modal(ctx: &egui::Context, id: &str) -> egui::Modal {
+    let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(MODAL_MARGIN).corner_radius(14);
+    egui::Modal::new(egui::Id::unique(id)).frame(frame)
+}
+
 pub const RETRY: &str = "Tentar novamente";
+/// v2.1.1: falha de rede numa tela se resolve sozinha (`YtmApp::retry_failed_page`).
+pub const RETRIES_ALONE: &str = "Tento de novo sozinho em instantes.";
 pub const SEE_DOWNLOADS: &str = "Ver downloads";
 
 /// Falha ao carregar uma tela. Falha de rede reconhecida (sem internet, gateway
@@ -928,6 +939,10 @@ pub fn error_box(ui: &mut Ui, title: &str, err: &str, out: &mut Vec<Action>) {
         ui.label(egui::RichText::new(title).font(theme::font_bold(18.0)));
         ui.add_space(6.0);
         ui.add(egui::Label::new(egui::RichText::new(detail).color(theme::text_dim())).wrap());
+        if net::is_transient(err) {
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(RETRIES_ALONE).color(theme::text_dim()));
+        }
         ui.add_space(14.0);
         ui.horizontal(|ui| {
             let w = if offline { 300.0 } else { 150.0 };

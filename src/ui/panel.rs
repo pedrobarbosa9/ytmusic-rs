@@ -75,6 +75,12 @@ pub struct PanelState {
     follow: Follow,
     /// v1.6: a tela Tocando agora está aberta (a letra carrega sem a aba Letras).
     pub immersive: bool,
+    /// v2.1.1: letra, relacionados ou o `next` falharam por causa da rede: quando
+    /// tentar de novo (só com a aba à vista) e quantas vezes já tentou nesta faixa.
+    pub retry_at: Option<std::time::Instant>,
+    pub retries: u32,
+    /// O `next` da faixa falhou (as abas oficiais são desconhecidas, não ausentes).
+    pub info_failed: bool,
 }
 
 impl Default for PanelState {
@@ -91,6 +97,9 @@ impl Default for PanelState {
             alts: Alts::default(),
             follow: Follow::default(),
             immersive: false,
+            retry_at: None,
+            retries: 0,
+            info_failed: false,
         }
     }
 }
@@ -104,6 +113,37 @@ impl PanelState {
         self.related = Load::Idle;
         self.alts = Alts::default();
         self.follow.resume();
+        self.retry_at = None;
+        self.retries = 0;
+        self.info_failed = false;
+    }
+
+    /// v2.1.1: uma parte do painel falhou com `err`. De rede, marca uma nova tentativa
+    /// (10 s, 30 s, depois a cada minuto); de outro tipo, fica como está.
+    pub fn failed(&mut self, err: &str) {
+        const DELAYS: [u64; 3] = [10, 30, 60];
+        if self.retry_at.is_none() && (crate::util::net::is_transient(err) || err == crate::api::lyrics::FETCH_FAILED) {
+            let wait = DELAYS[(self.retries as usize).min(DELAYS.len() - 1)];
+            self.retry_at = Some(std::time::Instant::now() + Duration::from_secs(wait));
+            self.retries += 1;
+        }
+    }
+
+    /// Chegou a hora (com a aba à vista)? As partes que falharam voltam a `Idle`.
+    /// `true` = o `next` da faixa também precisa ser pedido de novo.
+    pub fn retry_due(&mut self) -> bool {
+        let visible = self.lyrics_visible() || (self.open && self.tab == PanelTab::Related);
+        if !visible || !self.retry_at.is_some_and(|at| std::time::Instant::now() >= at) {
+            return false;
+        }
+        self.retry_at = None;
+        if matches!(self.lyrics, Load::Failed(_)) {
+            self.lyrics = Load::Idle;
+        }
+        if matches!(self.related, Load::Failed(_)) {
+            self.related = Load::Idle;
+        }
+        std::mem::take(&mut self.info_failed)
     }
 
     pub fn wants_lyrics(&self) -> bool {
@@ -188,20 +228,43 @@ fn tabs(ui: &mut Ui, st: &mut PanelState) {
     });
 }
 
-fn empty(ui: &mut Ui, msg: &str) {
-    ui.add_space(24.0);
-    ui.vertical_centered(|ui| ui.label(egui::RichText::new(msg).color(theme::text_dim())));
+pub const LYRICS_FAILED: &str = "Não foi possível carregar a letra";
+
+/// Falha numa aba, sem detalhe técnico e dizendo que ela se resolve sozinha.
+pub fn failed_hint(err: &str) -> String {
+    if err == crate::api::lyrics::FETCH_FAILED || crate::util::net::is_transient(err) {
+        format!("Sem resposta da rede. {}", widgets::RETRIES_ALONE)
+    } else {
+        crate::util::net::friendly(err)
+    }
+}
+
+/// v2.1.1: título e dica de uma faixa sem letra (no arquivo do PC, o `.lrc` resolve).
+pub fn lyrics_absent(track: Option<&crate::models::Track>) -> (&'static str, &'static str) {
+    let hint = if track.is_some_and(|t| t.local_path.is_some()) {
+        "Um arquivo .lrc com o mesmo nome, ao lado da música, aparece aqui."
+    } else {
+        "Nem o YouTube Music nem o LRCLIB têm a letra dela."
+    };
+    ("Letra indisponível para esta faixa", hint)
+}
+
+fn empty(ui: &mut Ui, icon: &str, title: &str, hint: &str, out: &mut Vec<Action>) {
+    widgets::empty_state(ui, icon, title, hint, None, out);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn lyrics_tab(ui: &mut Ui, st: &mut PanelState, view: &PlayerView, position: Duration, offset_ms: i32, prefs: Prefs, out: &mut Vec<Action>) {
     if view.current().is_none() {
-        return empty(ui, "Toque uma música para ver a letra");
+        return empty(ui, "♪", "Nada tocando", "Toque uma música para ver a letra aqui.", out);
     }
     let lyrics = match &st.lyrics {
         Load::Idle | Load::Loading => return widgets::spinner_centered(ui, 40.0),
-        Load::Failed(e) => return empty(ui, &format!("Não foi possível carregar a letra.\n{e}")),
-        Load::Ready(None) => return empty(ui, "Letra indisponível para esta faixa"),
+        Load::Failed(e) => return empty(ui, "⚠", LYRICS_FAILED, &failed_hint(e), out),
+        Load::Ready(None) => {
+            let (title, hint) = lyrics_absent(view.current());
+            return empty(ui, "♪", title, hint, out);
+        }
         Load::Ready(Some(l)) => l,
     };
     ui.horizontal(|ui| {
@@ -256,14 +319,14 @@ fn related_tab(
     out: &mut Vec<Action>,
 ) {
     if view.current().is_none() {
-        return empty(ui, "Toque uma música para ver conteúdo relacionado");
+        return empty(ui, "♪", "Nada tocando", "Toque uma música para ver conteúdo relacionado.", out);
     }
     if st.info.ready().is_some_and(|i| i.related_id.is_none()) {
-        return empty(ui, "Nada relacionado a esta faixa");
+        return empty(ui, "♪", "Nada relacionado", "O YouTube Music não sugere nada a partir desta faixa.", out);
     }
     let rel = match &st.related {
         Load::Idle | Load::Loading => return widgets::spinner_centered(ui, 40.0),
-        Load::Failed(e) => return empty(ui, &format!("Não foi possível carregar.\n{e}")),
+        Load::Failed(e) => return empty(ui, "⚠", "Não foi possível carregar", &failed_hint(e), out),
         Load::Ready(r) => r,
     };
     egui::ScrollArea::vertical().id_salt(("related", st.video_id.as_deref().unwrap_or(""))).auto_shrink([false, false]).show(

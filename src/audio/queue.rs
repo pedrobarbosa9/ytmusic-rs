@@ -107,6 +107,7 @@ impl Queue {
     }
 
     /// Próxima faixa quando a atual termina sozinha (respeita "repetir").
+    #[cfg(test)]
     pub fn auto_next(&self) -> Option<usize> {
         let i = self.index?;
         match self.repeat {
@@ -125,6 +126,14 @@ impl Queue {
         } else {
             None
         }
+    }
+
+    /// v2.1.1: [`Self::manual_next`] pulando as faixas que `ok` recusa (indisponíveis).
+    /// Com "repetir", dá a volta uma vez e pode chegar à própria atual.
+    pub fn next_where(&self, ok: impl Fn(&Track) -> bool) -> Option<usize> {
+        let (start, n) = (self.index?, self.items.len());
+        let last = if self.repeat == Repeat::Off { n.saturating_sub(start + 1) } else { n };
+        (1..=last).map(|k| (start + k) % n).find(|&i| ok(&self.items[i]))
     }
 
     pub fn manual_prev(&self) -> Option<usize> {

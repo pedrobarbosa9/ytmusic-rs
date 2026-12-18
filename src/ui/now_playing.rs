@@ -346,7 +346,10 @@ fn header(ui: &mut Ui, v: &View<'_>, full: Rect, out: &mut Vec<Action>) {
             ui.label(egui::RichText::new(TITLE).font(theme::font_bold(15.0)).color(theme::text_dim()));
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                if v.track.is_some() {
+                // v2.1.1: sem letra, versões e estilo não teriam o que mudar. Durante o
+                // carregamento ficam, para não piscarem a cada faixa.
+                let no_lyrics = matches!(v.lyrics, Load::Ready(None) | Load::Failed(_));
+                if v.track.is_some() && !no_lyrics {
                     // Da direita para a esquerda: estilo, Translation, Romaji.
                     lyrics_view::style_picker(ui, v.prefs.style, out);
                     lyrics_view::version_pills(ui, v.prefs, v.alts, out);
@@ -716,16 +719,17 @@ pub fn sync_controls(ui: &mut Ui, offset_ms: i32, out: &mut Vec<Action>) {
     });
 }
 
-fn centered_note(ui: &mut Ui, msg: &str) {
-    ui.add_space(32.0);
-    ui.vertical_centered(|ui| ui.label(egui::RichText::new(msg).font(theme::font(15.0)).color(theme::text_dim())));
+/// Sem letra: o estado vazio das outras telas, no meio do espaço que seria dela.
+fn no_lyrics(ui: &mut Ui, (title, hint): (&str, &str), out: &mut Vec<Action>) {
+    ui.add_space(((ui.available_height() - 240.0) / 2.0).clamp(0.0, 260.0));
+    widgets::empty_state(ui, "♪", title, hint, None, out);
 }
 
 fn lyrics(ui: &mut Ui, st: &mut NowPlayingUi, v: &View<'_>, wide: bool, backdrop: Color32, out: &mut Vec<Action>) {
     let l = match v.lyrics {
         Load::Idle | Load::Loading => return widgets::spinner_centered(ui, 48.0),
-        Load::Failed(e) => return centered_note(ui, &format!("Não foi possível carregar a letra.\n{e}")),
-        Load::Ready(None) => return centered_note(ui, "Letra indisponível para esta faixa"),
+        Load::Failed(e) => return no_lyrics(ui, (super::panel::LYRICS_FAILED, &super::panel::failed_hint(e)), out),
+        Load::Ready(None) => return no_lyrics(ui, super::panel::lyrics_absent(v.track), out),
         Load::Ready(Some(l)) => l,
     };
     // Sincronia e tamanho junto da letra.

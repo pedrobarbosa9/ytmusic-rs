@@ -145,7 +145,8 @@ fn v20_channels_preview_cancel_and_palette() {
     h.state_mut().handle_action(Action::ToggleMono);
     h.run_steps(2);
     assert!(h.state().settings.mono && h.state().store.settings().mono, "paleta salva");
-    assert!(h.state().player.engine().channels().1);
+    // Pela paleta, quem aplica é o controlador (outra thread).
+    wait(&mut h, "mono ligado no motor", |h| h.state().player.engine().channels().1);
     h.state_mut().handle_action(Action::ToggleMono);
 }
 

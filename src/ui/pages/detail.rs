@@ -106,7 +106,7 @@ pub fn collection(ui: &mut Ui, st: &PageState, p: &Page, cx: &mut Ctx, out: &mut
     let playing = cx.playing;
     let extra = owned.as_deref().map_or(RowExtra::None, RowExtra::OwnedPlaylist);
     virtual_track_list(ui, p, show_thumbs, playing, extra, source.as_deref(), cx, out);
-    load_more_sentinel(ui, p.tracks_continuation.is_some(), st.loading_more, out);
+    load_more_sentinel(ui, p.tracks_continuation.is_some(), st.loading_more, st.more_error.as_deref(), out);
     if !p.sections.is_empty() {
         ui.add_space(32.0);
         let rows = cx.rows();

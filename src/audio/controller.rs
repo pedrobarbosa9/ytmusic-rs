@@ -24,9 +24,11 @@ use tokio::sync::broadcast;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 use super::engine::{normalization_gain, AudioEngine, AudioEvent, MediaSource};
+use super::failure::{self, Failure};
 use super::queue::{Queue, Repeat};
 use super::PlaybackState;
 use super::resolver::Resolver;
+use super::stream::Renew;
 use crate::api::innertube::client::new_cpn;
 use crate::api::innertube::InnerTube;
 use crate::models::{
@@ -34,6 +36,7 @@ use crate::models::{
     WatchQueue,
 };
 use crate::offline::Offline;
+use crate::util::net::{self, NetIssue};
 use crate::util::redact;
 
 pub type Repaint = Arc<dyn Fn() + Send + Sync>;
@@ -200,16 +203,36 @@ pub enum SleepTimer {
     EndOfTrack,
 }
 
-/// Falhas seguidas (nenhuma faixa começou a soar entre elas) que param o player
-/// com aviso em vez de seguir tentando a fila (v1.5: nada de rajada de yt-dlp).
-const MAX_FAIL_STREAK: u32 = 3;
+/// Falhas que não são "vídeo indisponível" (recusa do YouTube, formato que não abre)
+/// sem nenhuma faixa tocar entre elas: param o player com aviso em vez de seguir
+/// tentando a fila (v1.5: nada de rajada de yt-dlp — com o YouTube recusando tudo,
+/// insistir só prolonga o bloqueio).
+const MAX_FAIL_STREAK: usize = 3;
+/// v2.1.1: faixas puladas em sequência (removidas, privadas, bloqueadas…) antes de
+/// desistir. Até a 2.1.0 eram as mesmas 3 de cima: três removidas seguidas numa
+/// playlist antiga paravam a música. O teto só existe para um rádio sem fim.
+const MAX_SKIPPED: usize = 30;
+/// v2.1.1: com a rede fora, espera crescente entre duas sondagens (s; a última repete).
+const NET_BACKOFF: [u64; 5] = [2, 4, 8, 15, 30];
+/// Rede fora por mais que isto: para de vez (o play retoma da mesma posição).
+const NET_GIVE_UP: Duration = Duration::from_secs(3600);
+/// A sonda responde mas **esta** faixa não baixa: depois destas tentativas sem avançar,
+/// segue para a próxima (um servidor de mídia fora do ar não é a internet).
+const NET_TRIES: u32 = 3;
+/// Sondas sem resposta entre duas tentativas às cegas (a sonda pode estar bloqueada).
+const NET_BLIND_EVERY: u32 = 6;
+/// Novas tentativas de uma pré-carga que falhou (antes: uma por segundo até o fim da
+/// faixa, sempre com a mesma URL recusada) e a espera entre elas.
+const PRELOAD_TRIES: u32 = 3;
+const PRELOAD_RETRY: Duration = Duration::from_secs(3);
 /// Uma faixa indisponível (removida, privada, bloqueada na região, extração
 /// impossível) não volta à fila do player por este tempo, mesmo que alguém
 /// (o Song Request) a reenvie a cada ciclo.
 const UNAVAILABLE_TTL: Duration = Duration::from_secs(30 * 60);
-/// Falha de rede: nova tentativa da mesma faixa só depois disto.
+/// Recusa ou rede: nova tentativa do mesmo pedido só depois disto (dobra a cada
+/// falha seguida, até [`UNAVAILABLE_TTL`]).
 const TRANSIENT_TTL: Duration = Duration::from_secs(120);
-/// Falhas lembradas (videoId, quando, indisponível).
+/// Falhas lembradas ([`FailedTrack`]).
 const FAILED_CAP: usize = 64;
 /// 2.0.2: pré-cargas descartadas lembradas ([`Orphan`]).
 const ORPHANS_CAP: usize = 4;
@@ -222,29 +245,56 @@ fn track_key(t: &Track) -> TrackKey {
     (t.video_id.clone(), t.request.as_ref().map(|r| r.id.clone()))
 }
 
-/// A falha é da faixa (indisponível/irrecuperável) e não da rede ou da falta do
-/// yt-dlp? Erros de rede, proxy, certificado e tempo esgotado podem passar sozinhos
-/// (`util::net::classify`); "yt-dlp ausente" vale para qualquer faixa.
-pub fn is_unavailable_error(msg: &str) -> bool {
-    !msg.contains(crate::audio::resolver::YTDLP_MISSING) && crate::util::net::classify(msg).is_none()
+/// Faixa que falhou há pouco.
+struct FailedTrack {
+    video_id: String,
+    at: Instant,
+    /// Erro da própria faixa ([`Failure::is_unavailable`]).
+    unavailable: bool,
+    /// Falhas seguidas (sem tocar entre elas).
+    times: u32,
 }
 
-/// O próprio YouTube diz que o vídeo não existe mais/não é acessível (removido,
-/// privado, bloqueado na região, conta encerrada): o plano B AAC-LC não muda nada,
-/// então nem é tentado (uma execução do yt-dlp a menos por faixa indisponível).
-pub fn is_gone_error(msg: &str) -> bool {
-    const GONE: &[&str] = &[
-        "video is unavailable",
-        "video unavailable",
-        "private video",
-        "video is private",
-        "has been removed",
-        "removed by the uploader",
-        "available in your country",
-        "account associated with this video has been terminated",
-    ];
-    let m = msg.to_lowercase();
-    GONE.iter().any(|g| m.contains(g))
+impl FailedTrack {
+    fn ttl(&self) -> Duration {
+        if self.unavailable {
+            UNAVAILABLE_TTL
+        } else {
+            (TRANSIENT_TTL * 2u32.pow(self.times.saturating_sub(1).min(4))).min(UNAVAILABLE_TTL)
+        }
+    }
+
+    fn active(&self) -> bool {
+        self.at.elapsed() < self.ttl()
+    }
+}
+
+/// v2.1.1: rede fora. A faixa fica onde está (índice e posição) e o controlador sonda
+/// a conexão até ela voltar — antes, 30 s sem rede pulavam três músicas e paravam o
+/// player até alguém perceber.
+#[derive(Default)]
+struct Net {
+    wait: Option<NetWait>,
+    /// Começo da queda (sobrevive às tentativas até uma faixa soar).
+    since: Option<Instant>,
+    /// Sondagens sem resposta desde então.
+    misses: u32,
+    /// A faixa que falhou com a rede respondendo: (item, vezes, posição).
+    tries: Option<(TrackKey, u32, Duration)>,
+    /// Muda a cada espera: resposta de sonda antiga é ignorada.
+    epoch: u64,
+}
+
+struct NetWait {
+    next: Instant,
+    probing: bool,
+}
+
+/// v2.1.1: espera pela rede mostrada pela UI.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Waiting {
+    pub issue: NetIssue,
+    pub since: Instant,
 }
 
 /// Páginas seguidas do resto de uma coleção sem nenhuma faixa nova (todas já na
@@ -401,6 +451,26 @@ pub enum PlayerCmd {
     HoverPrewarm(String),
 }
 
+impl PlayerCmd {
+    /// O usuário mandou tocar alguma coisa (e não o provedor de pedidos, sozinho).
+    fn is_user_playback(&self) -> bool {
+        matches!(
+            self,
+            PlayerCmd::PlayItem(_)
+                | PlayerCmd::PlayTarget(_)
+                | PlayerCmd::PlayTracks { .. }
+                | PlayerCmd::PlayIndex(_)
+                | PlayerCmd::Next
+                | PlayerCmd::Prev
+                | PlayerCmd::TogglePause
+                | PlayerCmd::Play
+                | PlayerCmd::SwitchCounterpart
+                | PlayerCmd::UndoQueue
+                | PlayerCmd::Restore(_)
+        )
+    }
+}
+
 /// Eventos públicos do player (ponto de extensão).
 #[derive(Debug, Clone)]
 pub enum PlayerEvent {
@@ -431,7 +501,9 @@ pub struct PlayerView {
     pub local: bool,
     /// Playlist/rádio da fila (contexto do `next` da faixa atual).
     pub playlist_id: Option<String>,
-    /// (sequência, mensagem) — a UI mostra um aviso quando a sequência muda.
+    /// (sequência, mensagem) — a UI mostra um aviso quando a sequência muda. É o texto
+    /// final, em português: a UI não o traduz de novo (v2.1.1; `net::friendly` trocava
+    /// "3 faixas seguidas não tocaram (… sem conexão)" por "sem conexão com a internet").
     pub error: Option<(u64, String)>,
     /// Posição restaurada da sessão anterior (aplicada no próximo play).
     pub resume_at: Option<Duration>,
@@ -445,6 +517,8 @@ pub struct PlayerView {
     pub tech: Option<TechInfo>,
     /// v2.0: fila substituída há pouco que ainda pode ser desfeita.
     pub undo: Option<UndoOffer>,
+    /// v2.1.1: sem rede; o player retoma sozinho (a UI mostra a faixa de aviso).
+    pub waiting: Option<Waiting>,
 }
 
 impl PlayerView {
@@ -477,6 +551,10 @@ enum Msg {
     RestLoaded { epoch: u64, result: anyhow::Result<PageChunk> },
     /// Metadados do `player` buscados junto com a pré-resolução.
     Prefetched { video_id: String, meta: PlayerMeta },
+    /// v2.1.1: a pré-resolução da próxima descobriu que ela não existe mais.
+    Dead { video_id: String, failure: Failure },
+    /// v2.1.1: resposta da sonda de conexão.
+    NetProbe { epoch: u64, ok: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -538,6 +616,7 @@ impl PlayerHandle {
         engine.set_pause_on_device_loss(settings.pause_on_device_loss);
         engine.set_channels(settings.balance_fraction(), settings.mono);
         engine.set_preserve_pitch(settings.preserve_pitch);
+        resolver.set_want_video(settings.video_enabled);
         let (tx, rx) = unbounded_channel();
         let view = Arc::new(Mutex::new(PlayerView::default()));
         let (events, _) = broadcast::channel(32);
@@ -558,7 +637,10 @@ impl PlayerHandle {
             orphans: VecDeque::new(),
             queue_epoch: 0,
             more_epoch: 0,
-            fail_streak: 0,
+            run: Vec::new(),
+            run_told: 0,
+            net: Net::default(),
+            preload_fail: None,
             failed: VecDeque::new(),
             removed_requests: VecDeque::new(),
             error_seq: 0,
@@ -607,6 +689,21 @@ impl PlayerHandle {
 
     pub fn engine(&self) -> &AudioEngine {
         &self.engine
+    }
+
+    /// v2.1.1: estado para quem mostra o player fora do app (SMTC, barra de tarefas, OBS,
+    /// Discord): esperando a rede, a música está **pausada** onde parou — o motor diria
+    /// "parado em 0:00" e o overlay sumiria com a faixa ainda na vez.
+    pub fn public_status(&self) -> super::engine::Status {
+        let mut st = self.engine.status();
+        if st.state == PlaybackState::Stopped {
+            let v = self.view();
+            if v.waiting.is_some() {
+                st.state = PlaybackState::Paused;
+                st.position = v.resume_at.unwrap_or_default();
+            }
+        }
+        st
     }
 
     /// Fila, posição e modos atuais para gravar ao fechar.
@@ -701,10 +798,16 @@ struct Ctl {
     queue_epoch: u64,
     /// Muda a cada pedido de "mais faixas" (chip/continuação/automix).
     more_epoch: u64,
-    fail_streak: u32,
-    /// Faixas que falharam há pouco (videoId, quando, indisponível): não voltam à
-    /// fila pelo `Requests`/`PlayRequest` enquanto valem (trava contra loop).
-    failed: VecDeque<(String, Instant, bool)>,
+    /// v2.1.1: faixas que não tocaram desde a última que tocou (ou desde o último
+    /// comando do usuário), com o motivo; `run_told` = quantas já foram avisadas.
+    run: Vec<(TrackKey, Failure)>,
+    run_told: usize,
+    net: Net,
+    /// v2.1.1: pré-carga que falhou: (item, tentativas, quando pode de novo).
+    preload_fail: Option<(TrackKey, u32, Instant)>,
+    /// Faixas que falharam há pouco: não voltam à fila pelo `Requests`/`PlayRequest`
+    /// enquanto valem (trava contra loop).
+    failed: VecDeque<FailedTrack>,
     /// Pedidos (id do pedido) removidos da fila pelo usuário: um ciclo do provedor
     /// já em voo não os recoloca (v1.5).
     removed_requests: VecDeque<(String, Instant)>,
@@ -793,6 +896,7 @@ impl Ctl {
         if let Some(SleepTimer::At(at)) = self.sleep {
             if Instant::now() >= at {
                 tracing::info!("timer de desligamento: pausando");
+                self.cancel_wait();
                 self.engine.pause();
                 self.set_sleep(None);
                 return true;
@@ -805,6 +909,7 @@ impl Ctl {
             self.view().undo = None;
             return true;
         }
+        self.probe_network();
         if self.current.is_some() && self.engine.status().state == PlaybackState::Playing {
             if self.preload.is_none() {
                 self.preload_next();
@@ -866,10 +971,7 @@ impl Ctl {
         if st.track != cur.id || st.position < WARM_AFTER || self.preload.is_some() {
             return;
         }
-        let next = {
-            let v = self.view();
-            v.queue.auto_next().filter(|&n| n != cur.idx).and_then(|n| v.queue.items.get(n).cloned())
-        };
+        let next = self.next_playable(true).filter(|&n| n != cur.idx).and_then(|n| self.view().queue.items.get(n).cloned());
         let Some(track) = next else { return };
         if self.warmed.as_deref() == Some(track.video_id.as_str()) {
             return;
@@ -893,10 +995,10 @@ impl Ctl {
                     None
                 }
             };
-            let (resolved, meta) = tokio::join!(resolver.resolve(&track.video_id, quality, session.as_deref()), meta);
+            let (resolved, meta) = tokio::join!(resolver.resolve_ahead(api.http(), &track.video_id, quality, session.as_deref()), meta);
             match resolved {
                 Ok(_) => tracing::debug!("URL da próxima aquecida"),
-                Err(e) => tracing::debug!("aquecimento da próxima: {}", redact::error(&e)),
+                Err(e) => report_dead(&tx, &track.video_id, &e),
             }
             if let Some(meta) = meta {
                 resolver.remember_loudness(&track.video_id, meta.loudness_lufs);
@@ -980,10 +1082,24 @@ impl Ctl {
                 }
                 self.prefetched.insert(video_id, (meta, Instant::now()));
             }
+            Msg::Dead { video_id, failure } => self.on_dead(&video_id, failure),
+            Msg::NetProbe { epoch, ok } => self.on_probe(epoch, ok),
         }
     }
 
     fn on_cmd(&mut self, cmd: PlayerCmd) {
+        let was_waiting = self.net.wait.is_some();
+        if cmd.is_user_playback() {
+            // Escolha do usuário: as falhas de antes não contam contra ela (na 2.1.0 o
+            // contador só zerava quando uma faixa tocava: depois da parada, uma única
+            // falha parava tudo de novo, até reiniciar o app).
+            if matches!(cmd, PlayerCmd::Next) {
+                self.tell_run("Pulei para a próxima que toca");
+            }
+            self.clear_run();
+            self.cancel_wait();
+            self.net = Net { epoch: self.net.epoch + 1, ..Net::default() };
+        }
         match cmd {
             PlayerCmd::PlayItem(item) => self.play_item(*item),
             PlayerCmd::PlayIndex(i) => self.play_index(i),
@@ -1017,9 +1133,12 @@ impl Ctl {
                 }
             }
             PlayerCmd::Next => {
+                // v2.1.1: passa por cima das que se sabe que não tocam; só sobraram
+                // elas = tenta a seguinte assim mesmo (o clique nunca fica sem efeito).
+                let playable = self.next_playable(false);
                 let (next, request_last) = {
                     let v = self.view();
-                    (v.queue.manual_next(), v.current().is_some_and(|t| t.request.is_some()))
+                    (playable.or_else(|| v.queue.manual_next()), v.current().is_some_and(|t| t.request.is_some()))
                 };
                 match next {
                     Some(i) => self.play_index(i),
@@ -1038,6 +1157,11 @@ impl Ctl {
                 let prev = self.view().queue.manual_prev();
                 match prev {
                     Some(i) if pos < Duration::from_secs(3) => self.play_index(i),
+                    // Estava esperando a rede: não há o que rebobinar, tenta agora.
+                    _ if was_waiting => {
+                        self.view().resume_at = None;
+                        self.resume_stopped();
+                    }
                     _ => self.engine.seek(Duration::ZERO),
                 }
             }
@@ -1076,6 +1200,7 @@ impl Ctl {
                 self.engine.set_pause_on_device_loss(s.pause_on_device_loss);
                 self.engine.set_channels(s.balance_fraction(), s.mono);
                 self.engine.set_preserve_pitch(s.preserve_pitch);
+                self.resolver.set_want_video(s.video_enabled);
                 if self.engine.ducked() {
                     // "Modo Falar" ligado com outra porcentagem: vale já.
                     self.engine.set_duck(Some(s.duck_factor()));
@@ -1101,8 +1226,13 @@ impl Ctl {
                 PlaybackState::Paused => self.engine.resume(),
                 _ => {}
             },
-            PlayerCmd::Pause => self.engine.pause(),
+            PlayerCmd::Pause => {
+                // Esperando a rede: pausar = não voltar a tocar sozinho.
+                self.cancel_wait();
+                self.engine.pause();
+            }
             PlayerCmd::Stop => {
+                self.cancel_wait();
                 self.end_telemetry(self.engine.status().position.as_secs_f64(), false);
                 self.reset_preload();
                 // A faixa escolhida ainda resolvendo também para (antes, a resolução em
@@ -1178,10 +1308,10 @@ impl Ctl {
                         None
                     }
                 };
-                let (resolved, meta) = tokio::join!(resolver.resolve(&id, quality, session.as_deref()), meta);
+                let (resolved, meta) = tokio::join!(resolver.resolve_ahead(api.http(), &id, quality, session.as_deref()), meta);
                 match resolved {
                     Ok(_) => tracing::debug!("pré-resolução especulativa em {:.1} s", t0.elapsed().as_secs_f32()),
-                    Err(e) => tracing::debug!("pré-resolução especulativa: {}", redact::error(&e)),
+                    Err(e) => report_dead(&tx, &id, &e),
                 }
                 if let Some(meta) = meta {
                     resolver.remember_loudness(&id, meta.loudness_lufs);
@@ -1194,9 +1324,10 @@ impl Ctl {
 
     /// A próxima da fila (rádio/fila recém-carregada) sem esperar os 5 s do [`Self::warm_next`].
     fn prewarm_upcoming(&mut self) {
+        let playable = self.next_playable(true);
         let next = {
             let v = self.view();
-            v.queue.auto_next().filter(|&n| Some(n) != v.queue.index).and_then(|n| v.queue.items.get(n)).map(|t| t.video_id.clone())
+            playable.filter(|&n| Some(n) != v.queue.index).and_then(|n| v.queue.items.get(n)).map(|t| t.video_id.clone())
         };
         if let Some(id) = next {
             self.warmed = Some(id.clone());
@@ -1225,17 +1356,31 @@ impl Ctl {
 
     /// A faixa falhou há pouco (indisponível: 30 min; rede: 2 min)?
     fn recently_failed(&self, video_id: &str) -> bool {
-        self.failed.iter().any(|(v, at, unavailable)| {
-            v == video_id && at.elapsed() < if *unavailable { UNAVAILABLE_TTL } else { TRANSIENT_TTL }
-        })
+        self.failed.iter().any(|f| f.video_id == video_id && f.active())
     }
 
     fn remember_failure(&mut self, video_id: &str, unavailable: bool) {
-        self.failed.retain(|(v, _, _)| v != video_id);
+        let times = self.failed.iter().find(|f| f.video_id == video_id).map_or(0, |f| f.times) + 1;
+        self.failed.retain(|f| f.video_id != video_id);
         if self.failed.len() >= FAILED_CAP {
             self.failed.pop_front();
         }
-        self.failed.push_back((video_id.to_owned(), Instant::now(), unavailable));
+        self.failed.push_back(FailedTrack { video_id: video_id.to_owned(), at: Instant::now(), unavailable, times });
+    }
+
+    /// v2.1.1: próxima faixa que vale tentar — pula as que acabaram de se mostrar
+    /// indisponíveis ([`UNAVAILABLE_TTL`]) e as que já falharam nesta sequência (com
+    /// "repetir a fila", a volta inteira sem nenhuma que toque devolve `None`). `auto`
+    /// = fim natural (respeita "repetir faixa").
+    fn next_playable(&self, auto: bool) -> Option<usize> {
+        let v = self.view();
+        if auto && v.queue.repeat == Repeat::One {
+            return v.queue.index;
+        }
+        v.queue.next_where(|t| {
+            let key = track_key(t);
+            !self.failed.iter().any(|f| f.unavailable && f.video_id == key.0 && f.active()) && !self.run.iter().any(|(k, _)| *k == key)
+        })
     }
 
     fn set_requests(&mut self, mut reqs: Vec<Track>) {
@@ -1312,10 +1457,7 @@ impl Ctl {
         if p.ready && p.crossfade != crossfade {
             return false;
         }
-        let next = {
-            let v = self.view();
-            v.queue.auto_next().filter(|&i| v.queue.items.get(i).is_some_and(|t| track_key(t) == p.key))
-        };
+        let next = self.next_playable(true).filter(|&i| self.view().queue.items.get(i).is_some_and(|t| track_key(t) == p.key));
         let Some(i) = next else { return false };
         if let Some(p) = self.preload.as_mut() {
             p.idx = i;
@@ -1370,6 +1512,8 @@ impl Ctl {
         self.reset_sources();
         self.end_telemetry(self.engine.status().position.as_secs_f64(), false);
         self.reset_preload();
+        self.cancel_wait();
+        self.clear_run();
         self.current = None;
     }
 
@@ -1589,7 +1733,7 @@ impl Ctl {
                 match anchor {
                     // A faixa já toca; só o rádio falhou.
                     Some(_) => tracing::warn!("fila de rádio indisponível: {}", redact::error(&e)),
-                    None => self.error(format!("não foi possível carregar a fila: {}", redact::error(&e))),
+                    None => self.error(format!("não foi possível carregar a fila: {}", net::friendly_err(&e))),
                 }
                 return;
             }
@@ -1809,7 +1953,7 @@ impl Ctl {
         }
         self.collection_dry = 0;
         if self.ended && self.current.is_none() && self.loading.is_none() {
-            let next = self.view().queue.auto_next();
+            let next = self.next_playable(true);
             if let Some(i) = next {
                 self.play_index(i);
                 return;
@@ -1842,7 +1986,7 @@ impl Ctl {
             Err(e) => {
                 tracing::warn!("mais faixas ({kind:?}): {}", redact::error(&e));
                 if matches!(kind, MoreKind::Chip(_)) {
-                    self.error(format!("não foi possível atualizar a fila: {}", redact::error(&e)));
+                    self.error(format!("não foi possível atualizar a fila: {}", net::friendly_err(&e)));
                 }
                 return;
             }
@@ -1877,7 +2021,7 @@ impl Ctl {
                 // pulado logo depois de começar, rede lenta): segue tocando, como o
                 // resto de uma coleção em `after_collection_page`.
                 if added > 0 && self.ended && self.current.is_none() && self.loading.is_none() {
-                    let next = self.view().queue.auto_next();
+                    let next = self.next_playable(true);
                     if let Some(i) = next {
                         self.play_index(i);
                         return;
@@ -1930,6 +2074,7 @@ impl Ctl {
         super::trace::mark("clique");
         let Some(track) = self.view().queue.items.get(idx).cloned() else { return };
         self.ended = false;
+        self.cancel_wait();
         self.view().resume_at = None;
         if self.aac_fallback.as_deref() != Some(track.video_id.as_str()) {
             self.aac_fallback = None;
@@ -2089,6 +2234,20 @@ impl Ctl {
                 super::trace::mark("url");
                 r
             };
+            // v2.1.1: outra URL do mesmo arquivo se o googlevideo recusar esta (cerca de 1
+            // em 5 só entrega o primeiro minuto). No plano B, sem nova tentativa para a
+            // que não entrega nada: já é a segunda fonte.
+            let renew = {
+                let (resolver, api, video_id) = (resolver.clone(), api.clone(), video_id.clone());
+                Renew::new(u32::from(!fallback), move |refused: String| {
+                    let (resolver, api, video_id) = (resolver.clone(), api.clone(), video_id.clone());
+                    async move {
+                        let session = api.session();
+                        let r = resolver.renew(&video_id, settings.quality, fallback, session.as_deref(), &refused).await;
+                        r.map(|r| r.url).map_err(|e| redact::error(&e))
+                    }
+                })
+            };
             let (resolved, meta, lufs) = if wait_meta {
                 let (r, m) = tokio::join!(resolve, fetch_meta);
                 let lufs = m.as_ref().and_then(|m| m.loudness_lufs);
@@ -2119,7 +2278,7 @@ impl Ctl {
                     gain_db: gain_db(gain),
                     normalize: settings.normalize,
                 };
-                Prepared { gain, source: MediaSource::Url(r.url), duration: r.duration, meta, local: false, tech }
+                Prepared { gain, source: MediaSource::Url(r.url, Some(renew)), duration: r.duration, meta, local: false, tech }
             });
             let _ = tx.send(Msg::Resolved { id, idx, preload, video_id, result });
         });
@@ -2149,10 +2308,7 @@ impl Ctl {
                         self.metas.insert(id, m);
                     }
                 }
-                Err(e) => {
-                    tracing::warn!("pré-carga de {video_id} falhou: {}", redact::error(&e));
-                    self.preload = None;
-                }
+                Err(e) => self.preload_failed(redact::error(&e)),
             }
             return;
         }
@@ -2186,19 +2342,24 @@ impl Ctl {
             }
             Err(e) => {
                 let msg = redact::error(&e);
+                // Posição pedida para esta faixa (retomada, Música ↔ Vídeo): não se perde
+                // no plano B nem na espera pela rede.
+                let pos = self.pending_seek.take().filter(|(sid, _)| *sid == id).map(|(_, p)| p);
+                let f = self.failure_of(idx, &msg);
                 // Formato da qualidade escolhida indisponível/inválido: uma tentativa com
-                // AAC-LC antes de desistir (sem yt-dlp ou sem login, o plano B não ajuda;
-                // v1.8.0: arquivo do PC não tem stream alternativo).
-                let pc_file = self.view().queue.items.get(idx).is_some_and(|t| t.local_path.is_some());
-                let hopeless =
-                    pc_file || msg.contains(crate::audio::resolver::YTDLP_MISSING) || msg.contains("faça login") || is_gone_error(&msg);
-                if !hopeless && self.aac_fallback.as_deref() != Some(video_id.as_str()) {
+                // AAC-LC antes de desistir. Sem yt-dlp, sem login, sem rede ou com o vídeo
+                // removido, o plano B não ajuda (v1.8.0: nem com um arquivo do PC).
+                let helps = matches!(f, Failure::Track | Failure::Refused(failure::Refusal::Http));
+                if helps && self.aac_fallback.as_deref() != Some(video_id.as_str()) {
                     tracing::info!("{video_id}: resolução falhou ({msg}); tentando AAC-LC");
                     self.aac_fallback = Some(video_id);
                     self.play_index(idx);
+                    if let (Some(p), Some(l)) = (pos, self.loading) {
+                        self.pending_seek = Some((l.id, p));
+                    }
                     return;
                 }
-                self.fail(idx, msg)
+                self.fail(idx, msg, pos.unwrap_or_default())
             }
         }
     }
@@ -2214,9 +2375,13 @@ impl Ctl {
         if !in_preload_window(st.track == cur.id, st.position, st.duration) {
             return;
         }
-        let next = self.view().queue.auto_next();
-        let Some(next) = next else { return };
+        let Some(next) = self.next_playable(true) else { return };
         let Some(track) = self.view().queue.items.get(next).cloned() else { return };
+        // Falhou há pouco: dá um tempo, e no máximo [`PRELOAD_TRIES`] vezes (no fim da
+        // faixa o caminho normal ainda tenta, com o plano B).
+        if self.preload_fail.as_ref().is_some_and(|(k, n, at)| *k == track_key(&track) && (*n >= PRELOAD_TRIES || Instant::now() < *at)) {
+            return;
+        }
         if self.preload.as_ref().is_some_and(|p| p.idx == next) {
             return;
         }
@@ -2286,7 +2451,7 @@ impl Ctl {
         }
         let Some(mut idx) = found else {
             tracing::info!("a faixa que começou saiu da fila: seguindo para a próxima");
-            let next = self.view().queue.auto_next();
+            let next = self.next_playable(true);
             match next {
                 Some(i) => self.play_index(i),
                 None => self.end_queue(),
@@ -2316,7 +2481,7 @@ impl Ctl {
         }
         self.current = Some(Slot { id: o.id, idx });
         self.publish_tech(o.id);
-        self.fail_streak = 0;
+        self.played();
         self.start_telemetry(o.id);
         self.announce(idx);
         self.preload_next();
@@ -2353,12 +2518,12 @@ impl Ctl {
                         v.local = local;
                     }
                     self.publish_tech(id);
-                    self.fail_streak = 0;
+                    self.played();
                     self.start_telemetry(id);
                     self.announce(idx);
                     self.preload_next();
                 } else if self.current.is_some_and(|c| c.id == id) {
-                    self.fail_streak = 0;
+                    self.played();
                     self.start_telemetry(id);
                 } else if let Some(i) = self.orphans.iter().position(|o| o.id == id) {
                     // 2.0.2: a fila mudou com esta pré-carga já no decodificador.
@@ -2372,7 +2537,7 @@ impl Ctl {
                     let secs = self.engine.status().duration.map_or(0.0, |d| d.as_secs_f64());
                     self.end_telemetry(secs, true);
                     self.announce_finished(c.idx);
-                    let next = self.view().queue.auto_next();
+                    let next = self.next_playable(true);
                     if self.sleep == Some(SleepTimer::EndOfTrack) {
                         // Para ao fim da faixa; o próximo play começa a seguinte.
                         tracing::info!("timer de desligamento: fim da faixa");
@@ -2398,6 +2563,7 @@ impl Ctl {
                         None => {
                             self.current = None;
                             self.ended = true;
+                            self.tell_run("Fim da fila");
                             let _ = self.events.send(PlayerEvent::Stopped);
                         }
                     }
@@ -2408,9 +2574,17 @@ impl Ctl {
                 let what = if name.is_empty() { "a saída de áudio escolhida".to_owned() } else { format!("\"{name}\"") };
                 self.error(format!("{what} foi desconectada: reprodução pausada. Reconecte ou escolha outra saída em Configurações › Áudio."));
             }
+            AudioEvent::OutputUnavailable(why, paused) => {
+                tracing::warn!("saída de áudio: {}", redact::redact(&why));
+                self.error(if paused {
+                    "nenhuma saída de áudio disponível: reprodução pausada. Ligue ou escolha uma em Configurações › Áudio e dê play.".into()
+                } else {
+                    "a saída de áudio não abriu; tentando de novo sozinho.".to_owned()
+                });
+            }
             AudioEvent::Error(id, msg) => {
                 if self.preload.as_ref().is_some_and(|p| p.id == id) {
-                    self.preload = None;
+                    self.preload_failed(redact::redact(&msg));
                     return;
                 }
                 // 2.0.2: pré-carga descartada que não abriu: a atual segue até o fim.
@@ -2430,7 +2604,15 @@ impl Ctl {
                     if pc_file {
                         // v1.8.0: arquivo do PC corrompido/ilegível não tem plano B AAC nem
                         // "resolver de novo" (antes eram mais 2 aberturas do mesmo arquivo).
-                        self.fail(s.idx, msg);
+                        self.fail(s.idx, msg, Duration::ZERO);
+                        return;
+                    }
+                    if matches!(self.failure_of(s.idx, &msg), Failure::Network(_)) {
+                        // v2.1.1: a rede caiu (o download já esperou `reconnect_secs`): nada
+                        // de yt-dlp às cegas; retoma daqui quando ela voltar.
+                        let pos = self.engine.status().position;
+                        self.end_telemetry(pos.as_secs_f64(), false);
+                        self.fail(s.idx, msg, pos);
                         return;
                     }
                     if let Some(v) = &video_id {
@@ -2462,7 +2644,7 @@ impl Ctl {
                         }
                         return;
                     }
-                    self.fail(s.idx, msg);
+                    self.fail(s.idx, msg, Duration::ZERO);
                 }
             }
         }
@@ -2506,50 +2688,265 @@ impl Ctl {
         });
     }
 
-    /// A faixa `idx` não tocou (já com o plano B): avisa, lembra a falha e segue.
+    /// Por que a faixa `idx` não tocou (um arquivo do PC não tem YouTube no meio).
+    fn failure_of(&self, idx: usize, msg: &str) -> Failure {
+        let pc_file = self.view().queue.items.get(idx).is_some_and(|t| t.local_path.is_some());
+        if pc_file {
+            Failure::File
+        } else {
+            Failure::of(msg)
+        }
+    }
+
+    /// A faixa `idx` não tocou (já com o plano B). `pos` = onde ela estava.
     ///
     /// v1.5 (loop no Song Request): erro da própria faixa vira
     /// [`PlayerEvent::Unavailable`] (o provedor de pedidos conclui o pedido/descarta
     /// o sorteado e não o reenvia) e a faixa fica fora dos `Requests` por um tempo;
     /// sem próxima, o player fica como "fim da fila" (o pedido/sorteado seguinte
-    /// começa sozinho); [`MAX_FAIL_STREAK`] falhas seguidas param com aviso.
-    fn fail(&mut self, idx: usize, msg: String) {
-        // Sem yt-dlp nenhuma faixa resolve: parar já em vez de pular a fila (a UI mostra como resolver).
-        let missing_tool = msg.contains(crate::audio::resolver::YTDLP_MISSING);
-        let unavailable = is_unavailable_error(&msg);
-        let track = self.view().queue.items.get(idx).cloned();
-        self.error(msg);
-        if missing_tool {
-            self.stop_engine();
-            return;
-        }
-        if let Some(t) = track {
-            self.remember_failure(&t.video_id, unavailable);
-            if unavailable {
-                let _ = self.events.send(PlayerEvent::Unavailable(Box::new(t)));
+    /// começa sozinho). v2.1.1: cada [`Failure`] tem o seu caminho (ver o módulo).
+    fn fail(&mut self, idx: usize, msg: String, pos: Duration) {
+        let f = self.failure_of(idx, &msg);
+        let vid = self.view().queue.items.get(idx).map(|t| t.video_id.clone()).unwrap_or_default();
+        tracing::warn!("{vid} não tocou [{}]: {}", f.tag(), redact::redact(&msg));
+        match f {
+            // Sem yt-dlp nenhuma faixa resolve: parar já em vez de pular a fila (a UI mostra como resolver).
+            Failure::MissingTool => {
+                self.error(msg);
+                self.stop_engine();
             }
+            Failure::Network(issue) => self.wait_for_network(idx, issue, pos),
+            f => self.skip(idx, f),
         }
-        self.fail_streak += 1;
-        if self.fail_streak >= MAX_FAIL_STREAK {
+    }
+
+    /// Anota a falha da faixa (fora dos `Requests`, fora de [`Self::next_playable`]) e,
+    /// se o erro é dela, avisa o provedor de pedidos.
+    fn note_failure(&mut self, t: Track, f: Failure) {
+        self.remember_failure(&t.video_id, f.is_unavailable());
+        let key = track_key(&t);
+        if !self.run.iter().any(|(k, _)| *k == key) {
+            self.run.push((key, f));
+        }
+        if f.is_unavailable() {
+            let _ = self.events.send(PlayerEvent::Unavailable(Box::new(t)));
+        }
+    }
+
+    /// Segue para a próxima faixa que vale tentar; para com um resumo se a fila acabou
+    /// ou se nada está tocando ([`MAX_FAIL_STREAK`], [`MAX_SKIPPED`]).
+    fn skip(&mut self, idx: usize, f: Failure) {
+        let Some(track) = self.view().queue.items.get(idx).cloned() else { return };
+        let title = track.title.clone();
+        self.note_failure(track, f);
+        let next = self.next_playable(false);
+        let hard = self.run.iter().filter(|(_, f)| !f.is_final()).count();
+        if hard >= MAX_FAIL_STREAK || self.run.len() >= MAX_SKIPPED {
             self.stop_engine();
-            self.error(format!(
-                "{} faixas seguidas não tocaram (indisponíveis ou sem conexão): reprodução parada. Dê play para tentar a próxima.",
-                self.fail_streak
-            ));
+            let kinds: Vec<Failure> = self.run.iter().map(|(_, f)| *f).collect();
+            self.error(format!("{}. Reprodução parada. {}", failure::summary(&kinds), failure::advice(f)));
+            // O play seguinte continua daqui, com a conta zerada (na 2.1.0 ele repetia a
+            // mesma faixa, falhava e parava de novo).
+            self.clear_run();
+            if let Some(n) = next {
+                self.view().queue.index = Some(n);
+            }
             let _ = self.events.send(PlayerEvent::Stopped);
             return;
         }
-        let next = self.view().queue.manual_next().filter(|&n| n != idx);
         match next {
-            Some(n) => self.play_index(n),
+            Some(n) => {
+                if self.run.len() == 1 {
+                    self.run_told = 1;
+                    self.error(format!("{}: pulei para a próxima.", failure::skipped_one(&title, f)));
+                }
+                self.play_index(n);
+            }
             None => {
                 // Fim da fila: como uma faixa que terminou sem próxima, o próximo
                 // pedido/sorteado entregue começa sozinho (`set_requests` ocioso).
                 self.stop_engine();
                 self.ended = true;
+                if self.run.len() == 1 {
+                    self.run_told = 1;
+                    self.error(format!("{}, e não há mais nada na fila.", failure::skipped_one(&title, f)));
+                } else {
+                    self.tell_run("Fim da fila");
+                }
                 let _ = self.events.send(PlayerEvent::Stopped);
             }
         }
+    }
+
+    /// Uma faixa começou a soar: a sequência de falhas (e a queda de rede) acabou.
+    fn played(&mut self) {
+        self.tell_run("Segui para a próxima que toca");
+        self.clear_run();
+        self.preload_fail = None;
+        let vid = self.current.and_then(|c| self.view().queue.items.get(c.idx).map(|t| t.video_id.clone()));
+        if let Some(v) = vid {
+            self.failed.retain(|f| f.video_id != v);
+        }
+        if let Some(since) = self.net.since.take() {
+            tracing::info!("rede de volta: reprodução retomada após {} s", since.elapsed().as_secs());
+            self.net.misses = 0;
+        }
+    }
+
+    fn clear_run(&mut self) {
+        self.run.clear();
+        self.run_told = 0;
+    }
+
+    /// Conta o que foi pulado e ainda não foi avisado (várias seguidas, ou descobertas
+    /// de antemão pela pré-resolução).
+    fn tell_run(&mut self, then: &str) {
+        if self.run.len() > self.run_told {
+            self.run_told = self.run.len();
+            let kinds: Vec<Failure> = self.run.iter().map(|(_, f)| *f).collect();
+            self.error(format!("{}. {then}.", failure::summary(&kinds)));
+        }
+    }
+
+    /// v2.1.1: a próxima (ainda não tocada) se mostrou indisponível na pré-resolução ou
+    /// na pré-carga: sai da frente agora, e a transição já emenda na seguinte — antes o
+    /// yt-dlp rodava de novo para ela no fim da faixa, com ~3 s de silêncio por faixa.
+    fn on_dead(&mut self, video_id: &str, f: Failure) {
+        if self.current.is_none() || self.run.len() >= MAX_SKIPPED || !f.is_final() {
+            return;
+        }
+        let next = self.next_playable(true).and_then(|i| self.view().queue.items.get(i).cloned());
+        let Some(t) = next.filter(|t| t.video_id == video_id) else { return };
+        tracing::info!("{video_id} não vai tocar [{}]: a próxima da fila assume", f.tag());
+        self.note_failure(t, f);
+        if !self.keep_preload() {
+            self.reset_preload();
+        }
+        self.preload_next();
+    }
+
+    /// A pré-carga (URL ou abertura) falhou: a atual segue tocando.
+    fn preload_failed(&mut self, msg: String) {
+        let Some(p) = self.preload.take() else { return };
+        self.metas.remove(&p.id);
+        self.techs.remove(&p.id);
+        let f = self.find_key(&p.key).map_or_else(|| Failure::of(&msg), |i| self.failure_of(i, &msg));
+        tracing::warn!("pré-carga de {} falhou [{}]: {msg}", p.key.0, f.tag());
+        if f.is_final() {
+            self.on_dead(&p.key.0, f);
+            return;
+        }
+        if !matches!(f, Failure::Network(_)) {
+            // URL recusada ou vencida: sem isto a nova tentativa pegava a mesma do cache.
+            self.resolver.invalidate(&p.key.0);
+        }
+        let n = self.preload_fail.take().filter(|(k, ..)| *k == p.key).map_or(0, |(_, n, _)| n) + 1;
+        self.preload_fail = Some((p.key, n, Instant::now() + PRELOAD_RETRY));
+    }
+
+    // ---- v2.1.1: rede fora ---------------------------------------------------
+
+    /// Para na faixa `idx`, na posição `pos`, e espera a rede voltar.
+    fn wait_for_network(&mut self, idx: usize, issue: NetIssue, pos: Duration) {
+        let Some(track) = self.view().queue.items.get(idx).cloned() else { return };
+        let key = track_key(&track);
+        // Falhar logo depois de a sonda responder conta contra a faixa; com a rede fora, não.
+        let times = match self.net.tries.take() {
+            Some((k, n, at)) if k == key && pos < at + Duration::from_secs(3) => n + u32::from(self.net.misses == 0),
+            _ => 1,
+        };
+        if times > NET_TRIES {
+            self.skip(idx, Failure::Network(issue));
+            return;
+        }
+        if times > 1 {
+            // A URL guardada pode apontar para o servidor que não responde.
+            self.resolver.invalidate(&track.video_id);
+        }
+        self.net.tries = Some((key, times, pos));
+        self.reset_preload();
+        self.current = None;
+        self.loading = None;
+        self.stop_engine();
+        let first = self.net.since.is_none();
+        let since = *self.net.since.get_or_insert_with(Instant::now);
+        self.net.epoch += 1;
+        self.net.wait = Some(NetWait { next: Instant::now() + net_backoff(self.net.misses), probing: false });
+        {
+            let mut v = self.view();
+            v.loading = false;
+            v.resume_at = (pos >= Duration::from_secs(1)).then_some(pos);
+            v.waiting = Some(Waiting { issue, since });
+        }
+        if first {
+            self.error(format!("{}. Retomo sozinho quando voltar.", net::waiting_text(issue)));
+        }
+    }
+
+    fn cancel_wait(&mut self) {
+        if self.net.wait.take().is_some() {
+            self.net.epoch += 1;
+        }
+        self.view().waiting = None;
+    }
+
+    /// Tique: chegou a hora de sondar a rede? (Um pedido HTTP pequeno; o yt-dlp, um
+    /// processo inteiro, só volta a rodar quando a sonda responde.)
+    fn probe_network(&mut self) {
+        let Some(w) = self.net.wait.as_mut().filter(|w| !w.probing && Instant::now() >= w.next) else { return };
+        w.probing = true;
+        let (api, tx, epoch) = (self.api.clone(), self.tx.clone(), self.net.epoch);
+        tokio::spawn(async move {
+            let ok = api.reachable().await;
+            let _ = tx.send(Msg::NetProbe { epoch, ok });
+        });
+    }
+
+    fn on_probe(&mut self, epoch: u64, ok: bool) {
+        if epoch != self.net.epoch || self.net.wait.is_none() {
+            return;
+        }
+        if ok {
+            self.net.misses = 0;
+            self.resume_stopped();
+            return;
+        }
+        self.net.misses += 1;
+        let misses = self.net.misses;
+        if self.net.since.is_some_and(|s| s.elapsed() >= NET_GIVE_UP) {
+            self.cancel_wait();
+            self.net.since = None;
+            self.error(format!("sem conexão há {} min: reprodução parada. O play retoma de onde parou.", NET_GIVE_UP.as_secs() / 60));
+            let _ = self.events.send(PlayerEvent::Stopped);
+            return;
+        }
+        // Há faixas baixadas (ou arquivos do PC) mais adiante: tocam sem internet.
+        if misses >= 2 {
+            if let Some(i) = self.next_local() {
+                self.error("sem conexão: segui para as músicas baixadas da fila.".to_owned());
+                self.play_index(i);
+                return;
+            }
+        }
+        if misses.is_multiple_of(NET_BLIND_EVERY) {
+            // A sonda pode estar bloqueada onde o YouTube não está: uma tentativa real.
+            self.resume_stopped();
+            return;
+        }
+        if let Some(w) = self.net.wait.as_mut() {
+            w.probing = false;
+            w.next = Instant::now() + net_backoff(misses);
+        }
+    }
+
+    /// Próxima faixa da fila (depois da atual) que toca do disco.
+    fn next_local(&self) -> Option<usize> {
+        let from = self.view().queue.index? + 1;
+        let ids: Vec<(usize, String, bool)> = {
+            let v = self.view();
+            v.queue.items.iter().enumerate().skip(from).map(|(i, t)| (i, t.video_id.clone(), t.local_path.is_some())).collect()
+        };
+        ids.into_iter().find(|(_, id, pc)| *pc || self.offline.is_downloaded(id)).map(|(i, ..)| i)
     }
 
     fn error(&mut self, msg: String) {
@@ -2557,6 +2954,20 @@ impl Ctl {
         tracing::warn!("player: {msg}");
         self.error_seq += 1;
         self.view().error = Some((self.error_seq, msg));
+    }
+}
+
+fn net_backoff(misses: u32) -> Duration {
+    Duration::from_secs(NET_BACKOFF[(misses as usize).min(NET_BACKOFF.len() - 1)])
+}
+
+/// A pré-resolução falhou: só interessa ao controlador se a faixa não vai tocar mesmo.
+fn report_dead(tx: &UnboundedSender<Msg>, video_id: &str, e: &anyhow::Error) {
+    let msg = redact::error(e);
+    tracing::debug!("pré-resolução de {video_id}: {msg}");
+    let failure = Failure::of(&msg);
+    if failure.is_final() {
+        let _ = tx.send(Msg::Dead { video_id: video_id.to_owned(), failure });
     }
 }
 
@@ -2667,6 +3078,10 @@ pub(crate) mod driver {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "failure_tests.rs"]
+mod failure_tests;
 
 #[cfg(test)]
 mod live_tests {
@@ -3219,12 +3634,12 @@ mod tests {
     // são simulados; as buscas pedidas ficam em `Ctl::fetches` e o teste responde.
     // -----------------------------------------------------------------------
 
-    struct Rig {
-        ctl: Ctl,
+    pub(super) struct Rig {
+        pub(super) ctl: Ctl,
         events: broadcast::Receiver<PlayerEvent>,
         _rx: UnboundedReceiver<Msg>,
         _ev_rx: UnboundedReceiver<AudioEvent>,
-        _handle: PlayerHandle,
+        pub(super) _handle: PlayerHandle,
         dir: std::path::PathBuf,
     }
 
@@ -3234,7 +3649,7 @@ mod tests {
         }
     }
 
-    fn rig(rt: &tokio::runtime::Runtime, autoplay: bool, tag: &str) -> Rig {
+    pub(super) fn rig(rt: &tokio::runtime::Runtime, autoplay: bool, tag: &str) -> Rig {
         let store = Arc::new(crate::cache::store::Store::in_memory(1).unwrap());
         let api = Arc::new(InnerTube::new(crate::api::build_http_client().unwrap(), "pt", "BR"));
         let resolver = Arc::new(Resolver::with_tools(store.clone(), crate::audio::resolver::Tools::default()));
@@ -3246,16 +3661,16 @@ mod tests {
         Rig { ctl, events, _rx: rx, _ev_rx: ev_rx, _handle: handle, dir }
     }
 
-    fn rt() -> tokio::runtime::Runtime {
+    pub(super) fn rt() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
     }
 
-    fn t(id: &str) -> Track {
+    pub(super) fn t(id: &str) -> Track {
         Track { video_id: id.into(), title: id.into(), ..Default::default() }
     }
 
     /// `n` videoIds válidos (11 caracteres) com prefixo.
-    fn ids(prefix: char, n: usize) -> Vec<String> {
+    pub(super) fn ids(prefix: char, n: usize) -> Vec<String> {
         (0..n).map(|i| format!("{prefix}{i:010}")).collect()
     }
 
@@ -3263,7 +3678,7 @@ mod tests {
         WatchQueue { tracks: ids.iter().map(|i| t(i)).collect(), playlist_id: Some(playlist.into()), ..Default::default() }
     }
 
-    fn item(kind: ItemKind, video: Option<&str>, play: PlayTarget) -> MediaItem {
+    pub(super) fn item(kind: ItemKind, video: Option<&str>, play: PlayTarget) -> MediaItem {
         MediaItem {
             title: "The Stage".into(),
             subtitle: "Álbum • Avenged Sevenfold".into(),
@@ -3402,7 +3817,7 @@ mod tests {
     impl Rig {
         /// A faixa em carregamento resolveu e começou a soar (o caminho de sucesso
         /// de `on_resolved`, sem o motor).
-        fn start(&mut self) -> u64 {
+        pub(super) fn start(&mut self) -> u64 {
             let l = self.ctl.loading.take().expect("nenhuma faixa carregando");
             self.ctl.view().loading = false;
             self.ctl.current = Some(Slot { id: l.id, idx: l.idx });
@@ -3410,12 +3825,12 @@ mod tests {
             l.id
         }
 
-        fn queue(&self) -> Vec<String> {
+        pub(super) fn queue(&self) -> Vec<String> {
             self.ctl.view().queue.items.iter().map(|t| t.video_id.clone()).collect()
         }
 
         /// Slot de pré-carga (ainda resolvendo) para o item `idx` da fila.
-        fn preload_at(&mut self, id: u64, idx: usize) {
+        pub(super) fn preload_at(&mut self, id: u64, idx: usize) {
             let t = self.ctl.view().queue.items[idx].clone();
             self.ctl.preload = Some(PreloadSlot::new(id, idx, &t));
         }
@@ -3432,13 +3847,13 @@ mod tests {
             id
         }
 
-        fn current_video(&self) -> Option<String> {
+        pub(super) fn current_video(&self) -> Option<String> {
             self.ctl.view().current().map(|t| t.video_id.clone())
         }
 
         /// A faixa em carregamento não resolve (a escolhida e o plano B AAC-LC
         /// falham com `msg`), como uma faixa indisponível no yt-dlp.
-        fn fail_loading(&mut self, msg: &str) {
+        pub(super) fn fail_loading(&mut self, msg: &str) {
             for _ in 0..2 {
                 let Some(l) = self.ctl.loading else { return };
                 let vid = self.ctl.view().queue.items[l.idx].video_id.clone();
@@ -3449,12 +3864,12 @@ mod tests {
             }
         }
 
-        fn loading_video(&self) -> Option<String> {
+        pub(super) fn loading_video(&self) -> Option<String> {
             let l = self.ctl.loading?;
             self.ctl.view().queue.items.get(l.idx).map(|t| t.video_id.clone())
         }
 
-        fn events(&mut self) -> Vec<String> {
+        pub(super) fn events(&mut self) -> Vec<String> {
             let mut out = Vec::new();
             while let Ok(e) = self.events.try_recv() {
                 out.push(match e {
@@ -3689,27 +4104,29 @@ mod tests {
         assert_eq!(r.ctl.crossfade_for(), Duration::ZERO, "opção desligada");
     }
 
-    fn request(id: &str, video: &str, source: crate::models::RequestSource) -> Track {
+    pub(super) fn request(id: &str, video: &str, source: crate::models::RequestSource) -> Track {
         let user = matches!(source, crate::models::RequestSource::Queue | crate::models::RequestSource::Current).then(|| "Fulano".to_owned());
         Track { request: Some(crate::models::SongRequest { id: id.into(), user, source }), ..t(video) }
     }
 
-    const UNAVAILABLE: &str = "ERROR: [youtube] rbad: Video unavailable. This video is private";
+    pub(super) const UNAVAILABLE: &str = "ERROR: [youtube] rbad: Video unavailable. This video is private";
 
     #[test]
     fn v15_unavailable_vs_transient_errors() {
-        assert!(is_unavailable_error(UNAVAILABLE));
-        assert!(is_unavailable_error("ERROR: [youtube] x: The uploader has not made this video available in your country"));
-        assert!(is_unavailable_error("formato de áudio não suportado"));
-        assert!(!is_unavailable_error("error sending request for url: dns error"), "rede não é indisponível");
-        assert!(!is_unavailable_error("operation timed out"));
-        assert!(!is_unavailable_error(crate::audio::resolver::YTDLP_MISSING), "yt-dlp ausente vale para tudo");
+        let unavailable = |m: &str| Failure::of(m).is_unavailable();
+        assert!(unavailable(UNAVAILABLE));
+        assert!(unavailable("ERROR: [youtube] x: The uploader has not made this video available in your country"));
+        assert!(unavailable("formato de áudio não suportado"));
+        assert!(!unavailable("error sending request for url: dns error"), "rede não é indisponível");
+        assert!(!unavailable("operation timed out"));
+        assert!(!unavailable(crate::audio::resolver::YTDLP_MISSING), "yt-dlp ausente vale para tudo");
         // Removido/privado/bloqueado: sem plano B (o AAC-LC não muda nada).
-        assert!(is_gone_error("yt-dlp: ERROR: [youtube] aaaaaaaaaaa: This video is unavailable"));
-        assert!(is_gone_error("ERROR: [youtube] x: Private video. Sign in if you've been granted access"));
-        assert!(is_gone_error("The uploader has not made this video available in your country"));
-        assert!(!is_gone_error("ERROR: Requested format is not available"), "formato: o plano B ajuda");
-        assert!(!is_gone_error("formato de áudio não suportado"));
+        let gone = |m: &str| Failure::of(m).is_final();
+        assert!(gone("yt-dlp: ERROR: [youtube] aaaaaaaaaaa: This video is unavailable"));
+        assert!(gone("ERROR: [youtube] x: Private video. Sign in if you've been granted access"));
+        assert!(gone("The uploader has not made this video available in your country"));
+        assert!(!gone("ERROR: Requested format is not available"), "formato: o plano B ajuda");
+        assert!(!gone("formato de áudio não suportado"));
     }
 
     /// Loop do Song Request (v1.5): o pedido do chat indisponível falha uma vez
@@ -3744,14 +4161,15 @@ mod tests {
         assert_eq!(q.iter().filter(|v| *v == "rbad0000000").count(), 1, "{q:?}");
         let idx = r.ctl.view().queue.index.unwrap();
         assert!(!q[idx + 1..].iter().any(|v| v == "rbad0000000"), "nada do pedido ruim depois da atual: {q:?}");
-        assert!(r.ctl.view().error.as_ref().is_some_and(|(_, m)| m.contains("unavailable")), "aviso na UI");
+        assert!(r.ctl.view().error.as_ref().is_some_and(|(_, m)| m.contains("é privada")), "aviso na UI");
         r.start();
         assert!(!r.events().iter().any(|e| e.contains("rbad")), "nenhuma nova tentativa");
     }
 
     /// Sorteado do pool indisponível como última faixa: o player fica como "fim da
-    /// fila" (`Stopped`) e o próximo sorteado entregue começa sozinho; uma falha de
-    /// rede não vira `Unavailable`, mas a mesma faixa só volta depois de um tempo.
+    /// fila" (`Stopped`) e o próximo sorteado entregue começa sozinho; uma recusa do
+    /// YouTube não vira `Unavailable`, mas a mesma faixa só volta depois de um tempo
+    /// (v2.1.1: uma queda de rede nem tira a faixa do lugar — `v211_network_*`).
     #[test]
     fn v15_unavailable_at_end_lets_the_next_one_start_and_network_is_not_unavailable() {
         use crate::models::RequestSource::Pool;
@@ -3766,8 +4184,8 @@ mod tests {
         assert!(r.ctl.ended && r.ctl.loading.is_none());
         r.ctl.on_cmd(PlayerCmd::Requests(vec![p1.clone(), p2.clone()]));
         assert_eq!(r.loading_video().as_deref(), Some("pnet0000000"), "o sorteado seguinte começa sozinho, sem o ruim");
-        r.fail_loading("error sending request for url: dns error");
-        assert_eq!(r.events(), ["Stopped"], "rede: sem Unavailable");
+        r.fail_loading("download falhou: HTTP status client error (403 Forbidden)");
+        assert_eq!(r.events(), ["Stopped"], "recusa: sem Unavailable");
         r.ctl.on_cmd(PlayerCmd::Requests(vec![p2.clone()]));
         assert!(r.ctl.loading.is_none(), "a mesma faixa não volta na hora (trava de 2 min)");
         r.ctl.on_cmd(PlayerCmd::PlayRequest(Box::new(p2.clone())));
@@ -3804,8 +4222,9 @@ mod tests {
         assert!(!r.ctl.view().queue.items.iter().any(|t| t.request.as_ref().is_some_and(|q| q.id == "r1")));
     }
 
-    /// Todas as faixas falhando: depois de 3 seguidas o player para com aviso
-    /// claro (sem rajada de yt-dlp) e não recomeça sozinho com o próximo pedido.
+    /// Nada abre (formato que o yt-dlp não entende mais, YouTube recusando tudo): depois
+    /// de 3 seguidas o player para com aviso claro (sem rajada de yt-dlp) e não recomeça
+    /// sozinho com o próximo pedido. (v2.1.1: vídeos removidos/privados não contam aqui.)
     #[test]
     fn v15_fail_streak_stops_with_a_clear_message() {
         use crate::models::RequestSource::Queue;
@@ -3815,14 +4234,14 @@ mod tests {
         let reqs: Vec<Track> = (0..5).map(|i| request(&format!("r{i}"), &format!("rbad000000{i}"), Queue)).collect();
         r.ctl.on_cmd(PlayerCmd::Requests(reqs.clone()));
         for _ in 0..3 {
-            r.fail_loading(UNAVAILABLE);
+            r.fail_loading("formato de áudio não suportado");
         }
         assert!(r.ctl.loading.is_none(), "parou na 3ª falha: {:?}", r.loading_video());
         let ev = r.events();
         assert_eq!(ev.iter().filter(|e| e.starts_with("Unavailable:")).count(), 3, "{ev:?}");
         assert_eq!(ev.last().map(String::as_str), Some("Stopped"));
         let (_, msg) = r.ctl.view().error.clone().unwrap();
-        assert!(msg.contains("3 faixas seguidas") && msg.contains("parada"), "{msg}");
+        assert!(msg.contains("3 faixas não tocaram") && msg.contains("parada") && msg.contains("yt-dlp"), "{msg}");
         // O provedor segue mandando os pedidos: nada recomeça sozinho.
         r.ctl.on_cmd(PlayerCmd::Requests(reqs[3..].to_vec()));
         assert!(r.ctl.loading.is_none(), "sem nova rajada");
@@ -4148,7 +4567,7 @@ mod tests {
     }
 
     /// Faixa "pronta" que o motor real não consegue abrir (os testes não tocam som).
-    fn missing_file() -> Prepared {
+    pub(super) fn missing_file() -> Prepared {
         Prepared {
             source: MediaSource::File(std::env::temp_dir().join("ytm-nao-existe.m4a")),
             duration: None,
@@ -4364,7 +4783,7 @@ mod live_v15 {
             let e = rt.block_on(resolver.resolve(id, crate::models::AudioQuality::Medium, None)).expect_err("não existe");
             let msg = redact::error(&e);
             println!("{id}: {msg}");
-            assert!(is_unavailable_error(&msg), "classificado como rede/ferramenta: {msg}");
+            assert!(Failure::of(&msg).is_unavailable(), "classificado como rede/ferramenta: {msg}");
         }
     }
 }

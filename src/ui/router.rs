@@ -48,6 +48,13 @@ pub struct PageState {
     pub loading: bool,
     pub loading_more: bool,
     pub error: Option<String>,
+    /// v2.1.1: falha de rede ao carregar: quando a tela tenta de novo sozinha e quantas
+    /// vezes já tentou (zera quando carrega).
+    pub retry_at: Option<std::time::Instant>,
+    pub retries: u32,
+    /// v2.1.1: "carregar mais" falhou: a continuação fica guardada e a lista mostra um
+    /// botão (antes ela era descartada e a lista acabava ali até reabrir a página).
+    pub more_error: Option<String>,
     pub task: Option<AbortHandle>,
     /// Chip de humor selecionado (Início).
     pub home_params: Option<String>,
@@ -67,6 +74,9 @@ impl PageState {
             loading: false,
             loading_more: false,
             error: None,
+            retry_at: None,
+            retries: 0,
+            more_error: None,
             task: None,
             home_params: None,
             sort: LibrarySort::default(),

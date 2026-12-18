@@ -35,6 +35,15 @@ pub struct InnerTube {
     /// Há sessão, mas o YouTube passou a tratar os pedidos como visitante
     /// (`logged_in=0`) ou recusou a autenticação (HTTP 401): cookies expirados.
     session_expired: AtomicBool,
+    /// Testes: resposta fixa de [`Self::reachable`].
+    #[cfg(test)]
+    pub(crate) reachable_for_test: RwLock<Option<bool>>,
+}
+
+/// Corpo em UTF-8 com teto ([`crate::util::net::MAX_YOUTUBE_BODY`]).
+async fn read_text(resp: reqwest::Response) -> Result<String> {
+    let body = crate::util::net::read_capped(resp, crate::util::net::MAX_YOUTUBE_BODY).await?;
+    Ok(String::from_utf8(body).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
 /// Cliente usado num request. O móvel só serve para letras com tempo.
@@ -47,6 +56,9 @@ enum ClientKind {
 
 const ANDROID_MUSIC_VERSION: &str = "7.21.50";
 
+/// Prazo da sonda de conexão ([`InnerTube::reachable`]).
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
+
 impl InnerTube {
     pub fn new(http: reqwest::Client, hl: &str, gl: &str) -> Self {
         Self {
@@ -55,6 +67,8 @@ impl InnerTube {
             cfg: RwLock::new(ClientConfig::new(hl, gl)),
             sts: tokio::sync::Mutex::new(None),
             session_expired: AtomicBool::new(false),
+            #[cfg(test)]
+            reachable_for_test: RwLock::default(),
         }
     }
 
@@ -101,10 +115,27 @@ impl InnerTube {
         }
     }
 
+    /// v2.1.1: o YouTube Music responde? (`generate_204`, sem corpo, cookies nem conta.)
+    /// Qualquer resposta HTTP vale: a pergunta é sobre a rede, não sobre o conteúdo.
+    pub async fn reachable(&self) -> bool {
+        #[cfg(test)]
+        if let Some(ok) = *self.reachable_for_test.read().unwrap() {
+            return ok;
+        }
+        let req = self.http.get(format!("{YTM_ORIGIN}/generate_204")).timeout(PROBE_TIMEOUT);
+        match req.send().await {
+            Ok(_) => true,
+            Err(e) => {
+                tracing::debug!("sonda de conexão: {}", crate::util::redact::error(&anyhow::Error::new(e.without_url())));
+                false
+            }
+        }
+    }
+
     /// Lê `INNERTUBE_CLIENT_VERSION` e `VISITOR_DATA` do `ytcfg` da página,
     /// para não depender de uma versão de cliente fixa no código.
     pub async fn bootstrap(&self) -> Result<()> {
-        let html = self
+        let resp = self
             .http
             .get(YTM_ORIGIN)
             .header(ACCEPT_LANGUAGE, self.accept_language())
@@ -113,9 +144,8 @@ impl InnerTube {
             .await
             .map_err(|e| e.without_url())?
             .error_for_status()
-            .map_err(|e| e.without_url())?
-            .text()
-            .await?;
+            .map_err(|e| e.without_url())?;
+        let html = read_text(resp).await?;
         let mut cfg = self.cfg.write().unwrap();
         if let Some(v) = extract_ytcfg_str(&html, "INNERTUBE_CLIENT_VERSION") {
             cfg.client_version = v;
@@ -138,16 +168,15 @@ impl InnerTube {
             self.bootstrap().await?;
         }
         let js = self.cfg.read().unwrap().player_js.clone().context("ytcfg sem jsUrl")?;
-        let body = self
+        let resp = self
             .http
             .get(format!("{YTM_ORIGIN}{js}"))
             .send()
             .await
             .map_err(|e| e.without_url())?
             .error_for_status()
-            .map_err(|e| e.without_url())?
-            .text()
-            .await?;
+            .map_err(|e| e.without_url())?;
+        let body = read_text(resp).await?;
         let sts = extract_signature_timestamp(&body).context("signatureTimestamp não encontrado no player JS")?;
         *guard = Some(sts);
         Ok(sts)
@@ -216,9 +245,9 @@ impl InnerTube {
         let resp = crate::api::retry::send(req, idempotent(endpoint))
             .await
             .map_err(|e| e.without_url())
-            .with_context(|| format!("falha de rede em /{endpoint}"))?;
+            .with_context(|| format!("falha de rede em music.youtube.com/{endpoint}"))?;
         let status = resp.status();
-        let text = resp.text().await.map_err(|e| e.without_url())?;
+        let text = read_text(resp).await?;
         if status == reqwest::StatusCode::UNAUTHORIZED && client == ClientKind::WebRemix {
             self.mark_expired(endpoint);
         }

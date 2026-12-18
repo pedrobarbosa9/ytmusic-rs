@@ -47,7 +47,12 @@ pub struct View<'a> {
     /// Gostei clicável (logado; o `--shots` desenha sem conta).
     pub can_like: bool,
     pub on_top: bool,
+    /// v2.1.1: o player espera a rede voltar (no lugar do artista: aqui não há faixa de aviso).
+    pub waiting: Option<crate::util::net::NetIssue>,
 }
+
+/// Linha do artista enquanto a rede não volta.
+pub const WAITING: &str = "Sem rede: retomo sozinho";
 
 pub enum Out {
     Player(PlayerAction),
@@ -129,9 +134,12 @@ pub fn show(ui: &mut Ui, v: &View<'_>, thumbs: &mut ThumbCache) -> Option<Out> {
     // --- Informação: título, artista/pedido e álbum; texto inteiro na dica e no leitor de tela.
     match track {
         Some(t) => {
-            let sub = queue::subtitle(t);
+            let (sub, sub_color) = match v.waiting {
+                Some(_) => (WAITING.to_owned(), theme::warning()),
+                None => (queue::subtitle(t), theme::text_dim()),
+            };
             let r1 = widgets::text_line(ui, pos2(l.text_x, l.top + 2.0), &t.title, theme::font_bold(15.0), theme::text(), l.text_w);
-            let mut r = r1.union(widgets::text_line(ui, pos2(l.text_x, l.top + 22.0), &sub, theme::font(13.0), theme::text_dim(), l.text_w));
+            let mut r = r1.union(widgets::text_line(ui, pos2(l.text_x, l.top + 22.0), &sub, theme::font(13.0), sub_color, l.text_w));
             let mut full_text = format!("{} — {sub}", t.title);
             if let Some(a) = album.filter(|_| l.album) {
                 r = r.union(widgets::text_line(ui, pos2(l.text_x, l.top + 40.0), a, theme::font(12.0), theme::text_dim(), l.text_w));

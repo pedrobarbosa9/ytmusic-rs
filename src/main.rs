@@ -177,8 +177,7 @@ fn init_logging() {
     use tracing_subscriber::EnvFilter;
     // Nunca há segredos nos logs: erros passam por `util::redact` antes de serem registrados.
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("ytmusic_rs=info"));
-    let log_path = cache::paths::cache_dir().join("ytmusic-rs.log");
-    match std::fs::File::create(&log_path) {
+    match util::diag::LogFile::open(&cache::paths::cache_dir()) {
         Ok(file) => {
             let _ = tracing_subscriber::fmt()
                 .with_env_filter(filter)

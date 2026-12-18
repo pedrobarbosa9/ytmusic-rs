@@ -2,7 +2,8 @@
 //! (sincronizada) → oficial em texto → LRCLIB em texto. O resultado fica no
 //! SQLite por `videoId` (`Store::lyrics_*`): abre na hora na próxima vez e
 //! funciona sem rede (modo offline). "Sem letra" só é gravado quando as duas
-//! fontes responderam de fato (erro de rede não vira ausência permanente).
+//! fontes responderam de fato (erro de rede não vira ausência permanente); v2.1.1:
+//! idem uma letra só em texto com a fonte oficial (a que tem os tempos) fora do ar.
 //!
 //! v2.0: arquivo do PC com um `.lrc` ao lado (`musica.flac` → `musica.lrc`) usa
 //! essa letra antes de tudo — lida a cada abertura (editar o `.lrc` vale na hora),
@@ -33,9 +34,28 @@ pub fn pick(official: Option<Lyrics>, lrclib: Option<Lyrics>) -> Option<Lyrics> 
     }
 }
 
+/// Nenhuma fonte respondeu: passageiro, vale tentar de novo.
+pub const FETCH_FAILED: &str = "as fontes de letra não responderam (sem conexão?)";
+
+/// De onde vem a letra oficial, segundo o `next` da faixa.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum OfficialId<'a> {
+    /// O `next` trouxe a aba Letras.
+    Known(&'a str),
+    /// O `next` respondeu e a faixa não tem aba Letras (ou é um arquivo do PC).
+    Absent,
+    /// v2.1.1: o `next` falhou: pode haver letra oficial, e "sem letra" não vai para o
+    /// cache. Antes, um tropeço da rede nesta hora deixava a faixa sem letra por dias.
+    Unknown,
+}
+
 /// Busca nas fontes (sem cache).
-pub async fn fetch(api: &InnerTube, lyrics_id: Option<&str>, track: &Track) -> Fetched {
-    let mut ok = true;
+pub async fn fetch(api: &InnerTube, official: OfficialId<'_>, track: &Track) -> Fetched {
+    let mut ok = official != OfficialId::Unknown;
+    let lyrics_id = match official {
+        OfficialId::Known(id) => Some(id),
+        OfficialId::Absent | OfficialId::Unknown => None,
+    };
     let official = match lyrics_id {
         Some(id) => match api.lyrics(id).await {
             Ok(l) => l,
@@ -59,7 +79,13 @@ pub async fn fetch(api: &InnerTube, lyrics_id: Option<&str>, track: &Track) -> F
         }
     };
     let lyrics = pick(official, lrclib);
-    Fetched { definitive: ok || lyrics.is_some(), lyrics }
+    Fetched { definitive: definitive(ok, lyrics.as_ref()), lyrics }
+}
+
+/// Pode ir para o cache? Todas as fontes responderam, ou já é a melhor possível (com
+/// tempos). Texto puro com uma fonte fora do ar aparece agora, mas é buscado de novo.
+fn definitive(all_answered: bool, lyrics: Option<&Lyrics>) -> bool {
+    all_answered || lyrics.is_some_and(|l| l.synced)
 }
 
 /// Teto do `.lrc` local (uma letra com tempos tem poucos KB).
@@ -176,11 +202,11 @@ pub fn fold_alternates(l: Lyrics) -> Lyrics {
 /// Cache primeiro; senão busca e grava. `lyrics_id` vem do `next` da faixa.
 /// v2.0: arquivo do PC com `.lrc` ao lado = essa letra, antes do cache.
 /// v2.1.0: sempre passada por [`fold_alternates`] (vale para o que já estava guardado).
-pub async fn cached(api: &InnerTube, store: &Store, lyrics_id: Option<&str>, track: &Track) -> anyhow::Result<Option<Lyrics>> {
-    Ok(load(api, store, lyrics_id, track).await?.map(fold_alternates))
+pub async fn cached(api: &InnerTube, store: &Store, official: OfficialId<'_>, track: &Track) -> anyhow::Result<Option<Lyrics>> {
+    Ok(load(api, store, official, track).await?.map(fold_alternates))
 }
 
-async fn load(api: &InnerTube, store: &Store, lyrics_id: Option<&str>, track: &Track) -> anyhow::Result<Option<Lyrics>> {
+async fn load(api: &InnerTube, store: &Store, official: OfficialId<'_>, track: &Track) -> anyhow::Result<Option<Lyrics>> {
     if let Some(path) = track.local_path.clone() {
         let local = tokio::task::spawn_blocking(move || sidecar_lrc(std::path::Path::new(&path))).await.ok().flatten();
         if local.is_some() {
@@ -190,11 +216,11 @@ async fn load(api: &InnerTube, store: &Store, lyrics_id: Option<&str>, track: &T
     if let Some(hit) = store.lyrics_get(&track.video_id) {
         return Ok(hit);
     }
-    let f = fetch(api, lyrics_id, track).await;
+    let f = fetch(api, official, track).await;
     if f.definitive {
         store.lyrics_put(&track.video_id, f.lyrics.as_ref());
     } else if f.lyrics.is_none() {
-        anyhow::bail!("não foi possível buscar a letra (sem conexão?)");
+        anyhow::bail!("{FETCH_FAILED}");
     }
     Ok(f.lyrics)
 }
@@ -204,14 +230,15 @@ pub async fn prefetch(api: &InnerTube, store: &Store, track: &Track) {
     if store.lyrics_get(&track.video_id).is_some() {
         return;
     }
-    let lyrics_id = match api.watch_info(&track.video_id, None).await {
-        Ok(info) => info.lyrics_id,
+    let info = api.watch_info(&track.video_id, None).await;
+    let official = match &info {
+        Ok(info) => info.lyrics_id.as_deref().map_or(OfficialId::Absent, OfficialId::Known),
         Err(e) => {
-            tracing::debug!("letra offline (next): {}", redact::error(&e));
-            None
+            tracing::debug!("letra offline (next): {}", redact::error(e));
+            OfficialId::Unknown
         }
     };
-    let f = fetch(api, lyrics_id.as_deref(), track).await;
+    let f = fetch(api, official, track).await;
     if f.definitive {
         store.lyrics_put(&track.video_id, f.lyrics.as_ref());
     }
@@ -225,6 +252,21 @@ mod tests {
     fn l(synced: bool, src: &str) -> Lyrics {
         let line = LyricLine { start_ms: synced.then_some(1000), text: "a".into() };
         Lyrics::new(vec![line], src)
+    }
+
+    /// v2.1.1: falha de rede no `next` ou na fonte oficial não vira "sem letra" (nem texto
+    /// sem tempos) guardado: só o que é definitivo vai para o cache.
+    #[test]
+    fn v211_network_failures_never_poison_the_lyrics_cache() {
+        let line = |t: Option<u64>| crate::models::LyricLine { start_ms: t, text: "verso".into() };
+        let synced = Lyrics { synced: true, ..Lyrics::new(vec![line(Some(1000))], "x") };
+        let plain = Lyrics { synced: false, ..Lyrics::new(vec![line(None)], "x") };
+        assert!(definitive(true, None), "todas responderam: não tem letra mesmo");
+        assert!(definitive(true, Some(&plain)) && definitive(true, Some(&synced)));
+        assert!(!definitive(false, None), "antes: \"sem letra\" por dias");
+        assert!(!definitive(false, Some(&plain)), "antes: a versão sem tempos ficava para sempre");
+        assert!(definitive(false, Some(&synced)), "melhor que esta não há");
+        assert_ne!(OfficialId::Unknown, OfficialId::Absent);
     }
 
     #[test]

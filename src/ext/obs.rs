@@ -105,7 +105,7 @@ fn saturation(c: egui::Color32) -> f32 {
 pub fn overlay_colors(jpeg: &[u8]) -> Option<serde_json::Value> {
     use crate::ui::theme::contrast_ratio;
     use egui::Color32;
-    let img = image::load_from_memory(jpeg).ok()?.thumbnail(64, 64).to_rgba8();
+    let img = crate::ui::thumbs::load_limited(jpeg).ok()?.thumbnail(64, 64).to_rgba8();
     let (w, h) = img.dimensions();
     let ci = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
     let dom = crate::ui::thumbs::dominant_colors(&ci)[0];
@@ -152,7 +152,7 @@ pub fn to_jpeg(bytes: Vec<u8>) -> anyhow::Result<Vec<u8>> {
     if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         return Ok(bytes);
     }
-    let img = image::load_from_memory(&bytes)?.to_rgb8();
+    let img = crate::ui::thumbs::load_limited(&bytes)?.to_rgb8();
     let mut out = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90).encode_image(&img)?;
     Ok(out)
@@ -174,10 +174,7 @@ pub async fn cover_jpeg(http: &reqwest::Client, store: &Arc<Store>, thumbnail: O
         None => {
             let fetched = async {
                 let resp = http.get(&sized).send().await?.error_for_status()?;
-                anyhow::ensure!(resp.content_length().is_none_or(|n| n as usize <= COVER_MAX_BYTES), "capa grande demais");
-                let b = resp.bytes().await?;
-                anyhow::ensure!(b.len() <= COVER_MAX_BYTES, "capa grande demais");
-                anyhow::Ok(b.to_vec())
+                anyhow::Ok(crate::util::net::read_capped(resp, COVER_MAX_BYTES).await?)
             }
             .await;
             match fetched {

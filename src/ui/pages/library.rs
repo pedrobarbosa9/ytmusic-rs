@@ -331,7 +331,7 @@ pub fn show(ui: &mut Ui, st: &PageState, tab: LibraryTab, cx: &mut Ctx, out: &mu
         // Músicas curtidas (playlist "LM").
         let source = (tab == LibraryTab::LikedSongs).then_some("LM");
         virtual_track_list(ui, p, true, cx.playing, RowExtra::None, source, cx, out);
-        load_more_sentinel(ui, p.tracks_continuation.is_some(), st.loading_more, out);
+        load_more_sentinel(ui, p.tracks_continuation.is_some(), st.loading_more, st.more_error.as_deref(), out);
         return;
     }
     if p.sections.iter().all(|s| s.items.is_empty()) {
@@ -366,5 +366,5 @@ pub fn show(ui: &mut Ui, st: &PageState, tab: LibraryTab, cx: &mut Ctx, out: &mu
         }
         ui.add_space(16.0);
     }
-    load_more_sentinel(ui, p.continuation.is_some(), st.loading_more, out);
+    load_more_sentinel(ui, p.continuation.is_some(), st.loading_more, st.more_error.as_deref(), out);
 }

@@ -12,7 +12,16 @@ Detalhes: `docs/ai/technical-map.md` §2 (`audio/`), §3 (`PlayerCmd`, `PlayerEv
 - **Nunca** emitir `Finished` em Próxima, Anterior, Stop, erro, troca manual de faixa (`PlayIndex`, `PlayItem`, chips, Música↔Vídeo) ou fila substituída.
 - `Finished` é emitido em `announce_finished` **antes** do `TrackChanged`/`Stopped` seguinte. O pool do Nightbot e os testes `live_controller`/`live_qa` (10× Próxima sem nenhum `Finished`) dependem dessa ordem.
 - Extensões que fazem `match` em `PlayerEvent` precisam do braço `Finished`.
-- `PlayerEvent::Unavailable` (v1.5) só em `fail` e só para erro da faixa (`is_unavailable_error`), antes do `TrackChanged`/`Stopped` seguinte; nunca para rede/yt-dlp ausente. Falhas lembradas em `failed` não voltam por `Requests`/`PlayRequest`; `MAX_FAIL_STREAK` (3) falhas seguidas param com aviso (nada de rajada de yt-dlp).
+- `PlayerEvent::Unavailable` (v1.5) só em `fail` e só para defeito da própria faixa (`Failure::is_unavailable`), antes do `TrackChanged`/`Stopped` seguinte; nunca para rede, recusa do YouTube (403/429/"not a bot"), yt-dlp ausente ou dispositivo de áudio.
+- **Falhas (v2.1.1)**: toda falha vira um `failure::Failure` (`Failure::of(msg)`), e a decisão sai dele, nunca de um `contains` novo no controlador:
+  - `Gone`, `NeedsLogin`, `File` e `Track` = a faixa; pula para a próxima **tocável** (`next_playable`).
+  - `Refused` = o YouTube recusou agora; pula, mas nunca é "indisponível" (o Nightbot não conclui o pedido).
+  - `Network` = nada com a faixa: `wait_for_network` guarda faixa e posição e retoma sozinho. Não pula, não gasta o contador.
+  - `MissingTool` = para, com o aviso do que falta.
+  - Param: `MAX_FAIL_STREAK` (3) seguidas de `Track`/`Refused`; `MAX_SKIPPED` (30) no total. Faixas claramente indisponíveis **não** contam no limite de 3.
+- `PlayerView.error` já é a frase final em português. Não passe por `net::friendly`: ela trocava qualquer texto com "conexão" por "sem conexão com a internet".
+- Play do usuário (`PlayerCmd::is_user_playback`) zera a contagem; comando novo durante a espera da rede cancela a espera (`cancel_wait`).
+- Saída de áudio que não abre é `AudioEvent::OutputUnavailable`, nunca erro da faixa.
 
 - v1.8.0: `PlayerCmd::Next` sem próxima **num item de Song Request** (`request`) = `end_queue` (para sem `Finished`, `ended`, `Stopped`); em faixa comum continua no-op. Nunca deixe "Pular"/"Bloquear" sem efeito no último pedido (ele entraria no pool pelo fim natural).
 
@@ -28,6 +37,10 @@ Detalhes: `docs/ai/technical-map.md` §2 (`audio/`), §3 (`PlayerCmd`, `PlayerEv
 - Fallback AAC-LC (`FALLBACK_FORMAT` 140, `aac_fallback`) **no máximo 1× por faixa**, só quando o stream escolhido falha na resolução, no download ou antes de 1 s de áudio decodificado.
 - v1.8.0: arquivo do PC (`local_path`) nunca passa por plano B AAC nem pela recuperação "resolver de novo"; o plano B de um arquivo **baixado** pula o offline e vai ao stream. `PreloadSlot.local` acompanha a faixa (selo Offline no gapless/crossfade e na "Próxima" pré-carregada).
 - Download quebrado nunca vira "formato não suportado": 3xx recusado, `Content-Type` HTML/texto ou tamanho 0 = erro do download; `open_track` devolve o erro do download.
+- **URL limitada (v2.1.1)**: cerca de 1 em cada 5 URLs anônimas (cliente `VISIONOS`) só entrega o primeiro minuto do arquivo e responde 403 ao resto, para sempre. Consequências:
+  - 403 num pedido grande **não** é "faixa indisponível" nem "URL morta": `stream.rs` pede o começo em pedaços de `HEAD_CHUNK` (o som sai na hora) e busca outra URL por `Renew`, que continua no byte exato só se `same_file` (itag + `clen` + `lmt`).
+  - Para conferir uma URL, peça os **últimos** bytes (`resolver::refused`); os primeiros ela entrega.
+  - Quem abre stream do YouTube passa um `Renew` (`MediaSource::Url(url, Some(renew))`); vídeo e offline têm a própria troca (`Worker::fetch`, `fetch_patiently`).
 - yt-dlp sem cookies sempre com `--no-js-runtimes` (deno ao lado do exe troca o cliente para TVHTML → 403). Bugs de "funciona aqui" = reproduzir com os binários do pacote (`YTMUSIC_TEST_YTDLP`/`YTMUSIC_TEST_DENO`).
 
 ## Saída e reamostragem (v1.5)

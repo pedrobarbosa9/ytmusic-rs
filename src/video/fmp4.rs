@@ -20,6 +20,10 @@ const MAX_SAMPLES: usize = 3_600;
 /// Maior segmento aceito (1080p60 de 5 s fica abaixo de 10 MB).
 pub const MAX_SEGMENT_BYTES: u64 = 32 * 1024 * 1024;
 
+/// v2.1.1: maior quadro aceito (4096×2304, o máximo do decodificador do Windows). Só o
+/// limite por lado (8192) deixava um cabeçalho hostil pedir 268 MB por imagem RGBA.
+pub const MAX_PIXELS: u32 = 4096 * 2304;
+
 /// Cursor com leitura verificada (big-endian).
 #[derive(Clone, Copy)]
 struct Cur<'a>(&'a [u8]);
@@ -145,6 +149,7 @@ pub fn parse_init(b: &[u8]) -> Result<InitProbe> {
     init.segments = parse_sidx(sidx, anchor).context("índice de segmentos inválido (sidx)")?;
     ensure!(!init.segments.is_empty(), "índice de segmentos vazio");
     ensure!((16..=8192).contains(&init.width) && (16..=8192).contains(&init.height), "dimensões de vídeo inválidas");
+    ensure!(init.width * init.height <= MAX_PIXELS, "vídeo grande demais ({}×{})", init.width, init.height);
     Ok(InitProbe::Ready(Box::new(init)))
 }
 

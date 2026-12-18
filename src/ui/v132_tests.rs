@@ -180,9 +180,9 @@ fn v132_settings_eq_drag_keeps_geometry_still() {
 #[test]
 fn v132_settings_geometry_is_deterministic() {
     let (w, h) = dialogs::settings_geometry(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 560.0)));
-    assert_eq!((w, h), (dialogs::SETTINGS_W, 370.0));
+    assert_eq!((w, h), (dialogs::SETTINGS_W, 350.0));
     let (w, h) = dialogs::settings_geometry(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, 400.0)));
-    assert_eq!((w, h), (560.0, 210.0));
+    assert_eq!((w, h), (560.0, 200.0));
     let mut hn = settings(Settings::default(), vec2(900.0, 560.0));
     hn.run_steps(2);
     let save = hn.get_by_label(dialogs::SETTINGS_SAVE).rect();

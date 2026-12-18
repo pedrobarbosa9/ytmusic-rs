@@ -29,7 +29,8 @@ pub fn show(
     query: &str,
     params: Option<&str>,
     res: &SearchResults,
-    loading_more: bool,
+    // Carregando mais, e por que a última tentativa falhou.
+    (loading_more, more_error): (bool, Option<&str>),
     cx: &mut Ctx,
     out: &mut Vec<Action>,
 ) {
@@ -81,7 +82,7 @@ pub fn show(
             });
         });
     }
-    load_more_sentinel(ui, res.continuation.is_some(), loading_more, out);
+    load_more_sentinel(ui, res.continuation.is_some(), loading_more, more_error, out);
 }
 
 fn top_card(ui: &mut Ui, top: &crate::models::TopResult, cx: &mut Ctx, out: &mut Vec<Action>) {

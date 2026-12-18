@@ -36,6 +36,8 @@ pub const HISTORY_MAX: usize = 2000;
 pub const OFFLINE_EXTS: [&str; 2] = ["m4a", "webm"];
 /// v1.6: faixas com ajuste de sincronia da letra lembrado (as mais recentes ficam).
 pub const LYRICS_OFFSETS_MAX: usize = 2000;
+/// Letras guardadas (~2–15 KB cada).
+pub const LYRICS_MAX: i64 = 5000;
 /// v2.1.0: romanizações/traduções de letra guardadas (~2–6 KB cada).
 pub const LYRICS_EXTRA_MAX: i64 = 4000;
 /// v1.6: faixas longas com posição lembrada para retomar.
@@ -467,10 +469,12 @@ impl Store {
         }
     }
 
-    /// Grava a letra (ou a ausência dela) da faixa.
+    /// Grava a letra (ou a ausência dela) da faixa. v2.1.1: no máximo [`LYRICS_MAX`]
+    /// faixas (era o único cache sem teto); as das músicas baixadas nunca saem.
     pub fn lyrics_put(&self, video_id: &str, lyrics: Option<&Lyrics>) {
         let json = lyrics.and_then(|l| serde_json::to_string(l).ok());
-        let _ = self.conn().execute(
+        let conn = self.conn();
+        let _ = conn.execute(
             "INSERT OR REPLACE INTO lyrics(video_id,json,synced,source,fetched_at) VALUES(?1,?2,?3,?4,?5)",
             params![
                 video_id,
@@ -480,6 +484,14 @@ impl Store {
                 now_unix() as i64
             ],
         );
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM lyrics", [], |r| r.get(0)).unwrap_or(0);
+        if n > LYRICS_MAX + LYRICS_MAX / 20 {
+            let _ = conn.execute(
+                "DELETE FROM lyrics WHERE video_id IN (SELECT video_id FROM lyrics
+                   WHERE video_id NOT IN (SELECT video_id FROM offline_tracks) ORDER BY fetched_at LIMIT ?1)",
+                [n - LYRICS_MAX],
+            );
+        }
     }
 
     /// v2.1.0: romanização/tradução guardada para estes versos (`hash`). Vetor vazio
@@ -1227,6 +1239,28 @@ fn parse_bands(v: &str) -> Option<[i16; 10]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// v2.1.1: o cache de letras tem teto; saem as mais antigas, menos as das baixadas.
+    #[test]
+    fn v211_lyrics_cache_is_bounded_and_keeps_offline_ones() {
+        let s = Store::in_memory(1).unwrap();
+        {
+            let c = s.conn();
+            c.execute_batch(&format!(
+                "INSERT INTO offline_tracks(video_id,title,artist,size,added_at) VALUES('v0000000003','t','a',1,0);
+                 WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<{})
+                 INSERT INTO lyrics(video_id,json,fetched_at) SELECT printf('v%010d',i), NULL, i FROM n;",
+                LYRICS_MAX + LYRICS_MAX / 20 - 1
+            ))
+            .unwrap();
+        }
+        assert_eq!(s.lyrics_count(), LYRICS_MAX + LYRICS_MAX / 20);
+        s.lyrics_put("nova0000000", None);
+        assert_eq!(s.lyrics_count(), LYRICS_MAX);
+        let has = |id: &str| s.conn().query_row("SELECT 1 FROM lyrics WHERE video_id=?1", [id], |_| Ok(())).is_ok();
+        assert!(has("nova0000000") && has("v0000000003"), "a nova e a da música baixada ficam");
+        assert!(!has("v0000000000") && !has("v0000000100"), "as mais antigas saem");
+    }
 
     #[test]
     fn covers_lru_respects_limit() {

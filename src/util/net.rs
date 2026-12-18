@@ -155,6 +155,17 @@ pub fn friendly(msg: &str) -> String {
     }
 }
 
+/// v2.1.1: o que dizer enquanto o player espera a rede voltar.
+pub fn waiting_text(issue: NetIssue) -> &'static str {
+    match issue {
+        NetIssue::Offline => "Sem conexão com a internet",
+        NetIssue::Timeout => "A conexão com o YouTube está lenta demais",
+        NetIssue::Gateway => "O YouTube não está respondendo (erro de gateway)",
+        NetIssue::Proxy => "O proxy do sistema recusou a conexão",
+        NetIssue::Certificate => "Conexão segura recusada (VPN, antivírus ou página de login do Wi-Fi?)",
+    }
+}
+
 /// [`friendly`] de um `anyhow::Error` (redige antes).
 pub fn friendly_err(e: &anyhow::Error) -> String {
     friendly(&super::redact::error(e))
@@ -179,6 +190,12 @@ pub fn proxy_host(v: &str) -> String {
     let rest = rest.rsplit_once('@').map_or(rest, |(_, h)| h);
     rest.split(['/', '?', '#']).next().unwrap_or_default().to_owned()
 }
+
+/// Teto das respostas do InnerTube e das páginas/JS do YouTube Music (as maiores medidas:
+/// ~3 MB numa biblioteca grande, ~2,5 MB no player JS).
+pub const MAX_YOUTUBE_BODY: usize = 32 * 1024 * 1024;
+/// Teto de uma capa baixada.
+pub const MAX_IMAGE_BODY: usize = 4 * 1024 * 1024;
 
 /// Corpo de resposta maior que o teto de [`read_capped`].
 pub const TOO_LARGE: &str = "resposta grande demais";

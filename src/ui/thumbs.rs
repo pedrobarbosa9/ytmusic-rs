@@ -223,18 +223,8 @@ async fn load(http: &reqwest::Client, store: &Arc<Store>, url: &str, px: u32, sh
             }
         }
     }
-    let bytes = http
-        .get(&sized)
-        .send()
-        .await
-        .map_err(|e| e.without_url())?
-        .error_for_status()
-        .map_err(|e| e.without_url())?
-        .bytes()
-        .await
-        .map_err(|e| e.without_url())?
-        .to_vec();
-    anyhow::ensure!(bytes.len() <= 4 * 1024 * 1024, "imagem grande demais");
+    let resp = http.get(&sized).send().await.map_err(|e| e.without_url())?.error_for_status().map_err(|e| e.without_url())?;
+    let bytes = crate::util::net::read_capped(resp, crate::util::net::MAX_IMAGE_BODY).await?;
     // Só vai para o cache o que decodifica (resposta cortada da CDN não fica salva).
     let (img, bytes) = tokio::task::spawn_blocking(move || (decode(&bytes, px, shape), bytes)).await?;
     let img = img?;
@@ -297,8 +287,20 @@ pub fn dominant_colors(img: &ColorImage) -> [Color32; 2] {
     [main, mean]
 }
 
+/// v2.1.1: decodifica uma imagem da rede com teto de tamanho (4096 px por lado, 64 MB).
+/// Sem ele, 4 MB de PNG comprimido viravam até 512 MB de pixels (o padrão do `image`).
+pub fn load_limited(bytes: &[u8]) -> image::ImageResult<image::DynamicImage> {
+    let mut r = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+    let mut l = image::Limits::default();
+    l.max_image_width = Some(4096);
+    l.max_image_height = Some(4096);
+    l.max_alloc = Some(64 * 1024 * 1024);
+    r.limits(l);
+    r.decode()
+}
+
 fn decode(bytes: &[u8], px: u32, shape: Shape) -> anyhow::Result<ColorImage> {
-    let img = image::load_from_memory(bytes)?;
+    let img = load_limited(bytes)?;
     let img = match shape {
         Shape::Square => {
             // Recorta 16:9 (vídeos) para quadrado e reduz ao tamanho exibido.
@@ -321,6 +323,20 @@ fn decode(bytes: &[u8], px: u32, shape: Shape) -> anyhow::Result<ColorImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// v2.1.1: "bomba" de imagem (poucos KB que viram centenas de MB) é recusada.
+    #[test]
+    fn v211_image_bombs_are_refused() {
+        let png = |w: u32, h: u32| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::GrayImage::new(w, h).write_to(&mut out, image::ImageFormat::Png).unwrap();
+            out.into_inner()
+        };
+        assert!(load_limited(&png(1200, 1200)).is_ok(), "capa grande normal");
+        let bomb = png(12_000, 12_000);
+        assert!(bomb.len() < crate::util::net::MAX_IMAGE_BODY, "{} bytes passam no teto do download", bomb.len());
+        assert!(load_limited(&bomb).is_err() && decode(&bomb, 120, Shape::Square).is_err());
+    }
 
     #[test]
     fn v16_dominant_colors_prefer_vivid_hues() {

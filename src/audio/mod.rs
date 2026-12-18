@@ -23,6 +23,7 @@ pub mod controller;
 pub mod decoder;
 pub mod engine;
 pub mod eq;
+pub mod failure;
 pub mod local;
 pub mod output;
 pub mod queue;
@@ -32,6 +33,10 @@ pub mod resolver;
 pub mod stream;
 pub mod stretch;
 pub mod trace;
+#[cfg(test)]
+mod outage_tests;
+#[cfg(test)]
+mod renew_tests;
 #[cfg(test)]
 mod startup_tests;
 pub mod visualizer;

@@ -34,6 +34,9 @@ use eframe::egui::{self, Color32, ColorImage, TextureHandle, Vec2};
 
 use fmp4::{Init, InitProbe};
 
+use crate::audio::failure::Failure;
+use crate::audio::stream::same_file;
+
 /// Um arquivo de vídeo H.264 progressivo da faixa (yt-dlp).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Format {
@@ -91,6 +94,15 @@ pub enum Phase {
 const AHEAD: usize = 2;
 /// Segmento seguinte já pedido enquanto o atual toca.
 const RETRY: [Duration; 3] = [Duration::from_millis(400), Duration::from_millis(1500), Duration::from_secs(4)];
+/// v2.1.1: esgotadas as rápidas, a capa volta e o vídeo continua tentando de longe em
+/// longe enquanto a tela está aberta (a rede voltou, a recusa passou). Antes ficava
+/// "indisponível" até a próxima faixa.
+#[cfg(not(test))]
+const SLOW_RETRY: [Duration; 4] = [Duration::from_secs(15), Duration::from_secs(30), Duration::from_secs(60), Duration::from_secs(120)];
+#[cfg(test)]
+const SLOW_RETRY: [Duration; 4] = [Duration::from_millis(200); 4];
+/// v2.1.1: outras URLs buscadas por segmento recusado (ver [`Worker::fetch`]).
+const MAX_RENEW: usize = 3;
 /// Sem quadro novo por este tempo tocando = mostra até os atrasados.
 const STARVING: Duration = Duration::from_millis(1_200);
 /// Salto do relógio tratado como seek (para trás; para a frente, além do segmento).
@@ -411,7 +423,7 @@ impl Worker {
 
     fn run(self) {
         // Erro de rede ou URL recusada: novas tentativas espaçadas, a 1ª já com URL nova.
-        let mut failures = 0;
+        let mut failures = 0usize;
         let mut hardware = true;
         loop {
             let before = self.shared.lock().stats.shown;
@@ -424,23 +436,55 @@ impl Worker {
                         failures = 0;
                     }
                     let permanent = e.downcast_ref::<NoVideo>().is_some() || msg.contains("decodificador");
-                    let Some(delay) = RETRY.get(failures).filter(|_| !permanent) else {
+                    let slow = failures.checked_sub(RETRY.len());
+                    let delay = RETRY.get(failures).or_else(|| SLOW_RETRY.get(slow?));
+                    let Some(delay) = delay.filter(|_| !permanent) else {
                         tracing::info!("vídeo indisponível: {msg}");
                         self.shared.lock().frame = None;
                         self.set_phase(Phase::Unavailable(msg));
                         return;
                     };
-                    tracing::debug!("vídeo: {msg}; nova tentativa");
+                    if slow == Some(0) {
+                        // A capa volta; o áudio nunca soube de nada.
+                        tracing::info!("vídeo fora do ar por ora: {msg}");
+                        self.shared.lock().frame = None;
+                        self.set_phase(Phase::Unavailable(msg));
+                    } else {
+                        tracing::debug!("vídeo: {msg}; nova tentativa");
+                    }
                     failures += 1;
-                    let until = std::time::Instant::now() + *delay;
-                    while let Some(left) = until.checked_duration_since(std::time::Instant::now()) {
-                        self.shared.wait(left);
-                        if self.shared.lock().cancel {
-                            return;
-                        }
+                    if !self.rest(*delay, slow.is_some()) {
+                        return;
                     }
                 }
             }
+        }
+    }
+
+    /// Espera antes de tentar de novo; `false` = cancelado. `slow`: o prazo só corre com a
+    /// tela aberta, e o áudio recarregado (o player retomou depois de uma queda) encerra a
+    /// espera — a rede voltou.
+    fn rest(&self, delay: Duration, slow: bool) -> bool {
+        let slot = (self.clock)(&self.id).map(|c| c.slot);
+        let mut until = std::time::Instant::now() + delay;
+        loop {
+            let visible = {
+                let g = self.shared.lock();
+                if g.cancel {
+                    return false;
+                }
+                g.visible
+            };
+            let now = std::time::Instant::now();
+            if slow {
+                if !visible {
+                    until = now + delay;
+                } else if slot.is_some() && (self.clock)(&self.id).is_some_and(|c| Some(c.slot) != slot && c.playing) {
+                    return true;
+                }
+            }
+            let Some(left) = until.checked_duration_since(now).filter(|l| !l.is_zero()) else { return true };
+            self.shared.wait(left.min(Duration::from_secs(1)));
         }
     }
 
@@ -478,6 +522,8 @@ impl Worker {
         let format = pick(&formats, max_height).ok_or(NoVideo)?;
         let Some(init) = self.open(&format.url) else { return Ok(Exit::Cancelled) };
         let init = init?;
+        // Trocada em andamento se o servidor recusar um segmento.
+        let url = Arc::new(Mutex::new(format.url.clone()));
 
         let mut pool = Pool::default();
         let mut decoder: Option<mf::Decoder> = None;
@@ -570,7 +616,7 @@ impl Worker {
                 match reuse {
                     Some(c) => cur = Some(c),
                     None => {
-                        let p = ahead.take().map_or_else(|| self.fetch(&format.url, &init, target), |(_, p)| Ok(p))?;
+                        let p = ahead.take().map_or_else(|| self.fetch(&url, &init, target), |(_, p)| Ok(p))?;
                         match self.receive(p) {
                             Some(b) => cur = Some(self.load(&init, target, b?)?),
                             None => continue,
@@ -608,7 +654,7 @@ impl Worker {
             if queue.len() < AHEAD && !finished {
                 let c = cur.as_mut().context("segmento ausente")?;
                 if ahead.is_none() && c.index + 1 < init.segments.len() {
-                    ahead = Some((c.index + 1, self.fetch(&format.url, &init, c.index + 1)?));
+                    ahead = Some((c.index + 1, self.fetch(&url, &init, c.index + 1)?));
                 }
                 let d = match &mut decoder {
                     Some(d) => d,
@@ -674,10 +720,33 @@ impl Worker {
         }
     }
 
-    fn fetch(&self, url: &str, init: &Init, index: usize) -> Result<Pending<Vec<u8>>> {
+    /// v2.1.1: cerca de 1 em cada 5 URLs só entrega o primeiro minuto (ver
+    /// `audio/stream.rs`). Segmento recusado = outra URL do mesmo arquivo, dentro do
+    /// próprio pedido: o seguinte é pedido um segmento antes, e a imagem nem percebe.
+    /// Antes o vídeo parava ali e recomeçava do cabeçalho.
+    fn fetch(&self, url: &Arc<Mutex<String>>, init: &Init, index: usize) -> Result<Pending<Vec<u8>>> {
         let s = init.segments.get(index).context("segmento inexistente")?;
         ensure!(s.size > 0 && s.size <= fmp4::MAX_SEGMENT_BYTES, "segmento de vídeo com tamanho inesperado");
-        Ok(self.spawn(self.source.range(url, s.offset, s.offset + s.size)))
+        let (source, id, url, range) = (self.source.clone(), self.id.clone(), url.clone(), (s.offset, s.offset + s.size));
+        Ok(self.spawn(Box::pin(async move {
+            let mut left = MAX_RENEW;
+            loop {
+                let from = url.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                let e = match source.range(&from, range.0, range.1).await {
+                    Ok(b) => return Ok(b),
+                    Err(e) => e,
+                };
+                let refused = matches!(Failure::of(&crate::util::redact::error(&e)), Failure::Refused(_));
+                if !refused || left == 0 {
+                    return Err(e);
+                }
+                left -= 1;
+                let formats = source.formats(&id, true).await?;
+                let Some(new) = formats.into_iter().find(|f| same_file(&f.url, &from)) else { return Err(e) };
+                tracing::info!("vídeo: URL recusada; seguindo por outra do mesmo arquivo");
+                *url.lock().unwrap_or_else(|p| p.into_inner()) = new.url;
+            }
+        })))
     }
 
     /// Espera o segmento; `None` = cancelado ou escondido enquanto esperava.

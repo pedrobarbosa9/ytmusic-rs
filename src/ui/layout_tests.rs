@@ -9,8 +9,6 @@
 //!
 //! `cargo test layout_ -- --nocapture`
 
-use std::sync::OnceLock;
-
 use eframe::egui::{self, pos2, vec2, Rect, Shape, Vec2};
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
@@ -20,17 +18,6 @@ use super::{StartOptions, YtmApp};
 use crate::ui::{player_bar, widgets};
 use crate::audio::controller::PlayerCmd;
 use crate::models::{SavedPlayer, Track};
-
-/// Dados isolados numa pasta temporária (nunca os do usuário).
-fn isolate() {
-    static DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
-    DIR.get_or_init(|| {
-        let d = std::env::temp_dir().join(format!("ytm-layout-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::env::set_var("YTMUSIC_DATA_DIR", &d);
-        d
-    });
-}
 
 fn fixture(name: &str) -> serde_json::Value {
     let path = format!("{}/tests/fixtures/{name}.json", env!("CARGO_MANIFEST_DIR"));
@@ -56,7 +43,7 @@ pub(super) struct Variant {
 }
 
 pub(super) fn app_harness(v: Variant) -> Harness<'static, YtmApp> {
-    isolate();
+    crate::cache::paths::isolated::this_test();
     let mut h = Harness::builder()
         .with_size(Vec2::from(v.size))
         .with_pixels_per_point(v.ppp)
@@ -332,7 +319,7 @@ fn layout_dependency_banner_wraps() {
 fn layout_mini_player() {
     let mut problems = Vec::new();
     for ppp in [1.0, 1.25, 1.5, 2.0] {
-        isolate();
+        crate::cache::paths::isolated::this_test();
         let mut h = app_harness(Variant { size: [420.0, 132.0], ppp, panel: false, deps_banner: false });
         h.state_mut().mini = Some(None);
         h.run_steps(3);

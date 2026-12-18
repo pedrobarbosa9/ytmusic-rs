@@ -72,8 +72,8 @@ pub enum Step {
 pub const VIDEO_WATCH: Duration = Duration::from_secs(45);
 /// Aquecimento antes da 1ª medição de memória do vídeo.
 pub const VIDEO_WARMUP: Duration = Duration::from_secs(10);
-/// Clipes oficiais usados (16:9, com 1080p).
-pub const VIDEO_IDS: [&str; 3] = ["fJ9rUzIMcZQ", "HgzGwKwLmgM", "f4Mc-NYPHaQ"];
+/// Clipes oficiais usados (16:9, com 1080p). v2.1.1: o `HgzGwKwLmgM` foi bloqueado no YouTube.
+pub const VIDEO_IDS: [&str; 3] = ["fJ9rUzIMcZQ", "9bZkp7q19f0", "f4Mc-NYPHaQ"];
 
 /// v2.1.0: o que o modo vídeo fez no ciclo.
 #[derive(Debug, Clone, Copy, Default)]

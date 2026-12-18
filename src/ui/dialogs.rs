@@ -689,10 +689,10 @@ pub const KEEP_AWAKE: &str = "Impedir a suspensão do Windows enquanto a música
 /// Geometria fixa do modal: (largura, altura do painel de conteúdo). Só depende
 /// do tamanho da janela, nunca do conteúdo — nada de auto-resize por frame.
 pub fn settings_geometry(screen: egui::Rect) -> (f32, f32) {
-    let w = (screen.width() - 48.0).clamp(560.0, SETTINGS_W);
-    // Cabeçalho + rodapé + margens do modal ≈ 190 px: em janelas baixas (900×560)
+    let w = (screen.width() - 76.0).clamp(560.0, SETTINGS_W);
+    // Cabeçalho + rodapé + margens do modal ≈ 210 px: em janelas baixas (900×560)
     // o painel encolhe para o diálogo inteiro caber na tela.
-    let h = (screen.height() - 190.0).clamp(200.0, 470.0);
+    let h = (screen.height() - 210.0).clamp(200.0, 470.0);
     (w, h)
 }
 
@@ -2169,12 +2169,12 @@ fn import_dialog(ui: &mut egui::Ui, p: &mut ImportPanel) -> Option<DialogAction>
 /// (`loading` = ainda sincronizando com a conta).
 pub fn show(ctx: &egui::Context, dialog: &mut Dialog, playlists: &[(String, String)], loading: bool) -> Option<DialogAction> {
     let mut action = None;
-    let modal = egui::Modal::new(egui::Id::unique("playlist-dialog")).show(ctx, |ui| {
+    let modal = widgets::modal(ctx, "playlist-dialog").show(ctx, |ui| {
         // Configurações têm geometria própria (fixa, 2 colunas); os demais, 420 px.
         if !matches!(dialog, Dialog::Settings { .. }) {
             ui.set_width(match dialog {
                 Dialog::AppUpdate { .. } => 460.0,
-                Dialog::Import(_) => 560.0_f32.min(ui.ctx().content_rect().width() - 64.0),
+                Dialog::Import(_) => 560.0_f32.min(ui.ctx().content_rect().width() - 88.0),
                 _ => 420.0,
             });
         }

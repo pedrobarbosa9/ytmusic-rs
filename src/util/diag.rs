@@ -113,6 +113,66 @@ pub fn sanitize(text: &str) -> String {
     s.chars().filter(|c| !c.is_control() || *c == '\n').collect()
 }
 
+/// Log da sessão e o da anterior (pasta de cache).
+pub const LOG: &str = "ytmusic-rs.log";
+pub const LOG_PREVIOUS: &str = "ytmusic-rs.1.log";
+/// Teto de cada um dos dois.
+const LOG_MAX: u64 = 2 * 1024 * 1024;
+
+/// v2.1.1: arquivo de log que guarda a sessão anterior. Até a 2.1.0 o log era recriado a
+/// cada abertura: quem reiniciava o app para sair de um problema apagava a explicação.
+pub struct LogFile {
+    dir: std::path::PathBuf,
+    file: Option<std::fs::File>,
+    written: u64,
+}
+
+impl LogFile {
+    pub fn open(dir: &Path) -> std::io::Result<Self> {
+        let mut l = Self { dir: dir.to_path_buf(), file: None, written: 0 };
+        l.rotate()?;
+        Ok(l)
+    }
+
+    /// O atual vira o anterior. Se não der (aberto por outro programa), continua no fim
+    /// dele: nunca apaga.
+    fn rotate(&mut self) -> std::io::Result<()> {
+        self.file = None;
+        let path = self.dir.join(LOG);
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > 0) {
+            let _ = std::fs::rename(&path, self.dir.join(LOG_PREVIOUS));
+        }
+        self.file = Some(std::fs::OpenOptions::new().create(true).append(true).open(&path)?);
+        self.written = 0;
+        Ok(())
+    }
+}
+
+impl std::io::Write for LogFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.written + buf.len() as u64 > LOG_MAX {
+            self.rotate()?;
+        }
+        let Some(f) = self.file.as_mut() else { return Ok(buf.len()) };
+        let n = f.write(buf)?;
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.as_mut().map_or(Ok(()), |f| f.flush())
+    }
+}
+
+/// Avisos e erros das duas últimas sessões (a anterior marcada), no máximo `max`.
+pub fn recent_warnings(dir: &Path, max: usize) -> Vec<String> {
+    let mut lines: Vec<String> = log_warnings(&dir.join(LOG_PREVIOUS), max).into_iter().map(|l| format!("[sessão anterior] {l}")).collect();
+    lines.extend(log_warnings(&dir.join(LOG), max));
+    let skip = lines.len().saturating_sub(max);
+    lines.drain(..skip);
+    lines
+}
+
 /// Últimas linhas de aviso/erro do log (já sanitizadas), no máximo `max`.
 pub fn log_warnings(log: &Path, max: usize) -> Vec<String> {
     use std::io::{Read, Seek, SeekFrom};
@@ -232,6 +292,43 @@ pub fn summary(i: &DiagInputs) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// v2.1.1: abrir o app de novo não apaga o log da sessão que deu problema; cada
+    /// arquivo tem teto, e o diagnóstico mostra as duas sessões.
+    #[test]
+    fn v211_restarting_keeps_the_previous_session_log() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("ytm-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let read = |n: &str| std::fs::read_to_string(dir.join(n)).unwrap_or_default();
+        {
+            let mut l = LogFile::open(&dir).unwrap();
+            writeln!(l, "2026 WARN o problema").unwrap();
+        }
+        {
+            let mut l = LogFile::open(&dir).unwrap();
+            writeln!(l, "2026 WARN outra coisa").unwrap();
+        }
+        assert!(read(LOG_PREVIOUS).contains("o problema") && read(LOG).contains("outra coisa"));
+        let w = recent_warnings(&dir, 15);
+        assert_eq!(w.len(), 2);
+        assert!(w[0].starts_with("[sessão anterior]") && w[0].contains("o problema") && !w[1].contains("anterior"), "{w:?}");
+        assert_eq!(recent_warnings(&dir, 1), [w[1].clone()], "as mais novas primeiro lugar no corte");
+        // Uma sessão barulhenta não cresce sem fim.
+        {
+            let mut l = LogFile::open(&dir).unwrap();
+            let line = "x".repeat(1023) + "\n";
+            for _ in 0..5 * 1024 {
+                l.write_all(line.as_bytes()).unwrap();
+            }
+        }
+        for n in [LOG, LOG_PREVIOUS] {
+            let len = std::fs::metadata(dir.join(n)).unwrap().len();
+            assert!(len > 0 && len <= LOG_MAX, "{n}: {len}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn summary_and_sanitize_leak_nothing() {

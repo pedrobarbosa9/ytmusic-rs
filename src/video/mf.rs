@@ -135,6 +135,10 @@ impl Decoder {
             if stride < cw as i32 || cw == 0 || ch == 0 || cw > 8192 || ch > 8192 || stride > 16384 {
                 bail!("geometria de vídeo inesperada");
             }
+            // O tamanho real vem do SPS, dentro do fluxo: pode não ser o do cabeçalho MP4.
+            if cw * ch > super::fmp4::MAX_PIXELS as usize {
+                bail!("decodificador com quadro grande demais ({cw}×{ch})");
+            }
             let mut l = Layout { coded_h: ch, stride: stride as usize, x: 0, y: 0, w: cw, h: ch, bt601: false, full_range: false };
             let mut area = MFVideoArea::default();
             let bytes = std::slice::from_raw_parts_mut((&raw mut area).cast::<u8>(), std::mem::size_of::<MFVideoArea>());

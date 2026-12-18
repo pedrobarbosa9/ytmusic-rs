@@ -257,6 +257,12 @@ mod v201_app_tests;
 #[cfg(all(test, windows))]
 #[path = "v210_app_tests.rs"]
 mod v210_app_tests;
+#[cfg(test)]
+#[path = "frame_cost_tests.rs"]
+mod frame_cost_tests;
+#[cfg(test)]
+#[path = "v211_app_tests.rs"]
+mod v211_app_tests;
 
 /// v2.1.0: passo `Video(true)` do soak em andamento.
 struct SoakVideo {
@@ -289,6 +295,10 @@ pub struct YtmApp {
     playlists: Vec<(String, String)>,
 
     sidebar_open: bool,
+    /// v2.1.1: janela estreita com o painel lateral aberto ([`Self::fit_sidebar`]).
+    sidebar_tight: bool,
+    /// Fechada por [`Self::fit_sidebar`], não pelo usuário: volta quando couber.
+    sidebar_auto: bool,
     search: SearchBar,
     suggest_task: Option<AbortHandle>,
     player_ui: PlayerUi,
@@ -564,6 +574,8 @@ impl YtmApp {
             logged_in: false,
             playlists: Vec::new(),
             sidebar_open: true,
+            sidebar_tight: false,
+            sidebar_auto: false,
             search: SearchBar::default(),
             suggest_task: None,
             player_ui: PlayerUi::default(),
@@ -994,7 +1006,7 @@ impl YtmApp {
             offline_bytes: st.used_bytes,
             offline_tracks: self.offline.tracks().len(),
             covers_bytes: self.store.covers_bytes(),
-            warnings: crate::util::diag::log_warnings(&paths::cache_dir().join("ytmusic-rs.log"), 15),
+            warnings: crate::util::diag::recent_warnings(&paths::cache_dir(), 15),
         };
         crate::util::diag::summary(&inputs)
     }
@@ -1328,6 +1340,8 @@ impl YtmApp {
         st.suspend();
         st.loading = true;
         st.error = None;
+        st.retry_at = None;
+        st.more_error = None;
         let route = st.route.clone();
         let home_params = st.home_params.clone();
         let sort = st.sort;
@@ -1376,6 +1390,7 @@ impl YtmApp {
             Some(Content::Stats(_)) | None => return,
         };
         st.loading_more = true;
+        st.more_error = None;
         let handle = self.spawn(fut);
         self.nav.current_mut().task = Some(handle);
     }
@@ -1425,16 +1440,35 @@ impl YtmApp {
                 let msg = redact::error(&e);
                 tracing::warn!("tela {state_id}: {msg}");
                 if append {
-                    // Para de tentar a mesma continuação em loop.
-                    if let Some(p) = st.page_mut() {
-                        p.continuation = None;
-                        p.tracks_continuation = None;
-                    }
-                    self.toast(format!("Falha ao carregar mais: {msg}"));
+                    // A continuação fica: a lista mostra "Tentar novamente" em vez de acabar
+                    // ali (e não insiste sozinha em laço).
+                    st.more_error = Some(msg);
                 } else {
+                    if crate::util::net::is_transient(&msg) {
+                        st.retry_at = Some(Instant::now() + page_retry_delay(st.retries));
+                        st.retries += 1;
+                    }
                     st.error = Some(msg);
                 }
+                return;
             }
+        }
+        st.retries = 0;
+        st.more_error = None;
+    }
+
+    /// v2.1.1: a tela que não carregou por causa da rede tenta de novo sozinha enquanto
+    /// está aberta (5 s, 15 s, 30 s, depois a cada minuto): a conexão voltou, o conteúdo
+    /// também — antes só com um clique em "Tentar novamente" (ou reabrindo o app).
+    fn retry_failed_page(&mut self, ctx: &egui::Context) {
+        let st = self.nav.current();
+        let Some(at) = st.retry_at.filter(|_| st.error.is_some() && !st.loading) else { return };
+        let now = Instant::now();
+        if now >= at {
+            let id = st.id;
+            self.load_state(id);
+        } else {
+            ctx.request_repaint_after(at - now);
         }
     }
 
@@ -1569,7 +1603,11 @@ impl YtmApp {
                     if self.panel.video_id.as_deref() == Some(video_id.as_str()) {
                         self.panel.lyrics = match result {
                             Ok(l) => Load::Ready(l),
-                            Err(e) => Load::Failed(redact::error(&e)),
+                            Err(e) => {
+                                let msg = redact::error(&e);
+                                self.panel.failed(&msg);
+                                Load::Failed(msg)
+                            }
                         };
                     }
                 }
@@ -1591,7 +1629,11 @@ impl YtmApp {
                     if self.panel.video_id.as_deref() == Some(video_id.as_str()) {
                         self.panel.related = match result {
                             Ok(r) => Load::Ready(r),
-                            Err(e) => Load::Failed(redact::error(&e)),
+                            Err(e) => {
+                                let msg = redact::error(&e);
+                                self.panel.failed(&msg);
+                                Load::Failed(msg)
+                            }
                         };
                     }
                 }
@@ -1904,9 +1946,13 @@ impl YtmApp {
                 self.panel.info = Load::Ready(info);
             }
             Err(e) => {
-                tracing::debug!("next da faixa atual: {}", redact::error(&e));
-                // Sem abas do YouTube: letras ainda podem vir do LRCLIB.
+                let msg = redact::error(&e);
+                tracing::debug!("next da faixa atual: {msg}");
+                // Sem abas do YouTube por ora: letras ainda podem vir do LRCLIB (sem gravar
+                // "sem letra": a oficial é desconhecida, não ausente).
                 self.panel.info = Load::Ready(WatchInfo::default());
+                self.panel.info_failed = true;
+                self.panel.failed(&msg);
             }
         }
     }
@@ -1932,6 +1978,10 @@ impl YtmApp {
             self.panel.info = Load::Ready(WatchInfo::default());
             return;
         }
+        self.request_watch_info(video_id, playlist_id);
+    }
+
+    fn request_watch_info(&mut self, video_id: String, playlist_id: Option<String>) {
         self.panel.info = Load::Loading;
         let api = self.api.clone();
         self.spawn(async move {
@@ -1943,6 +1993,14 @@ impl YtmApp {
     /// Letras e relacionados só quando a aba é aberta.
     fn load_panel_data(&mut self, track: Option<&Track>) {
         let Some(track) = track.cloned() else { return };
+        if self.panel.retry_due() && !track.is_local() {
+            let playlist = self.player.view().playlist_id.clone();
+            // As abas oficiais vêm com a resposta; a letra espera por ela (`wants_lyrics`).
+            if matches!(self.panel.lyrics, Load::Ready(None)) {
+                self.panel.lyrics = Load::Idle;
+            }
+            self.request_watch_info(track.video_id.clone(), playlist);
+        }
         if self.panel.wants_lyrics() {
             // Cache local (SQLite): instantâneo e sem rede; senão busca e grava.
             // v2.0: arquivo do PC passa sempre pelo `cached` (o `.lrc` ao lado vence o cache).
@@ -1952,10 +2010,17 @@ impl YtmApp {
             } else {
                 self.panel.lyrics = Load::Loading;
                 let lyrics_id = self.panel.info.ready().and_then(|i| i.lyrics_id.clone());
+                let unknown = self.panel.info_failed;
                 let (api, store) = (self.api.clone(), self.store.clone());
                 self.spawn(async move {
+                    use crate::api::lyrics::OfficialId;
                     let video_id = track.video_id.clone();
-                    let result = crate::api::lyrics::cached(&api, &store, lyrics_id.as_deref(), &track).await;
+                    let official = match lyrics_id.as_deref() {
+                        Some(id) => OfficialId::Known(id),
+                        None if unknown => OfficialId::Unknown,
+                        None => OfficialId::Absent,
+                    };
+                    let result = crate::api::lyrics::cached(&api, &store, official, &track).await;
                     AppMsg::Lyrics { video_id, result }
                 });
             }
@@ -3462,6 +3527,23 @@ impl YtmApp {
 
     // ---- desenho -------------------------------------------------------------
 
+    /// v2.1.1: com o painel lateral aberto numa janela estreita, o menu recolhe para os
+    /// ícones; sem isso a página ficava com 230 px em 900 de largura. Só age na
+    /// passagem de um estado para o outro: o ☰ continua mandando depois.
+    fn fit_sidebar(&mut self, width: f32) {
+        let tight = self.panel.open && width < TIGHT_WIDTH;
+        if tight == self.sidebar_tight {
+            return;
+        }
+        self.sidebar_tight = tight;
+        if tight {
+            self.sidebar_auto = self.sidebar_open;
+            self.sidebar_open = false;
+        } else if std::mem::take(&mut self.sidebar_auto) {
+            self.sidebar_open = true;
+        }
+    }
+
     fn top_bar(&mut self, root: &mut egui::Ui, out: &mut Vec<Action>) {
         egui::Panel::top("top")
             .exact_size(64.0)
@@ -3471,6 +3553,7 @@ impl YtmApp {
                 ui.horizontal_centered(|ui| {
                     if widgets::icon_button(ui, "☰", 18.0, true).on_hover_text("Menu").clicked() {
                         self.sidebar_open = !self.sidebar_open;
+                        self.sidebar_auto = false;
                     }
                     if widgets::icon_button(ui, "←", 18.0, self.nav.can_back()).on_hover_text("Voltar (Alt+←)").clicked() {
                         out.push(Action::Back);
@@ -3799,6 +3882,16 @@ impl YtmApp {
         }
     }
 
+    /// v2.1.1: o player está esperando a rede voltar: diz o que houve e que ele retoma
+    /// sozinho (o botão tenta na hora). Some quando a música volta.
+    fn network_banner(&mut self, ui: &mut egui::Ui) {
+        let Some(w) = self.player.view().waiting else { return };
+        if let Some(BannerClick::Button(_)) = banner(ui, "network", &network_text(w.issue), &[TRY_NOW], false) {
+            // O mesmo ▶ da barra do player: só retoma o que já era a faixa atual.
+            self.player.send(PlayerCmd::Play);
+        }
+    }
+
     /// v1.7.1: o `library.db` não abriu (corrompido, sem permissão, disco cheio) e o
     /// app segue com um banco em memória: antes só uma linha no log — preferências
     /// voltavam ao padrão, downloads/histórico/pool "sumiam" e nada era salvo, sem
@@ -3836,6 +3929,16 @@ impl YtmApp {
         let ctx = root.ctx().clone();
         let ctx = &ctx;
         let fill = super::mini::fill(ctx, &self.thumbs, current);
+        // Parado com posição guardada (fila restaurada, espera pela rede): mostra-a, como
+        // a barra da janela completa (antes o mini voltava a 0:00).
+        let (waiting, resume_at) = {
+            let v = self.player.view();
+            (v.waiting.map(|w| w.issue), v.resume_at)
+        };
+        let status = &match resume_at.filter(|_| status.state == PlaybackState::Stopped) {
+            Some(position) => crate::audio::engine::Status { position, ..*status },
+            None => *status,
+        };
         let view = super::mini::View {
             track: current,
             status,
@@ -3844,6 +3947,7 @@ impl YtmApp {
             // `--shots`: desenha o polegar mesmo sem conta (auditoria do layout).
             can_like: self.logged_in || self.shots.is_some(),
             on_top: self.mini_on_top,
+            waiting,
         };
         let mut out = None;
         egui::CentralPanel::default()
@@ -4265,7 +4369,53 @@ impl YtmApp {
                 let more = self.nav.current().page().and_then(|p| p.sections.iter().find_map(|s| s.more.clone()))?;
                 Some(Action::Browse(more))
             }
+            ShotStep::Trouble(t) => {
+                self.shots_trouble(t);
+                None
+            }
             ShotStep::Capture(_) => None,
+        }
+    }
+
+    /// v2.1.1 (`--shots`): estados de erro fictícios, só para desenhar.
+    fn shots_trouble(&mut self, t: Option<super::shots::Trouble>) {
+        use super::shots::Trouble;
+        const DNS: &str = "falha de rede em music.youtube.com/browse: dns error";
+        let Some(t) = t else {
+            self.player.view().waiting = None;
+            let st = self.nav.current_mut();
+            st.more_error = None;
+            if st.error.take().is_some() {
+                st.retry_at = None;
+                let id = st.id;
+                self.load_state(id);
+            }
+            return;
+        };
+        match t {
+            Trouble::Network => {
+                self.player.view().waiting =
+                    Some(crate::audio::controller::Waiting { issue: crate::util::net::NetIssue::Offline, since: Instant::now() });
+            }
+            Trouble::Skipped => {
+                use crate::audio::failure::{summary, Failure, Gone};
+                let run = [Failure::Gone(Gone::Removed), Failure::Gone(Gone::Blocked), Failure::Gone(Gone::Removed)];
+                self.toast(format!("Reprodução: {}. Segui para a próxima que toca.", summary(&run)));
+            }
+            Trouble::Page => {
+                let st = self.nav.current_mut();
+                st.suspend();
+                (st.content, st.loading, st.error) = (None, false, Some(DNS.into()));
+            }
+            Trouble::More => {
+                let st = self.nav.current_mut();
+                st.suspend();
+                st.loading_more = false;
+                if let Some(p) = st.page_mut() {
+                    p.tracks_continuation.get_or_insert(crate::models::Continuation::Legacy("teste".into()));
+                }
+                (st.more_error, st.scroll_to) = (Some(DNS.into()), Some(1.0e6));
+            }
         }
     }
 
@@ -4444,6 +4594,7 @@ impl YtmApp {
             }
             Step::Video(on) => {
                 self.settings.video_enabled = on;
+                self.resolver.set_want_video(on);
                 self.settings.video_quality = crate::models::VideoQuality::P720;
                 self.show_video = on;
                 if on {
@@ -4585,17 +4736,32 @@ fn reveal_file(path: &std::path::Path) {
     }
     #[cfg(not(windows))]
     cmd.arg(&p);
+    start_explorer(cmd, path);
+}
+
+/// Nos testes o pedido só é anotado: cada `cargo test` abria uma janela real do Explorer
+/// ("Duplicar tema"), e a suíte repetida dezenas de vezes derrubou o `explorer.exe`.
+fn start_explorer(mut cmd: std::process::Command, path: &std::path::Path) {
+    #[cfg(test)]
+    {
+        let _ = &mut cmd;
+        EXPLORED.with_borrow_mut(|v| v.push(path.to_path_buf()));
+    }
+    #[cfg(not(test))]
     if let Err(e) = cmd.spawn() {
-        tracing::warn!("mostrar arquivo: {e}");
+        tracing::warn!("abrir no Explorer ({}): {e}", path.file_name().unwrap_or_default().to_string_lossy());
     }
 }
+
+#[cfg(test)]
+thread_local!(static EXPLORED: std::cell::RefCell<Vec<std::path::PathBuf>> = const { std::cell::RefCell::new(Vec::new()) });
 
 /// Abre uma pasta do app no Explorer (caminho absoluto, sem shell).
 fn open_folder(path: &std::path::Path) {
     let windir = std::env::var_os("WINDIR").map(std::path::PathBuf::from).unwrap_or_else(|| "C:\\Windows".into());
-    if let Err(e) = std::process::Command::new(windir.join("explorer.exe")).arg(path).spawn() {
-        tracing::warn!("abrir pasta: {e}");
-    }
+    let mut cmd = std::process::Command::new(windir.join("explorer.exe"));
+    cmd.arg(path);
+    start_explorer(cmd, path);
 }
 
 /// Release fictícia do `--shots` (v9.9.9 com o pacote Windows x64 de ~71 MB).
@@ -4658,6 +4824,18 @@ pub const YTDLP_BANNER: &str = "yt-dlp não encontrado — sem ele as músicas n
 pub const DB_MEMORY_BANNER: &str = "O banco local (library.db) não abriu: nesta sessão as preferências, os downloads, o histórico e o pool não são carregados nem salvos. Feche o app e confira o log em Configurações › Sistema (o arquivo não foi apagado).";
 pub const JS_RUNTIME_BANNER: &str = "Para faixas que exigem conta e para a qualidade Alta (256 kbps), o yt-dlp precisa do Node.js ou do Deno. Instale um deles ou coloque o deno.exe na pasta bin do app.";
 pub const RESCAN: &str = "Verificar de novo";
+/// v2.1.1: botão da faixa de aviso de rede.
+pub const TRY_NOW: &str = "Tentar agora";
+
+pub fn network_text(issue: crate::util::net::NetIssue) -> String {
+    format!("{}. A música continua de onde parou assim que a rede voltar.", crate::util::net::waiting_text(issue))
+}
+
+/// Espera antes da próxima tentativa sozinha de uma tela que não carregou.
+fn page_retry_delay(retries: u32) -> Duration {
+    const SECS: [u64; 4] = [5, 15, 30, 60];
+    Duration::from_secs(SECS[(retries as usize).min(SECS.len() - 1)])
+}
 pub const DOWNLOAD_YTDLP: &str = "Baixar yt-dlp";
 pub const DOWNLOAD_NODE: &str = "Baixar Node.js";
 pub const YTDLP_RELEASES: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest";
@@ -4695,12 +4873,16 @@ pub fn banner(root: &mut egui::Ui, id: &str, text: &str, buttons: &[&str], dismi
                     .map(|b| ui.ctx().fonts_mut(|f| f.layout_no_wrap((*b).to_owned(), theme::font(14.0), theme::text()).size().x) + 44.0)
                     .sum::<f32>()
                     + if dismissible { 34.0 } else { 0.0 };
-                ui.label(egui::RichText::new("⚠").font(theme::font(16.0)).color(theme::warning()));
+                let (icon, _) = ui.allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover());
                 let text_w = (ui.available_width() - btn_w - 12.0).max(160.0);
-                ui.allocate_ui_with_layout(vec2(text_w, 0.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let msg = ui.allocate_ui_with_layout(vec2(text_w, 0.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.set_max_width(text_w);
-                    ui.add(egui::Label::new(egui::RichText::new(text).font(theme::font(14.0)).color(theme::text())).wrap());
+                    ui.add(egui::Label::new(egui::RichText::new(text).font(theme::font(14.0)).color(theme::text())).wrap()).rect
                 });
+                // v2.1.1: no meio da altura do texto, só conhecida depois dele (uma ou duas
+                // linhas). Como rótulo, o glifo ficava acima da linha.
+                let at = egui::pos2(icon.center().x, msg.inner.center().y);
+                ui.painter().text(at, Align2::CENTER_CENTER, "⚠", theme::font(16.0), theme::warning());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if dismissible && widgets::icon_button(ui, "✖", 13.0, true).on_hover_text("Dispensar").clicked() {
                         click = Some(BannerClick::Dismiss);
@@ -4715,6 +4897,10 @@ pub fn banner(root: &mut egui::Ui, id: &str, text: &str, buttons: &[&str], dismi
         });
     click
 }
+
+/// Largura da janela a partir da qual menu aberto + painel lateral ainda deixam uns
+/// 440 px para a página.
+const TIGHT_WIDTH: f32 = 1060.0;
 
 /// v2.0: textos do aviso de fila substituída e do Modo Falar.
 pub const UNDO_BUTTON: &str = "Desfazer";
@@ -4964,6 +5150,7 @@ impl eframe::App for YtmApp {
         self.pump_messages();
         self.thumbs.begin_frame(ctx);
         self.ensure_loaded();
+        self.retry_failed_page(ctx);
 
         let status = self.player.engine().status();
         let (current, loading, error, shuffle, repeat, queue_playlist, sleep, resume_at, local) = {
@@ -4989,7 +5176,9 @@ impl eframe::App for YtmApp {
                 self.tools = self.resolver.tools();
                 // Sem yt-dlp o banner fixo já explica o que fazer.
                 if !msg.contains(crate::audio::resolver::YTDLP_MISSING) {
-                    self.toast(format!("Reprodução: {}", crate::util::net::friendly(&msg)));
+                    // Texto final do controlador: traduzir de novo já trocou "3 faixas não
+                    // tocaram" por "sem conexão com a internet" (até a v2.1.0).
+                    self.toast(format!("Reprodução: {msg}"));
                 }
             }
         }
@@ -5048,6 +5237,7 @@ impl eframe::App for YtmApp {
             self.deps_banner(root, &mut actions);
             self.db_banner(root);
             self.expired_banner(root, &mut actions);
+            self.network_banner(root);
             self.resume_banner(root, current.as_ref(), &status, &mut actions);
         }
         // v1.6: arquivos soltos na janela (MP3, FLAC, M4A, OGG, Opus, WAV ou pastas).
@@ -5147,6 +5337,7 @@ impl eframe::App for YtmApp {
             });
         } else {
             let sidebar_idx = self.nav.current().route.sidebar_index();
+            self.fit_sidebar(root.ctx().content_rect().width());
             egui::Panel::left("sidebar")
                 .resizable(false)
                 .exact_size(if self.sidebar_open { sidebar::WIDTH_OPEN } else { sidebar::WIDTH_COLLAPSED })

@@ -37,7 +37,7 @@ pub fn show(ctx: &egui::Context, st: &mut LoginUi, ytdlp_available: bool) -> Opt
         return None;
     }
     let mut action = None;
-    let modal = egui::Modal::new(egui::Id::unique("login-modal")).show(ctx, |ui| {
+    let modal = super::widgets::modal(ctx, "login-modal").show(ctx, |ui| {
         ui.set_width(440.0);
         ui.spacing_mut().item_spacing.y = 10.0;
         ui.label(egui::RichText::new("Entrar no YouTube Music").font(theme::font_bold(20.0)));

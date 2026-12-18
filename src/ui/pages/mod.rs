@@ -61,7 +61,7 @@ fn show_content(ui: &mut Ui, st: &mut PageState, cx: &mut Ctx, out: &mut Vec<Act
         }
     } else if let Some(s) = st.search() {
         let Route::Search { query, params } = &st.route else { return };
-        search::show(ui, query, params.as_deref(), s, st.loading_more, cx, out);
+        search::show(ui, query, params.as_deref(), s, (st.loading_more, st.more_error.as_deref()), cx, out);
     } else if let Some(p) = st.page() {
         match p.kind {
             PageKind::Feed => feed::show(ui, st, p, cx, out),
@@ -73,8 +73,22 @@ fn show_content(ui: &mut Ui, st: &mut PageState, cx: &mut Ctx, out: &mut Vec<Act
 }
 
 /// Sentinela de rolagem infinita: pede mais conteúdo quando entra na tela.
-pub fn load_more_sentinel(ui: &mut Ui, has_more: bool, loading_more: bool, out: &mut Vec<Action>) {
+/// v2.1.1: depois de uma falha (`failed`), não insiste sozinha: mostra o motivo e o botão.
+pub fn load_more_sentinel(ui: &mut Ui, has_more: bool, loading_more: bool, failed: Option<&str>, out: &mut Vec<Action>) {
     if !has_more && !loading_more {
+        return;
+    }
+    if let Some(err) = failed.filter(|_| !loading_more) {
+        ui.add_space(10.0);
+        ui.vertical_centered(|ui| {
+            let text = format!("Não foi possível carregar mais: {}", crate::util::net::friendly(err));
+            ui.add(egui::Label::new(egui::RichText::new(text).font(theme::font(14.0)).color(theme::text_dim())).wrap());
+            ui.add_space(6.0);
+            if widgets::pill(ui, widgets::RETRY, false).clicked() {
+                out.push(Action::LoadMore);
+            }
+        });
+        ui.add_space(10.0);
         return;
     }
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());

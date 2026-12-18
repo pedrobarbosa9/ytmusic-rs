@@ -110,6 +110,40 @@ pub(crate) fn handle_stall(shared: &Shared, events: &UnboundedSender<AudioEvent>
     action
 }
 
+/// Sem nenhuma saída por este tempo, pausa em vez de ficar tentando: um fone ligado
+/// horas depois não começa a tocar sozinho.
+const OPEN_GIVE_UP: Duration = Duration::from_secs(30);
+
+/// v2.1.1: a saída não abre. Até a 2.1.0 isso virava `AudioEvent::Error` **da faixa**:
+/// o controlador resolvia de novo, pulava três músicas boas (concluindo pedidos do
+/// chat como "indisponíveis") e parava com "sem conexão com a internet".
+#[derive(Default)]
+struct OpenFailure {
+    since: Option<Instant>,
+}
+
+impl OpenFailure {
+    /// Mais uma tentativa falhou: avisa na 1ª e, depois de [`OPEN_GIVE_UP`], pausa.
+    /// Entre elas o laço tenta de novo a cada ~1 s, com a faixa onde está.
+    fn failed(&mut self, shared: &Shared, events: &UnboundedSender<AudioEvent>, err: &str, now: Instant) {
+        match self.since {
+            None => {
+                self.since = Some(now);
+                tracing::warn!("saída de áudio indisponível ({err}); tentando de novo");
+                let _ = events.send(AudioEvent::OutputUnavailable(err.to_owned(), false));
+            }
+            Some(since) if now.duration_since(since) >= OPEN_GIVE_UP => {
+                self.since = None;
+                shared.paused.store(true, Release);
+                shared.set_state(PlaybackState::Paused);
+                tracing::warn!("saída de áudio indisponível há {} s: reprodução pausada", OPEN_GIVE_UP.as_secs());
+                let _ = events.send(AudioEvent::OutputUnavailable(err.to_owned(), true));
+            }
+            Some(_) => {}
+        }
+    }
+}
+
 pub(crate) fn spawn(
     shared: Arc<Shared>,
     chunk_rx: Receiver<Chunk>,
@@ -126,7 +160,7 @@ fn output_loop(shared: Arc<Shared>, chunk_rx: Receiver<Chunk>, events: Unbounded
     // OutputStream não é Send: vive inteiro nesta thread.
     let mut stream: Option<(OutputStream, OutputStreamHandle)> = None;
     let mut idle_since: Option<Instant> = None;
-    let mut last_error_track = u64::MAX;
+    let mut failing = OpenFailure::default();
     let mut opened_gen = shared.device_gen.load(Acquire);
     let mut watchdog = Watchdog::new(shared.out_beat.load(Acquire), Instant::now());
 
@@ -158,20 +192,18 @@ fn output_loop(shared: Arc<Shared>, chunk_rx: Receiver<Chunk>, events: Unbounded
                 match open_stream(&shared, &chunk_rx, &events) {
                     Ok(Some(s)) => {
                         tracing::debug!("saída de áudio aberta");
+                        failing = OpenFailure::default();
                         watchdog = Watchdog::new(shared.out_beat.load(Acquire), Instant::now());
                         stream = Some(s);
                     }
                     Ok(None) => pause_for_lost_device(&shared, &events),
-                    Err(e) => {
-                        let track = shared.track.load(Acquire);
-                        if track != last_error_track {
-                            last_error_track = track;
-                            let _ = events.send(AudioEvent::Error(track, format!("dispositivo de áudio: {e:#}")));
-                        }
-                    }
+                    Err(e) => failing.failed(&shared, &events, &format!("{e:#}"), Instant::now()),
                 }
             }
-        } else if stream.is_some() {
+        } else if stream.is_none() {
+            // Parado/pausado sem saída: a próxima tentativa conta do zero.
+            failing = OpenFailure::default();
+        } else {
             let since = *idle_since.get_or_insert_with(Instant::now);
             if since.elapsed() >= IDLE_RELEASE {
                 tracing::debug!("saída de áudio liberada (ocioso)");
@@ -815,6 +847,31 @@ mod tests {
         shared.device.lock().unwrap().clear();
         assert_eq!(handle_stall(&shared, &ev, gone), DeviceAction::Reopen);
         assert!(evr.try_recv().is_err());
+    }
+
+    /// v2.1.1: a saída que não abre avisa **uma** vez, não fala da faixa (nunca
+    /// `Error`) e deixa o player esperando com a música onde está; depois de
+    /// [`OPEN_GIVE_UP`](super::OPEN_GIVE_UP), pausa.
+    #[test]
+    fn v211_output_that_does_not_open_is_not_a_track_error() {
+        use super::super::engine::{AudioEvent, Shared};
+        use std::sync::atomic::Ordering::*;
+        use std::time::{Duration, Instant};
+        let shared = Shared::for_tests();
+        shared.set_state(super::PlaybackState::Loading);
+        let (ev, mut evr) = tokio::sync::mpsc::unbounded_channel();
+        let mut f = super::OpenFailure::default();
+        let t0 = Instant::now();
+        for s in 0..30 {
+            f.failed(&shared, &ev, "nenhum dispositivo de saída", t0 + Duration::from_secs(s));
+        }
+        assert!(matches!(evr.try_recv(), Ok(AudioEvent::OutputUnavailable(_, false))), "avisa na 1ª falha");
+        assert!(evr.try_recv().is_err(), "e só nela");
+        assert_eq!(shared.state(), super::PlaybackState::Loading, "segue querendo tocar: abre sozinha quando voltar");
+        f.failed(&shared, &ev, "nenhum dispositivo de saída", t0 + super::OPEN_GIVE_UP);
+        assert!(matches!(evr.try_recv(), Ok(AudioEvent::OutputUnavailable(_, true))));
+        assert_eq!(shared.state(), super::PlaybackState::Paused);
+        assert!(shared.paused.load(Acquire));
     }
 
     /// Consumer de teste a 48 kHz com volume 1 e um bloco DC de `level` na geração `gen`.

@@ -121,7 +121,22 @@ pub enum ShotStep {
     PublicDomainLyrics,
     /// v2.1.0: "Mais" da 1ª seção que tiver (Top músicas, na página de artista).
     MoreSongs,
+    /// v2.1.1: estado de erro fictício na tela (`None` = volta ao normal).
+    Trouble(Option<Trouble>),
     Capture(String),
+}
+
+/// v2.1.1: o que deu errado nas capturas dos estados de erro.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Trouble {
+    /// Player esperando a rede (faixa de aviso; no mini, a linha do artista).
+    Network,
+    /// Faixas indisponíveis puladas (aviso com o resumo).
+    Skipped,
+    /// A página não carregou.
+    Page,
+    /// "Carregar mais" falhou no fim da lista.
+    More,
 }
 
 pub const RESOLUTIONS: [(f32, f32); 4] = [(900.0, 560.0), (1280.0, 720.0), (1920.0, 1080.0), (2560.0, 1440.0)];
@@ -334,6 +349,8 @@ pub enum Script {
     V20,
     /// v2.1.0: `v21`.
     V21,
+    /// v2.1.1: `v211` — auditoria em 8 tamanhos, 4 escalas e 5 temas, com os estados de erro.
+    V211,
 }
 
 impl Script {
@@ -342,6 +359,7 @@ impl Script {
             Some("foco") => Script::Focus,
             Some("v20") => Script::V20,
             Some("v21") => Script::V21,
+            Some("v211") => Script::V211,
             _ => Script::Full,
         }
     }
@@ -518,6 +536,67 @@ pub fn v21_script() -> Vec<ShotStep> {
     s
 }
 
+/// v2.1.1 (`--shots <pasta> v211`): as telas principais nos oito tamanhos e nas quatro
+/// escalas de DPI da auditoria (tema Padrão) e, em 1280×720, nos cinco temas — mais os
+/// estados de erro novos (rede, faixas puladas, página e lista que não carregaram).
+pub fn v211_script() -> Vec<ShotStep> {
+    use super::dialogs::{self, SettingsTab};
+    use super::soak::SoakTab;
+    use crate::models::LyricsStyle;
+    use ShotStep::*;
+    let cap = |name: String| [ClearToasts, Capture(name)];
+    let mut s = vec![Size(1280.0, 720.0), Theme(0), Search("lemon 米津玄師"), PlayFirstAndPark(62)];
+    s.push(Lyrics { romaji: true, translate: true, style: LyricsStyle::Classic });
+    let tour = |s: &mut Vec<ShotStep>, tag: &str| {
+        s.extend([NowPlaying(false), Panel(None), Home]);
+        s.extend(cap(format!("{tag}-inicio")));
+        s.push(Album(SHOTS_ARTIST));
+        s.extend(cap(format!("{tag}-artista")));
+        s.extend([MoreSongs, Panel(Some(SoakTab::Queue))]);
+        s.extend(cap(format!("{tag}-mais-a-seguir")));
+        s.extend([Panel(None), NowPlaying(true)]);
+        s.extend(cap(format!("{tag}-tocando-agora")));
+        s.extend([NowPlaying(false), Settings(false), SettingsTab(SettingsTab::Playback), SettingsAnchor(dialogs::VIDEO_TITLE)]);
+        s.extend(cap(format!("{tag}-config-reproducao")));
+        s.push(CloseDialog);
+    };
+    for (w, h) in V211_SIZES {
+        s.push(Size(w, h));
+        tour(&mut s, &format!("{}x{}", w as u32, h as u32));
+    }
+    for z in [1.25, 1.5, 2.0] {
+        s.extend([Zoom(z), Size(900.0, 560.0)]);
+        tour(&mut s, &format!("escala{}", (z * 100.0).round() as u32));
+    }
+    s.extend([Zoom(1.0), Size(1280.0, 720.0)]);
+    for (t, theme) in THEME_NAMES.iter().enumerate() {
+        s.push(Theme(t));
+        tour(&mut s, theme);
+        s.extend([Palette(Some("veloc"))]);
+        s.extend(cap(format!("{theme}-paleta")));
+        s.extend([Palette(None), Requests, SongRequest]);
+        s.extend(cap(format!("{theme}-song-request")));
+        s.extend([ClearRequests, SongRequestInactive, DownloadsBatch]);
+        s.extend(cap(format!("{theme}-downloads")));
+        s.extend([CancelBatch, AskClose]);
+        s.extend(cap(format!("{theme}-fechar")));
+        s.extend([CloseDialog, Album(SHOTS_ARTIST), ClearToasts, Trouble(Some(self::Trouble::Network)), Trouble(Some(self::Trouble::Skipped)), Capture(format!("{theme}-sem-rede"))]);
+        s.extend([Mini(true)]);
+        s.extend(cap(format!("{theme}-mini-sem-rede")));
+        s.extend([Mini(false), Trouble(None), MoreSongs, Trouble(Some(self::Trouble::More))]);
+        s.extend(cap(format!("{theme}-mais-falhou")));
+        s.extend([Trouble(None), Home, Trouble(Some(self::Trouble::Page))]);
+        s.extend(cap(format!("{theme}-pagina-falhou")));
+        s.push(Trouble(None));
+    }
+    s.push(Theme(0));
+    s
+}
+
+/// Tamanhos da auditoria v2.1.1 (800×600 fica no mínimo da janela: 900×600).
+pub const V211_SIZES: [(f32, f32); 8] =
+    [(800.0, 600.0), (900.0, 560.0), (1024.0, 768.0), (1280.0, 720.0), (1366.0, 768.0), (1600.0, 900.0), (1920.0, 1080.0), (2560.0, 1440.0)];
+
 /// 2.0.0: tamanhos além de 900×560 e 1280×720 no roteiro `v20` (tema Padrão).
 pub const V20_EXTRA_SIZES: [(f32, f32); 4] = [(1024.0, 768.0), (1366.0, 768.0), (1920.0, 1080.0), (2560.0, 1440.0)];
 /// 2.0.0: escalas da interface no roteiro `v20` (125%, 150%, 175%, 200%).
@@ -556,6 +635,7 @@ impl Shots {
                 Script::Focus => focus_script(),
                 Script::V20 => v20_script(),
                 Script::V21 => v21_script(),
+                Script::V211 => v211_script(),
             },
             next: 0,
             last_step: Instant::now(),
@@ -702,6 +782,32 @@ mod tests {
         assert_eq!(uniq.len(), names.len(), "nomes repetidos");
         assert_eq!(steps.iter().rev().find(|s| matches!(s, ShotStep::Video(_))), Some(&ShotStep::Video(None)));
         assert_eq!(Script::from_arg(Some("v21")), Script::V21);
+    }
+
+    /// v2.1.1: 8 tamanhos, 3 escalas além de 100% e 5 temas; os erros em todos os temas e
+    /// nada fica ligado no fim.
+    #[test]
+    fn v211_script_covers_sizes_scales_themes_and_errors() {
+        let steps = v211_script();
+        let names: Vec<&String> = steps.iter().filter_map(|s| if let ShotStep::Capture(n) = s { Some(n) } else { None }).collect();
+        let has = |n: String| assert!(names.contains(&&n), "falta {n}");
+        let tags = V211_SIZES.iter().map(|(w, h)| format!("{w}x{h}")).chain(["escala125", "escala150", "escala200"].map(String::from)).chain(THEME_NAMES.map(String::from));
+        for tag in tags {
+            for what in ["inicio", "artista", "mais-a-seguir", "tocando-agora", "config-reproducao"] {
+                has(format!("{tag}-{what}"));
+            }
+        }
+        for theme in THEME_NAMES {
+            for what in ["paleta", "song-request", "downloads", "fechar", "sem-rede", "mini-sem-rede", "mais-falhou", "pagina-falhou"] {
+                has(format!("{theme}-{what}"));
+            }
+        }
+        let mut uniq = names.clone();
+        uniq.sort();
+        uniq.dedup();
+        assert_eq!(uniq.len(), names.len(), "nomes repetidos");
+        assert_eq!(steps.iter().rev().find(|s| matches!(s, ShotStep::Trouble(_))), Some(&ShotStep::Trouble(None)));
+        assert_eq!(Script::from_arg(Some("v211")), Script::V211);
     }
 
     #[test]

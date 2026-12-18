@@ -17,10 +17,19 @@
 //! (máx. 2 s) e retoma do byte exato onde parou (`Range: bytes=<gravado>-`). Um
 //! corpo parado por [`STALL_TIMEOUT`] conta como queda (o socket morto de um
 //! Wi-Fi que trocou não avisa; esperar o `read_timeout` de 30 s seria pior).
+//!
+//! URL limitada (v2.1.1): cerca de 1 em cada 5 URLs anônimas do googlevideo só entrega o
+//! primeiro minuto do arquivo e responde 403 a todo o resto, para sempre (medido em
+//! 18/12/2026: 23 de 112; em algumas músicas, mais da metade). Um pedido de 10 MB leva
+//! 403 já no começo, e a música parecia indisponível. Agora o começo é baixado em pedaços
+//! de [`HEAD_CHUNK`] — o som sai na hora — enquanto [`Renew`] busca outra URL do **mesmo
+//! arquivo**, e o download segue por ela a partir do byte em que estava.
 
 use std::fs::File;
+use std::future::Future;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -40,8 +49,106 @@ const FLUSH_AT: usize = 64 * 1024;
 const FIRST_FLUSH_AT: usize = 16 * 1024;
 /// Corpo sem nenhum byte por este tempo = conexão perdida (retoma do offset).
 const STALL_TIMEOUT: Duration = Duration::from_secs(8);
+/// v2.1.1: idem esperando o cabeçalho da resposta (conexão, TLS e 1º byte). Só o corpo
+/// tinha prazo curto: um servidor que aceita e não responde segurava a faixa em
+/// "carregando" por 5 × 30 s (o `read_timeout` do cliente) antes de qualquer reação.
+const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+/// Pedaço pedido a uma URL que recusou o trecho inteiro: ~15 s em 140 kbps, bem dentro
+/// do minuto que a limitada entrega.
+const HEAD_CHUNK: u64 = 256 * 1024;
+/// Outras URLs buscadas por faixa depois de a primeira entregar algum byte (~2,5 s cada:
+/// cabem todas no minuto já baixado). Antes do primeiro byte vale [`Renew::empty`].
+const MAX_RENEW: u32 = 5;
 /// Espera máxima entre duas tentativas durante uma queda.
 const MAX_BACKOFF: Duration = Duration::from_secs(2);
+
+type RenewFuture = Pin<Box<dyn Future<Output = Result<String, String>> + Send>>;
+
+/// v2.1.1: como conseguir outra URL da mesma faixa no mesmo formato (recebe a recusada).
+#[derive(Clone)]
+pub struct Renew {
+    get: Arc<dyn Fn(String) -> RenewFuture + Send + Sync>,
+    /// Tentativas para uma URL que não entregou nem o começo: aí o controlador tem outros
+    /// planos (AAC, pular), e cada uma custa ~2,5 s de silêncio.
+    empty: u32,
+}
+
+impl Renew {
+    pub fn new<F: Future<Output = Result<String, String>> + Send + 'static>(empty: u32, get: impl Fn(String) -> F + Send + Sync + 'static) -> Self {
+        Self { get: Arc::new(move |url| Box::pin(get(url))), empty }
+    }
+}
+
+impl std::fmt::Debug for Renew {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Renew")
+    }
+}
+
+/// As duas URLs são do mesmo arquivo, byte a byte? (Formato, tamanho e data de geração,
+/// que o googlevideo põe na URL.) Sem isso o download não pode continuar no meio.
+pub(crate) fn same_file(a: &str, b: &str) -> bool {
+    let key = |u: &str| {
+        let u = reqwest::Url::parse(u).ok()?;
+        let get = |k: &str| u.query_pairs().find(|(n, _)| n == k).map(|(_, v)| v.into_owned());
+        Some((get("itag")?, get("clen")?, get("lmt")?))
+    };
+    key(a).is_some_and(|k| Some(k) == key(b))
+}
+
+/// Busca de outra URL em andamento (uma por vez). Faixa descartada = busca abortada.
+struct Renewal {
+    source: Option<Renew>,
+    task: Option<tokio::task::JoinHandle<Result<String, String>>>,
+    used: u32,
+}
+
+impl Drop for Renewal {
+    fn drop(&mut self) {
+        if let Some(t) = &self.task {
+            t.abort();
+        }
+    }
+}
+
+impl Renewal {
+    /// `true` = há uma busca em andamento (esta ou a anterior). `served`: a URL atual
+    /// entregou (ou está entregando) o começo.
+    fn start(&mut self, refused: &str, served: bool) -> bool {
+        if self.task.is_some() {
+            return true;
+        }
+        let Some(r) = &self.source else { return false };
+        if self.used >= if served { MAX_RENEW } else { r.empty } {
+            return false;
+        }
+        self.used += 1;
+        tracing::info!("streaming: URL {}; buscando outra do mesmo arquivo ({})", if served { "limitada ao começo" } else { "recusada" }, self.used);
+        self.task = Some(tokio::spawn((r.get)(refused.to_owned())));
+        true
+    }
+
+    /// A URL nova, se já chegou.
+    async fn ready(&mut self) -> Option<Result<String, String>> {
+        self.task.as_ref().filter(|t| t.is_finished())?;
+        self.wait(&|| true).await
+    }
+
+    /// Espera a busca terminar; `None` = a faixa foi descartada.
+    async fn wait(&mut self, alive: &(dyn Fn() -> bool + Sync)) -> Option<Result<String, String>> {
+        let task = self.task.as_mut()?;
+        loop {
+            match tokio::time::timeout(Duration::from_millis(200), &mut *task).await {
+                Ok(r) => {
+                    self.task = None;
+                    return Some(r.unwrap_or_else(|e| Err(format!("busca de outra URL interrompida: {e}"))));
+                }
+                Err(_) if alive() => {}
+                Err(_) => return None,
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 struct DlState {
@@ -60,7 +167,7 @@ pub struct StreamFile {
 }
 
 impl StreamFile {
-    /// [`Self::start_with`] com a espera padrão (testes).
+    /// [`Self::start_with`] com a espera padrão (testes ao vivo).
     #[cfg(test)]
     pub fn start(
         rt: &tokio::runtime::Handle,
@@ -68,12 +175,14 @@ impl StreamFile {
         url: String,
         dir: &Path,
         id: u64,
+        renew: Renew,
     ) -> io::Result<Arc<Self>> {
         let reconnect = Duration::from_secs(crate::models::DEFAULT_RECONNECT_SECS as u64);
-        Self::start_with(rt, http, url, dir, id, reconnect)
+        Self::start_with(rt, http, url, dir, id, reconnect, Some(renew))
     }
 
-    /// `reconnect`: quanto esperar a rede voltar numa queda antes de falhar.
+    /// `reconnect`: quanto esperar a rede voltar numa queda antes de falhar. `renew`:
+    /// de onde vem outra URL se esta for recusada.
     pub fn start_with(
         rt: &tokio::runtime::Handle,
         http: &reqwest::Client,
@@ -81,6 +190,7 @@ impl StreamFile {
         dir: &Path,
         id: u64,
         reconnect: Duration,
+        renew: Option<Renew>,
     ) -> io::Result<Arc<Self>> {
         std::fs::create_dir_all(dir)?;
         let nonce = std::time::SystemTime::now()
@@ -90,7 +200,7 @@ impl StreamFile {
         let path = dir.join(format!("{id}-{nonce}.part"));
         let file = File::create(&path)?;
         let sf = Arc::new(StreamFile { path, st: Mutex::new(DlState::default()), cv: Condvar::new(), keep: false });
-        rt.spawn(download(http.clone(), url, file, Arc::downgrade(&sf), reconnect));
+        rt.spawn(download(http.clone(), url, file, Arc::downgrade(&sf), reconnect, renew));
         Ok(sf)
     }
 
@@ -220,13 +330,16 @@ impl Outage {
     }
 
     /// Falha transitória: `true` = tentar de novo (já esperou o intervalo).
-    /// As [`MAX_RETRIES`] primeiras valem sempre; depois, só dentro da janela e
-    /// só para queda de rede (`network`: conexão recusada/derrubada, corpo
-    /// parado). Erro HTTP (5xx, 429, 206 vazio) não melhora esperando a rede.
+    /// As [`MAX_RETRIES`] primeiras valem sempre (as que esgotam o prazo, só duas:
+    /// cada uma já esperou bastante); depois, só dentro da janela e só para queda de
+    /// rede (`network`: conexão recusada/derrubada, resposta ou corpo parado). Erro
+    /// HTTP (5xx, 429, 206 vazio) não melhora esperando a rede.
     async fn retry(&mut self, offset: u64, network: bool) -> bool {
         self.retries += 1;
         let since = *self.since.get_or_insert_with(Instant::now);
-        if self.retries > MAX_RETRIES && (!network || since.elapsed() >= self.window) {
+        let over = since.elapsed() >= self.window;
+        let give_up = if network { over && (self.retries > MAX_RETRIES || since.elapsed() >= STALL_TIMEOUT) } else { self.retries > MAX_RETRIES };
+        if give_up {
             return false;
         }
         if self.retries == MAX_RETRIES + 1 {
@@ -247,10 +360,12 @@ impl Outage {
     }
 }
 
-async fn download(http: reqwest::Client, url: String, file: File, weak: Weak<StreamFile>, reconnect: Duration) {
+async fn download(http: reqwest::Client, mut url: String, file: File, weak: Weak<StreamFile>, reconnect: Duration, renew: Option<Renew>) {
     let mut w = Writer::new(file);
     let mut total: Option<u64> = None;
     let mut outage = Outage::new(reconnect);
+    let mut renewal = Renewal { source: renew, task: None, used: 0 };
+    let mut chunk = RANGE_CHUNK;
 
     let fail = |weak: &Weak<StreamFile>, msg: String| {
         if let Some(sf) = weak.upgrade() {
@@ -275,19 +390,27 @@ async fn download(http: reqwest::Client, url: String, file: File, weak: Weak<Str
         if weak.strong_count() == 0 {
             return; // faixa descartada
         }
-        let mut end = offset + RANGE_CHUNK - 1;
+        // A outra URL chegou enquanto o começo vinha pela limitada.
+        if let Some(Ok(new)) = renewal.ready().await {
+            if same_file(&url, &new) {
+                (url, chunk) = (new, RANGE_CHUNK);
+            }
+        }
+        let mut end = offset + chunk - 1;
         if let Some(t) = total {
             end = end.min(t - 1);
         }
         super::trace::mark("http.pedido");
-        let resp = http
-            .get(&url)
-            .header(RANGE, format!("bytes={offset}-{end}"))
-            .send()
-            .await
-            .and_then(|r| r.error_for_status())
-            // A URL do googlevideo (IP + assinatura) nunca entra em mensagens de erro.
-            .map_err(|e| e.without_url());
+        let send = http.get(&url).header(RANGE, format!("bytes={offset}-{end}")).send();
+        let Ok(resp) = tokio::time::timeout(HEADER_TIMEOUT, send).await else {
+            if weak.strong_count() == 0 || !outage.retry(offset, true).await {
+                fail(&weak, format!("download falhou: o servidor de mídia não respondeu em {} s (tempo esgotado)", HEADER_TIMEOUT.as_secs()));
+                return;
+            }
+            continue;
+        };
+        // A URL do googlevideo (IP + assinatura) nunca entra em mensagens de erro.
+        let resp = resp.and_then(|r| r.error_for_status()).map_err(|e| e.without_url());
         let mut resp = match resp {
             Ok(r) => r,
             Err(e) => {
@@ -304,6 +427,26 @@ async fn download(http: reqwest::Client, url: String, file: File, weak: Weak<Str
                         && s != reqwest::StatusCode::TOO_MANY_REQUESTS
                         && s != reqwest::StatusCode::REQUEST_TIMEOUT
                 });
+                let refused = status.is_some_and(|s| matches!(s.as_u16(), 401 | 403 | 404 | 410));
+                if refused && chunk > HEAD_CHUNK && renewal.source.is_some() {
+                    // Pode ser só o limite do primeiro minuto: pede menos à mesma URL.
+                    chunk = HEAD_CHUNK;
+                    continue;
+                }
+                if refused && weak.strong_count() > 0 && renewal.start(&url, offset > 0) {
+                    let Some(new) = renewal.wait(&|| weak.strong_count() > 0).await else { return };
+                    match new {
+                        // Sem nenhum byte gravado, qualquer arquivo serve.
+                        Ok(new) if new != url && (offset == 0 || same_file(&url, &new)) => (url, chunk) = (new, RANGE_CHUNK),
+                        // Veio a mesma, ou a de outro arquivo: conta como tentativa.
+                        Ok(_) => {}
+                        Err(e) => {
+                            fail(&weak, format!("download falhou: {e}"));
+                            return;
+                        }
+                    }
+                    continue;
+                }
                 if fatal || weak.strong_count() == 0 || !outage.retry(offset, status.is_none()).await {
                     fail(&weak, format!("download falhou: {e}"));
                     return;
@@ -329,7 +472,16 @@ async fn download(http: reqwest::Client, url: String, file: File, weak: Weak<Str
             return;
         }
         super::trace::mark("http.cabeçalho");
+        if chunk == HEAD_CHUNK {
+            // Recusou o trecho inteiro e aceitou o curto: só serve o começo. O som sai com
+            // ele enquanto a outra URL vem.
+            renewal.start(&url, true);
+        }
         let ignored_range = resp.status() == reqwest::StatusCode::OK;
+        if renewal.used > 0 && total.is_some() && parse_total(&resp) != total {
+            fail(&weak, "download falhou: a outra URL é de um arquivo diferente".into());
+            return;
+        }
         if total.is_none() {
             total = parse_total(&resp).filter(|&t| t > 0);
             if let (Some(sf), Some(t)) = (weak.upgrade(), total) {
@@ -342,11 +494,11 @@ async fn download(http: reqwest::Client, url: String, file: File, weak: Weak<Str
         }
         let before = offset;
         loop {
-            let chunk = match tokio::time::timeout(STALL_TIMEOUT, resp.chunk()).await {
+            let got = match tokio::time::timeout(STALL_TIMEOUT, resp.chunk()).await {
                 Ok(c) => c.map_err(|e| e.without_url().to_string()),
                 Err(_) => Err(format!("nenhum dado em {} s", STALL_TIMEOUT.as_secs())),
             };
-            match chunk {
+            match got {
                 Ok(Some(bytes)) => {
                     if outage.since.is_some() {
                         outage.recovered(w.received());

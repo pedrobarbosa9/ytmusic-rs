@@ -193,9 +193,9 @@ pub fn show(ctx: &egui::Context, st: &mut PaletteUi) -> Option<Action> {
     }
     let mut picked = None;
     let screen = ctx.content_rect();
-    let width = (screen.width() - 48.0).clamp(320.0, 600.0);
-    let list_h = (screen.height() - 220.0).clamp(140.0, 420.0);
-    let modal = egui::Modal::new(egui::Id::unique("command-palette")).show(ctx, |ui| {
+    let width = (screen.width() - 76.0).clamp(320.0, 600.0);
+    let list_h = (screen.height() - 240.0).clamp(140.0, 420.0);
+    let modal = super::widgets::modal(ctx, "command-palette").show(ctx, |ui| {
         ui.set_width(width);
         // Setas e Enter antes do campo: o campo de uma linha não os usa e o Enter
         // não tira o foco dele.

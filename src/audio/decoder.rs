@@ -244,13 +244,12 @@ impl DecoderThread {
     }
 
     fn open_source(&self, src: MediaSource, id: u64) -> std::io::Result<Arc<StreamFile>> {
-        match src {
-            MediaSource::Url(url) => {
-                let reconnect = Duration::from_secs(self.ctx.shared.reconnect_secs.load(Acquire) as u64);
-                StreamFile::start_with(&self.ctx.rt, &self.ctx.http, url, &self.ctx.tmp_dir, id, reconnect)
-            }
-            MediaSource::File(path) => StreamFile::local(path),
-        }
+        let (url, renew) = match src {
+            MediaSource::Url(url, renew) => (url, renew),
+            MediaSource::File(path) => return StreamFile::local(path),
+        };
+        let reconnect = Duration::from_secs(self.ctx.shared.reconnect_secs.load(Acquire) as u64);
+        StreamFile::start_with(&self.ctx.rt, &self.ctx.http, url, &self.ctx.tmp_dir, id, reconnect, renew)
     }
 
     fn activate(&mut self, p: Pending) {
@@ -1217,12 +1216,12 @@ mod live_tests {
     fn live_quality_decode() {
         use crate::models::AudioQuality;
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let resolver = crate::audio::resolver::Resolver::new(Arc::new(crate::cache::store::Store::in_memory(1).unwrap()));
+        let resolver = Arc::new(crate::audio::resolver::Resolver::new(Arc::new(crate::cache::store::Store::in_memory(1).unwrap())));
         let http = crate::api::build_http_client().unwrap();
         for q in AudioQuality::ALL {
             let r = rt.block_on(resolver.resolve("dQw4w9WgXcQ", q, None)).expect("resolve");
             let itag = r.url.split(['?', '&']).find_map(|kv| kv.strip_prefix("itag=")).unwrap_or("?").to_owned();
-            let sf = StreamFile::start(rt.handle(), &http, r.url, &std::env::temp_dir(), 7).unwrap();
+            let sf = StreamFile::start(rt.handle(), &http, r.url, &std::env::temp_dir(), 7, resolver.renew_for_test("dQw4w9WgXcQ", q, false)).unwrap();
             let mut at = match open_track(7, sf, 0, r.duration, 1.0, &shared()) {
                 Ok(a) => a,
                 Err(e) => panic!("{}: itag {itag} não abre no symphonia: {e:#}", q.label()),
@@ -1442,14 +1441,14 @@ mod live_tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let store = Arc::new(crate::cache::store::Store::in_memory(1).unwrap());
         // `YTMUSIC_TEST_YTDLP`/`YTMUSIC_TEST_DENO` = layout do pacote da Release (deno ao lado do yt-dlp).
-        let resolver = match (std::env::var("YTMUSIC_TEST_YTDLP"), std::env::var("YTMUSIC_TEST_DENO")) {
+        let resolver = Arc::new(match (std::env::var("YTMUSIC_TEST_YTDLP"), std::env::var("YTMUSIC_TEST_DENO")) {
             (Ok(y), Ok(d)) => {
                 println!("ferramentas do pacote: {y}");
                 let tools = crate::audio::resolver::Tools { ytdlp: Some(y.into()), js_runtime: Some(format!("deno:{d}")), ..Default::default() };
                 crate::audio::resolver::Resolver::with_tools(store, tools)
             }
             _ => crate::audio::resolver::Resolver::new(store),
-        };
+        });
         let http = crate::api::build_http_client().unwrap();
         let api = crate::api::innertube::InnerTube::new(http.clone(), "pt", "BR");
         let ids: Vec<String> = rt.block_on(async {
@@ -1473,8 +1472,8 @@ mod live_tests {
         let session = crate::auth::session::load();
         println!("faixas da Início: {}; sessão salva: {}", ids.len(), session.is_some());
         // Abre e decodifica 3 s; erro = texto (como o controlador veria).
-        let attempt = |url: &str, dur: Option<Duration>, tag: u64| -> std::result::Result<(u32, u16, u64), String> {
-            let sf = StreamFile::start(rt.handle(), &http, url.to_owned(), &std::env::temp_dir(), tag).map_err(|e| e.to_string())?;
+        let attempt = |url: &str, dur: Option<Duration>, tag: u64, renew| -> std::result::Result<(u32, u16, u64), String> {
+            let sf = StreamFile::start(rt.handle(), &http, url.to_owned(), &std::env::temp_dir(), tag, renew).map_err(|e| e.to_string())?;
             let mut at = open_track(1, sf, 0, dur, 1.0, &shared()).map_err(|e| format!("{e:#}"))?;
             let mut frames = 0u64;
             while frames < 3 * at.rate as u64 {
@@ -1499,7 +1498,7 @@ mod live_tests {
                     let first = rt
                         .block_on(resolver.run_for_test(id, q, s))
                         .map_err(|e| format!("yt-dlp: {e:#}"))
-                        .and_then(|r| attempt(&r.url, r.duration, 900 + n as u64).map(|ok| (itag(&r.url), r.ext.clone(), ok)));
+                        .and_then(|r| attempt(&r.url, r.duration, 900 + n as u64, resolver.renew_for_test(id, q, false)).map(|ok| (itag(&r.url), r.ext.clone(), ok)));
                     let result = match first {
                         Ok(ok) => Ok(ok),
                         Err(e) => {
@@ -1509,7 +1508,7 @@ mod live_tests {
                             resolver.invalidate(id);
                             rt.block_on(resolver.resolve_fallback(id, s))
                                 .map_err(|e| format!("plano B yt-dlp: {e:#}"))
-                                .and_then(|r| attempt(&r.url, r.duration, 950 + n as u64).map(|ok| (itag(&r.url), r.ext.clone(), ok)))
+                                .and_then(|r| attempt(&r.url, r.duration, 950 + n as u64, resolver.renew_for_test(id, q, true)).map(|ok| (itag(&r.url), r.ext.clone(), ok)))
                         }
                     };
                     match result {
@@ -1539,14 +1538,14 @@ mod live_tests {
 
     fn resolve_decode_seek(q: crate::models::AudioQuality) {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let resolver = crate::audio::resolver::Resolver::new(Arc::new(crate::cache::store::Store::in_memory(1).unwrap()));
+        let resolver = Arc::new(crate::audio::resolver::Resolver::new(Arc::new(crate::cache::store::Store::in_memory(1).unwrap())));
         let r = rt.block_on(resolver.resolve("dQw4w9WgXcQ", q, None)).expect("resolve");
         let itag = r.url.split(['?', '&']).find_map(|kv| kv.strip_prefix("itag=")).unwrap_or("?").to_owned();
         println!("{}: itag {itag} ext={} dur={:?}", q.label(), r.ext, r.duration);
         let shared = shared();
         let http = crate::api::build_http_client().unwrap();
         let t0 = std::time::Instant::now();
-        let sf = StreamFile::start(rt.handle(), &http, r.url, &std::env::temp_dir(), 1).unwrap();
+        let sf = StreamFile::start(rt.handle(), &http, r.url, &std::env::temp_dir(), 1, resolver.renew_for_test("dQw4w9WgXcQ", q, false)).unwrap();
         let mut at = open_track(1, sf, 0, r.duration, 1.0, &shared).expect("open");
         println!("aberto em {:?}: {} Hz, {} ch, {} ms", t0.elapsed(), at.rate, at.channels, at.dur_ms);
 

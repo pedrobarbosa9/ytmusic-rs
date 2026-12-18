@@ -129,7 +129,7 @@ pub fn install(os: OsHandle, quit: Arc<dyn Fn() + Send + Sync>, state: TrayState
         let id = e.id.0.as_str();
         if id == "quit" {
             quit();
-            remove();
+            leave();
             #[allow(clippy::exit)]
             std::process::exit(0);
         }
@@ -159,9 +159,26 @@ pub fn set_tooltip(text: &str) {
     });
 }
 
-/// Remove o ícone (antes de o processo terminar, para não deixar "fantasma").
+/// Remove o ícone (antes de o processo terminar, para não deixar "fantasma"). Nunca de
+/// dentro de um evento do menu: ver [`leave`].
 pub fn remove() {
     TRAY.with(|t| drop(t.borrow_mut().take()));
+}
+
+/// Tira o ícone da tela **sem destruir o menu**, para sair de dentro do clique em "Sair".
+///
+/// v2.1.1: o `muda` chama o tratador com o item clicado emprestado (`RefCell`), e o `Drop`
+/// do menu o empresta de novo: "RefCell already borrowed" dentro de uma função do Windows,
+/// que não pode desenrolar — o processo era abortado a cada "Sair" da bandeja (o estado já
+/// estava salvo; sobravam o registro de falha do Windows e os arquivos temporários). O
+/// `forget` também o livra do destrutor da `thread_local`, que roda no `ExitProcess`.
+fn leave() {
+    TRAY.with(|t| {
+        if let Some(tray) = t.try_borrow_mut().ok().and_then(|mut t| t.take()) {
+            let _ = tray.set_visible(false);
+            std::mem::forget(tray);
+        }
+    });
 }
 
 /// Atalhos globais registrados no Windows (`RegisterHotKey`).
@@ -288,5 +305,34 @@ mod tests {
         assert_eq!(h.registered.len(), 5);
         assert!(h.apply(false, &HotkeyConfig::default()).is_empty());
         assert!(h.registered.is_empty(), "desligar libera todos");
+    }
+
+    /// v2.1.1: "Sair" da bandeja termina com código 0 (na v2.1.0: abort 0xC0000409).
+    /// O filho cria o ícone de verdade e recebe o mesmo `WM_COMMAND` do clique.
+    /// `cargo test live_v211_tray_quit -- --ignored`
+    #[test]
+    #[ignore = "cria um ícone na bandeja por um instante"]
+    fn live_v211_tray_quit_does_not_abort() {
+        const CHILD: &str = "YTM_TRAY_QUIT_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_COMMAND};
+            let (tx, _rx) = crossbeam_channel::unbounded();
+            install(OsHandle { tx }, Arc::new(|| {}), Arc::new(|| (Some("Faixa".into()), true))).expect("ícone");
+            let hwnd = TRAY.with(|t| t.borrow().as_ref().expect("ícone").window_handle());
+            // Ids internos do `muda`: sequenciais a partir de 1000; "Sair" é o último.
+            for id in 1000..1064usize {
+                // SAFETY: janela desta thread, mensagem sem ponteiros.
+                unsafe { SendMessageW(hwnd, WM_COMMAND, id, 0) };
+            }
+            panic!("\"Sair\" não encerrou o processo");
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["live_v211_tray_quit_does_not_abort", "--ignored", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{}", err.lines().take(6).collect::<Vec<_>>().join("\n"));
+        assert!(!err.contains("already borrowed"), "{err}");
     }
 }

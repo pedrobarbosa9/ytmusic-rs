@@ -18,7 +18,7 @@ próprio e se integra ao Windows — sem navegador embutido, sem Electron.
 — um `.zip` portátil para Windows 10/11 x64, com o `.sha256` ao lado.
 
 **Estado do projeto:** em desenvolvimento ativo. Este documento descreve a versão
-2.1.0; o histórico de cada versão está nas
+2.1.1; o histórico de cada versão está nas
 [Releases](https://github.com/pedrobarbosa9/ytmusic-rs/releases).
 
 ## Sumário
@@ -98,6 +98,10 @@ fictícios, e a letra de exemplo, "Furusato", está em domínio público).
 - **Escolha do dispositivo de saída**, com a opção de pausar se o fone desconectar
   em vez de passar o som para os alto-falantes.
 - **Retomada de faixas longas** (sets, lives e podcasts com mais de 20 minutos).
+- **Fila que não trava**: faixa removida, bloqueada na região ou que exige conta é
+  pulada, com o motivo no aviso. Se a internet cair, o app guarda a música e o ponto,
+  mostra uma faixa no topo da janela e **retoma sozinho** quando a rede voltar; havendo
+  músicas baixadas mais adiante na fila, segue por elas.
 
 ### Experiência de uso
 
@@ -186,9 +190,9 @@ fictícios, e a letra de exemplo, "Furusato", está em domínio público).
 
 ## Instalação
 
-1. **Baixe** `ytmusic-rs-v2.1.0-windows-x64.zip` na
+1. **Baixe** `ytmusic-rs-v2.1.1-windows-x64.zip` na
    [última release](https://github.com/pedrobarbosa9/ytmusic-rs/releases/latest). Para
-   conferir, compare `Get-FileHash .\ytmusic-rs-v2.1.0-windows-x64.zip` com o
+   conferir, compare `Get-FileHash .\ytmusic-rs-v2.1.1-windows-x64.zip` com o
    `.sha256` publicado ao lado.
 2. **Extraia** numa pasta qualquer, por exemplo `C:\Programas\ytmusic-rs`.
 3. **Abra** o `ytmusic-rs.exe`. Não precisa instalar nada (nem o Visual C++
@@ -399,6 +403,8 @@ Rich Presence com música, artista, capa e tempo, num clique.
 | Sintoma | O que fazer |
 |---|---|
 | Nada toca de repente | **Configurações › Sistema & Diagnóstico › Atualizar yt-dlp** |
+| "Sem conexão com a internet" no topo | O app testa a rede sozinho e retoma a música do ponto em que parou. **Tentar agora** adianta o teste. Não precisa reiniciar |
+| "3 faixas não tocaram… Reprodução parada" | O YouTube recusou três músicas em sequência, ou elas não abriram (o aviso diz o motivo). Aperte play para tentar de novo; se persistir, espere alguns minutos, troque de rede/VPN ou atualize o yt-dlp |
 | "yt-dlp não encontrado" | Extraia o pacote de novo (o antivírus pode ter bloqueado `bin\yt-dlp.exe`) e clique em **Verificar de novo** |
 | Faixa "exige conta" | Faça login |
 | Erro de gateway / conexão segura recusada | VPN, proxy ou antivírus interceptando: troque de servidor ou de rede |
@@ -417,7 +423,7 @@ Rich Presence com música, artista, capa e tempo, num clique.
 | A tradução não aparece | A letra já está no seu idioma, ou a cota diária do serviço acabou (a dica do botão diz qual): ela volta no dia seguinte |
 | "Vídeo indisponível" | A faixa não tem clipe que o app consiga abrir (ou exige conta/idade); a música segue com a capa. No Windows N, instale o Media Feature Pack |
 | Arquivo do PC não entra na fila | Formatos aceitos: MP3, FLAC, M4A/AAC, OGG/Vorbis, Opus e WAV; arquivos com DRM são ignorados com aviso |
-| Relatar um problema | **Abrir pasta de logs** e **Copiar resumo de diagnóstico** (sem dados pessoais) |
+| Relatar um problema | **Abrir pasta de logs** e **Copiar resumo de diagnóstico** (sem dados pessoais). O log da sessão anterior fica guardado: dá para reiniciar o app antes de copiar |
 
 ## Arquitetura e tecnologia
 

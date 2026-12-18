@@ -5,8 +5,6 @@
 //!
 //! `cargo test v131_ -- --nocapture`
 
-use std::sync::OnceLock;
-
 use eframe::egui::{self, Key, Rect, Vec2};
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
@@ -19,15 +17,6 @@ use crate::ui::pages::detail;
 use crate::ui::router::{Content, Route};
 use crate::ui::widgets;
 
-fn isolate() {
-    static DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
-    DIR.get_or_init(|| {
-        let d = std::env::temp_dir().join(format!("ytm-layout-{}", std::process::id()));
-        std::env::set_var("YTMUSIC_DATA_DIR", &d);
-        d
-    });
-}
-
 fn fixture(name: &str) -> serde_json::Value {
     let path = format!("{}/tests/fixtures/{name}.json", env!("CARGO_MANIFEST_DIR"));
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
@@ -35,7 +24,7 @@ fn fixture(name: &str) -> serde_json::Value {
 
 /// Playlist própria e colaborativa (o cabeçalho com mais botões possível).
 fn harness(size: [f32; 2], ppp: f32) -> Harness<'static, YtmApp> {
-    isolate();
+    crate::cache::paths::isolated::this_test();
     let mut page = crate::api::innertube::parser::parse_page(&fixture("playlist")).unwrap();
     if let Some(h) = page.header.as_mut() {
         h.owned = true;

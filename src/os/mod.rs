@@ -224,7 +224,7 @@ impl Bridge {
         // Uma trava por vez (view do player, depois a capa): nunca aninhadas.
         let src = Source {
             status: Arc::new(move || {
-                let status = player.engine().status();
+                let status = player.public_status();
                 let track = player.view().current().cloned();
                 let duration = status.duration.or(track.as_ref().and_then(|t| t.duration));
                 let s = slot.lock().unwrap_or_else(|p| p.into_inner());
@@ -416,7 +416,7 @@ impl Bridge {
 
     /// Publica faixa/estado/posição no SMTC e no Discord quando mudam.
     fn sync(&mut self) {
-        let status = self.ctx.player.engine().status();
+        let status = self.ctx.player.public_status();
         let track = self.ctx.player.view().current().cloned();
         let vid = track.as_ref().map(|t| t.video_id.clone());
         let duration = status.duration.or(track.as_ref().and_then(|t| t.duration));

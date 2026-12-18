@@ -5,8 +5,6 @@
 //!
 //! `cargo test v13_ -- --nocapture`
 
-use std::sync::OnceLock;
-
 use eframe::egui::{self, Vec2};
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::Harness;
@@ -18,17 +16,8 @@ use crate::ui::dialogs::{self, Dialog, UpdateState};
 use crate::ui::pages::library;
 use crate::ui::router::Route;
 
-fn isolate() {
-    static DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
-    DIR.get_or_init(|| {
-        let d = std::env::temp_dir().join(format!("ytm-layout-{}", std::process::id()));
-        std::env::set_var("YTMUSIC_DATA_DIR", &d);
-        d
-    });
-}
-
 fn harness() -> Harness<'static, YtmApp> {
-    isolate();
+    crate::cache::paths::isolated::this_test();
     let mut h = Harness::builder().with_size(Vec2::new(1280.0, 800.0)).build_eframe(|cc| {
         crate::ui::theme::install(&cc.egui_ctx);
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
@@ -150,6 +139,7 @@ fn v13_settings_accent_and_duplicate_theme() {
     let json = std::fs::read_to_string(&file).unwrap();
     assert!(json.contains("\"accent\": \"#8b5cf6\""), "{json}");
     assert!(h.state().toasts.iter().any(|(t, _)| t.contains("Tema duplicado")));
+    assert_eq!(super::EXPLORED.take(), std::slice::from_ref(&file), "mostra o arquivo novo, uma vez");
     // Cancelar não salva nada.
     h.get_by_label("Cancelar").click_accesskit();
     h.run_steps(2);

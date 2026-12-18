@@ -4,8 +4,6 @@
 //!
 //! `cargo test v12_app -- --nocapture`
 
-use std::sync::OnceLock;
-
 use eframe::egui::{self, Key, Modifiers, Vec2};
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
@@ -17,23 +15,13 @@ use crate::ui::actions::Action;
 use crate::ui::dialogs::{self, Dialog};
 use crate::ui::router::{Content, Route};
 
-/// Mesma pasta dos testes de layout (o `YTMUSIC_DATA_DIR` vale para o processo todo).
-fn isolate() {
-    static DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
-    DIR.get_or_init(|| {
-        let d = std::env::temp_dir().join(format!("ytm-layout-{}", std::process::id()));
-        std::env::set_var("YTMUSIC_DATA_DIR", &d);
-        d
-    });
-}
-
 fn fixture(name: &str) -> serde_json::Value {
     let path = format!("{}/tests/fixtures/{name}.json", env!("CARGO_MANIFEST_DIR"));
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
 fn harness(page: &str) -> Harness<'static, YtmApp> {
-    isolate();
+    crate::cache::paths::isolated::this_test();
     let page = crate::api::innertube::parser::parse_page(&fixture(page)).unwrap();
     let mut h = Harness::builder().with_size(Vec2::new(1280.0, 800.0)).build_eframe(move |cc| {
         crate::ui::theme::install(&cc.egui_ctx);

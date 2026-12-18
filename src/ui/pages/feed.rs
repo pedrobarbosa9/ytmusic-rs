@@ -36,5 +36,5 @@ pub fn show(ui: &mut Ui, st: &PageState, p: &Page, cx: &mut Ctx, out: &mut Vec<A
     }
     let rows = cx.rows();
     widgets::sections(ui, st.id, &p.sections, cx.thumbs, cx.playing, rows, out);
-    load_more_sentinel(ui, p.continuation.is_some(), st.loading_more, out);
+    load_more_sentinel(ui, p.continuation.is_some(), st.loading_more, st.more_error.as_deref(), out);
 }

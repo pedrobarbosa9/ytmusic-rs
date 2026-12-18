@@ -21,6 +21,10 @@ pub enum AudioEvent {
     /// v1.5: a saída escolhida sumiu e o player foi pausado ("pausar se o
     /// dispositivo de saída desconectar"). Leva o nome do dispositivo.
     DeviceLost(String),
+    /// v2.1.1: nenhuma saída de áudio abriu (Bluetooth reconectando, monitor HDMI
+    /// dormindo, volta da suspensão). **Não é erro da faixa**: a saída segue tentando
+    /// sozinha e o áudio continua de onde estava. `true` = desistiu por ora e pausou.
+    OutputUnavailable(String, bool),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,7 +52,9 @@ impl PlaybackState {
 /// Origem do áudio: stream remoto (download progressivo) ou arquivo offline.
 #[derive(Debug, Clone)]
 pub enum MediaSource {
-    Url(String),
+    /// v2.1.1: URL e, se houver, como conseguir outra do mesmo arquivo quando ela é
+    /// recusada.
+    Url(String, Option<super::stream::Renew>),
     File(PathBuf),
 }
 
@@ -592,12 +598,12 @@ mod live_tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let engine = AudioEngine::new(rt.handle().clone(), crate::api::build_http_client().unwrap(), tx, std::env::temp_dir());
         engine.set_volume(0.0);
-        engine.load(1, MediaSource::Url(a.url), a.duration, 1.0);
+        engine.load(1, MediaSource::Url(a.url, None), a.duration, 1.0);
         wait_for(&engine, "tocando A", Duration::from_secs(15), |s| s.state == PlaybackState::Playing);
         engine.seek(Duration::from_secs(9));
         wait_for(&engine, "A em 9 s", Duration::from_secs(5), |s| s.position >= Duration::from_secs(9) && s.state == PlaybackState::Playing);
         let dur_a = engine.status().duration.expect("duração de A");
-        engine.preload(2, MediaSource::Url(b.url), b.duration, 0.8, Duration::from_secs(4));
+        engine.preload(2, MediaSource::Url(b.url, None), b.duration, 0.8, Duration::from_secs(4));
         let t0 = Instant::now();
         let mut at_start = None;
         let mut last_a = Duration::ZERO;
@@ -637,7 +643,7 @@ mod live_tests {
         // (nenhuma verificação depende do nível).
         engine.set_volume(0.0);
 
-        engine.load(1, MediaSource::Url(a.url), a.duration, 1.0);
+        engine.load(1, MediaSource::Url(a.url, None), a.duration, 1.0);
         wait_for(&engine, "tocando", Duration::from_secs(10), |s| s.state == PlaybackState::Playing && s.position > Duration::from_millis(300));
         std::thread::sleep(Duration::from_secs(1));
         let s = engine.status();
@@ -656,7 +662,7 @@ mod live_tests {
         wait_for(&engine, "retomado", Duration::from_secs(3), |s| s.position > p1 + Duration::from_millis(200));
 
         // Gapless: pré-carrega a próxima e espera a troca automática no fim (~13 s).
-        engine.preload(2, MediaSource::Url(b.url), b.duration, 1.0, Duration::ZERO);
+        engine.preload(2, MediaSource::Url(b.url, None), b.duration, 1.0, Duration::ZERO);
         let t0 = Instant::now();
         let mut started_2 = false;
         while t0.elapsed() < Duration::from_secs(25) {

@@ -179,10 +179,30 @@ pub struct Resolver {
     runs: std::sync::atomic::AtomicU64,
     /// v2.1.0: formatos de vídeo por faixa: (id, validade unix, formatos).
     videos: Mutex<Vec<(String, u64, Vec<crate::video::Format>)>>,
+    /// v2.1.1: modo vídeo permitido: a execução do yt-dlp para o áudio traz também os
+    /// formatos de vídeo (é o mesmo pedido ao YouTube). Antes eram duas execuções por
+    /// faixa, e o 1º quadro esperava a segunda (~2,8 s; agora ~0,3 s).
+    want_video: std::sync::atomic::AtomicBool,
     /// Testes: URL devolvida no lugar do stream da qualidade escolhida (simula um
     /// stream primário que não abre; o plano B continua real).
     #[cfg(test)]
     primary_override: std::sync::Mutex<Option<String>>,
+}
+
+#[cfg(test)]
+impl Resolver {
+    /// Testes: URL do arquivo offline (AAC 140) no cache.
+    pub(crate) fn cache_offline_for_test(&self, video_id: &str, url: &str) {
+        self.cache.put(&fallback_key(video_id), url, "m4a", None);
+    }
+
+    /// Testes: como se o yt-dlp do áudio tivesse impresso `stdout` para a faixa.
+    pub(crate) fn take_stdout_for_test(&self, video_id: &str, stdout: &str) -> Result<ResolvedStream> {
+        if let Some(json) = stdout.lines().find(|l| l.trim_start().starts_with('[')) {
+            self.keep_videos(video_id, &parse_videos(json));
+        }
+        parse_stream(stdout)
+    }
 }
 
 /// Programas externos encontrados (procurados de novo por [`Resolver::rescan`]).
@@ -316,6 +336,7 @@ impl Resolver {
             inflight: Mutex::default(),
             runs: Default::default(),
             videos: Mutex::default(),
+            want_video: Default::default(),
             #[cfg(test)]
             primary_override: Default::default(),
         }
@@ -380,6 +401,7 @@ impl Resolver {
             inflight: Mutex::default(),
             runs: Default::default(),
             videos: Mutex::default(),
+            want_video: Default::default(),
             primary_override: Default::default(),
         }
     }
@@ -474,6 +496,71 @@ impl Resolver {
             .await
     }
 
+    /// v2.1.1: outra URL para o mesmo pedido, depois de o googlevideo recusar `refused`.
+    /// Só a recusada sai do cache: se alguém já trocou, a nova é aproveitada.
+    pub async fn renew(&self, video_id: &str, quality: AudioQuality, fallback: bool, session: Option<&Session>, refused: &str) -> Result<ResolvedStream> {
+        let key = if fallback { fallback_key(video_id) } else { cache_key(video_id, quality) };
+        if self.cache.get(&key).is_some_and(|c| c.url == refused) {
+            self.cache.invalidate(&key);
+        }
+        if fallback {
+            self.resolve_fallback(video_id, session).await
+        } else {
+            self.resolve(video_id, quality, session).await
+        }
+    }
+
+    /// O que o controlador passa ao stream, para os testes ao vivo (sem conta).
+    #[cfg(test)]
+    pub fn renew_for_test(self: &Arc<Self>, video_id: &str, quality: AudioQuality, fallback: bool) -> super::stream::Renew {
+        let (me, id) = (self.clone(), video_id.to_owned());
+        super::stream::Renew::new(u32::from(!fallback), move |refused: String| {
+            let (me, id) = (me.clone(), id.clone());
+            async move { me.renew(&id, quality, fallback, None, &refused).await.map(|r| r.url).map_err(|e| crate::util::redact::error(&e)) }
+        })
+    }
+
+    /// v2.1.1: [`Self::resolve`] para usar **depois** (pré-resolução): confere se o
+    /// googlevideo entrega o arquivo inteiro e troca a URL que só serve o começo (cerca de
+    /// 1 em 5, ver `stream.rs`). Aqui há tempo de sobra; no clique custaria ~2,5 s.
+    pub async fn resolve_ahead(
+        &self,
+        http: &reqwest::Client,
+        video_id: &str,
+        quality: AudioQuality,
+        session: Option<&Session>,
+    ) -> Result<ResolvedStream> {
+        for _ in 1..AHEAD_TRIES {
+            let r = self.resolve(video_id, quality, session).await?;
+            if !refused(http, &r.url).await {
+                return Ok(r);
+            }
+            tracing::debug!("{video_id}: URL limitada ou recusada na pré-resolução; buscando outra");
+            self.invalidate(video_id);
+        }
+        self.resolve(video_id, quality, session).await
+    }
+
+    /// v2.1.1: liga/desliga a coleta dos formatos de vídeo junto com o áudio.
+    pub fn set_want_video(&self, on: bool) {
+        self.want_video.store(on, std::sync::atomic::Ordering::Relaxed);
+        if !on {
+            self.videos.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        }
+    }
+
+    /// Guarda em memória os formatos de vídeo da faixa até a primeira URL vencer.
+    fn keep_videos(&self, video_id: &str, list: &[crate::video::Format]) {
+        let now = crate::cache::url_cache::now_unix();
+        let Some(until) = list.iter().map(|f| crate::cache::url_cache::valid_until(&f.url, now)).min() else { return };
+        let mut videos = self.videos.lock().unwrap_or_else(|p| p.into_inner());
+        videos.retain(|(id, at, _)| id != video_id && *at > now);
+        if videos.len() >= VIDEO_CACHE {
+            videos.remove(0);
+        }
+        videos.push((video_id.to_owned(), until, list.to_vec()));
+    }
+
     /// v2.1.0: formatos de vídeo (só imagem) da faixa, para o modo vídeo. Uma execução do
     /// yt-dlp traz todas as qualidades; ficam em memória até a URL vencer (nunca no
     /// SQLite). `fresh` = ignora o guardado (o googlevideo recusou a URL).
@@ -513,13 +600,7 @@ impl Resolver {
         if list.is_empty() {
             return Err(NoVideo.into());
         }
-        let until = list.iter().map(|f| crate::cache::url_cache::valid_until(&f.url, now)).min().unwrap_or(now);
-        let mut videos = self.videos.lock().unwrap_or_else(|p| p.into_inner());
-        videos.retain(|(id, _, _)| id != video_id);
-        if videos.len() >= VIDEO_CACHE {
-            videos.remove(0);
-        }
-        videos.push((video_id.to_owned(), until, list.clone()));
+        self.keep_videos(video_id, &list);
         Ok(list)
     }
 
@@ -608,7 +689,17 @@ impl Resolver {
     /// [`Self::run_once`] com até 2 novas execuções para falhas de rede (gateway,
     /// tempo esgotado, conexão derrubada), já com `--force-ipv4`.
     async fn run(&self, video_id: &str, format: &str, session: Option<&Session>) -> Result<ResolvedStream, RunError> {
-        let stdout = self.exec(video_id, format, &["%(url)s", "%(ext)s", "%(duration)s"], session).await?;
+        let mut fields = vec!["%(url)s", "%(ext)s", "%(duration)s"];
+        let video = self.want_video.load(std::sync::atomic::Ordering::Relaxed);
+        if video {
+            fields.push(VIDEO_PRINT);
+        }
+        let stdout = self.exec(video_id, format, &fields, session).await?;
+        if video {
+            if let Some(json) = stdout.lines().find(|l| l.trim_start().starts_with('[')) {
+                self.keep_videos(video_id, &parse_videos(json));
+            }
+        }
         parse_stream(&stdout).map_err(RunError::Other)
     }
 
@@ -732,6 +823,20 @@ impl Resolver {
         }
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
+}
+
+/// URLs conferidas por pré-resolução (a última vai sem conferir: o stream ainda troca).
+const AHEAD_TRIES: u32 = 3;
+
+/// O servidor de mídia recusa a URL, inteira ou depois do primeiro minuto? Pede os 2
+/// **últimos** bytes: os primeiros a limitada entrega. (Só 4xx conta: rede lenta ou 5xx
+/// não diz nada sobre ela.)
+async fn refused(http: &reqwest::Client, url: &str) -> bool {
+    let size = reqwest::Url::parse(url).ok().and_then(|u| u.query_pairs().find(|(k, _)| k == "clen").and_then(|(_, v)| v.parse::<u64>().ok()));
+    let last = size.filter(|n| *n >= 2).map_or(1, |n| n - 1);
+    let req = http.get(url).header(reqwest::header::RANGE, format!("bytes={}-{last}", last - 1)).timeout(Duration::from_secs(5));
+    let Ok(r) = req.send().await else { return false };
+    matches!(r.status().as_u16(), 401 | 403 | 404 | 410)
 }
 
 /// URL, extensão e duração impressas pelo yt-dlp, conferidas.
@@ -1008,6 +1113,35 @@ mod tests {
 
     /// v2.1.0: só H.264 progressivo em MP4, sem áudio, de 240p a 1080p e do googlevideo
     /// entra no modo vídeo; o resto da lista (dado externo) é ignorado sem erro.
+    /// v2.1.1: só uma recusa de verdade troca a URL guardada; erro do servidor, falta de
+    /// rede e servidor mudo não.
+    #[tokio::test]
+    async fn v211_refused_urls_are_replaced_before_the_click() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let store = Arc::new(Store::in_memory(1).unwrap());
+        let r = Resolver::with_tools(store, Tools::default());
+        let http = reqwest::Client::new();
+        let q = AudioQuality::Medium;
+        for (status, replaced) in [("206 Partial Content", false), ("403 Forbidden", true), ("410 Gone", true), ("503 Service Unavailable", false), ("429 Too Many Requests", false)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/a", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                while let Ok((mut s, _)) = listener.accept().await {
+                    let mut b = [0u8; 1024];
+                    let n = s.read(&mut b).await.unwrap_or(0);
+                    assert!(String::from_utf8_lossy(&b[..n]).to_lowercase().contains("range: bytes=0-1"));
+                    let _ = s.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await;
+                }
+            });
+            r.cache_for_test("aaaaaaaaaaa", q, &url);
+            let got = r.resolve_ahead(&http, "aaaaaaaaaaa", q, None).await;
+            // Trocar = buscar de novo (aqui sem yt-dlp: erro) com o cache já limpo.
+            assert_eq!((got.is_err(), !r.is_cached("aaaaaaaaaaa", q)), (replaced, replaced), "{status}");
+        }
+        r.cache_for_test("aaaaaaaaaaa", q, "http://127.0.0.1:9/");
+        assert!(r.resolve_ahead(&http, "aaaaaaaaaaa", q, None).await.is_ok(), "sem rede: a URL fica");
+    }
+
     #[test]
     fn v210_video_formats_are_filtered() {
         let f = |url: &str, w: i32, h: i32, vcodec: &str, acodec: &str, protocol: &str, ext: &str| {
@@ -1383,7 +1517,7 @@ mod tests {
     /// por cima da v1.3.0) continua valendo; `bin\` como junção é ignorada.
     #[test]
     fn discovery_prefers_bin_then_app_dir() {
-        let dir = std::env::temp_dir().join(format!("ytm-layout-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ytm-tools-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("bin")).unwrap();
         for f in ["bin/yt-dlp.exe", "bin/deno.exe", "yt-dlp.exe", "deno.exe"] {

@@ -190,6 +190,8 @@ struct World {
     resolved: AtomicU64,
     /// Próximos pedidos de bytes que falham.
     broken: AtomicU64,
+    /// v2.1.1: a 1ª URL só entrega até este byte (0 = sem limite).
+    limit: AtomicU64,
     current: Mutex<String>,
     pos: AtomicU64,
     slot: AtomicU64,
@@ -200,9 +202,11 @@ struct Fake(Arc<World>);
 
 impl Source for Fake {
     fn formats(&self, id: &str, _fresh: bool) -> Boxed<Vec<Format>> {
-        self.0.resolved.fetch_add(1, Ordering::SeqCst);
+        let n = self.0.resolved.fetch_add(1, Ordering::SeqCst);
         let known = self.0.files.iter().any(|(k, _)| k == id);
-        let f = Format { url: id.to_owned(), width: W, height: H, fps: FPS };
+        let limited = self.0.limit.load(Ordering::SeqCst) > 0;
+        let url = if limited { format!("https://video.teste/{id}?itag=134&clen=9&lmt=7&n={n}") } else { id.to_owned() };
+        let f = Format { url, width: W, height: H, fps: FPS };
         Box::pin(async move { if known { Ok(vec![f]) } else { Err(NoVideo.into()) } })
     }
     fn range(&self, url: &str, start: u64, end: u64) -> Boxed<Vec<u8>> {
@@ -214,7 +218,11 @@ impl Source for Fake {
                 w.broken.fetch_sub(1, Ordering::SeqCst);
                 bail!("HTTP 403");
             }
-            let f = &w.files.iter().find(|(k, _)| *k == url).unwrap().1;
+            let limit = w.limit.load(Ordering::SeqCst);
+            if limit > 0 && url.ends_with("&n=0") && end > limit {
+                bail!("o servidor de vídeo respondeu HTTP 403");
+            }
+            let f = &w.files.iter().find(|(k, _)| url.trim_start_matches("https://video.teste/").split('?').next() == Some(k.as_str())).unwrap().1;
             Ok(f[start as usize..(end as usize).min(f.len())].to_vec())
         })
     }
@@ -410,7 +418,9 @@ fn v210_video_follows_the_audio_clock_in_one_texture() {
     let base = s.ctx.tex_manager().read().num_allocated();
     s.v.show(Some(("a", 480)));
     let mut id = None;
-    for ms in (0..3_900u64).step_by(100) {
+    // Para meio segundo antes do 3º segmento (4 s): com 2 quadros decodificados à frente,
+    // parar em 3,8 s pedia ou não o segmento seguinte conforme a thread que chegasse antes.
+    for ms in (0..3_500u64).step_by(100) {
         s.seek(ms + 20);
         let want = (ms / 100) as u32;
         let t = Instant::now();
@@ -437,8 +447,8 @@ fn v210_video_follows_the_audio_clock_in_one_texture() {
     assert_eq!(s.ctx.tex_manager().read().num_allocated(), base + 1);
     assert_eq!(s.v.phase(), Phase::Playing);
     let st = s.v.stats();
-    assert_eq!((st.seeks, st.shown), (0, 39), "{st:?}");
-    assert!(st.segments <= 2 && s.requests() <= 4, "só os segmentos necessários (e o seguinte)");
+    assert_eq!((st.seeks, st.shown), (0, 35), "{st:?}");
+    assert!(st.segments <= 2 && s.requests() <= 4, "só os segmentos necessários (e o seguinte): {st:?}, {:?}", s.w.log.lock().unwrap());
 }
 
 /// Seek: quadros velhos são descartados e só o segmento de destino é baixado.
@@ -547,6 +557,243 @@ fn v210_video_fallback_and_recovery() {
     assert_eq!(s.w.resolved.load(Ordering::SeqCst), 3);
 }
 
+/// v2.1.1: só o vídeo cai (rede ou recusa do googlevideo). A capa volta, o áudio segue
+/// sem saber e, quando o servidor volta a responder, o vídeo reaparece na mesma faixa e
+/// no ponto do áudio — na v2.1.0 ficava "indisponível" até a próxima música.
+#[test]
+fn v211_video_only_failure_recovers_in_the_same_track() {
+    let mut s = stage(true, 0);
+    s.w.broken.store(u64::MAX / 2, Ordering::SeqCst);
+    s.v.show(Some(("a", 480)));
+    s.until("capa no lugar", |s| matches!(s.v.phase(), Phase::Unavailable(_)));
+    assert!(s.v.texture(&s.ctx, "a").is_none());
+    // Fora da tela não insiste.
+    s.v.hide();
+    std::thread::sleep(Duration::from_millis(60));
+    let idle = s.w.resolved.load(Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(900));
+    assert!(s.w.resolved.load(Ordering::SeqCst) <= idle + 1, "escondido: nenhuma tentativa nova");
+    s.w.broken.store(0, Ordering::SeqCst);
+    s.w.pos.store(3_000, Ordering::SeqCst);
+    s.v.show(Some(("a", 480)));
+    s.until("voltou sozinho", |s| s.v.phase() == Phase::Playing);
+    assert_eq!(s.v.started(), 1, "a mesma thread");
+}
+
+/// v2.1.1 (sincronia A/V): relógio do áudio correndo em tempo real, com rajadas de seek,
+/// pausa, velocidade de 0,5× a 2×, esconder/mostrar (bandeja) e faixa recarregada no mesmo
+/// vídeo. Todo quadro publicado é o do instante do som: nunca adiantado e atrasado no
+/// máximo a duração dele mais a folga do agendador.
+#[test]
+fn v211_video_stays_in_sync_through_a_storm() {
+    struct Audio {
+        base: f64,
+        at: Instant,
+        speed: f64,
+        playing: bool,
+        slot: u64,
+    }
+    impl Audio {
+        fn pos(&self) -> f64 {
+            self.base + if self.playing { self.at.elapsed().as_secs_f64() * 1000.0 * self.speed } else { 0.0 }
+        }
+        fn set(&mut self, f: impl FnOnce(&mut Self)) {
+            (self.base, self.at) = (self.pos(), Instant::now());
+            f(self);
+        }
+    }
+    let audio = Arc::new(Mutex::new(Audio { base: 0.0, at: Instant::now(), speed: 1.0, playing: true, slot: 1 }));
+    let w = Arc::new(World { files: vec![("a".into(), movie(9, 128, 128))], ..Default::default() });
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let a = audio.clone();
+    let clock: ClockFn = Arc::new(move |_| {
+        let a = a.lock().unwrap();
+        Some(Clock { pos_ms: a.pos().max(0.0) as u64, playing: a.playing, speed: a.speed as f32, slot: a.slot })
+    });
+    let mut v = Video::new(rt.handle().clone(), Arc::new(Fake(w.clone())), clock, Arc::new(|| {}));
+    let mut seed = 7u64;
+    let mut rnd = move |n: u64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) % n
+    };
+    v.show(Some(("a", 480)));
+    let mut lags: Vec<f64> = Vec::new();
+    for round in 0..14 {
+        // 1 a 3 comandos seguidos, sem esperar o anterior assentar.
+        for _ in 0..=rnd(3) {
+            let op = rnd(6);
+            let (x, speeds) = (rnd(6_500) as f64, [0.5, 1.0, 1.25, 2.0]);
+            let mut a = audio.lock().unwrap();
+            match op {
+                0..=2 => a.set(|a| a.base = x),
+                3 => a.set(|a| a.playing = !a.playing),
+                4 => a.set(|a| a.speed = speeds[x as usize % 4]),
+                _ => {
+                    a.set(|a| a.slot += 1);
+                    drop(a);
+                    v.hide();
+                    v.show(Some(("a", 480)));
+                }
+            }
+        }
+        audio.lock().unwrap().set(|a| {
+            a.playing = true;
+            // O número do quadro é o brilho dele (8 bits): só os 9 primeiros segundos.
+            if a.base > 6_500.0 {
+                a.base = 500.0;
+            }
+        });
+        // Assenta (a troca de faixa do motor espera 300 ms de propósito) e mede.
+        let shared = v.job.as_ref().unwrap().shared.clone();
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_millis(700) {
+            if let Some(img) = shared.lock().frame.take() {
+                let pos = audio.lock().unwrap().pos();
+                if t.elapsed() > Duration::from_millis(450) {
+                    lags.push(pos - read(&img).0 as f64 * 100.0);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(v.phase(), Phase::Playing, "rodada {round}: {:?}", v.stats());
+    }
+    lags.sort_by(f64::total_cmp);
+    let (min, med, max) = (lags[0], lags[lags.len() / 2], lags[lags.len() - 1]);
+    println!("{} quadros medidos; som − imagem: {min:.0} a {max:.0} ms (mediana {med:.0}); {:?}", lags.len(), v.stats());
+    assert!(lags.len() > 20, "{}", lags.len());
+    assert!(min >= -5.0, "imagem adiantada: {min}");
+    assert!(max < 350.0 && med < 60.0, "imagem atrasada: mediana {med}, máximo {max}");
+}
+
+/// v2.1.1: H.264 corrompido no decodificador do Windows (cabeçalhos e quadros com bytes
+/// trocados, cortados e inventados): erro ou quadro, nunca queda nem quadro além do teto.
+#[test]
+fn v211_hostile_h264_never_breaks_the_decoder() {
+    let file = movie(2, 128, 128);
+    let init = init_of(&file);
+    let seg = init.segments[0];
+    let bytes = &file[seg.offset as usize..(seg.offset + seg.size) as usize];
+    let samples = init.samples(bytes).unwrap();
+    let mut seed = 3u64;
+    let mut rnd = move |n: usize| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) as usize % n.max(1)
+    };
+    let t = Instant::now();
+    let (mut ok, mut refused) = (0, 0);
+    for round in 0..60 {
+        let mut d = mf::Decoder::new(W, H, false).expect("decodificador");
+        let mut annex = Vec::new();
+        for s in samples.iter().take(6) {
+            init.annex_b(&bytes[s.range.clone()], &mut annex).unwrap();
+            let mut bad = annex.clone();
+            match round % 4 {
+                // SPS/PPS (dimensões, perfis, referências).
+                0 => (0..3).for_each(|_| {
+                    let i = 4 + rnd(24);
+                    bad[i] = rnd(256) as u8;
+                }),
+                1 => (0..20).for_each(|_| {
+                    let i = rnd(bad.len());
+                    bad[i] ^= 1 << rnd(8);
+                }),
+                2 => bad.truncate(1 + rnd(annex.len())),
+                _ => bad = (0..2000).map(|i| if i % 97 < 4 { [0, 0, 0, 1][i % 97] } else { rnd(256) as u8 }).collect(),
+            }
+            let r = d.decode(&bad, s.pts_ms, &mut |_, f| {
+                let (w, h) = f.size();
+                assert!(w * h <= fmp4::MAX_PIXELS as usize);
+                let mut img = vec![Color32::BLACK; w * h];
+                f.to_rgba(&mut img);
+            });
+            if r.is_ok() { ok += 1 } else { refused += 1 }
+        }
+    }
+    println!("{ok} aceitos, {refused} recusados em {:?}", t.elapsed());
+    // Depois de tudo, um fluxo bom decodifica normalmente.
+    let mut d = mf::Decoder::new(W, H, false).unwrap();
+    let (mut annex, mut shown) = (Vec::new(), 0);
+    for s in &samples {
+        init.annex_b(&bytes[s.range.clone()], &mut annex).unwrap();
+        d.decode(&annex, s.pts_ms, &mut |_, _| shown += 1).unwrap();
+    }
+    assert!(shown > 0);
+}
+
+/// v2.1.1: cabeçalho com quadro absurdo é recusado antes de qualquer alocação.
+#[test]
+fn v211_huge_frames_are_refused() {
+    let good = movie(2, 128, 128);
+    let at = good.windows(4).position(|w| w == b"avc1").unwrap() + 4 + 24;
+    for (w, h, ok) in [(1920u16, 1080u16, true), (4096, 2304, true), (8192, 8192, false), (8192, 1200, false), (0, 0, false), (u16::MAX, 16, false)] {
+        let mut f = good.clone();
+        f[at..at + 2].copy_from_slice(&w.to_be_bytes());
+        f[at + 2..at + 4].copy_from_slice(&h.to_be_bytes());
+        assert_eq!(matches!(fmp4::parse_init(&f), Ok(InitProbe::Ready(_))), ok, "{w}×{h}");
+    }
+}
+
+/// v2.1.1: com o vídeo permitido, a execução do yt-dlp para o áudio já traz os formatos de
+/// vídeo: abrir o vídeo não executa nada. Desligado, nada é guardado.
+#[test]
+fn v211_audio_run_also_brings_the_video_formats() {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let store = Arc::new(crate::cache::store::Store::in_memory(1).unwrap());
+    let r = crate::audio::resolver::Resolver::with_tools(store, Default::default());
+    let host = "https://rr1---sn-x.googlevideo.com/videoplayback?expire=99999999999";
+    let json = format!(
+        r#"[{{"url":"{host}&itag=251","width":null,"height":null,"fps":null,"vcodec":"none","acodec":"opus","protocol":"https","ext":"webm"}},{{"url":"{host}&itag=136","width":1280,"height":720,"fps":25,"vcodec":"avc1.4d401f","acodec":"none","protocol":"https","ext":"mp4"}}]"#
+    );
+    let out = format!("{host}&itag=251
+webm
+212
+{json}
+");
+    let audio = r.take_stdout_for_test("aaaaaaaaaaa", &out).expect("áudio");
+    assert!(audio.url.ends_with("itag=251") && audio.ext == "webm" && audio.duration == Some(Duration::from_secs(212)));
+    let v = rt.block_on(r.resolve_video("aaaaaaaaaaa", None, false)).expect("já conhecidos");
+    assert_eq!((v.len(), v[0].height, r.runs()), (1, 720, 0), "nenhuma execução do yt-dlp");
+    // Sem a 4ª linha (modo vídeo desligado), o áudio é o mesmo de sempre.
+    assert!(r.take_stdout_for_test("bbbbbbbbbbb", &format!("{host}
+webm
+NA
+")).is_ok());
+    r.set_want_video(false);
+    assert!(rt.block_on(r.resolve_video("aaaaaaaaaaa", None, false)).is_err(), "desligou: esquece (aqui sem yt-dlp)");
+}
+
+/// Clique → 1º quadro com o áudio já resolvido (o caso do app: a música toca e o vídeo
+/// é ligado), com e sem os formatos colhidos: `cargo test --release live_v211_video_start
+/// -- --ignored --nocapture`
+#[test]
+#[ignore = "rede e yt-dlp"]
+fn live_v211_video_start() {
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    for harvest in [false, true] {
+        let mut times = Vec::new();
+        for id in ["fJ9rUzIMcZQ", "dQw4w9WgXcQ", "kJQP7kiw5Fk"] {
+            let store = Arc::new(crate::cache::store::Store::in_memory(1).unwrap());
+            let resolver = Arc::new(crate::audio::resolver::Resolver::new(store));
+            resolver.set_want_video(harvest);
+            let api = Arc::new(crate::api::innertube::InnerTube::new(crate::api::build_http_client().unwrap(), "pt", "BR"));
+            rt.block_on(resolver.resolve(id, crate::models::AudioQuality::Medium, None)).expect("áudio");
+            let clock: ClockFn = Arc::new(move |_| Some(Clock { pos_ms: 30_000, playing: true, speed: 1.0, slot: 1 }));
+            let mut v = Video::new(rt.handle().clone(), Arc::new(Online { resolver: resolver.clone(), api }), clock, Arc::new(|| {}));
+            let t = Instant::now();
+            v.show(Some((id, 720)));
+            while v.phase() != Phase::Playing {
+                assert!(t.elapsed() < Duration::from_secs(40), "{:?}", v.phase());
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            times.push(t.elapsed().as_millis());
+            println!("  {id}: {} ms, yt-dlp {}×", times[times.len() - 1], resolver.runs());
+            assert_eq!(resolver.runs(), if harvest { 1 } else { 2 });
+        }
+        times.sort_unstable();
+        println!("{}: mediana {} ms", if harvest { "formatos junto do áudio" } else { "execução própria (v2.1.0)" }, times[1]);
+    }
+}
+
 /// Vídeo real do YouTube (rede + yt-dlp): `cargo test live_video -- --ignored --nocapture`
 #[test]
 #[ignore]
@@ -614,4 +861,28 @@ fn live_video_churn() {
         }
         println!("{}: privado a cada 10 aberturas: {:.1?} MB", if hardware { "GPU" } else { "software" }, marks);
     }
+}
+
+/// v2.1.1: a URL só entrega o começo do arquivo (1 em 5 no YouTube real). A imagem segue
+/// quadro a quadro por outra URL, sem recomeçar, sem voltar à capa e sem seek.
+#[test]
+fn v211_video_limited_url_is_replaced_without_a_pause() {
+    let mut s = stage(true, 0);
+    let init = init_of(&s.w.files[0].1);
+    s.w.limit.store(init.segments[1].offset + 10, Ordering::SeqCst);
+    s.v.show(Some(("a", 480)));
+    for ms in (0..5_500u64).step_by(100) {
+        s.seek(ms + 20);
+        let want = (ms / 100) as u32;
+        s.until("quadro na hora", |s| {
+            let img = s.v.job.as_ref().unwrap().shared.lock().frame.take();
+            img.is_some_and(|i| read(&i).0 == want)
+        });
+        assert!(!matches!(s.v.phase(), Phase::Unavailable(_)));
+    }
+    let log = s.w.log.lock().unwrap().clone();
+    assert_eq!(s.w.resolved.load(Ordering::SeqCst), 2, "uma busca a mais: {log:?}");
+    assert_eq!(s.v.stats().seeks, 0, "nada recomeçou");
+    let heads = s.w.log.lock().unwrap().iter().filter(|l| l.1 == 0).count();
+    assert_eq!(heads, 1, "o cabeçalho não é baixado de novo");
 }

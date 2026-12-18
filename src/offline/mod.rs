@@ -43,6 +43,16 @@ pub mod tags;
 
 const RANGE_CHUNK: u64 = 2 * 1024 * 1024;
 const MAX_RETRIES: u32 = 4;
+/// v2.1.1: com a rede fora, espera entre sondagens (s; ~10 min ao todo) e quantas quedas
+/// um mesmo download aguenta antes de contar como falha.
+#[cfg(not(test))]
+const NET_WAITS: [u64; 8] = [2, 5, 15, 30, 60, 120, 180, 240];
+#[cfg(test)]
+const NET_WAITS: [u64; 8] = [0; 8];
+const NET_DROPS: u32 = 5;
+/// v2.1.1: outras URLs buscadas por download quando o servidor recusa a atual (cerca de 1
+/// em 5 só entrega o primeiro minuto, ver `audio/stream.rs`).
+const MAX_RENEW: u32 = 4;
 
 pub type Repaint = Arc<dyn Fn() + Send + Sync>;
 
@@ -459,7 +469,7 @@ impl Offline {
                     st.active.push((t.video_id.clone(), t.title.clone(), progress.clone()));
                 }
                 (me.repaint)();
-                let result = me.fetch(&t, manual, convert, &progress).await;
+                let result = me.fetch_patiently(&t, manual, convert, &progress).await;
                 let summary = {
                     let mut st = me.state();
                     if st.generation != generation {
@@ -521,6 +531,44 @@ impl Offline {
         left
     }
 
+    /// v2.1.1: [`Self::fetch`] que não desiste por um tropeço:
+    /// - URL recusada (403): busca outra, até [`MAX_RENEW`]. Antes a mesma era tentada 5 vezes e
+    ///   continuava no cache: "Baixar" falhava por até 5 horas;
+    /// - rede fora: espera ela voltar. Antes um lote inteiro "falhava" em segundos.
+    async fn fetch_patiently(&self, t: &Track, manual: bool, convert: Option<OfflineFormat>, progress: &Progress) -> Result<()> {
+        use crate::audio::failure::{Failure, Refusal};
+        let (mut refused, mut drops) = (0, 0);
+        loop {
+            let e = match self.fetch(t, manual, convert, progress).await {
+                Ok(()) => return Ok(()),
+                Err(e) => e,
+            };
+            match Failure::of(&redact::error(&e)) {
+                Failure::Refused(Refusal::Http) => {
+                    self.resolver.invalidate(&t.video_id);
+                    refused += 1;
+                    if refused > MAX_RENEW {
+                        return Err(e);
+                    }
+                }
+                Failure::Network(_) if drops < NET_DROPS && self.network_back().await => drops += 1,
+                _ => return Err(e),
+            }
+            progress.0.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Espera (até ~10 min) o YouTube responder de novo.
+    async fn network_back(&self) -> bool {
+        for secs in NET_WAITS {
+            tokio::time::sleep(Duration::from_secs(secs)).await;
+            if self.api.reachable().await {
+                return true;
+            }
+        }
+        false
+    }
+
     async fn fetch(&self, t: &Track, manual: bool, convert: Option<OfflineFormat>, progress: &Progress) -> Result<()> {
         ensure!(is_video_id(&t.video_id), "videoId inválido");
         let (quality, limit, format) = {
@@ -559,15 +607,8 @@ impl Offline {
             _ => None,
         };
         let mut part = PartFile::create(path.with_extension(format!("{ext}.part")))?;
-        let size = match download_file(self.api.http(), &resolved.url, part.file(), &mut |bytes| reservation.grow(bytes, free()), progress).await {
-            Ok(n) => n,
-            Err(e) => {
-                if e.to_string().contains("excede") {
-                    self.resolver.invalidate(&t.video_id);
-                }
-                return Err(e); // o `.part` é fechado e apagado no Drop
-            }
-        };
+        // Na falha, o `.part` é fechado e apagado no Drop.
+        let size = download_file(self.api.http(), &resolved.url, part.file(), &mut |bytes| reservation.grow(bytes, free()), progress).await?;
         let mut meta = t.clone();
         meta.counterpart = None;
         if meta.duration.is_none() {
@@ -739,7 +780,9 @@ async fn download_file(
             Ok(r) => r,
             Err(e) => {
                 retries += 1;
-                if retries > MAX_RETRIES {
+                // 4xx (URL vencida ou recusada) não melhora repetindo a mesma; 408/429 sim.
+                let fatal = e.status().is_some_and(|s| s.is_client_error() && !matches!(s.as_u16(), 408 | 429));
+                if fatal || retries > MAX_RETRIES {
                     bail!("download falhou: {e}");
                 }
                 tokio::time::sleep(Duration::from_millis(400 * retries as u64)).await;
@@ -822,6 +865,53 @@ mod tests {
                 let _ = std::fs::remove_dir_all(&self.0);
             }
         }
+    }
+
+    /// v2.1.1: a URL recusada sai do cache na 1ª recusa (nada de insistir nela por horas),
+    /// e uma queda de rede no meio do lote não vira falha: o download espera e conclui.
+    #[test]
+    fn v211_refused_url_is_replaced_and_outages_are_waited_out() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}/a.m4a");
+        let hits = Arc::new(AtomicU64::new(0));
+        // 1º pedido: 403. Depois, derruba as conexões até o 8º pedido; daí em diante, 200.
+        let h = hits.clone();
+        std::thread::spawn(move || {
+            for s in listener.incoming() {
+                let Ok(mut s) = s else { break };
+                let n = h.fetch_add(1, Ordering::SeqCst);
+                let mut b = [0u8; 2048];
+                let _ = s.read(&mut b);
+                let _ = match n {
+                    0 => s.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                    1..=7 => Ok(()),
+                    _ => s.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/4\r\nContent-Length: 4\r\nConnection: close\r\n\r\n\0\0\0\0"),
+                };
+            }
+        });
+        let dir = tempdir::Dir::new();
+        let store = Arc::new(Store::in_memory(1).unwrap());
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        // Nenhum pedido sai da máquina: o YouTube "fica" numa porta fechada.
+        let closed = std::net::SocketAddr::from(([127, 0, 0, 1], 9));
+        let http = reqwest::Client::builder().resolve("music.youtube.com", closed).build().unwrap();
+        let api = Arc::new(InnerTube::new(http, "pt", "BR"));
+        *api.reachable_for_test.write().unwrap() = Some(true);
+        let resolver = Arc::new(Resolver::with_tools(store.clone(), Default::default()));
+        let off = Offline::new(store, dir.0.clone(), api, resolver.clone(), rt.handle().clone(), Arc::new(|| {}));
+        let t = Track { video_id: "aaaaaaaaaaa".into(), title: "A".into(), ..Default::default() };
+        let progress: Progress = Arc::new((AtomicU64::new(0), AtomicU64::new(0)));
+
+        resolver.cache_offline_for_test(&t.video_id, &url);
+        let e = rt.block_on(off.fetch_patiently(&t, true, None, &progress)).expect_err("sem yt-dlp não há outra URL");
+        assert!(e.to_string().contains("yt-dlp"), "foi buscar outra URL: {e:#}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "a recusada não é repetida");
+
+        resolver.cache_offline_for_test(&t.video_id, &url);
+        rt.block_on(off.fetch_patiently(&t, true, None, &progress)).expect("a rede voltou e o download concluiu");
+        assert!(hits.load(Ordering::SeqCst) >= 9 && off.is_downloaded(&t.video_id));
     }
 
     #[test]
