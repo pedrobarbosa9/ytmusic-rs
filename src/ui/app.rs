@@ -14,7 +14,7 @@ use super::dialogs::{self, Dialog, DialogAction};
 use super::login::{self, LoginAction, LoginUi};
 use super::inspector;
 use super::lyrics_view;
-use super::now_playing::{self, NowPlayingUi};
+use super::now_playing::{self, Clip, NowPlayingUi};
 use super::palette::{self, PaletteUi};
 use super::pages;
 use super::panel::{self, Load, PanelState, PanelTab};
@@ -266,6 +266,9 @@ mod v211_app_tests;
 #[cfg(all(test, windows))]
 #[path = "v212_app_tests.rs"]
 mod v212_app_tests;
+#[cfg(all(test, windows))]
+#[path = "v213_app_tests.rs"]
+mod v213_app_tests;
 
 /// v2.1.0: passo `Video(true)` do soak em andamento.
 struct SoakVideo {
@@ -2082,20 +2085,33 @@ impl YtmApp {
     /// Situação do vídeo para a tela Tocando agora neste quadro. É aqui que o trabalho
     /// começa, dorme ou termina: fora da tela (ou com o recurso desligado) nada roda.
     fn video_view(&mut self, ctx: &egui::Context, track: Option<&Track>) -> now_playing::VideoView {
-        let allowed = self.settings.video_enabled;
-        let Some(t) = track.filter(|t| allowed && !t.is_local() && (t.is_video || t.counterpart.is_some())) else {
+        let Some(t) = track.filter(|_| self.settings.video_enabled) else {
             self.video.stop();
             return now_playing::VideoView::default();
         };
+        if t.is_local() || !(t.is_video || t.counterpart.is_some()) {
+            // v2.1.3: sem vídeo, o seletor continua na tela e diz por quê.
+            self.video.stop();
+            let clip = match &self.panel.info {
+                _ if t.is_local() => Clip::Missing(now_playing::CLIP_LOCAL),
+                Load::Idle | Load::Loading => Clip::Checking,
+                _ if !self.logged_in => Clip::Missing(now_playing::CLIP_LOGGED_OUT),
+                _ => Clip::Missing(now_playing::CLIP_MISSING),
+            };
+            return now_playing::VideoView { clip, ..Default::default() };
+        }
         let on = self.show_video && t.is_video;
+        // v2.1.3: na tela Tocando agora ou, menor, no topo da fila do painel lateral.
+        let in_panel = !self.np.open && self.panel.open && self.panel.tab == PanelTab::Queue;
         // `is_hidden`: a janela pode ter ido para a bandeja no meio deste quadro.
-        let visible = self.np.open && self.mini.is_none() && !window::is_hidden() && !ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let visible = (self.np.open || in_panel) && self.mini.is_none() && !window::is_hidden() && !ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         if !(on && visible) {
             self.video.park(on.then_some(t.video_id.as_str()));
-            return now_playing::VideoView { available: true, on, ..Default::default() };
+            return now_playing::VideoView { clip: Clip::Yes, on, ..Default::default() };
         }
-        self.video.show(Some((&t.video_id, self.settings.video_quality.max_height(self.np.video_px))));
-        now_playing::VideoView { available: true, on, frame: self.video.texture(ctx, &t.video_id), phase: self.video.phase() }
+        let px = if in_panel { self.panel.queue.video_px } else { self.np.video_px };
+        self.video.show(Some((&t.video_id, self.settings.video_quality.max_height(px))));
+        now_playing::VideoView { clip: Clip::Yes, on, frame: self.video.texture(ctx, &t.video_id), phase: self.video.phase() }
     }
 
     /// v2.1.2: capas das próximas faixas na RAM: a da barra e, com a tela Tocando agora
@@ -3629,9 +3645,7 @@ impl YtmApp {
                         if gear.clicked() {
                             out.push(Action::OpenSettings);
                         }
-                        let mini = widgets::icon_button(ui, "🗕", 18.0, true).on_hover_text("Mini-player (Ctrl+M)");
-                        mini.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Mini-player"));
-                        if mini.clicked() {
+                        if widgets::mini_button(ui).on_hover_text("Mini-player: só a janelinha, sempre à vista (Ctrl+M)").clicked() {
                             out.push(Action::ToggleMini);
                         }
                         // Versão nova no GitHub: aviso discreto (abre o atualizador assistido).
@@ -3680,13 +3694,24 @@ impl YtmApp {
         self.player.view().undo.clone().filter(|u| Instant::now() < u.until && u.seq != self.undo_dismissed)
     }
 
+    /// v2.1.3: canto dos avisos. Na tela Tocando agora larga os controles ficam embaixo à
+    /// esquerda (o "Desfazer" cobria o ▶): os avisos vão para a direita, sobre a fila.
+    fn notice_corner(&self, ctx: &egui::Context) -> (Align2, egui::Vec2) {
+        if self.np.open && self.mini.is_none() && now_playing::hosts_transport(ctx.content_rect().width()) {
+            (Align2::RIGHT_BOTTOM, vec2(-24.0, -(player_bar::BAR_IMMERSIVE + 16.0)))
+        } else {
+            (Align2::LEFT_BOTTOM, vec2(16.0, -(player_bar::BAR_HEIGHT + 16.0)))
+        }
+    }
+
     /// v2.0: "Fila de N músicas substituída — Desfazer ✖" acima dos avisos, enquanto
     /// o controlador guarda o retrato ([`crate::audio::controller::UNDO_TTL`]).
     fn draw_undo_offer(&mut self, ctx: &egui::Context) -> Option<Action> {
         let offer = self.undo_offer()?;
         let mut out = None;
+        let (corner, at) = self.notice_corner(ctx);
         egui::Area::new(egui::Id::unique("undo-offer"))
-            .anchor(Align2::LEFT_BOTTOM, [16.0, -(player_bar::BAR_HEIGHT + 16.0)])
+            .anchor(corner, at)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 egui::Frame::new().fill(theme::toast()).corner_radius(6).inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
@@ -3746,8 +3771,9 @@ impl YtmApp {
         }
         // v2.0: com o aviso de "Desfazer" visível, os outros sobem acima dele.
         let lift = if self.undo_offer().is_some() { 52.0 } else { 0.0 };
+        let (corner, at) = self.notice_corner(ctx);
         egui::Area::new(egui::Id::unique("toasts"))
-            .anchor(Align2::LEFT_BOTTOM, [16.0, -(player_bar::BAR_HEIGHT + 16.0 + lift)])
+            .anchor(corner, at - vec2(0.0, lift))
             .order(egui::Order::Foreground)
             .interactable(false)
             .show(ctx, |ui| {
@@ -3814,7 +3840,8 @@ impl YtmApp {
         if k.now_playing && self.mini.is_none() {
             actions.push(Action::NowPlaying(None));
         }
-        if k.escape && self.np.open {
+        // v2.1.3: com os ajustes da letra (ou um menu) abertos, o Esc fecha só ele.
+        if k.escape && self.np.open && !egui::Popup::is_any_open(ctx) {
             // v2.1.0: em tela cheia, o 1º Esc só sai dela.
             actions.push(if self.np.full { Action::VideoFull(Some(false)) } else { Action::NowPlaying(Some(false)) });
         }
@@ -4379,6 +4406,15 @@ impl YtmApp {
                     ..Default::default()
                 };
                 ctx.data_mut(|d| d.insert_temp(egui::Id::unique(SHOTS_NOW_DEMO), demo));
+                None
+            }
+            ShotStep::DemoAccount(on) => {
+                self.logged_in = on;
+                self.playlists = if on { super::shots::SHOTS_PLAYLISTS.iter().enumerate().map(|(i, t)| (format!("PLdemo{i}"), (*t).to_owned())).collect() } else { Vec::new() };
+                None
+            }
+            ShotStep::LyricsAdjust(on) => {
+                lyrics_view::open_adjust(ctx, on);
                 None
             }
             ShotStep::ClearToasts => {
@@ -5390,7 +5426,7 @@ impl eframe::App for YtmApp {
                     viz: self.analyzer.as_ref().map(|a| a.levels.as_slice()),
                     ducked: self.player.engine().ducked(),
                     immersive: hosted,
-                    hide_switch: self.np.open && video.available && switched,
+                    hide_switch: (self.np.open || (self.panel.open && self.panel.tab == PanelTab::Queue)) && video.switch() && switched,
                 };
                 player_action = player_bar::show(ui, &bar, &status, &mut self.player_ui, &mut self.thumbs);
             });
@@ -5459,6 +5495,7 @@ impl eframe::App for YtmApp {
                         let playing = current.as_ref().map(|t| t.video_id.as_str());
                         self.panel.song_request = Some(sr);
                         self.panel.queue.autoplay = self.settings.autoplay;
+                        self.panel.queue.video = video;
                         let rows = super::likes::RowLikes::new(&self.likes, self.logged_in);
                         let offset = match &self.lyrics_offset {
                             (Some(id), ms) if playing == Some(id.as_str()) => *ms,
@@ -5622,7 +5659,7 @@ impl YtmApp {
             // perguntando: com LRC simples a letra não custa quadro nenhum a mais.
             if self.mini.is_none() {
                 let offset = if self.lyrics_offset.0 == self.panel.video_id { self.lyrics_offset.1 } else { 0 };
-                if let Some(w) = self.panel.lyrics_wake(status.position, offset, self.player.engine().speed()) {
+                if let Some(w) = self.panel.lyrics_wake(status.position, offset, self.player.engine().speed(), self.settings.lyrics_style) {
                     ctx.request_repaint_after(w);
                 }
             }

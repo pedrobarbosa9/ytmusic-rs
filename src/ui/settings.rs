@@ -593,7 +593,7 @@ fn playback_tab(ui: &mut Ui, draft: &mut Settings, storage: &mut StoragePanel) -
             if widgets::slider(ui, egui::Slider::new(&mut gb, 0.5..=64.0).logarithmic(true).show_value(false)).changed() {
                 draft.offline_limit_mb = (gb * 1024.0).round() as u64;
             }
-            format!("{:.1} GB", draft.offline_limit_mb as f32 / 1024.0)
+            format!("{:.1} GB", draft.offline_limit_mb as f32 / 1024.0).replace('.', ",")
         });
         if cfg!(feature = "opus") {
             pick(ui, "offline-format", "Formato dos novos downloads", "Os dois tocam no app; os já baixados ficam como estão", if draft.offline_format == OfflineFormat::Opus { "Opus" } else { "AAC/M4A" }, |ui| {
@@ -669,7 +669,7 @@ fn storage_section(ui: &mut Ui, draft: &Settings, st: &mut StoragePanel) -> Opti
     legend(
         ui,
         theme::accent(),
-        format!("Músicas offline: {:.2} GB de {:.1} GB ({} faixas, {} não-fixadas)", gb(st.offline_bytes), gb(limit), st.offline_tracks, st.unpinned),
+        format!("Músicas offline: {:.2} GB de {:.1} GB ({} faixas, {} não-fixadas)", gb(st.offline_bytes), gb(limit), st.offline_tracks, st.unpinned).replace('.', ","),
     );
     legend(ui, theme::text_dim(), format!("Cache de capas: {:.0} MB (teto de {:.0} MB, limpa sozinho)", mb(st.covers_bytes), mb(crate::cache::store::COVERS_MAX_BYTES)));
     ui.add_space(2.0);

@@ -1,6 +1,6 @@
 //! Barra lateral recolhível: navegação principal + playlists da conta.
 
-use eframe::egui::{self, pos2, vec2, Align2, CursorIcon, Sense, Ui};
+use eframe::egui::{self, pos2, vec2, Align2, CursorIcon, Rect, Sense, Ui};
 
 use super::actions::Action;
 use super::router::Route;
@@ -11,6 +11,8 @@ use crate::models::{BrowseTarget, LibraryTab};
 
 pub const WIDTH_OPEN: f32 = 240.0;
 pub const WIDTH_COLLAPSED: f32 = 76.0;
+/// Separador + "Sair da conta".
+const FOOTER_H: f32 = 52.0;
 
 const ENTRIES: [(&str, &str); 4] =
     [("🏠", "Início"), ("🌐", "Explorar"), ("📚", "Biblioteca"), ("🎤", song_request::TITLE)];
@@ -58,15 +60,17 @@ pub fn show(
         out.push(Action::OpenCreatePlaylist { video_ids: Vec::new() });
     }
     ui.add_space(8.0);
-    let footer_h = 44.0;
-    let list_h = (ui.available_height() - footer_h).max(60.0);
-    egui::ScrollArea::vertical().id_salt("side-playlists").max_height(list_h).auto_shrink([false, true]).show_rows(
-        ui,
-        36.0,
-        playlists.len(),
-        |ui, range| {
+    // v2.1.3: o rodapé tem lugar próprio (separador + botão) e a lista termina acima dele. Os
+    // espaços entre os itens não entravam na conta: a última playlist passava por trás do botão.
+    let list = Rect::from_min_max(ui.cursor().min, pos2(ui.max_rect().right(), ui.max_rect().bottom() - FOOTER_H));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(list), |ui| {
+        ui.set_clip_rect(list.intersect(ui.clip_rect()));
+        // Só o esmaecimento daqui: o do egui pinta a cor da página, não a da barra.
+        ui.spacing_mut().scroll.fade.strength = 0.0;
+        let shown = egui::ScrollArea::vertical().id_salt("side-playlists").auto_shrink([false, false]).show_rows(ui, 36.0, playlists.len(), |ui, range| {
             for (id, title) in &playlists[range] {
                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
                 if resp.hovered() {
                     ui.painter().rect_filled(rect, 6, theme::nav_hover());
                 }
@@ -75,10 +79,16 @@ pub fn show(
                     out.push(Action::Navigate(Route::Browse(BrowseTarget::new(format!("VL{id}")))));
                 }
             }
-        },
-    );
-    ui.add_space(6.0);
-    if ui.add_sized([WIDTH_OPEN - 32.0, 32.0], egui::Button::new("Sair da conta").corner_radius(16)).clicked() {
+        });
+        if shown.content_size.y - shown.inner_rect.height() - shown.state.clamped_offset().y > 2.0 {
+            // Há mais abaixo: a última some aos poucos, em vez de ser cortada no separador.
+            super::widgets::fade_bottom(ui, list, 40.0, theme::sidebar());
+        }
+    });
+    let foot = Rect::from_min_max(pos2(list.left(), list.bottom()), pos2(list.right(), list.bottom() + FOOTER_H));
+    ui.painter().hline(foot.x_range(), foot.top() + 0.5, egui::Stroke::new(1.0_f32, theme::separator()));
+    let exit = egui::Button::new("Sair da conta").corner_radius(16);
+    if ui.put(Rect::from_center_size(foot.center(), vec2(WIDTH_OPEN - 32.0, 32.0)), exit).clicked() {
         out.push(Action::Logout);
     }
 }
@@ -139,7 +149,7 @@ fn nav_item(ui: &mut Ui, icon: &str, label: &str, open: bool, selected: bool, nb
             let galley = p.layout_no_wrap(text, theme::font_bold(12.0), theme::on_accent());
             let bw = (galley.size().x + 10.0).max(20.0);
             let center = if open { pos2(rect.right() - 12.0 - bw / 2.0, rect.center().y) } else { icon_c + vec2(14.0, -10.0) };
-            let r = egui::Rect::from_center_size(center, vec2(bw, 18.0));
+            let r = Rect::from_center_size(center, vec2(bw, 18.0));
             p.rect_filled(r, 9, theme::accent_fill());
             p.galley(r.center() - galley.size() / 2.0, galley, theme::on_accent());
         }

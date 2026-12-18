@@ -74,7 +74,8 @@ fn downloads(ui: &mut Ui, st: &PageState, cx: &mut Ctx, out: &mut Vec<Action>) {
         "{:.1} de {:.1} GB usados",
         status.used_bytes as f64 / 1_073_741_824.0,
         status.limit_bytes as f64 / 1_073_741_824.0
-    );
+    )
+    .replace('.', ",");
     if status.batch.is_none() {
         if let Some(a) = &status.active {
             line.push_str(&format!("  •  baixando “{a}” ({} na fila)", status.queued.saturating_sub(status.active_count.max(1))));
@@ -106,7 +107,7 @@ fn downloads(ui: &mut Ui, st: &PageState, cx: &mut Ctx, out: &mut Vec<Action>) {
             if let Some(a) = &status.active {
                 let (got, total) = status.active_bytes;
                 let bytes = if total > 0 {
-                    format!("  ({:.1} de {:.1} MB)", got as f64 / 1_048_576.0, total as f64 / 1_048_576.0)
+                    format!("  ({:.1} de {:.1} MB)", got as f64 / 1_048_576.0, total as f64 / 1_048_576.0).replace('.', ",")
                 } else {
                     String::new()
                 };
@@ -210,7 +211,9 @@ fn stats(ui: &mut Ui, st: &PageState, cx: &mut Ctx, out: &mut Vec<Action>) {
         );
         return;
     }
-    summary_and_tops(ui, s, cx, out);
+    // v2.1.3: escopo próprio: a 1ª mais tocada e a 1ª do histórico tinham o mesmo id (o ⋮ e
+    // o polegar de uma respondiam pela outra).
+    ui.push_id("stats-tops", |ui| summary_and_tops(ui, s, cx, out));
     ui.add_space(18.0);
     ui.label(egui::RichText::new(STATS_HISTORY).font(theme::font_bold(20.0)));
     ui.label(

@@ -19,7 +19,7 @@ use super::YtmApp;
 use crate::models::{LyricLine, Lyrics};
 use crate::ui::actions::Action;
 use crate::ui::panel::Load;
-use crate::ui::{now_playing, palette, theme};
+use crate::ui::{lyrics_view, now_playing, palette, theme};
 use crate::os::UiNotice;
 
 fn harness(w: f32, h: f32) -> Harness<'static, YtmApp> {
@@ -57,14 +57,17 @@ fn v16_f_opens_now_playing_and_sync_offset_is_saved_per_track() {
     h.get_by_label(now_playing::COLLAPSE);
 
     let id = current_id(&h);
-    h.get_by_label(now_playing::SYNC_LATER).click_accesskit();
+    // v2.1.3: tamanho e sincronia num botão só.
+    h.get_by_label(lyrics_view::ADJUST).click_accesskit();
     h.run_steps(2);
-    h.get_by_label(now_playing::SYNC_LATER).click_accesskit();
+    h.get_by_label(lyrics_view::SYNC_LATER).click_accesskit();
+    h.run_steps(2);
+    h.get_by_label(lyrics_view::SYNC_LATER).click_accesskit();
     h.run_steps(2);
     assert_eq!(h.state().lyrics_offset, (Some(id.clone()), 1_000));
     assert_eq!(h.state().store.lyrics_offset(&id), 1_000, "gravado por video_id no SQLite");
     h.get_by_label("Sincronia: +1,0 s");
-    h.get_by_label(now_playing::SYNC_RESET).click_accesskit();
+    h.get_by_label(lyrics_view::SYNC_RESET).click_accesskit();
     h.run_steps(2);
     assert_eq!(h.state().store.lyrics_offset(&id), 0);
 
@@ -72,7 +75,10 @@ fn v16_f_opens_now_playing_and_sync_offset_is_saved_per_track() {
     h.get_by_label("Segundo verso").click_accesskit();
     h.run_steps(2);
 
-    // Esc fecha; F de novo abre; o ⌃ da barra alterna.
+    // Esc fecha os ajustes, depois a tela; F de novo abre; o ⌃ da barra alterna.
+    h.key_press(Key::Escape);
+    h.run_steps(2);
+    assert!(h.state().np.open && h.query_by_label(lyrics_view::SYNC_LATER).is_none(), "o 1º Esc fecha só os ajustes");
     h.key_press(Key::Escape);
     h.run_steps(2);
     assert!(!h.state().np.open, "Esc fecha");

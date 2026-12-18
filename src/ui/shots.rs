@@ -125,6 +125,10 @@ pub enum ShotStep {
     MoreSongs,
     /// v2.1.1: estado de erro fictício na tela (`None` = volta ao normal).
     Trouble(Option<Trouble>),
+    /// v2.1.3: conta conectada só no desenho, com playlists fictícias na barra lateral.
+    DemoAccount(bool),
+    /// v2.1.3: abre ou fecha os ajustes da letra (tamanho e sincronia).
+    LyricsAdjust(bool),
     Capture(String),
 }
 
@@ -355,6 +359,8 @@ pub enum Script {
     V211,
     /// v2.1.2: `v212` — tela Tocando agora, estilos da letra, Song Request e Configurações.
     V212(Part),
+    /// v2.1.3: `v213` — varredura de alinhamento em todas as telas, painel lateral e letras.
+    V213(Part),
 }
 
 impl Script {
@@ -368,6 +374,9 @@ impl Script {
             Some("v212-letras") => Script::V212(Part::Lyrics),
             Some("v212-config") => Script::V212(Part::Settings),
             Some("v212-tela") => Script::V212(Part::Screen),
+            Some("v213") => Script::V213(Part::All),
+            Some("v213-letras") => Script::V213(Part::Lyrics),
+            Some("v213-tela") => Script::V213(Part::Screen),
             Some("readme") => Script::V212(Part::Readme),
             _ => Script::Full,
         }
@@ -467,6 +476,23 @@ pub const SHOTS_LYRICS: [[&str; 3]; 8] = [
     ["恙無しや友垣", "Tsutsuga nashi ya tomogaki", "Estarão bem os meus amigos?"],
     ["雨に風につけても", "Ame ni kaze ni tsukete mo", "Quando chove e quando venta"],
     ["思い出づる故郷", "Omoi izuru furusato", "É dela que eu me lembro"],
+];
+
+/// v2.1.3: playlists fictícias da barra lateral nas capturas (nomes curtos, longos e o
+/// bastante para a lista rolar).
+pub const SHOTS_PLAYLISTS: [&str; 12] = [
+    "Músicas que gostei",
+    "Treino de força",
+    "Rock clássico dos anos 70 e 80 para a estrada",
+    "Metal japonês",
+    "Para estudar",
+    "Domingo de manhã",
+    "Anisongs",
+    "Trilhas de jogos",
+    "Samba de roda",
+    "Festa de fim de ano",
+    "Jazz",
+    "Descobertas da semana",
 ];
 
 /// Clipe oficial usado nas capturas do modo vídeo: (id, título, artista).
@@ -743,6 +769,92 @@ pub fn v212_script(part: Part) -> Vec<ShotStep> {
     s
 }
 
+/// v2.1.3 (`--shots <pasta> v213`, ou só `v213-letras`, `v213-tela`): todas as telas em
+/// 900×560 e 1280×720, nos temas Padrão e Claro, com a conta fictícia na barra lateral; o
+/// painel lateral nas três abas (com faixas anteriores e com vídeo), a Tocando agora com os
+/// ajustes abertos, e os seis estilos da letra com verso simples e palavra a palavra.
+pub fn v213_script(part: Part) -> Vec<ShotStep> {
+    use super::soak::SoakTab;
+    use crate::models::LyricsStyle;
+    use ShotStep::*;
+    let cap = |name: String| [ClearToasts, Capture(name)];
+    let themes = [(0usize, "padrao"), (4, "claro")];
+    let sizes = [(1280.0, 720.0), (900.0, 560.0)];
+    let plain = |style| Lyrics { romaji: false, translate: false, style };
+    let mut s = vec![Size(1280.0, 720.0), Theme(0), DemoAccount(true)];
+    if matches!(part, Part::All | Part::Screen) {
+        s.extend([Search("tenacious d kickapoo"), PlayFirstAndPark(62)]);
+        for (t, theme) in themes {
+            s.push(Theme(t));
+            for (w, h) in sizes {
+                let tag = format!("{}x{}-{theme}", w as u32, h as u32);
+                s.push(Size(w, h));
+                for (step, name) in [
+                    (Home, "inicio"),
+                    (Explore, "explorar"),
+                    (Search("linkin park numb"), "busca"),
+                    (Album(SHOTS_ARTIST), "artista"),
+                    (Album(SHOTS_ALBUM), "album"),
+                    (Stats, "estatisticas"),
+                    (DownloadsBatch, "downloads"),
+                    (SongRequest, "song-request"),
+                ] {
+                    s.push(step);
+                    s.extend(cap(format!("{tag}-{name}")));
+                }
+                s.extend([CancelBatch, Home, QueueHistory]);
+                s.extend(cap(format!("{tag}-painel-anteriores")));
+                for (tab, name) in [(SoakTab::Queue, "a-seguir"), (SoakTab::Lyrics, "letra"), (SoakTab::Related, "relacionados")] {
+                    s.push(Panel(Some(tab)));
+                    s.extend(cap(format!("{tag}-painel-{name}")));
+                }
+                s.extend([NowPlaying(true), Panel(Some(SoakTab::Lyrics)), Panel(None)]);
+                s.extend(cap(format!("{tag}-tocando-letra")));
+                s.push(LyricsAdjust(true));
+                s.extend(cap(format!("{tag}-tocando-ajustes")));
+                s.extend([LyricsAdjust(false), Panel(Some(SoakTab::Related)), Panel(None)]);
+                s.extend(cap(format!("{tag}-tocando-relacionados")));
+                s.extend([Panel(Some(SoakTab::Queue)), Panel(None)]);
+                s.extend(cap(format!("{tag}-tocando-a-seguir")));
+                s.extend([NowPlaying(false), Mini(true)]);
+                s.extend(cap(format!("{tag}-mini")));
+                s.push(Mini(false));
+            }
+        }
+        s.extend([Theme(0), Size(1920.0, 1080.0), Home, Panel(Some(SoakTab::Queue))]);
+        s.extend(cap("1920x1080-padrao-painel-a-seguir".into()));
+        // Vídeo no painel e na tela.
+        s.push(ClipAndPark(75));
+        for (w, h) in sizes {
+            s.extend([Size(w, h), Panel(Some(SoakTab::Queue)), Video(Some(true))]);
+            s.extend(cap(format!("{}x{}-padrao-painel-video", w as u32, h as u32)));
+            s.push(NowPlaying(true));
+            s.extend(cap(format!("{}x{}-padrao-tocando-video", w as u32, h as u32)));
+            s.extend([NowPlaying(false), Video(Some(false)), Panel(None)]);
+        }
+        s.push(Size(1280.0, 720.0));
+    }
+    if matches!(part, Part::All | Part::Lyrics) {
+        // Uma capa clara e outra escura, com letra sincronizada de verdade por baixo.
+        for (query, cover) in [("lemon 米津玄師", "clara"), ("linkin park numb", "escura")] {
+            s.extend([Theme(0), Search(query), PlayFirstAndPark(62), NowPlaying(true), Panel(Some(SoakTab::Lyrics)), Panel(None)]);
+            for (t, theme) in themes {
+                s.push(Theme(t));
+                for (mode, words, stacked) in [("verso", false, false), ("palavra", true, false), ("empilhada", false, true)] {
+                    for style in LyricsStyle::ALL {
+                        s.extend([if stacked { Lyrics { romaji: true, translate: true, style } } else { plain(style) }, DemoLyrics(words)]);
+                        s.extend(cap(format!("letra-{cover}-{theme}-{mode}-{}", style.key())));
+                    }
+                }
+            }
+            s.push(NowPlaying(false));
+        }
+        s.extend([Theme(0), plain(LyricsStyle::Classic)]);
+    }
+    s.push(DemoAccount(false));
+    s
+}
+
 /// Letra para nome de arquivo: minúscula, sem acento, e traço no resto.
 fn plain(c: char) -> char {
     match c.to_lowercase().next().unwrap_or(c) {
@@ -812,6 +924,7 @@ impl Shots {
                 Script::V21 => v21_script(),
                 Script::V211 => v211_script(),
                 Script::V212(part) => v212_script(part),
+                Script::V213(part) => v213_script(part),
             },
             next: 0,
             last_step: Instant::now(),

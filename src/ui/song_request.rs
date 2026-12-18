@@ -601,8 +601,11 @@ fn lists(ui: &mut Ui, st: &mut SongRequestUi, view: &PlayerView, nb: &NbStatus, 
     let chat = chat_queue(view);
     if ui.available_width() >= SPLIT_MIN_W {
         ui.columns(2, |cols| {
-            chat_section(&mut cols[0], &chat, view, nb, sr_on, thumbs, true, out);
-            pool_section(&mut cols[1], st, thumbs, true, out);
+            // As colunas do egui justificam o texto (palavras espaçadas até a borda): v2.1.3,
+            // alinhado à esquerda como no resto do app.
+            let left = egui::Layout::top_down(egui::Align::Min);
+            cols[0].with_layout(left, |ui| chat_section(ui, &chat, view, nb, sr_on, thumbs, true, out));
+            cols[1].with_layout(left, |ui| pool_section(ui, st, thumbs, true, out));
         });
         return;
     }

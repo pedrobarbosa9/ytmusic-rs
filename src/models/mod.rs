@@ -669,6 +669,19 @@ impl Lyrics {
         Some((at(cur), at(k), frac))
     }
 
+    /// v2.1.3: quanto do verso `i` já foi cantado em `pos_ms` (0..1) numa letra com tempo só
+    /// por verso. É uma estimativa: o canto ocupa no máximo o tempo que um verso deste tamanho
+    /// leva (uma pausa longa depois dele não deixa o preenchimento se arrastando).
+    pub fn line_progress(&self, i: usize, pos_ms: u64) -> f32 {
+        let Some((start, text)) = self.lines.get(i).and_then(|l| Some((l.start_ms?, &l.text))) else { return 1.0 };
+        let letters: u64 = text.chars().filter(|c| !c.is_whitespace()).map(|c| if c.is_ascii() || c.is_alphabetic() && (c as u32) < 0x1100 { 110 } else { 230 }).sum();
+        let sung = (letters + 700).clamp(1_200, 9_000);
+        let gap = self.lines[i + 1..].iter().find_map(|l| l.start_ms).map_or(u64::MAX, |n| n.saturating_sub(start));
+        // Termina um pouco antes do verso seguinte entrar.
+        let len = sung.min(gap.saturating_sub(gap.min(4_000) / 12)).max(1);
+        (pos_ms.saturating_sub(start) as f32 / len as f32).clamp(0.0, 1.0)
+    }
+
     /// Índice do verso ativo em `pos_ms` (letras sincronizadas).
     pub fn active_line(&self, pos_ms: u64) -> Option<usize> {
         if !self.synced {
@@ -707,9 +720,9 @@ pub enum LyricsStyle {
     LyricGlow,
     /// O verso "queima" em degradê e vira brasa depois de cantado.
     Burn,
-    /// Só a opacidade muda: cantado forte, por cantar transparente.
+    /// Só a opacidade muda: o verso se acende conforme é cantado, o que falta fica recuado.
     OpacityKaraoke,
-    /// Um foco de luz no verso atual; o resto quase some.
+    /// Foco no verso atual, nítido e maior; o resto recua com a distância.
     Spotlight,
 }
 
@@ -749,15 +762,21 @@ impl LyricsStyle {
         }
     }
 
+    /// v2.1.3: o verso atual se preenche ao longo da linha também quando a letra só tem tempo
+    /// por verso ([`Lyrics::line_progress`]).
+    pub fn fills_line(self) -> bool {
+        matches!(self, LyricsStyle::OpacityKaraoke | LyricsStyle::Burn)
+    }
+
     /// O que o estilo faz (dica do seletor).
     pub fn describe(self) -> &'static str {
         match self {
             LyricsStyle::Classic => "Só o verso atual em destaque, sem enfeites",
-            LyricsStyle::AppleMusic => "À esquerda: o verso atual cresce e os distantes somem aos poucos",
-            LyricsStyle::LyricGlow => "Um halo de luz em volta do que está sendo cantado",
-            LyricsStyle::Burn => "O verso queima em degradê e vira brasa depois de cantado",
-            LyricsStyle::OpacityKaraoke => "O que já foi cantado fica aceso; o que falta, quase transparente",
-            LyricsStyle::Spotlight => "Palco escuro, com um foco de luz no verso atual",
+            LyricsStyle::AppleMusic => "À esquerda: o verso atual cresce e os distantes recuam aos poucos",
+            LyricsStyle::LyricGlow => "Um halo de luz no verso atual; os já cantados se apagam",
+            LyricsStyle::Burn => "O verso queima conforme é cantado e vira brasa",
+            LyricsStyle::OpacityKaraoke => "O verso se acende conforme é cantado; o que falta fica recuado",
+            LyricsStyle::Spotlight => "Foco no verso atual, maior e nítido; o resto recua com a distância",
         }
     }
 }

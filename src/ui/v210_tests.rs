@@ -14,7 +14,7 @@ use egui_kittest::Harness;
 
 use super::actions::{Action, PlayerControl};
 use super::lyrics_view::{self, Alts, Prefs};
-use super::now_playing::{self, NowPlayingUi, Transport, VideoView};
+use super::now_playing::{self, Clip, NowPlayingUi, Transport, VideoView};
 use super::pages;
 use super::panel::Load;
 use super::router::{Content, Nav, Route};
@@ -364,6 +364,8 @@ fn v210_every_style_works_with_stacked_lines() {
     h.get_by_label("Spotlight").click_accesskit();
     h.run_steps(2);
     assert!(h.state().actions.iter().any(|a| matches!(a, Action::LyricsStyle(LyricsStyle::Spotlight))));
+    h.get_by_label(lyrics_view::ADJUST).click_accesskit();
+    h.run_steps(3);
     h.get_by_label(lyrics_view::LARGER).click_accesskit();
     h.run_steps(1);
     assert!(h.state().actions.iter().any(|a| matches!(a, Action::LyricsZoom(1))));
@@ -391,10 +393,13 @@ fn v210_word_highlight_and_idle_cost() {
     let mut p = super::panel::PanelState::default();
     p.immersive = true;
     p.lyrics = Load::Ready(Some(lyrics()));
-    let wake = |p: &super::panel::PanelState, ms: u64, speed| p.lyrics_wake(Duration::from_millis(ms), 0, speed).map(|d| d.as_millis());
+    let wake = |p: &super::panel::PanelState, ms: u64, speed| p.lyrics_wake(Duration::from_millis(ms), 0, speed, LyricsStyle::Classic).map(|d| d.as_millis());
     assert_eq!(wake(&p, 1_500, 1.0), Some(3_500), "dorme até o verso seguinte");
     assert_eq!(wake(&p, 1_500, 2.0), Some(1_750), "na velocidade em uso");
     assert_eq!(wake(&p, 15_000, 1.0), None, "depois do último, nada");
+    // v2.1.3: os estilos que preenchem a linha animam só até ela acabar.
+    let fill = |ms: u64| p.lyrics_wake(Duration::from_millis(ms), 0, 1.0, LyricsStyle::OpacityKaraoke).map(|d| d.as_millis());
+    assert_eq!((fill(1_100), fill(4_990)), (Some(33), Some(16)), "preenche e depois dorme até o verso seguinte");
     let Load::Ready(Some(l)) = &h.state().lyrics else { unreachable!() };
     p.lyrics = Load::Ready(Some(l.clone()));
     assert_eq!(wake(&p, 1_500, 1.0), Some(33), "com palavras, ~30 fps só no verso que as tem");
@@ -435,14 +440,21 @@ fn v210_video_switch_frame_and_cover_fallback() {
         let mut h = np_harness(w, hh);
         h.run_steps(3);
         assert!(h.query_by_label(now_playing::SHOW_VIDEO).is_none(), "recurso desligado: sem seletor");
-        h.state_mut().video.available = true;
+        // v2.1.3: sem clipe (ou ainda procurando) o seletor fica, com Vídeo desligado.
+        for clip in [Clip::Checking, Clip::Missing(now_playing::CLIP_MISSING)] {
+            h.state_mut().video.clip = clip;
+            h.run_steps(2);
+            assert!(h.get_by_label(now_playing::SHOW_VIDEO).accesskit_node().is_disabled(), "{clip:?}");
+            h.get_by_label(now_playing::SHOW_SONG);
+        }
+        h.state_mut().video.clip = Clip::Yes;
         h.run_steps(2);
         h.get_by_label(now_playing::SHOW_VIDEO).click_accesskit();
         h.run_steps(1);
         assert!(h.state_mut().actions.drain(..).any(|a| matches!(a, Action::ShowVideo(true))));
 
         // Ligado, ainda sem quadro: área reservada em 16:9 com a espera.
-        h.state_mut().video = VideoView { available: true, on: true, frame: None, phase: Phase::Loading };
+        h.state_mut().video = VideoView { clip: Clip::Yes, on: true, frame: None, phase: Phase::Loading };
         h.run_steps(2);
         let area = h.get_by_label("Vídeo da música").rect();
         assert!((area.width() / area.height() - 16.0 / 9.0).abs() < 0.02, "{area:?}");
@@ -460,7 +472,7 @@ fn v210_video_switch_frame_and_cover_fallback() {
         assert!(h.state_mut().actions.drain(..).any(|a| matches!(a, Action::VideoFull(Some(true)))));
 
         // Falhou: a capa volta (sem área de vídeo) e o áudio não é tocado.
-        h.state_mut().video = VideoView { available: true, on: true, frame: None, phase: Phase::Unavailable("esta faixa não tem vídeo".into()) };
+        h.state_mut().video = VideoView { clip: Clip::Yes, on: true, frame: None, phase: Phase::Unavailable("esta faixa não tem vídeo".into()) };
         h.state_mut().actions.clear();
         h.run_steps(2);
         assert!(h.query_by_label("Vídeo da música").is_none(), "capa de volta");
@@ -480,7 +492,7 @@ fn v210_video_full_screen_overlay_and_idle_controls() {
     h.state_mut().prefs = Prefs { romaji: true, translate: true, ..Default::default() };
     h.state_mut().alts = alts();
     let tex = h.ctx.load_texture("t", egui::ColorImage::example(), Default::default());
-    h.state_mut().video = VideoView { available: true, on: true, frame: Some((tex.id(), vec2(640.0, 480.0))), phase: Phase::Playing };
+    h.state_mut().video = VideoView { clip: Clip::Yes, on: true, frame: Some((tex.id(), vec2(640.0, 480.0))), phase: Phase::Playing };
     h.state_mut().np.full = true;
     h.run_steps(3);
     let frame = h.output().shapes.iter().find_map(|s| match &s.shape {

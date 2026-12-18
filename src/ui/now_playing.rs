@@ -15,19 +15,23 @@
 //! v2.1.2: a disposição do YouTube Music: `Música | Vídeo` centralizado sobre a capa (ou o
 //! vídeo) e, à direita, as abas A SEGUIR, LETRA e RELACIONADOS ([`Side`]). Os botões da
 //! letra (romanização, tradução, estilo, sincronia, tamanho) ficam na aba dela.
+//!
+//! v2.1.3: o seletor aparece em toda faixa enquanto o modo vídeo está permitido ([`Clip`]):
+//! até a v2.1.2 ele sumia quando o YouTube não informava um clipe (a resposta só traz a
+//! versão vinculada com a conta conectada), e parecia que o recurso tinha sido removido.
 
 use std::time::Duration;
 
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CursorIcon, Rect, Sense, Ui};
 
 use super::actions::{Action, PlayerControl};
-use super::lyrics_view::{self, Alts, Follow, Prefs, Verses};
+use super::lyrics_view::{self, Alts, Backdrop, Follow, Prefs, Tools, Verses};
 use super::panel::{self, Load, PanelTab};
 use super::theme;
 use super::thumbs::{Shape, ThumbCache};
 use super::widgets::{self, text_line};
 use crate::audio::queue::Repeat;
-use crate::models::{fmt_duration, lyrics_offset_label, speed_label, Lyrics, Track, LYRICS_OFFSET_STEP_MS};
+use crate::models::{fmt_duration, speed_label, Lyrics, Track};
 use crate::video::Phase;
 
 pub const TITLE: &str = "Tocando agora";
@@ -35,10 +39,6 @@ pub const TITLE: &str = "Tocando agora";
 pub const CLOSE: &str = "Fechar Tocando agora";
 /// Nome acessível do ⌃ da barra do player (abre a tela).
 pub const OPEN: &str = "Abrir Tocando agora";
-pub const SYNC_EARLIER: &str = "Adiantar a letra 0,5 s";
-pub const SYNC_LATER: &str = "Atrasar a letra 0,5 s";
-pub const SYNC_RESET: &str = "Zerar a sincronia da letra";
-pub const FOLLOW: &str = "↻  Acompanhar a letra";
 /// Nome acessível do ⌄ da barra do player (recolhe a tela).
 pub const COLLAPSE: &str = "Recolher Tocando agora";
 /// Largura mínima para capa e abas lado a lado.
@@ -57,6 +57,8 @@ pub const SHOW_SONG: &str = "Música";
 pub const SHOW_VIDEO: &str = "Vídeo";
 pub const FULL_OPEN: &str = "Vídeo em tela cheia";
 pub const FULL_CLOSE: &str = "Sair da tela cheia";
+/// v2.1.3: botão do vídeo no painel lateral.
+pub const ENLARGE: &str = "Ver maior, em Tocando agora";
 pub const FULL_LYRICS: &str = "Letra sobre o vídeo";
 pub const SEEK: &str = "Posição da música";
 /// Progresso + botões sob a capa.
@@ -108,11 +110,29 @@ pub struct Transport {
     pub repeat: Repeat,
 }
 
+/// v2.1.3: a faixa atual tem vídeo?
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Clip {
+    /// Modo vídeo desligado nas Configurações (ou nada tocando): sem seletor.
+    #[default]
+    Off,
+    Yes,
+    /// A resposta do YouTube sobre a faixa ainda não chegou.
+    Checking,
+    /// Sem vídeo: o seletor fica, com **Vídeo** desligado e o motivo na dica.
+    Missing(&'static str),
+}
+
+pub const CLIP_CHECKING: &str = "Procurando o vídeo desta faixa…";
+pub const CLIP_LOCAL: &str = "Arquivo do PC: só a capa.";
+pub const CLIP_MISSING: &str = "O YouTube não informou um vídeo para esta faixa: só a capa.";
+pub const CLIP_LOGGED_OUT: &str = "O YouTube só informa o clipe de uma música com a conta conectada. Sem login, só a capa.";
+
 /// v2.1.0: o que a tela sabe do modo vídeo.
 #[derive(Debug, Clone, Default)]
 pub struct VideoView {
-    /// A faixa tem versão em vídeo e o recurso está permitido: mostra Música | Vídeo.
-    pub available: bool,
+    /// v2.1.3: situação do vídeo da faixa (decide o seletor Música | Vídeo).
+    pub clip: Clip,
     /// Vídeo escolhido para esta faixa.
     pub on: bool,
     /// Quadro atual (a textura única) e o tamanho dele.
@@ -121,6 +141,11 @@ pub struct VideoView {
 }
 
 impl VideoView {
+    /// O seletor Música | Vídeo aparece.
+    pub fn switch(&self) -> bool {
+        self.clip != Clip::Off
+    }
+
     /// Reserva a área do vídeo (ligado e não recusado); senão a tela é a da capa.
     pub fn area(&self) -> bool {
         self.on && !matches!(self.phase, Phase::Unavailable(_))
@@ -159,7 +184,7 @@ pub fn readable_tint(cover: Color32) -> Color32 {
     tint_over(cover, theme::bg(), theme::text(), theme::text_dim())
 }
 
-fn tint_over(cover: Color32, bg: Color32, text: Color32, dim: Color32) -> Color32 {
+pub(super) fn tint_over(cover: Color32, bg: Color32, text: Color32, dim: Color32) -> Color32 {
     let mut c = mix(bg, cover, 0.45);
     for _ in 0..12 {
         if theme::contrast_ratio(dim, c) >= 4.5 && theme::contrast_ratio(text, c) >= 7.0 {
@@ -196,9 +221,9 @@ pub fn subtle_tint(cover: Color32, base: Color32, p: &theme::Palette) -> Color32
     base
 }
 
-/// Degradê vertical de 3 paradas (topo → meio → fundo do tema). Devolve o tom do meio,
-/// o que fica atrás da letra.
-fn backdrop(ui: &Ui, rect: Rect, colors: Option<[Color32; 2]>) -> Color32 {
+/// Degradê vertical de 3 paradas (topo → meio → fundo do tema). Devolve a cor em cada
+/// altura: é sobre ela que o contraste da letra é calculado.
+fn backdrop(ui: &Ui, rect: Rect, colors: Option<[Color32; 2]>) -> Backdrop {
     let bg = theme::bg();
     let (top, mid) = match colors {
         Some([main, mean]) => (readable_tint(main), readable_tint(mix(main, mean, 0.5))),
@@ -216,7 +241,7 @@ fn backdrop(ui: &Ui, rect: Rect, colors: Option<[Color32; 2]>) -> Color32 {
         mesh.add_triangle(i + 1, i + 3, i + 2);
     }
     ui.painter().add(egui::Shape::mesh(mesh));
-    mid
+    Backdrop::gradient([(ys[0], top), (ys[1], mid), (ys[2], bg)])
 }
 
 /// Divisa (⌃ ou ⌄) desenhada à mão: a fonte não tem um glifo de "expandir" confiável.
@@ -299,7 +324,7 @@ pub fn show(ui: &mut Ui, st: &mut NowPlayingUi, v: View<'_>, side: &mut Side<'_>
     // Larga: a capa no meio da coluna da esquerda e as abas na da direita.
     let side_w = (body.width() * SIDE_FRACTION).clamp(*SIDE_W.start(), *SIDE_W.end());
     let stage = Rect::from_min_max(body.min, pos2(body.right() - side_w - SIDE_GAP, body.bottom()));
-    let cover_side = if wide { (stage.width() - 24.0).min(body.height() - info_h).clamp(140.0, 760.0) } else { (body.height() * 0.26).clamp(72.0, 140.0) };
+    let cover_side = if wide { (stage.width() - 24.0).min(body.height() - info_h).clamp(140.0, 760.0) } else { (body.height() * 0.22).clamp(72.0, 128.0) };
     let cover_px = (cover_side * ppp).round() as u32;
     st.cover_px = cover_px;
     let thumb_url = v.track.and_then(|t| t.thumbnail.as_deref());
@@ -338,14 +363,14 @@ pub fn show(ui: &mut Ui, st: &mut NowPlayingUi, v: View<'_>, side: &mut Side<'_>
     } else {
         Rect::from_center_size(pos2(full.center().x, full.top() + 30.0), SWITCH)
     };
-    header(ui, full, !v.video.available || switch.left() > full.left() + 190.0, out);
-    if v.video.available {
-        media_switch(ui, switch, &v, out);
+    header(ui, full, !v.video.switch() || switch.left() > full.left() + 190.0, out);
+    if v.video.switch() {
+        media_switch(ui, switch, &v.video, out);
     }
 
     if v.video.area() {
         st.video_px = (cover.height() * ppp).round() as u32;
-        video_box(ui, &v, cover, thumbs, thumb_url, out);
+        video_box(ui, &v.video, cover, thumbs, thumb_url, Action::VideoFull(Some(true)), out);
     } else {
         widgets::thumb(ui, thumbs, thumb_url, cover, 10);
         if thumb_url.is_none() {
@@ -370,7 +395,7 @@ pub fn show(ui: &mut Ui, st: &mut NowPlayingUi, v: View<'_>, side: &mut Side<'_>
         ui.spacing_mut().scroll.fade.strength = 0.0;
         match st.tab {
             PanelTab::Lyrics => lyrics(ui, st, &v, wide, behind, out),
-            tab => side(ui, tab, thumbs, out),
+            tab => widgets::with_backdrop(ui, behind, |ui| side(ui, tab, thumbs, out)),
         }
     });
 
@@ -396,41 +421,52 @@ fn header(ui: &mut Ui, full: Rect, title: bool, out: &mut Vec<Action>) {
     });
 }
 
-/// Música | Vídeo.
-fn media_switch(ui: &mut Ui, rect: Rect, v: &View<'_>, out: &mut Vec<Action>) {
+/// Música | Vídeo: na tela, sobre a capa, e no painel lateral (v2.1.3). Sem vídeo na faixa,
+/// **Vídeo** fica apagado e a dica diz por quê.
+pub fn media_switch(ui: &mut Ui, rect: Rect, v: &VideoView, out: &mut Vec<Action>) {
     let half = rect.width() / 2.0;
     let round = (rect.height() / 2.0) as u8;
     ui.painter().rect_filled(rect, round, theme::text().gamma_multiply(0.12));
-    for (i, (label, on)) in [(SHOW_SONG, !v.video.on), (SHOW_VIDEO, v.video.on)].into_iter().enumerate() {
+    let on = v.on && v.clip == Clip::Yes;
+    for (i, (label, on)) in [(SHOW_SONG, !on), (SHOW_VIDEO, on)].into_iter().enumerate() {
+        let enabled = i == 0 || v.clip == Clip::Yes;
         let r = Rect::from_min_size(pos2(rect.left() + half * i as f32, rect.top()), vec2(half, rect.height()));
-        let resp = ui.interact(r, ui.scope_id().with(("media-switch", i)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, label));
+        let resp = ui.interact(r, ui.scope_id().with(("media-switch", i)), if enabled { Sense::click() } else { Sense::hover() });
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, on, label));
         if on {
             ui.painter().rect_filled(r.shrink(2.0), round - 2, theme::text());
-        } else if resp.hovered() {
+        } else if enabled && resp.hovered() {
             ui.painter().rect_filled(r.shrink(2.0), round - 2, theme::icon_hover());
         }
         if resp.has_focus() {
             ui.painter().rect_stroke(r, round, egui::Stroke::new(2.0_f32, theme::accent()), egui::StrokeKind::Inside);
         }
-        let color = if on { theme::on_light() } else { theme::text() };
-        ui.painter().text(r.center(), Align2::CENTER_CENTER, label, theme::font_bold(14.0), color);
-        let hint = match (&v.video.phase, i) {
-            (Phase::Unavailable(e), 1) if v.video.on => format!("Vídeo indisponível: {}", crate::util::net::friendly(e)),
-            (_, 1) => "Mostrar o vídeo (só é baixado enquanto está na tela)".to_owned(),
+        let color = match (on, enabled) {
+            (true, _) => theme::on_light(),
+            (false, true) => theme::text(),
+            (false, false) => theme::text_dim().gamma_multiply(0.7),
+        };
+        ui.painter().text(r.center(), Align2::CENTER_CENTER, label, theme::font_bold(if rect.height() < 30.0 { 13.0 } else { 14.0 }), color);
+        let hint = match (v.clip, &v.phase, i) {
+            (Clip::Checking, _, 1) => CLIP_CHECKING.to_owned(),
+            (Clip::Missing(why), _, 1) => why.to_owned(),
+            (_, Phase::Unavailable(e), 1) if v.on => format!("Vídeo indisponível: {}", crate::util::net::friendly(e)),
+            (_, _, 1) => "Mostrar o vídeo (só é baixado enquanto está na tela)".to_owned(),
             _ => "Mostrar a capa (o vídeo para de ser baixado)".to_owned(),
         };
+        let resp = if enabled { resp.on_hover_cursor(CursorIcon::PointingHand) } else { resp };
         if resp.on_hover_text(hint).clicked() && !on {
             out.push(Action::ShowVideo(i == 1));
         }
     }
 }
 
-/// Área do vídeo: o quadro, ou a capa escurecida enquanto o primeiro não chega.
-fn video_box(ui: &mut Ui, v: &View<'_>, rect: Rect, thumbs: &mut ThumbCache, cover: Option<&str>, out: &mut Vec<Action>) {
+/// Área do vídeo: o quadro, ou a capa escurecida enquanto o primeiro não chega. `expand` =
+/// o que o botão do canto (e o duplo clique) faz: tela cheia ou, no painel, a tela maior.
+pub fn video_box(ui: &mut Ui, v: &VideoView, rect: Rect, thumbs: &mut ThumbCache, cover: Option<&str>, expand: Action, out: &mut Vec<Action>) {
     let resp = ui.interact(rect, ui.scope_id().with("video"), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, "Vídeo da música"));
-    match v.video.frame {
+    match v.frame {
         Some((tex, _)) => {
             egui::Image::new(egui::load::SizedTexture::new(tex, rect.size())).corner_radius(10).paint_at(ui, rect);
         }
@@ -442,18 +478,15 @@ fn video_box(ui: &mut Ui, v: &View<'_>, rect: Rect, thumbs: &mut ThumbCache, cov
             ui.put(Rect::from_center_size(rect.center(), vec2(34.0, 34.0)), egui::Spinner::new().size(30.0).color(theme::on_dark()));
         }
     }
-    if resp.double_clicked() {
-        out.push(Action::VideoFull(Some(true)));
-    }
     let b = Rect::from_center_size(rect.right_top() + vec2(-24.0, 24.0), vec2(34.0, 34.0));
-    if expand_button(ui, b, false, resp.hovered()).clicked() {
-        out.push(Action::VideoFull(Some(true)));
+    let name = if matches!(expand, Action::VideoFull(_)) { FULL_OPEN } else { ENLARGE };
+    if expand_button(ui, b, false, name, resp.hovered()).clicked() || resp.double_clicked() {
+        out.push(expand);
     }
 }
 
 /// Botão de tela cheia: quatro cantos desenhados à mão (a fonte não tem o glifo).
-fn expand_button(ui: &mut Ui, rect: Rect, full: bool, visible: bool) -> egui::Response {
-    let label = if full { FULL_CLOSE } else { FULL_OPEN };
+fn expand_button(ui: &mut Ui, rect: Rect, full: bool, label: &str, visible: bool) -> egui::Response {
     let resp = ui.interact(rect, ui.scope_id().with("video-full"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     if visible || resp.hovered() || resp.has_focus() {
@@ -469,7 +502,7 @@ fn expand_button(ui: &mut Ui, rect: Rect, full: bool, visible: bool) -> egui::Re
         }
         widgets::focus_ring(ui, &resp, rect.center(), rect.width() / 2.0);
     }
-    resp.on_hover_text(format!("{label} (F11)"))
+    resp.on_hover_text(if label == ENLARGE { label.to_owned() } else { format!("{label} (F11)") })
 }
 
 /// Título, artista, álbum e etiquetas.
@@ -656,7 +689,7 @@ fn full_screen(ui: &mut Ui, st: &mut NowPlayingUi, v: &View<'_>, rect: Rect, out
         let r = text_line(ui, rect.min + vec2(28.0, 48.0), &t.artist, theme::font(14.0), theme::on_dark().gamma_multiply(0.8), rect.width() - 360.0);
         label_rect(ui, r, "np-sub", &t.artist);
     }
-    if expand_button(ui, Rect::from_center_size(rect.right_top() + vec2(-40.0, 36.0), vec2(38.0, 38.0)), true, true).clicked() {
+    if expand_button(ui, Rect::from_center_size(rect.right_top() + vec2(-40.0, 36.0), vec2(38.0, 38.0)), true, FULL_CLOSE, true).clicked() {
         out.push(Action::VideoFull(Some(false)));
     }
     let b = Rect::from_min_size(rect.right_top() + vec2(-238.0, 21.0), vec2(168.0, 30.0));
@@ -725,65 +758,18 @@ fn label_rect(ui: &Ui, r: Rect, id: &str, text: &str) {
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
 }
 
-/// Controles de sincronia (−0,5 s / +0,5 s / zerar) — também na aba Letras.
-pub fn sync_controls(ui: &mut Ui, offset_ms: i32, out: &mut Vec<Action>) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        // Altura dos botões desde o começo: o rótulo fica no meio da linha.
-        ui.set_min_height(28.0);
-        ui.label(egui::RichText::new(format!("Sincronia: {}", lyrics_offset_label(offset_ms))).font(theme::font(13.0)).color(theme::text_dim()))
-            .on_hover_text("Letra adiantada? Use +0,5 s (atrasa a letra). Atrasada? Use −0,5 s. Fica salvo para esta música.");
-        let small = |ui: &mut Ui, text: &str, name: &str, enabled: bool| {
-            let b = egui::Button::new(egui::RichText::new(text).font(theme::font(13.0))).corner_radius(12).min_size(vec2(0.0, 26.0));
-            let r = ui.add_enabled(enabled, b);
-            let name = name.to_owned();
-            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &name));
-            r.on_hover_text(name.as_str()).clicked()
-        };
-        if small(ui, "−0,5 s", SYNC_EARLIER, true) {
-            out.push(Action::LyricsOffset(-LYRICS_OFFSET_STEP_MS));
-        }
-        if small(ui, "+0,5 s", SYNC_LATER, true) {
-            out.push(Action::LyricsOffset(LYRICS_OFFSET_STEP_MS));
-        }
-        if small(ui, "Zerar", SYNC_RESET, offset_ms != 0) {
-            out.push(Action::LyricsOffset(0));
-        }
-    });
-}
-
 /// Sem letra: o estado vazio das outras telas, no meio do espaço que seria dela.
 fn no_lyrics(ui: &mut Ui, (title, hint): (&str, &str), out: &mut Vec<Action>) {
     ui.add_space(((ui.available_height() - 240.0) / 2.0).clamp(0.0, 260.0));
     widgets::empty_state(ui, "♪", title, hint, None, out);
 }
 
-fn lyrics(ui: &mut Ui, st: &mut NowPlayingUi, v: &View<'_>, wide: bool, backdrop: Color32, out: &mut Vec<Action>) {
-    // Versões e estilo numa linha, sincronia e tamanho na outra; numa coluna larga, tudo numa.
-    let one_row = ui.available_width() >= 800.0;
-    let adjust = |ui: &mut Ui, l: &Lyrics, out: &mut Vec<Action>| {
-        if l.synced {
-            sync_controls(ui, v.offset_ms, out);
-            ui.add_space(4.0);
-        }
-        lyrics_view::size_controls(ui, v.prefs.zoom, out);
-    };
-    let ready = v.lyrics.ready().and_then(Option::as_ref);
+fn lyrics(ui: &mut Ui, st: &mut NowPlayingUi, v: &View<'_>, wide: bool, backdrop: Backdrop, out: &mut Vec<Action>) {
     // v2.1.1: sem letra, não haveria o que mudar. Durante o carregamento ficam, para não
     // piscarem a cada faixa.
     if !matches!(v.lyrics, Load::Ready(None) | Load::Failed(_)) {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            lyrics_view::version_pills(ui, v.prefs, v.alts, out);
-            lyrics_view::style_picker(ui, v.prefs.style, out);
-            if let Some(l) = ready.filter(|_| one_row) {
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| ui.horizontal(|ui| adjust(ui, l, out)));
-            }
-        });
-        if let Some(l) = ready.filter(|_| !one_row) {
-            ui.add_space(2.0);
-            ui.horizontal(|ui| adjust(ui, l, out));
-        }
+        let lyrics = v.lyrics.ready().and_then(Option::as_ref);
+        lyrics_view::toolbar(ui, &Tools { prefs: v.prefs, alts: v.alts, lyrics, offset_ms: v.offset_ms, style: true }, out);
         ui.add_space(6.0);
     }
     let l = match v.lyrics {
@@ -807,7 +793,7 @@ fn lyrics(ui: &mut Ui, st: &mut NowPlayingUi, v: &View<'_>, wide: bool, backdrop
     let area = egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, false]);
     let shown = area.show(ui, |ui| {
         // Respiro em cima e embaixo: do 1º ao último, o verso atual fica perto do meio.
-        ui.add_space(if l.synced { room * 0.28 } else { 24.0 });
+        ui.add_space(if l.synced { room * 0.36 } else { 24.0 });
         let verses = Verses {
             lyrics: l,
             roman: roman.as_deref().unwrap_or(empty),
@@ -832,14 +818,8 @@ fn lyrics(ui: &mut Ui, st: &mut NowPlayingUi, v: &View<'_>, wide: bool, backdrop
     if l.synced && scrolled && ui.rect_contains_pointer(shown.inner_rect) {
         st.follow.on = false;
     }
-    // v2.1.2: flutua sobre o rodapé da letra; antes entrava na linha dos botões, que já não
-    // cabia numa coluna estreita.
     if l.synced && !st.follow.on {
-        let r = Rect::from_center_size(pos2(shown.inner_rect.center().x, shown.inner_rect.bottom() - 26.0), vec2(196.0, 34.0));
-        let b = egui::Button::new(egui::RichText::new(FOLLOW).font(theme::font_bold(13.0)).color(theme::on_light())).fill(theme::text()).corner_radius(17);
-        if ui.put(r, b).on_hover_cursor(CursorIcon::PointingHand).clicked() {
-            st.follow.resume();
-        }
+        lyrics_view::follow_button(ui, shown.inner_rect, &mut st.follow);
     }
 }
 

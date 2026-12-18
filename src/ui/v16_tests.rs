@@ -13,6 +13,7 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::Harness;
 
 use super::actions::{Action, PlayerControl};
+use super::lyrics_view;
 use super::now_playing::{self, NowPlayingUi};
 use super::palette::{self, PaletteUi};
 use super::panel::Load;
@@ -125,12 +126,14 @@ fn v16_now_playing_line_click_seeks_with_offset_and_sync_buttons() {
         hs.get_by_label("Terceiro verso").click_accesskit();
         hs.run_steps(2);
         assert!(hs.state().actions.iter().any(|a| matches!(a, Action::SeekTo(d) if *d == Duration::from_millis(10_500))));
+        hs.get_by_label(lyrics_view::ADJUST).click_accesskit();
+        hs.run_steps(3);
         hs.get_by_label("Sincronia: +1,5 s");
         // Botões de sincronia.
         hs.state_mut().actions.clear();
-        hs.get_by_label(now_playing::SYNC_LATER).click_accesskit();
-        hs.get_by_label(now_playing::SYNC_EARLIER).click_accesskit();
-        hs.get_by_label(now_playing::SYNC_RESET).click_accesskit();
+        hs.get_by_label(lyrics_view::SYNC_LATER).click_accesskit();
+        hs.get_by_label(lyrics_view::SYNC_EARLIER).click_accesskit();
+        hs.get_by_label(lyrics_view::SYNC_RESET).click_accesskit();
         hs.run_steps(2);
         let offs: Vec<i32> = hs.state().actions.iter().filter_map(|a| if let Action::LyricsOffset(d) = a { Some(*d) } else { None }).collect();
         assert_eq!(offs, [500, -500, 0], "{w}x{h}");
@@ -146,7 +149,9 @@ fn v16_now_playing_line_click_seeks_with_offset_and_sync_buttons() {
 fn v16_now_playing_zero_offset_disables_reset_and_handles_missing_lyrics() {
     let mut hs = np_harness(1280.0, 720.0);
     hs.run_steps(3);
-    assert!(hs.get_by_label(now_playing::SYNC_RESET).accesskit_node().is_disabled(), "sem ajuste, nada a zerar");
+    hs.get_by_label(lyrics_view::ADJUST).click_accesskit();
+    hs.run_steps(3);
+    assert!(hs.get_by_label(lyrics_view::SYNC_RESET).accesskit_node().is_disabled(), "sem ajuste, nada a zerar");
     hs.state_mut().lyrics = Load::Ready(None);
     hs.run_steps(2);
     hs.get_by_label("Letra indisponível para esta faixa");
@@ -154,7 +159,9 @@ fn v16_now_playing_zero_offset_disables_reset_and_handles_missing_lyrics() {
     hs.state_mut().lyrics = Load::Ready(Some(Lyrics::new(vec![LyricLine { start_ms: None, text: "Linha solta".into() }], "x")));
     hs.run_steps(2);
     hs.get_by_label("Linha solta");
-    assert!(hs.query_by_label(now_playing::SYNC_LATER).is_none());
+    hs.get_by_label(lyrics_view::ADJUST).click_accesskit();
+    hs.run_steps(3);
+    assert!(hs.query_by_label(lyrics_view::SYNC_LATER).is_none() && hs.query_by_label(lyrics_view::LARGER).is_some());
 }
 
 // ---------------------------------------------------------------------------
@@ -192,11 +199,13 @@ fn v16_panel_lyrics_tab_uses_the_sync_offset() {
         state,
     );
     h.run_steps(3);
+    h.get_by_label(lyrics_view::ADJUST).click_accesskit();
+    h.run_steps(3);
     h.get_by_label("Sincronia: −2,0 s");
     h.get_by_label("Segundo verso").click_accesskit();
     h.run_steps(2);
     assert!(h.state().actions.iter().any(|a| matches!(a, Action::SeekTo(d) if *d == Duration::from_millis(3_000))), "{:?}", h.state().actions);
-    h.get_by_label(now_playing::SYNC_LATER).click_accesskit();
+    h.get_by_label(lyrics_view::SYNC_LATER).click_accesskit();
     h.run_steps(2);
     assert!(h.state().actions.iter().any(|a| matches!(a, Action::LyricsOffset(500))));
     // Letra visível na tela imersiva também pede carregamento/animação, sem a aba.

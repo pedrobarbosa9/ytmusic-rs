@@ -144,16 +144,6 @@ pub fn letterbox() -> Color32 {
     Color32::BLACK
 }
 
-/// v2.1.2: luz do estilo *Spotlight* da letra. Num tema claro, luz branca não aparece e
-/// escurecer o fundo parecia sujeira: ali a luz é âmbar.
-pub fn limelight() -> Color32 {
-    if is_light(&current()) {
-        Color32::from_rgb(255, 196, 60).gamma_multiply(0.50)
-    } else {
-        text().gamma_multiply(0.20)
-    }
-}
-
 /// Paleta ativa (cópia barata; leitura sem disputa).
 pub fn current() -> Palette {
     if let Some(p) = OVER_VIDEO.get() {

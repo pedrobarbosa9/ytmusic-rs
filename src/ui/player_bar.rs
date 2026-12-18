@@ -315,7 +315,8 @@ fn right_side(ui: &mut Ui, bar: &BarState<'_>, st: &mut PlayerUi, rect: Rect, na
             // v2.0: Modo Falar ligado = 🎤 aceso no lugar de parte do volume (a área
             // da direita não cresce; o controle encolhe 34 px enquanto o modo vale).
             let duck_w = if bar.ducked { 34.0 } else { 0.0 };
-            ui.spacing_mut().slider_width = if narrow { 64.0 } else { 100.0 } - duck_w;
+            // Na barra compacta sobra lugar: o volume ganha corpo e equilibra a direita.
+            ui.spacing_mut().slider_width = if bar.immersive { 132.0 } else if narrow { 64.0 } else { 100.0 } - duck_w;
             let before = st.volume;
             let slider = ui.name_inputs("Volume", |ui| super::widgets::slider(ui, egui::Slider::new(&mut st.volume, 0.0..=1.0).show_value(false)));
             if slider.changed() && st.volume != before {
@@ -367,7 +368,7 @@ fn immersive(ui: &mut Ui, bar: &BarState<'_>, st: &mut PlayerUi, action: &mut Op
     let mut x = full.left() + 24.0;
     if bar.track.is_some() {
         let (label, color, hint) = source(bar);
-        let r = ui.painter().text(pos2(x, cy), Align2::LEFT_CENTER, label, theme::font(12.0), color);
+        let r = ui.painter().text(pos2(x, cy), Align2::LEFT_CENTER, label, theme::font(13.0), color);
         x = r.right() + 16.0;
         let resp = ui.interact(r, ui.scope_id().with("source"), Sense::hover());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, label));
@@ -389,7 +390,7 @@ fn immersive(ui: &mut Ui, bar: &BarState<'_>, st: &mut PlayerUi, action: &mut Op
             *action = Some(PlayerAction::SwitchCounterpart);
         }
     }
-    right_side(ui, bar, st, Rect::from_min_size(pos2(full.right() - 286.0, cy - 18.0), vec2(274.0, 36.0)), false, action);
+    right_side(ui, bar, st, Rect::from_min_size(pos2(full.right() - 322.0, cy - 18.0), vec2(306.0, 36.0)), false, action);
 }
 
 pub fn show(

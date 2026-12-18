@@ -7,13 +7,13 @@ use std::time::Duration;
 use eframe::egui::{self, vec2, CursorIcon, Sense, Ui};
 
 use super::actions::Action;
-use super::lyrics_view::{self, Alts, Follow, Prefs, Verses};
+use super::lyrics_view::{self, Alts, Backdrop, Follow, Prefs, Tools, Verses};
 use super::queue::{self, QueueUi};
 use super::theme;
 use super::thumbs::ThumbCache;
 use super::widgets;
 use crate::audio::controller::PlayerView;
-use crate::models::{Lyrics, Related, WatchInfo};
+use crate::models::{Lyrics, LyricsStyle, Related, WatchInfo};
 
 pub const WIDTH: f32 = 380.0;
 
@@ -169,14 +169,18 @@ impl PanelState {
     }
 
     /// Letra sincronizada à vista tocando: quanto falta para o próximo quadro. Com tempo
-    /// por palavra o destaque anda sem parar (~30 fps); senão, só no próximo verso.
-    pub fn lyrics_wake(&self, position: Duration, offset_ms: i32, speed: f32) -> Option<Duration> {
+    /// por palavra o destaque anda sem parar (~30 fps), e nos estilos que preenchem a linha
+    /// (v2.1.3) até ela acabar; senão, só no próximo verso.
+    pub fn lyrics_wake(&self, position: Duration, offset_ms: i32, speed: f32, style: LyricsStyle) -> Option<Duration> {
         let l = self.lyrics.ready()?.as_ref().filter(|l| l.synced && self.lyrics_visible())?;
-        let active = l.active_line_at(position.as_millis() as u64, offset_ms);
-        if active.is_some_and(|i| l.words.get(i).is_some_and(|w| !w.is_empty())) {
-            return Some(Duration::from_millis(33));
-        }
         let pos = position.as_millis() as i64 - offset_ms as i64;
+        if let Some(i) = l.active_line_at(position.as_millis() as u64, offset_ms) {
+            let by_word = l.words.get(i).is_some_and(|w| !w.is_empty());
+            let filling = style.fills_line() && !l.lines[i].text.trim().is_empty() && l.line_progress(i, pos.max(0) as u64) < 1.0;
+            if by_word || filling {
+                return Some(Duration::from_millis(33));
+            }
+        }
         let next = l.lines.iter().filter_map(|l| l.start_ms).find(|s| *s as i64 > pos)?;
         let wait = (next as i64 - pos) as f32 / speed.max(0.1);
         Some(Duration::from_millis((wait.ceil() as u64).max(16)))
@@ -205,10 +209,11 @@ pub fn show(
             let like = st.info.ready().and_then(|i| i.like_status);
             let current = st.video_id.as_deref().zip(like);
             let likes = queue::QueueLikes { rows, current };
-            queue::show(ui, view, &mut st.queue, thumbs, st.song_request.as_ref(), likes, out)
+            let (queue, sr) = (&mut st.queue, st.song_request.as_ref());
+            widgets::with_backdrop(ui, Backdrop::flat(theme::sidebar()), |ui| queue::show(ui, view, queue, thumbs, sr, likes, out))
         }
         PanelTab::Lyrics => lyrics_tab(ui, st, view, position, offset_ms, prefs, out),
-        PanelTab::Related => related(ui, &st.info, &st.related, view, thumbs, playing, out),
+        PanelTab::Related => widgets::with_backdrop(ui, Backdrop::flat(theme::sidebar()), |ui| related(ui, &st.info, &st.related, view, thumbs, playing, out)),
     }
 }
 
@@ -277,20 +282,8 @@ fn lyrics_tab(ui: &mut Ui, st: &mut PanelState, view: &PlayerView, position: Dur
         }
         Load::Ready(Some(l)) => l,
     };
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        lyrics_view::version_pills(ui, prefs, &st.alts, out);
-        lyrics_view::size_controls(ui, prefs.zoom, out);
-    });
+    lyrics_view::toolbar(ui, &Tools { prefs, alts: &st.alts, lyrics: Some(lyrics), offset_ms, style: false }, out);
     ui.add_space(4.0);
-    if lyrics.synced {
-        // v1.6: ajuste fino da sincronia (lembrado por faixa).
-        super::now_playing::sync_controls(ui, offset_ms, out);
-        ui.add_space(4.0);
-    }
-    if lyrics.synced && !st.follow.on && ui.button(super::now_playing::FOLLOW).clicked() {
-        st.follow.resume();
-    }
     let version = |on: bool, list: &Load<Vec<String>>| list.ready().filter(|_| on).cloned().unwrap_or_default();
     let (roman, trans) = (version(prefs.romaji, &st.alts.roman), version(prefs.translate, &st.alts.trans));
     let area = egui::ScrollArea::vertical().id_salt(("lyrics", st.video_id.as_deref().unwrap_or(""))).auto_shrink([false, false]);
@@ -305,8 +298,10 @@ fn lyrics_tab(ui: &mut Ui, st: &mut PanelState, view: &PlayerView, position: Dur
             position,
             offset_ms,
             size: theme::step(if lyrics.synced { 18.0 } else { 15.0 }, prefs.zoom),
-            backdrop: theme::sidebar(),
+            backdrop: Backdrop::flat(theme::sidebar()),
         };
+        // Respiro: o primeiro verso não nasce dentro do esmaecimento da borda.
+        ui.add_space(if lyrics.synced { 40.0 } else { 24.0 });
         lyrics_view::verses(ui, &mut st.follow, &verses, out);
         ui.add_space(4.0);
         if !lyrics.source.is_empty() {
@@ -317,6 +312,9 @@ fn lyrics_tab(ui: &mut Ui, st: &mut PanelState, view: &PlayerView, position: Dur
     let scrolled = ui.input(|i| i.smooth_scroll_delta.y != 0.0);
     if lyrics.synced && scrolled && ui.rect_contains_pointer(out_area.inner_rect) {
         st.follow.on = false;
+    }
+    if lyrics.synced && !st.follow.on {
+        lyrics_view::follow_button(ui, out_area.inner_rect, &mut st.follow);
     }
 }
 

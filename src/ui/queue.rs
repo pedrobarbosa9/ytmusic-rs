@@ -13,11 +13,17 @@
 //! topo ("Mostrar N faixas anteriores", fechado por padrão), para voltar a uma
 //! faixa recém-tocada sem sair da tela; cada linha mostra a avaliação (polegar
 //! cheio = Gostei, 👎 apagado = Não gostei) quando ela é conhecida.
+//!
+//! v2.1.3: no painel lateral, Música | Vídeo sobre a capa (ou o vídeo, menor que o da tela
+//! Tocando agora); a capa encolhe, e em janela baixa vira uma miniatura ao lado do título,
+//! para a fila ter sempre espaço. Salvar, Exportar e "faixas anteriores" são medidos antes
+//! de desenhados ([`actions_row`]): não se sobrepõem em largura nenhuma.
 
 use eframe::egui::{self, pos2, vec2, CursorIcon, Rect, Sense, Ui};
 
 use super::actions::Action;
 use super::likes::{self, RowLikes};
+use super::now_playing::{self, VideoView};
 use super::song_request::{self, Summary};
 use super::theme;
 use super::thumbs::ThumbCache;
@@ -27,7 +33,13 @@ use crate::models::{fmt_duration, LikeStatus, RequestSource, Track};
 
 const ROW_H: f32 = 56.0;
 /// Título + artista + espaços abaixo da capa.
-const HEADER_TEXT_H: f32 = 62.0;
+const HEADER_TEXT_H: f32 = 60.0;
+/// Reprodução automática + linha de ações + espaços.
+const CONTROLS_H: f32 = 72.0;
+/// v2.1.3: capa do painel: maior lado, menor lado (abaixo dele vira miniatura) e miniatura.
+const COVER_MAX: f32 = 208.0;
+const COVER_MIN: f32 = 128.0;
+const COVER_SMALL: f32 = 56.0;
 
 /// Estado de arraste da fila (vive no painel entre frames).
 #[derive(Default)]
@@ -42,6 +54,10 @@ pub struct QueueUi {
     pub show_previous: bool,
     /// v2.1.2: dentro da tela Tocando agora a capa e o título já estão ao lado.
     pub embedded: bool,
+    /// v2.1.3: modo vídeo da faixa atual (o app atualiza a cada frame).
+    pub video: VideoView,
+    /// Altura da área do vídeo do painel em pixels físicos (qualidade Auto).
+    pub video_px: u32,
 }
 
 /// Avaliações das linhas da fila (v1.5): a da sessão ([`likes::Likes`]) vence a
@@ -83,9 +99,15 @@ pub fn previous_rows(view: &PlayerView) -> Vec<usize> {
 
 pub const AUTOPLAY: &str = "Reprodução automática";
 
-pub const SAVE_QUEUE: &str = "💾  Salvar fila como playlist";
-/// v2.0: link "Exportar" ao lado do "Salvar fila".
-pub const EXPORT_QUEUE: &str = "Exportar…";
+/// Texto curto das faixas anteriores (v2.1.3), quando o completo não cabe na linha.
+fn previous_short(n: usize, open: bool) -> String {
+    if open { "Ocultar".to_owned() } else { format!("⏮ {n}") }
+}
+
+/// Nome acessível; na tela, só "Salvar fila".
+pub const SAVE_QUEUE: &str = "Salvar fila como playlist";
+/// v2.0: "Exportar" ao lado do "Salvar fila".
+pub const EXPORT_QUEUE: &str = "Exportar a fila para um arquivo";
 /// v1.6: abre arquivos de áudio do PC (também Ctrl+O, a paleta e arrastar).
 pub const OPEN_FILES: &str = "📂  Abrir arquivos do PC…";
 
@@ -137,27 +159,7 @@ pub fn show(
         song_request::queue_card(ui, nb, out);
     }
     if let Some(cur) = view.current().filter(|_| !st.embedded) {
-        // Única imagem carregada em alta resolução: a da faixa atual. A capa
-        // encolhe com a altura da janela para sempre sobrar espaço para ~4
-        // linhas da fila (em 720p/560 px a capa de 260 px escondia a lista).
-        let reserve = HEADER_TEXT_H + if view.chips.is_empty() { 0.0 } else { 46.0 } + 4.0 * ROW_H;
-        let side = ui.available_width().min(260.0).min(ui.available_height() - reserve);
-        if side >= 96.0 {
-            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), side), Sense::hover());
-            let img = Rect::from_center_size(rect.center(), vec2(side, side));
-            thumb(ui, thumbs, cur.thumbnail.as_deref(), img, 8);
-            ui.add_space(8.0);
-        }
-        // Uma linha cada (reticências): título longo não empurra a fila para baixo.
-        ui.add(egui::Label::new(egui::RichText::new(&cur.title).font(theme::font_bold(18.0))).truncate());
-        let sub = if cur.is_local() {
-            format!("{}  •  arquivo do PC", subtitle(cur))
-        } else if view.local {
-            format!("{}  •  ⬇ offline", subtitle(cur))
-        } else {
-            subtitle(cur)
-        };
-        ui.add(egui::Label::new(egui::RichText::new(sub).color(theme::text_dim())).truncate());
+        now_playing_header(ui, view, cur, st, thumbs, out);
         ui.add_space(10.0);
     }
 
@@ -187,28 +189,7 @@ pub fn show(
         return;
     }
     let previous = previous_rows(view);
-    ui.horizontal(|ui| {
-        let save = egui::Button::new(egui::RichText::new(SAVE_QUEUE).font(theme::font(12.0)).color(theme::text_dim())).frame(false);
-        if ui.add(save).on_hover_text("Cria uma playlist na sua conta com as músicas da fila (sem repetidas)").on_hover_cursor(CursorIcon::PointingHand).clicked() {
-            out.push(Action::SaveQueueAsPlaylist);
-        }
-        // v2.0: a fila também vai para um arquivo (M3U8/CSV/TXT), sem conta.
-        let export = egui::Button::new(egui::RichText::new(EXPORT_QUEUE).font(theme::font(12.0)).color(theme::text_dim())).frame(false);
-        if ui.add(export).on_hover_text("Salva a fila num arquivo M3U8, CSV ou TXT").on_hover_cursor(CursorIcon::PointingHand).clicked() {
-            out.push(Action::ExportQueue);
-        }
-        if !previous.is_empty() {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let text = previous_label(previous.len(), st.show_previous);
-                let b = egui::Button::new(egui::RichText::new(text).font(theme::font(12.0)).color(theme::text_dim())).frame(false);
-                if ui.add(b).on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                    st.show_previous = !st.show_previous;
-                    // Abrindo: a atual continua à vista, com as anteriores logo acima.
-                    st.scroll_to_current = true;
-                }
-            });
-        }
-    });
+    actions_row(ui, previous.len(), st, out);
     ui.add_space(4.0);
     let rows: Vec<usize> = if st.show_previous { previous.iter().chain(&upcoming).copied().collect() } else { upcoming };
 
@@ -217,7 +198,8 @@ pub fn show(
     let mut area = egui::ScrollArea::vertical().id_salt("queue").auto_shrink([false, false]);
     if std::mem::take(&mut st.scroll_to_current) {
         if let Some(i) = q.index.and_then(|i| rows.iter().position(|&r| r == i)) {
-            area = area.vertical_scroll_offset((i as f32 * (ROW_H + ui.spacing().item_spacing.y) - 2.0 * ROW_H).max(0.0));
+            // Duas linhas inteiras acima dela (v2.1.3: sem cortar a primeira).
+            area = area.vertical_scroll_offset((i as f32 - 2.0).max(0.0) * (ROW_H + ui.spacing().item_spacing.y));
         }
     }
     area.show_rows(ui, ROW_H, rows.len(), |ui, range| {
@@ -325,8 +307,111 @@ pub fn show(
     }
 }
 
+/// v2.1.3: topo do painel: Música | Vídeo, a capa (ou o vídeo) e o título.
+fn now_playing_header(ui: &mut Ui, view: &PlayerView, cur: &Track, st: &mut QueueUi, thumbs: &mut ThumbCache, out: &mut Vec<Action>) {
+    let width = ui.available_width();
+    if st.video.switch() {
+        let (row, _) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
+        now_playing::media_switch(ui, Rect::from_center_size(row.center(), vec2(156.0, 28.0)), &st.video, out);
+        ui.add_space(6.0);
+    }
+    let sub = if cur.is_local() {
+        format!("{}  •  arquivo do PC", subtitle(cur))
+    } else if view.local {
+        format!("{}  •  ⬇ offline", subtitle(cur))
+    } else {
+        subtitle(cur)
+    };
+    // Uma linha cada (reticências): título longo não empurra a fila para baixo.
+    let title = |ui: &mut Ui, size: f32| {
+        ui.add(egui::Label::new(egui::RichText::new(&cur.title).font(theme::font_bold(size))).truncate());
+        ui.add(egui::Label::new(egui::RichText::new(&sub).font(theme::font(13.0)).color(theme::text_dim())).truncate());
+    };
+    let room = ui.available_height() - CONTROLS_H - if view.chips.is_empty() { 0.0 } else { 40.0 };
+    if st.video.area() {
+        // O vídeo deixa ao menos 3 linhas da fila à vista; em janela baixa, sem o título (a
+        // barra do player, logo abaixo, já o mostra).
+        let aspect = st.video.frame.map_or(16.0 / 9.0, |(_, s)| (s.x / s.y.max(1.0)).clamp(0.5, 3.0));
+        let text = room - HEADER_TEXT_H - 3.0 * ROW_H >= COVER_MIN;
+        let h = (room - 3.0 * ROW_H - if text { HEADER_TEXT_H } else { 0.0 }).max(COVER_MIN).min(width / aspect);
+        let (area, _) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
+        let r = Rect::from_center_size(area.center(), vec2(h * aspect, h));
+        st.video_px = (h * ui.ctx().pixels_per_point()).round() as u32;
+        now_playing::video_box(ui, &st.video, r, thumbs, cur.thumbnail.as_deref(), Action::NowPlaying(Some(true)), out);
+        if text {
+            ui.add_space(8.0);
+            title(ui, 18.0);
+        }
+        return;
+    }
+    // Única imagem carregada em alta resolução: a da faixa atual. Com folga para 5 linhas
+    // da fila ela fica grande; senão, pequena ao lado do título.
+    let side = width.min(COVER_MAX).min(room - HEADER_TEXT_H - 5.0 * ROW_H);
+    if side >= COVER_MIN {
+        let (rect, _) = ui.allocate_exact_size(vec2(width, side), Sense::hover());
+        thumb(ui, thumbs, cur.thumbnail.as_deref(), Rect::from_center_size(rect.center(), vec2(side, side)), 8);
+        ui.add_space(8.0);
+        title(ui, 18.0);
+    } else {
+        let (rect, _) = ui.allocate_exact_size(vec2(width, COVER_SMALL), Sense::hover());
+        thumb(ui, thumbs, cur.thumbnail.as_deref(), Rect::from_min_size(rect.min, vec2(COVER_SMALL, COVER_SMALL)), 6);
+        let text = Rect::from_min_max(pos2(rect.left() + COVER_SMALL + 12.0, rect.top() + 6.0), rect.max);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(text), |ui| title(ui, 15.0));
+    }
+}
+
+/// v2.1.3: `Salvar fila`, `Exportar` e as faixas anteriores. As larguras são medidas antes:
+/// o texto das anteriores encurta e, se ainda assim não couber, desce para a linha de baixo.
+fn actions_row(ui: &mut Ui, previous: usize, st: &mut QueueUi, out: &mut Vec<Action>) {
+    const GAP: f32 = 6.0;
+    const PAD: f32 = 20.0;
+    let font = theme::font(13.0);
+    let need = |ui: &Ui, text: &str| ui.painter().layout_no_wrap(text.to_owned(), font.clone(), theme::text()).size().x + PAD;
+    let chip = |ui: &mut Ui, text: &str, name: &str, hint: &str| {
+        let b = egui::Button::new(egui::RichText::new(text).font(font.clone())).fill(theme::surface()).corner_radius(14).min_size(vec2(0.0, 28.0));
+        let r = ui.add(b);
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+        r.on_hover_text(hint).on_hover_cursor(CursorIcon::PointingHand).clicked()
+    };
+    let (save, export) = ("Salvar fila", "Exportar…");
+    let left = need(ui, save) + GAP + need(ui, export);
+    let full = previous_label(previous, st.show_previous);
+    let short = previous_short(previous, st.show_previous);
+    let room = ui.available_width() - left - 2.0 * GAP;
+    let (text, inline) = match () {
+        _ if need(ui, &full) <= room => (&full, true),
+        _ if need(ui, &short) <= room => (&short, true),
+        _ => (&full, false),
+    };
+    let mut toggle = false;
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding.x = PAD / 2.0;
+        ui.spacing_mut().item_spacing = vec2(GAP, GAP);
+        ui.horizontal(|ui| {
+            if chip(ui, save, SAVE_QUEUE, "Cria uma playlist na sua conta com as músicas da fila (sem repetidas)") {
+                out.push(Action::SaveQueueAsPlaylist);
+            }
+            // v2.0: a fila também vai para um arquivo (M3U8/CSV/TXT), sem conta.
+            if chip(ui, export, EXPORT_QUEUE, "Salva a fila num arquivo M3U8, CSV ou TXT") {
+                out.push(Action::ExportQueue);
+            }
+            if previous > 0 && inline {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| toggle = chip(ui, text, &full, "O que já tocou, para voltar a uma faixa"));
+            }
+        });
+        if previous > 0 && !inline {
+            toggle = chip(ui, text, &full, "O que já tocou, para voltar a uma faixa");
+        }
+    });
+    if toggle {
+        st.show_previous = !st.show_previous;
+        // Abrindo: a atual continua à vista, com as anteriores logo acima.
+        st.scroll_to_current = true;
+    }
+}
+
 fn chips(ui: &mut Ui, view: &PlayerView, out: &mut Vec<Action>) {
-    egui::ScrollArea::horizontal().id_salt("queue-chips").auto_shrink([false, true]).show(ui, |ui| {
+    let shown = egui::ScrollArea::horizontal().id_salt("queue-chips").auto_shrink([false, true]).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             for (i, c) in view.chips.iter().enumerate() {
@@ -342,4 +427,5 @@ fn chips(ui: &mut Ui, view: &PlayerView, out: &mut Vec<Action>) {
             }
         });
     });
+    super::widgets::fade_ends(ui, shown.inner_rect, shown.state.clamped_offset().x, shown.content_size.x - shown.inner_rect.width());
 }

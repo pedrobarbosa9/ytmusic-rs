@@ -82,14 +82,18 @@ novidades de cada versão estão nas [Releases](https://github.com/pedrobarbosa9
   | Estilo | Como é |
   |---|---|
   | Classic | Só o verso atual em destaque, sem enfeites |
-  | Apple Music | À esquerda: o verso atual cresce e os distantes somem aos poucos |
-  | Lyric Glow | Um halo de luz em volta do que está sendo cantado |
-  | Burn | O verso queima em degradê e vira brasa depois de cantado |
-  | Opacity Karaoke | O que já foi cantado fica aceso; o que falta, quase transparente |
-  | Spotlight | Palco escuro, com um foco de luz no verso atual |
+  | Apple Music | À esquerda: o verso atual cresce e os distantes recuam aos poucos |
+  | Lyric Glow | Um halo de luz no verso atual; os já cantados se apagam |
+  | Burn | O verso queima conforme é cantado e vira brasa |
+  | Opacity Karaoke | O verso se acende conforme é cantado; o que falta fica recuado |
+  | Spotlight | Foco no verso atual, maior e nítido; o resto recua com a distância |
 
-  Quando a fonte traz o tempo de cada palavra, o destaque acompanha a palavra; sem ele, o
-  verso inteiro. No tema Alto Contraste nenhum verso perde opacidade.
+  Quando a fonte traz o tempo de cada palavra, o destaque acompanha a palavra. Sem ele,
+  *Burn* e *Opacity Karaoke* estimam o canto ao longo da linha e os outros destacam o verso
+  inteiro. Nenhum verso fica abaixo do contraste legível, com qualquer capa ou tema; no Alto
+  Contraste nenhum perde opacidade.
+- O botão **Aa ⏱** reúne o tamanho da letra (A− / A+) e a sincronia (−0,5 s / +0,5 s), que
+  fica guardada para cada música.
 - **Romanização** feita no próprio PC, sem enviar nada: o japonês usa um dicionário
   embutido (1,6 MB); coreano, kana, cirílico e grego, regras próprias; o chinês (pinyin)
   e outros, o componente ICU do Windows. Tailandês, árabe e hebraico ficam sem, porque
@@ -101,9 +105,12 @@ novidades de cada versão estão nas [Releases](https://github.com/pedrobarbosa9
 
 ### Música ou vídeo
 
-- Na tela Tocando agora, **Música | Vídeo** aparece sobre a capa nas faixas com clipe. O som
+- **Música | Vídeo** aparece sobre a capa na tela Tocando agora e no painel lateral (☰). O som
   continua o mesmo do app (equalizador, velocidade, crossfade); a imagem segue o relógio dele.
   Sem clipe que abra, a capa volta sozinha.
+- **Vídeo** apagado quer dizer que a faixa não tem um: é um arquivo do PC ou o YouTube não
+  informou o clipe dela. Para as músicas (as que não são vídeos), ele só informa com a **conta
+  conectada**, e nem toda música tem. A dica do botão diz qual é o caso.
 - Em **Música** nada de vídeo é baixado, decodificado nem alocado. Para o seletor nem aparecer,
   desligue **Permitir vídeo** em **Configurações › Reprodução & Offline**; ali também se escolhe
   a qualidade máxima (480p, 720p, 1080p ou Auto).

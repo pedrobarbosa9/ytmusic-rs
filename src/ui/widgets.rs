@@ -5,6 +5,7 @@ use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Pos2, 
 
 use super::actions::Action;
 use super::likes::{self, RowLikes};
+use super::lyrics_view::Backdrop;
 use super::theme;
 use super::thumbs::{Shape, ThumbCache};
 use super::actions::CollectionOp;
@@ -722,8 +723,13 @@ pub fn chips_row(ui: &mut Ui, chips: &[Chip], selected: Option<&str>) -> Option<
     clicked
 }
 
+/// Seção sem título (os atalhos de Explorar): sem o espaço do cabeçalho (v2.1.3).
+fn header_height(sec: &Section) -> f32 {
+    if sec.title.is_empty() && sec.strapline.is_none() && sec.more.is_none() { 0.0 } else { HEADER_H }
+}
+
 pub fn section_height(sec: &Section, width: f32) -> f32 {
-    HEADER_H
+    header_height(sec)
         + match sec.layout {
             SectionLayout::Carousel => CARD + CARD_TEXT_H + 12.0,
             SectionLayout::List => ROWS_PER_COLUMN.min(sec.items.len()) as f32 * ROW_H + 12.0,
@@ -774,6 +780,9 @@ pub fn sections(
 }
 
 fn section_header(ui: &mut Ui, sec: &Section, out: &mut Vec<Action>) {
+    if header_height(sec) == 0.0 {
+        return;
+    }
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H), Sense::hover());
     let mut y = rect.top() + 4.0;
     if let Some(strap) = &sec.strapline {
@@ -782,7 +791,7 @@ fn section_header(ui: &mut Ui, sec: &Section, out: &mut Vec<Action>) {
     } else {
         y += 10.0;
     }
-    let title_w = rect.width() - 110.0;
+    let title_w = rect.width() - if sec.more.is_some() { 110.0 } else { 0.0 };
     text_line(ui, pos2(rect.left(), y), &sec.title, theme::font_bold(24.0), theme::text(), title_w);
     if let Some(more) = &sec.more {
         let btn_rect = Rect::from_min_size(pos2(rect.right() - 100.0, y), vec2(92.0, 30.0));
@@ -802,19 +811,148 @@ fn carousel(
     rows: RowLikes<'_>,
     out: &mut Vec<Action>,
 ) {
-    egui::ScrollArea::horizontal()
-        .id_salt(("carousel", salt))
-        .auto_shrink([false, true])
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 16.0;
-                for item in &sec.items {
-                    card(ui, item, thumbs, playing, rows, out);
-                }
-            });
-            ui.add_space(12.0);
+    rail(ui, ("carousel", salt), &sec.title, CARD, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 16.0;
+            for item in &sec.items {
+                card(ui, item, thumbs, playing, rows, out);
+            }
         });
+    });
+}
+
+/// v2.1.3: cor atrás dos carrosséis fora do fundo da página (painel, Tocando agora).
+fn backdrop_key() -> egui::Id {
+    egui::Id::unique("ytm-rail-backdrop")
+}
+
+/// Desenha `add` com `b` como o fundo em que os carrosséis somem nas pontas.
+pub fn with_backdrop<R>(ui: &mut Ui, b: Backdrop, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.ctx().data_mut(|d| d.insert_temp(backdrop_key(), b));
+    let r = add(ui);
+    ui.ctx().data_mut(|d| d.remove_temp::<Backdrop>(backdrop_key()));
+    r
+}
+
+pub const RAIL_NEXT: &str = "Avançar em";
+pub const RAIL_PREV: &str = "Voltar em";
+
+/// v2.1.3: as pontas de uma área rolada na horizontal somem aos poucos no fundo onde há mais
+/// conteúdo (`at` = quanto já rolou, de `max`).
+pub fn fade_ends(ui: &Ui, area: Rect, at: f32, max: f32) {
+    const FADE: f32 = 56.0;
+    let backdrop = ui.ctx().data(|d| d.get_temp::<Backdrop>(backdrop_key())).unwrap_or_else(|| Backdrop::flat(theme::bg()));
+    for (more, solid, dir) in [(at, area.left(), 1.0), (max - at, area.right(), -1.0)] {
+        if more < 2.0 {
+            continue;
+        }
+        // Cresce nos primeiros pontos: a ponta não aparece de repente ao rolar.
+        let width = FADE.min(area.width() * 0.2) * (more / FADE).min(1.0);
+        fade_mesh(ui, area, |t, s| pos2(solid + dir * width * t, egui::lerp(area.y_range(), s)), &backdrop);
+    }
+}
+
+/// v2.1.3: idem, no pé de uma lista rolada na vertical sobre a cor `c`.
+pub fn fade_bottom(ui: &Ui, area: Rect, height: f32, c: Color32) {
+    fade_mesh(ui, area, |t, s| pos2(egui::lerp(area.x_range(), s), area.bottom() - height * t), &Backdrop::flat(c));
+}
+
+/// `at(t, s)`: `t` 0 = borda (cor cheia) → 1 = transparente; `s` corre ao longo da borda.
+fn fade_mesh(ui: &Ui, area: Rect, at: impl Fn(f32, f32) -> Pos2, backdrop: &Backdrop) {
+    const STEPS: u32 = 6;
+    let mut m = egui::Mesh::default();
+    for k in 0..=STEPS {
+        // Três paradas: a cor cheia só na ponta, sem uma faixa visível.
+        for (t, a) in [(0.0, 1.0), (0.45, 0.62), (1.0, 0.0)] {
+            let p = at(t, k as f32 / STEPS as f32);
+            m.colored_vertex(p, backdrop.at(p.y).gamma_multiply(a));
+        }
+    }
+    for k in 0..STEPS {
+        for i in 0..2 {
+            let a = k * 3 + i;
+            m.add_triangle(a, a + 1, a + 3);
+            m.add_triangle(a + 1, a + 4, a + 3);
+        }
+    }
+    ui.painter().with_clip_rect(area.intersect(ui.clip_rect())).add(egui::Shape::mesh(m));
+}
+
+/// v2.1.3: faixa rolável na horizontal. Onde há mais conteúdo, a ponta some aos poucos no
+/// fundo (antes, o card era cortado a seco) e, com o mouse em cima, aparece uma seta que
+/// anda quase uma tela. `cover_h`: altura das capas, onde a seta é centralizada.
+fn rail(ui: &mut Ui, salt: impl std::hash::Hash + std::fmt::Debug, title: &str, cover_h: f32, add: impl FnOnce(&mut Ui)) {
+    let id = ui.scope_id().with(("rail", &salt));
+    // Seta clicada: (alvo, onde está). Anda suave até lá; a rolagem à mão no meio manda.
+    let going = ui.ctx().data(|d| d.get_temp::<(f32, f32)>(id)).filter(|_| ui.input(|i| i.smooth_scroll_delta == egui::Vec2::ZERO));
+    let step = going.map(|(to, at)| {
+        let dt = ui.input(|i| i.stable_dt).min(0.1);
+        let x = at + (to - at) * (1.0 - (-14.0 * dt).exp());
+        if (to - x).abs() < 1.0 { to } else { x }
+    });
+    let shown = ui
+        .scope(|ui| {
+            // O esmaecimento do egui (fino e só na cor do painel) sai: o daqui o substitui.
+            ui.spacing_mut().scroll.fade.strength = 0.0;
+            let mut area = egui::ScrollArea::horizontal()
+                .id_salt(salt)
+                .auto_shrink([false, true])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded);
+            if let Some(x) = step {
+                area = area.horizontal_scroll_offset(x);
+            }
+            area.show(ui, |ui| {
+                add(ui);
+                ui.add_space(12.0);
+            })
+        })
+        .inner;
+    let area = shown.inner_rect;
+    let max = shown.content_size.x - area.width();
+    if max < 2.0 || !ui.is_rect_visible(area) {
+        return;
+    }
+    let at = shown.state.clamped_offset().x;
+    fade_ends(ui, area, at, max);
+    let target = going.map(|g| g.0);
+    let mut want = None;
+    let hovering = ui.rect_contains_pointer(area);
+    for next in [false, true] {
+        let more = if next { max - at } else { at };
+        if more < 2.0 {
+            continue;
+        }
+        let p = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
+        let c = pos2(if next { area.right() - 24.0 } else { area.left() + 24.0 }, area.top() + cover_h / 2.0);
+        let name = format!("{} {title}", if next { RAIL_NEXT } else { RAIL_PREV });
+        let r = ui.interact(Rect::from_center_size(c, vec2(36.0, 36.0)), id.with(next), Sense::click());
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+        if hovering || r.has_focus() {
+            p.circle_filled(c, 18.0, if r.hovered() { theme::hover() } else { theme::surface() });
+            p.circle_stroke(c, 18.0, egui::Stroke::new(1.0_f32, theme::separator()));
+            let dx = if next { 3.0 } else { -3.0 };
+            let s = egui::Stroke::new(2.0_f32, theme::text());
+            p.line_segment([pos2(c.x - dx, c.y - 6.0), pos2(c.x + dx, c.y)], s);
+            p.line_segment([pos2(c.x + dx, c.y), pos2(c.x - dx, c.y + 6.0)], s);
+            focus_ring(ui, &r, c, 18.0);
+        }
+        if hover_cursor(r).clicked() {
+            let page = (area.width() * 0.85).max(120.0);
+            want = Some((target.unwrap_or(at) + if next { page } else { -page }).clamp(0.0, max));
+        }
+    }
+    let moving = want.or(target.filter(|t| (t - at).abs() >= 1.0));
+    ui.ctx().data_mut(|d| match moving {
+        Some(t) => {
+            d.insert_temp(id, (t, at));
+        }
+        None => {
+            d.remove::<(f32, f32)>(id);
+        }
+    });
+    if moving.is_some() {
+        ui.ctx().request_repaint();
+    }
 }
 
 fn list_grid(
@@ -826,24 +964,20 @@ fn list_grid(
     rows: RowLikes<'_>,
     out: &mut Vec<Action>,
 ) {
-    egui::ScrollArea::horizontal()
-        .id_salt(("grid", salt))
-        .auto_shrink([false, true])
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-        .show(ui, |ui| {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 24.0;
-                for column in sec.items.chunks(ROWS_PER_COLUMN) {
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        for item in column {
-                            list_row(ui, item, thumbs, playing, ROW_W, rows, out);
-                        }
-                    });
-                }
-            });
-            ui.add_space(12.0);
+    let height = ROWS_PER_COLUMN.min(sec.items.len()) as f32 * ROW_H;
+    rail(ui, ("grid", salt), &sec.title, height, |ui| {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 24.0;
+            for column in sec.items.chunks(ROWS_PER_COLUMN) {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for item in column {
+                        list_row(ui, item, thumbs, playing, ROW_W, rows, out);
+                    }
+                });
+            }
         });
+    });
 }
 
 fn grid(ui: &mut Ui, sec: &Section, thumbs: &mut ThumbCache, playing: Option<&str>, rows: RowLikes<'_>, out: &mut Vec<Action>) {
@@ -1038,13 +1172,45 @@ pub fn empty_state(ui: &mut Ui, icon: &str, title: &str, hint: &str, button: Opt
 /// preenchimento pelo `corner_radius` dos widgets inativos (18 px aqui, para os
 /// botões-pílula): a barra vermelha passava da bolinha. Dentro do escopo o raio
 /// vira o da trilha (≤ raio da bolinha), então a ponta arredondada fica sob ela.
+///
+/// v2.1.3: bolinha redonda e cheia na cor do texto. O padrão do egui 0.37 é um retângulo em
+/// pé, na mesma cor da trilha, que sumia no fundo da barra: sobrava um anel achatado. Trilha
+/// e bolinha dividem o `bg_fill`, então o disco é o contorno, grosso até cobrir o centro.
 pub fn slider(ui: &mut Ui, s: egui::Slider<'_>) -> Response {
     ui.scope(|ui| {
-        let r = (ui.spacing().slider_rail_height / 2.0).round().clamp(0.0, 255.0) as u8;
-        ui.visuals_mut().widgets.inactive.corner_radius = egui::CornerRadius::same(r);
-        ui.add(s)
+        ui.spacing_mut().slider_rail_height = 4.0;
+        let thick = ui.text_style_height(&egui::TextStyle::Body).max(ui.spacing().interact_size.y);
+        let (knob, rail) = (theme::text(), theme::text().gamma_multiply(0.22));
+        let w = &mut ui.visuals_mut().widgets;
+        w.inactive.corner_radius = egui::CornerRadius::same(2);
+        w.inactive.bg_fill = rail;
+        for (v, r) in [(&mut w.inactive, KNOB_R), (&mut w.hovered, KNOB_R + 1.0), (&mut w.active, KNOB_R + 1.0)] {
+            // O egui traça o contorno por fora do raio: raio quase zero, contorno = a bolinha.
+            v.fg_stroke = egui::Stroke::new(r - 0.2, knob);
+            v.expansion = 0.2 - thick / 2.5;
+        }
+        ui.add(s.handle_shape(egui::style::HandleShape::Circle))
     })
     .inner
+}
+
+/// Raio da bolinha dos sliders.
+const KNOB_R: f32 = 7.0;
+
+/// v2.1.3: botão do mini-player: uma janela com outra menor no canto, desenhada à mão. O
+/// glifo "🗕" (minimizar) era só um traço grosso, sem dizer o que fazia.
+pub fn mini_button(ui: &mut Ui) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Mini-player"));
+    if resp.hovered() {
+        ui.painter().circle_filled(rect.center(), 17.0, theme::icon_hover());
+    }
+    let window = Rect::from_center_size(rect.center(), vec2(18.0, 14.0));
+    ui.painter().rect_stroke(window, 3, egui::Stroke::new(1.6_f32, theme::text()), egui::StrokeKind::Middle);
+    let small = Rect::from_min_max(window.center() + vec2(0.5, 0.5), window.max - vec2(2.2, 2.2));
+    ui.painter().rect_filled(small, 1, theme::text());
+    focus_ring(ui, &resp, rect.center(), 17.0);
+    hover_cursor(resp)
 }
 
 /// Interruptor (pílula com bolinha) com nome acessível de caixa de seleção.
