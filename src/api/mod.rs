@@ -3,6 +3,7 @@ pub mod import;
 pub mod innertube;
 pub mod lrclib;
 pub mod lyrics;
+pub mod lyrics_alt;
 pub mod retry;
 
 use std::time::Duration;

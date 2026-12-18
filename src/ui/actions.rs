@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use crate::audio::controller::SleepTimer;
-use crate::models::{BrowseTarget, LibrarySort, LibraryTab, LikeStatus, MediaItem, PlayTarget, StatsPeriod, Track};
+use crate::models::{BrowseTarget, LibrarySort, LibraryTab, LikeStatus, LyricsStyle, MediaItem, PlayTarget, StatsPeriod, Track};
 use crate::ui::router::Route;
 
 /// v1.6: controles do player disparados pela paleta de comandos (Ctrl+K).
@@ -187,6 +187,18 @@ pub enum Action {
     ExportQueue,
     /// Liga/desliga "Preservar o tom ao mudar a velocidade" (salvo).
     TogglePreservePitch,
+    // ---- v2.1.0 ----
+    /// Romanização e tradução sob cada verso (salvas).
+    LyricsRomaji(bool),
+    LyricsTranslation(bool),
+    /// Estilo da letra (salvo).
+    LyricsStyle(LyricsStyle),
+    /// Letra maior (+1) ou menor (−1), um degrau da escala de fontes (salvo).
+    LyricsZoom(i8),
+    /// Tocando agora: mostra o vídeo da faixa no lugar da capa, ou volta à capa.
+    ShowVideo(bool),
+    /// Vídeo em tela cheia: `None` alterna.
+    VideoFull(Option<bool>),
 }
 
 impl Action {

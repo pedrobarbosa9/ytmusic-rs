@@ -13,6 +13,7 @@ use super::actions::{Action, CollectionOp, PlayerControl};
 use super::dialogs::{self, Dialog, DialogAction};
 use super::login::{self, LoginAction, LoginUi};
 use super::inspector;
+use super::lyrics_view;
 use super::now_playing::{self, NowPlayingUi};
 use super::palette::{self, PaletteUi};
 use super::pages;
@@ -28,6 +29,7 @@ use super::thumbs::ThumbCache;
 use super::widgets;
 use super::theme;
 use crate::api::innertube::InnerTube;
+use crate::api::lyrics_alt::{AltKind, AltProvider};
 use crate::audio::controller::{PlayerCmd, PlayerHandle, SleepTimer};
 use crate::audio::resolver::Resolver;
 use crate::audio::PlaybackState;
@@ -77,6 +79,8 @@ enum AppMsg {
     Mutation(anyhow::Result<Mutation>),
     WatchInfo { video_id: String, result: anyhow::Result<WatchInfo> },
     Lyrics { video_id: String, result: anyhow::Result<Option<Lyrics>> },
+    /// v2.1.0: romanização ou tradução da letra de `video_id` (`lang` = idioma pedido).
+    LyricsAlt { video_id: String, kind: AltKind, lang: String, result: anyhow::Result<Vec<String>> },
     Related { video_id: String, result: anyhow::Result<Related> },
     /// Todas as faixas de uma playlist/álbum para fixar offline.
     PinTracks { playlist_id: String, title: String, result: anyhow::Result<Vec<Track>> },
@@ -172,6 +176,8 @@ pub(crate) fn link_action(link: &crate::util::validate::MusicLink) -> Option<Act
 #[derive(Default)]
 pub struct StartOptions {
     pub soak_cycles: Option<u32>,
+    /// v2.1.0: `--soak N video`.
+    pub soak_video: bool,
     /// `--shots <pasta>`: auditoria visual (capturas da janela por script externo).
     pub shots_dir: Option<std::path::PathBuf>,
     /// v1.8.1: `--shots <pasta> foco` (roteiro curto: mini-player, Tocando agora, geometria).
@@ -200,7 +206,7 @@ pub const SHOTS_SETTINGS_SYSTEM: &str = "shots-settings-system";
 
 #[cfg(test)]
 #[path = "layout_tests.rs"]
-mod layout_tests;
+pub(super) mod layout_tests;
 
 #[cfg(test)]
 #[path = "v12_app_tests.rs"]
@@ -248,6 +254,20 @@ mod v200_tests;
 #[cfg(test)]
 #[path = "v201_app_tests.rs"]
 mod v201_app_tests;
+#[cfg(all(test, windows))]
+#[path = "v210_app_tests.rs"]
+mod v210_app_tests;
+
+/// v2.1.0: passo `Video(true)` do soak em andamento.
+struct SoakVideo {
+    /// 1º quadro na tela.
+    first: Option<Instant>,
+    /// Medição depois do aquecimento: (quando, CPU, quadros da janela).
+    warm: Option<(Instant, Duration, u64)>,
+    seeked: bool,
+    last: Option<egui::TextureId>,
+    seen: soak::VideoSeen,
+}
 
 pub struct YtmApp {
     rt: Option<tokio::runtime::Runtime>,
@@ -282,6 +302,8 @@ pub struct YtmApp {
     was_minimized: bool,
     soak: Option<Soak>,
     soak_seen: soak::Seen,
+    /// v2.1.0: observação do vídeo em andamento no `--soak N video`.
+    soak_video: Option<SoakVideo>,
     shots: Option<Shots>,
     /// `--shots`: faixa tocando até a posição alvo (depois pausa). (segundos, início)
     shots_park: Option<(u64, Instant)>,
@@ -353,6 +375,16 @@ pub struct YtmApp {
     pub(crate) update_state: dialogs::UpdateFlow,
     /// v1.6: tela imersiva Tocando agora (F).
     pub(crate) np: NowPlayingUi,
+    /// v2.1.0: modo vídeo (nada existe com ele desligado).
+    pub(crate) video: crate::video::Video,
+    /// v2.1.0: "Vídeo" escolhido na tela Tocando agora (vale nesta sessão).
+    pub(crate) show_video: bool,
+    /// v2.1.0: versão em vídeo aberta pelo seletor Áudio | Vídeo ("Áudio" volta à música).
+    video_from: Option<String>,
+    /// v2.1.0: mini-player pedido com o vídeo em tela cheia (abre no quadro seguinte).
+    mini_after_full: bool,
+    /// v2.1.0: serviço de tradução (criado no primeiro uso).
+    lyrics_alt: Option<Arc<AltProvider>>,
     /// v1.6: paleta de comandos (Ctrl+K).
     pub(crate) palette: PaletteUi,
     /// v1.6: o Windows está no modo claro (Registro; atualizado pela thread `ytm-os`).
@@ -422,6 +454,14 @@ impl YtmApp {
             Offline::new(store.clone(), paths::offline_dir(), api.clone(), resolver.clone(), handle.clone(), repaint.clone());
         let player =
             PlayerHandle::spawn(&handle, api.clone(), resolver.clone(), offline.clone(), settings.clone(), repaint.clone());
+        let video = {
+            let source = Arc::new(crate::video::Online { resolver: resolver.clone(), api: api.clone() });
+            // 1 ms em vez de "já": o egui responde a "já" com dois quadros (folga de layout),
+            // e o vídeo custaria o dobro de GPU.
+            let ctx = ctx.clone();
+            let repaint = Arc::new(move || window::request_repaint_after(&ctx, Duration::from_millis(1)));
+            crate::video::Video::new(handle.clone(), source, video_clock(player.clone()), repaint)
+        };
         let now_playing = Arc::new(AtomicBool::new(settings.now_playing_file));
         crate::ext::spawn_host(
             player.subscribe(),
@@ -535,7 +575,8 @@ impl YtmApp {
             last_error_seq: 0,
             window_title: String::new(),
             was_minimized: false,
-            soak: opts.soak_cycles.map(Soak::new),
+            soak: opts.soak_cycles.map(|n| Soak::new(n, opts.soak_video)),
+            soak_video: None,
             soak_seen: soak::Seen::default(),
             shots: opts.shots_dir.clone().map(|d| Shots::new(d, opts.shots_script)),
             shots_park: None,
@@ -581,6 +622,11 @@ impl YtmApp {
             update_staged: None,
             update_state: dialogs::UpdateFlow::Idle,
             np: NowPlayingUi::default(),
+            video,
+            show_video: false,
+            video_from: None,
+            mini_after_full: false,
+            lyrics_alt: None,
             palette: PaletteUi::default(),
             system_light,
             lyrics_offset: (None, 0),
@@ -1076,6 +1122,8 @@ impl YtmApp {
         tracing::info!("janela oculta na bandeja");
         self.save_geometry();
         self.thumbs.clear();
+        // v2.1.0: nem download, decodificação ou textura de vídeo.
+        self.video.hide_and_wait(Duration::from_millis(400));
         // v1.6: nada de PCM no anel do visualizador com a janela oculta.
         self.player.engine().set_visualizer(false);
         window::hide();
@@ -1088,6 +1136,13 @@ impl YtmApp {
 
     fn set_mini(&mut self, ctx: &egui::Context, on: bool) {
         if on == self.mini.is_some() {
+            return;
+        }
+        if on && self.np.full {
+            // A janela volta ao normal primeiro; o mini-player abre no quadro seguinte.
+            self.set_video_full(ctx, false);
+            self.mini_after_full = true;
+            ctx.request_repaint();
             return;
         }
         // v1.8.1: estado do Windows agora (o do egui chega um frame depois); sem
@@ -1518,6 +1573,20 @@ impl YtmApp {
                         };
                     }
                 }
+                AppMsg::LyricsAlt { video_id, kind, lang, result } => {
+                    if self.panel.video_id.as_deref() == Some(video_id.as_str()) {
+                        if let Err(e) = &result {
+                            // Silencioso: a letra segue sem a versão (a dica do botão explica).
+                            tracing::debug!("letra {kind:?}: {}", redact::error(e));
+                        }
+                        let load = result.map_or_else(|e| Load::Failed(redact::error(&e)), Load::Ready);
+                        match kind {
+                            AltKind::Romaji => self.panel.alts.roman = load,
+                            AltKind::Translation if self.panel.alts.lang == lang => self.panel.alts.trans = load,
+                            AltKind::Translation => {}
+                        }
+                    }
+                }
                 AppMsg::Related { video_id, result } => {
                     if self.panel.video_id.as_deref() == Some(video_id.as_str()) {
                         self.panel.related = match result {
@@ -1879,7 +1948,7 @@ impl YtmApp {
             // v2.0: arquivo do PC passa sempre pelo `cached` (o `.lrc` ao lado vence o cache).
             let hit = if track.local_path.is_some() { None } else { self.store.lyrics_get(&track.video_id) };
             if let Some(hit) = hit {
-                self.panel.lyrics = Load::Ready(hit);
+                self.panel.lyrics = Load::Ready(hit.map(crate::api::lyrics::fold_alternates));
             } else {
                 self.panel.lyrics = Load::Loading;
                 let lyrics_id = self.panel.info.ready().and_then(|i| i.lyrics_id.clone());
@@ -1891,12 +1960,100 @@ impl YtmApp {
                 });
             }
         }
+        self.load_lyrics_alts();
         if self.panel.wants_related() {
             self.panel.related = Load::Loading;
             let id = self.panel.info.ready().and_then(|i| i.related_id.clone()).unwrap_or_default();
             let api = self.api.clone();
             let video_id = self.panel.video_id.clone().unwrap_or_default();
             self.spawn(async move { AppMsg::Related { video_id, result: api.related(&id).await } });
+        }
+    }
+
+    /// v2.1.0: romanização e tradução, só com a letra à vista e o botão ligado.
+    fn load_lyrics_alts(&mut self) {
+        let want_roman = self.settings.lyrics_romaji && self.panel.alts.roman.is_idle();
+        let lang = &self.settings.lyrics_lang;
+        let want_trans = self.settings.lyrics_translate && (self.panel.alts.trans.is_idle() || self.panel.alts.lang != *lang);
+        if !(want_roman || want_trans) || !self.panel.lyrics_visible() {
+            return;
+        }
+        let (Some(Some(lyrics)), Some(video_id)) = (self.panel.lyrics.ready(), self.panel.video_id.clone()) else { return };
+        let (lyrics, lang, store) = (Arc::new(lyrics.clone()), lang.clone(), self.store.clone());
+        if want_roman {
+            self.panel.alts.roman = Load::Loading;
+            let (store, lyrics, video_id) = (store.clone(), lyrics.clone(), video_id.clone());
+            self.spawn(async move {
+                let result = AltProvider::romaji(&store, &video_id, &lyrics).await;
+                AppMsg::LyricsAlt { video_id, kind: AltKind::Romaji, lang: String::new(), result }
+            });
+        }
+        if want_trans {
+            self.panel.alts.lang = lang.clone();
+            let provider = match &self.lyrics_alt {
+                Some(p) => p.clone(),
+                None => match AltProvider::new() {
+                    Ok(p) => self.lyrics_alt.insert(Arc::new(p)).clone(),
+                    Err(e) => {
+                        self.panel.alts.trans = Load::Failed(redact::error(&e));
+                        return;
+                    }
+                },
+            };
+            self.panel.alts.trans = Load::Loading;
+            self.spawn(async move {
+                let result = provider.translation(&store, &video_id, &lyrics, &lang).await;
+                AppMsg::LyricsAlt { video_id, kind: AltKind::Translation, lang, result }
+            });
+        }
+    }
+
+    // ---- modo vídeo (v2.1.0) ------------------------------------------------------
+
+    /// Situação do vídeo para a tela Tocando agora neste quadro. É aqui que o trabalho
+    /// começa, dorme ou termina: fora da tela (ou com o recurso desligado) nada roda.
+    fn video_view(&mut self, ctx: &egui::Context, track: Option<&Track>) -> now_playing::VideoView {
+        let allowed = self.settings.video_enabled;
+        let Some(t) = track.filter(|t| allowed && !t.is_local() && (t.is_video || t.counterpart.is_some())) else {
+            self.video.stop();
+            return now_playing::VideoView::default();
+        };
+        let on = self.show_video && t.is_video;
+        // `is_hidden`: a janela pode ter ido para a bandeja no meio deste quadro.
+        let visible = self.np.open && self.mini.is_none() && !window::is_hidden() && !ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if !(on && visible) {
+            self.video.park(on.then_some(t.video_id.as_str()));
+            return now_playing::VideoView { available: true, on, ..Default::default() };
+        }
+        self.video.show(Some((&t.video_id, self.settings.video_quality.max_height(self.np.video_px))));
+        now_playing::VideoView { available: true, on, frame: self.video.texture(ctx, &t.video_id), phase: self.video.phase() }
+    }
+
+    /// Entra/sai da tela cheia do vídeo.
+    fn set_video_full(&mut self, ctx: &egui::Context, on: bool) {
+        if on != self.np.full {
+            if on {
+                // A geometria lembrada é a de antes da tela cheia.
+                self.save_geometry();
+            }
+            self.np.full = on;
+            window::set_fullscreen_flag(on);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+        }
+    }
+
+    /// Áudio | Vídeo da tela Tocando agora.
+    fn set_show_video(&mut self, on: bool) {
+        let Some(t) = self.player.view().current().cloned() else { return };
+        self.show_video = on && self.settings.video_enabled;
+        if self.show_video && !t.is_video {
+            if let Some(cp) = &t.counterpart {
+                // Música com clipe: o vídeo é outra versão, com o áudio dela.
+                self.video_from = Some(cp.track.video_id.clone());
+                self.player.send(PlayerCmd::SwitchCounterpart);
+            }
+        } else if !on && t.counterpart.is_some() && self.video_from.take().is_some_and(|id| id == t.video_id) {
+            self.player.send(PlayerCmd::SwitchCounterpart);
         }
     }
 
@@ -2659,6 +2816,29 @@ impl YtmApp {
                 self.store.set_lyrics_offset(&id, new);
                 self.lyrics_offset = (Some(id), new);
             }
+            Action::LyricsRomaji(on) => {
+                if on && matches!(self.panel.alts.roman, Load::Failed(_)) {
+                    self.panel.alts.roman = Load::Idle;
+                }
+                self.update_settings(|s| s.lyrics_romaji = on);
+            }
+            Action::LyricsTranslation(on) => {
+                if on && matches!(self.panel.alts.trans, Load::Failed(_)) {
+                    self.panel.alts.trans = Load::Idle;
+                }
+                self.update_settings(|s| s.lyrics_translate = on);
+            }
+            Action::LyricsStyle(style) => self.update_settings(|s| s.lyrics_style = style),
+            Action::LyricsZoom(step) => {
+                let max = crate::models::MAX_LYRICS_ZOOM;
+                self.update_settings(|s| s.lyrics_zoom = s.lyrics_zoom.saturating_add(step).clamp(-max, max));
+            }
+            Action::ShowVideo(on) => self.set_show_video(on),
+            Action::VideoFull(want) => {
+                let ctx = self.ctx.clone();
+                let can = self.np.open && self.show_video && self.settings.video_enabled && self.player.view().current().is_some_and(|t| t.is_video);
+                self.set_video_full(&ctx, can && want.unwrap_or(!self.np.full));
+            }
             Action::OpenLocalFiles => {
                 self.spawn(async {
                     let picked = tokio::task::spawn_blocking(|| {
@@ -3385,6 +3565,7 @@ impl YtmApp {
             .show(ctx, |ui| {
                 egui::Frame::new().fill(theme::toast()).corner_radius(6).inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
                     ui.horizontal(|ui| {
+                        ui.set_min_height(36.0);
                         ui.label(undo_label(offer.tracks));
                         ui.add_space(8.0);
                         if widgets::pill(ui, UNDO_BUTTON, true).on_hover_text("Ctrl+Z").clicked() {
@@ -3502,7 +3683,11 @@ impl YtmApp {
             actions.push(Action::NowPlaying(None));
         }
         if k.escape && self.np.open && self.dialog.is_none() {
-            actions.push(Action::NowPlaying(Some(false)));
+            // v2.1.0: em tela cheia, o 1º Esc só sai dela.
+            actions.push(if self.np.full { Action::VideoFull(Some(false)) } else { Action::NowPlaying(Some(false)) });
+        }
+        if k.full && self.np.open {
+            actions.push(Action::VideoFull(None));
         }
         if k.open_files && self.mini.is_none() {
             actions.push(Action::OpenLocalFiles);
@@ -3716,7 +3901,11 @@ impl YtmApp {
         }
         let st = self.nav.current();
         let page_ready = st.settled();
-        let lyrics_ready = !(self.panel.open && self.panel.tab == PanelTab::Lyrics) || self.panel.lyrics.ready().is_some();
+        let lyrics_ready = !(self.np.open || self.panel.open && self.panel.tab == PanelTab::Lyrics) || self.panel.lyrics.ready().is_some();
+        // v2.1.0: versões da letra e o quadro do vídeo também precisam ter chegado.
+        let alts = &self.panel.alts;
+        let versions = !(matches!(alts.roman, Load::Loading) || matches!(alts.trans, Load::Loading));
+        let lyrics_ready = lyrics_ready && versions && !matches!(self.video.phase(), crate::video::Phase::Loading);
         let stable = page_ready && lyrics_ready && self.thumbs.stats().pending == 0 && !self.player.view().loading;
         let taken = self.shots.as_ref().map_or(0, |s| s.taken.len());
         let step = self.shots.as_mut()?.tick(stable);
@@ -3761,6 +3950,16 @@ impl YtmApp {
                 let item = item?;
                 self.shots_park = Some((secs, Instant::now()));
                 Some(Action::PlayItem(Box::new(item)))
+            }
+            ShotStep::ClipAndPark(secs) => {
+                let (id, title, artist) = super::shots::SHOTS_CLIP;
+                let thumbnail = Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"));
+                let clip = Track { video_id: id.into(), title: title.into(), artist: artist.into(), thumbnail, is_video: true, ..Default::default() };
+                if self.player.view().current().is_none_or(|t| t.video_id != clip.video_id) {
+                    self.shots_park = Some((secs, Instant::now()));
+                    self.player.send(PlayerCmd::PlayTracks { tracks: vec![clip], start: 0, shuffle: false, playlist_id: None });
+                }
+                None
             }
             ShotStep::SeedLikes => {
                 let ids: Vec<String> = match self.nav.current().search() {
@@ -4037,11 +4236,83 @@ impl YtmApp {
                 }
                 None
             }
+            ShotStep::Lyrics { romaji, translate, style } => {
+                self.settings.lyrics_romaji = romaji;
+                self.settings.lyrics_translate = translate;
+                self.settings.lyrics_style = style;
+                None
+            }
+            ShotStep::Video(on) => {
+                self.settings.video_enabled = on.is_some();
+                Some(Action::ShowVideo(on == Some(true)))
+            }
+            ShotStep::FullLayout(on) => {
+                // Só o desenho: a janela não cobre a tela de quem está usando o PC.
+                self.np.full = on;
+                None
+            }
+            ShotStep::PublicDomainLyrics => {
+                let pos = self.player.engine().status().position.as_millis() as u64;
+                let at = |i: usize| (pos + i as u64 * 6_000).saturating_sub(13_000);
+                let line = |(i, l): (usize, &[&str; 3])| crate::models::LyricLine { start_ms: Some(at(i)), text: l[0].into() };
+                let lines = super::shots::SHOTS_LYRICS.iter().enumerate().map(line).collect();
+                let column = |k: usize| Load::Ready(super::shots::SHOTS_LYRICS.iter().map(|l| l[k].to_owned()).collect());
+                self.panel.lyrics = Load::Ready(Some(Lyrics::new(lines, "Letra em domínio público (Takano Tatsuyuki, 1914)")));
+                self.panel.alts = lyrics_view::Alts { roman: column(1), trans: column(2), lang: self.settings.lyrics_lang.clone() };
+                None
+            }
+            ShotStep::MoreSongs => {
+                let more = self.nav.current().page().and_then(|p| p.sections.iter().find_map(|s| s.more.clone()))?;
+                Some(Action::Browse(more))
+            }
             ShotStep::Capture(_) => None,
         }
     }
 
     // ---- soak ------------------------------------------------------------------
+
+    /// Acompanha o passo `Video(true)`: texturas criadas, memória depois do aquecimento e
+    /// no fim, CPU, e um seek no meio.
+    fn soak_watch_video(&mut self, ctx: &egui::Context) {
+        let Some(w) = &mut self.soak_video else { return };
+        let now: Vec<egui::TextureId> = ctx.tex_manager().read().allocated().filter(|(_, m)| m.name == "video").map(|(id, _)| *id).collect();
+        w.seen.at_once = w.seen.at_once.max(now.len() as u32);
+        if now.first().is_some_and(|t| w.last != Some(*t)) {
+            w.last = now.first().copied();
+            w.seen.textures += 1;
+        }
+        let Some(first) = w.first else {
+            if !now.is_empty() {
+                w.first = Some(Instant::now());
+            } else if matches!(self.video.phase(), crate::video::Phase::Unavailable(_)) {
+                self.soak_video = None;
+            }
+            return;
+        };
+        let cpu = crate::util::sysinfo::process_cpu_time;
+        match w.warm {
+            None if first.elapsed() >= soak::VIDEO_WARMUP => {
+                w.seen.private[0] = crate::util::sysinfo::process_memory().private;
+                w.seen.rust_heap[0] = crate::util::sysinfo::rust_heap_bytes();
+                w.warm = Some((Instant::now(), cpu(), window::frames()));
+            }
+            Some(_) if !w.seeked && first.elapsed() >= soak::VIDEO_WATCH / 2 => {
+                w.seeked = true;
+                self.player.send(PlayerCmd::SeekTo(Duration::from_secs(120)));
+            }
+            Some((t, cpu0, frames0)) if first.elapsed() >= soak::VIDEO_WATCH => {
+                let secs = t.elapsed().as_secs_f32();
+                w.seen.private[1] = crate::util::sysinfo::process_memory().private;
+                w.seen.rust_heap[1] = crate::util::sysinfo::rust_heap_bytes();
+                w.seen.cpu_pct = cpu().saturating_sub(cpu0).as_secs_f32() / secs * 100.0;
+                w.seen.window_fps = (window::frames() - frames0) as f32 / secs;
+                w.seen.stats = self.video.stats();
+                self.soak_seen.video = Some(w.seen);
+                self.soak_video = None;
+            }
+            _ => {}
+        }
+    }
 
     fn soak_tick(&mut self, ctx: &egui::Context) -> Option<Action> {
         let soak = self.soak.as_mut()?;
@@ -4050,8 +4321,10 @@ impl YtmApp {
             return None;
         }
         ctx.request_repaint_after(Duration::from_millis(100));
+        self.soak_watch_video(ctx);
+        let soak = self.soak.as_mut()?;
         let st = self.nav.current();
-        let ready = st.settled();
+        let ready = st.settled() && self.soak_video.is_none();
         let stats = self.thumbs.stats();
         let loaded = self.nav.loaded_count();
         let covers = self.store.covers_bytes();
@@ -4079,6 +4352,7 @@ impl YtmApp {
             seen.now_playing |= self.np.open;
             seen.palette |= self.palette.open;
             seen.visualizer |= self.analyzer.as_ref().is_some_and(|a| a.active());
+            seen.video_threads = self.video.started();
             if st.route == Route::SongRequest {
                 seen.pool_seen = seen.pool_seen.max(self.song_request.pool.len());
             }
@@ -4161,6 +4435,24 @@ impl YtmApp {
             }
             Step::Speed(s) => {
                 self.player.engine().set_speed(s);
+                None
+            }
+            Step::Lyrics(style, romaji) => {
+                self.settings.lyrics_style = style;
+                self.settings.lyrics_romaji = romaji;
+                None
+            }
+            Step::Video(on) => {
+                self.settings.video_enabled = on;
+                self.settings.video_quality = crate::models::VideoQuality::P720;
+                self.show_video = on;
+                if on {
+                    let clip = |id: &&str| Track { video_id: (*id).into(), title: format!("Clipe {id}"), is_video: true, ..Default::default() };
+                    let tracks: Vec<Track> = soak::VIDEO_IDS.iter().map(clip).collect();
+                    let start = self.video.started() as usize % tracks.len();
+                    self.player.send(PlayerCmd::PlayTracks { tracks, start, shuffle: false, playlist_id: None });
+                    self.soak_video = Some(SoakVideo { first: None, warm: None, seeked: false, last: None, seen: Default::default() });
+                }
                 None
             }
             Step::Palette(open) => {
@@ -4478,6 +4770,8 @@ pub struct Shortcuts {
     /// v2.0: T liga/desliga o Modo Falar; I abre/fecha o inspetor de áudio.
     pub duck: bool,
     pub inspector: bool,
+    /// v2.1.0: F11, vídeo em tela cheia (na tela Tocando agora).
+    pub full: bool,
 }
 
 /// Passo das setas ↑/↓ no volume.
@@ -4511,6 +4805,7 @@ impl Shortcuts {
             undo: m.command && !m.shift && !m.alt && i.key_pressed(Key::Z),
             duck: plain && i.key_pressed(Key::T),
             inspector: plain && i.key_pressed(Key::I),
+            full: i.key_pressed(Key::F11),
         };
         // Shift+. / Shift+, pela tecla física (no ABNT2 e no US viram > e <).
         for e in &i.events {
@@ -4551,6 +4846,27 @@ fn f_sync(draft: &mut Settings, s: &Settings) {
     draft.balance = s.balance;
     draft.mono = s.mono;
     draft.preserve_pitch = s.preserve_pitch;
+    // v2.1.0: botões da letra na tela Tocando agora.
+    draft.lyrics_romaji = s.lyrics_romaji;
+    draft.lyrics_translate = s.lyrics_translate;
+    draft.lyrics_style = s.lyrics_style;
+    draft.lyrics_zoom = s.lyrics_zoom;
+}
+
+/// v2.1.0: relógio do vídeo = a posição do áudio da faixa atual.
+fn video_clock(player: PlayerHandle) -> crate::video::ClockFn {
+    Arc::new(move |id| {
+        if player.view().current().is_none_or(|t| t.video_id != id) {
+            return None;
+        }
+        let s = player.engine().status();
+        (s.state != PlaybackState::Stopped).then(|| crate::video::Clock {
+            pos_ms: s.position.as_millis() as u64,
+            playing: s.state == PlaybackState::Playing,
+            speed: player.engine().speed(),
+            slot: s.track,
+        })
+    })
 }
 
 /// v1.6: aviso sobre a janela enquanto arquivos são arrastados sobre ela.
@@ -4597,6 +4913,9 @@ impl eframe::App for YtmApp {
         }
         if window::is_hidden() {
             return;
+        }
+        if std::mem::take(&mut self.mini_after_full) {
+            self.set_mini(ctx, true);
         }
         if let Some(r) = self.pending_rect.take() {
             // Salva num monitor maior (dock desligada): cabe na área útil deste.
@@ -4695,6 +5014,12 @@ impl eframe::App for YtmApp {
         }
         self.keyboard(ctx, &mut actions);
 
+        // v2.1.0: liga, pausa ou encerra o vídeo conforme o que está na tela.
+        let video = self.video_view(ctx, current.as_ref());
+        if self.np.full && !(self.np.open && video.area()) {
+            // Faixa sem vídeo, falha ou tela fechada: a capa volta, na janela normal.
+            self.set_video_full(ctx, false);
+        }
         if self.mini.is_some() {
             self.np.open = false;
             self.player.engine().set_visualizer(false);
@@ -4719,10 +5044,12 @@ impl eframe::App for YtmApp {
             return;
         }
 
-        self.deps_banner(root, &mut actions);
-        self.db_banner(root);
-        self.expired_banner(root, &mut actions);
-        self.resume_banner(root, current.as_ref(), &status, &mut actions);
+        if !self.np.full {
+            self.deps_banner(root, &mut actions);
+            self.db_banner(root);
+            self.expired_banner(root, &mut actions);
+            self.resume_banner(root, current.as_ref(), &status, &mut actions);
+        }
         // v1.6: arquivos soltos na janela (MP3, FLAC, M4A, OGG, Opus, WAV ou pastas).
         let dropped: Vec<std::path::PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
         if !dropped.is_empty() {
@@ -4752,10 +5079,24 @@ impl eframe::App for YtmApp {
         }
 
         let mut player_action = None;
-        egui::Panel::bottom("player")
-            .exact_size(player_bar::BAR_HEIGHT)
-            .frame(egui::Frame::new().fill(theme::player()))
-            .show(root, |ui| {
+        // v2.1.0: com a tela Tocando agora larga, os controles ficam sob a capa.
+        let hosted = self.np.open && now_playing::hosts_transport(root.available_width());
+        let switched = current.as_ref().is_some_and(|t| !t.is_video || self.video_from.as_deref() == Some(t.video_id.as_str()));
+        let playing_like = matches!(status.state, PlaybackState::Playing | PlaybackState::Buffering | PlaybackState::Loading);
+        let transport = now_playing::Transport {
+            playing: playing_like,
+            loading: loading || matches!(status.state, PlaybackState::Loading | PlaybackState::Buffering),
+            duration: status.duration.or(current.as_ref().and_then(|t| t.duration)),
+            can_seek: status.state != PlaybackState::Stopped,
+            shuffle,
+            repeat,
+        };
+        // Em tela cheia só existe o vídeo (os controles dele ficam por cima).
+        let bar_panel = egui::Panel::bottom("player")
+            .exact_size(if hosted { player_bar::BAR_IMMERSIVE } else { player_bar::BAR_HEIGHT })
+            .frame(egui::Frame::new().fill(theme::player()));
+        if !self.np.full {
+            bar_panel.show(root, |ui| {
                 a11y_group(ui, "player-bar");
                 let bar = BarState {
                     track: current.as_ref(),
@@ -4771,9 +5112,12 @@ impl eframe::App for YtmApp {
                     now_playing: self.np.open,
                     viz: self.analyzer.as_ref().map(|a| a.levels.as_slice()),
                     ducked: self.player.engine().ducked(),
+                    immersive: hosted,
+                    hide_switch: self.np.open && video.available && switched,
                 };
                 player_action = player_bar::show(ui, &bar, &status, &mut self.player_ui, &mut self.thumbs);
             });
+        }
 
         if self.np.open {
             // v1.6: tela imersiva no lugar da barra lateral, do painel e do conteúdo.
@@ -4783,10 +5127,18 @@ impl eframe::App for YtmApp {
             };
             egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::bg())).show(root, |ui| {
                 a11y_group(ui, "now-playing");
+                let position = match (status.state, resume_at) {
+                    (PlaybackState::Stopped, Some(r)) => r,
+                    _ => status.position,
+                };
                 let view = now_playing::View {
+                    prefs: lyrics_view::Prefs::of(&self.settings),
+                    alts: &self.panel.alts,
+                    transport: Some(transport),
+                    video,
                     track: current.as_ref(),
                     lyrics: &self.panel.lyrics,
-                    position: status.position,
+                    position,
                     offset_ms: offset,
                     speed,
                     viz: self.analyzer.as_ref().map(|a| a.levels.as_slice()),
@@ -4818,7 +5170,7 @@ impl eframe::App for YtmApp {
                             (Some(id), ms) if playing == Some(id.as_str()) => *ms,
                             _ => 0,
                         };
-                        panel::show(ui, &mut self.panel, &view, status.position, offset, &mut self.thumbs, playing, rows, &mut actions);
+                        panel::show(ui, &mut self.panel, &view, status.position, offset, lyrics_view::Prefs::of(&self.settings), &mut self.thumbs, playing, rows, &mut actions);
                     });
             }
 
@@ -4947,6 +5299,7 @@ impl YtmApp {
                 return;
             }
             self.thumbs.clear();
+            self.video.hide();
             self.player.engine().set_visualizer(false);
             trim_working_set();
         }
@@ -4964,15 +5317,20 @@ impl YtmApp {
         if status.state == PlaybackState::Playing {
             let every = if self.mini.is_some() {
                 1000
-            } else if self.player_ui.seek_preview.is_some() {
+            } else if self.player_ui.seek_preview.is_some() || self.np.dragging() {
                 16
-            } else if self.panel.animating_lyrics() {
-                // Destaque do verso atual acompanha a música.
-                150
             } else {
                 500
             };
             ctx.request_repaint_after(Duration::from_millis(every));
+            // v2.1.0: o verso seguinte (ou a palavra) no instante certo, sem ficar
+            // perguntando: com LRC simples a letra não custa quadro nenhum a mais.
+            if self.mini.is_none() {
+                let offset = if self.lyrics_offset.0 == self.panel.video_id { self.lyrics_offset.1 } else { 0 };
+                if let Some(w) = self.panel.lyrics_wake(status.position, offset, self.player.engine().speed()) {
+                    ctx.request_repaint_after(w);
+                }
+            }
         }
         if let Some(SleepTimer::At(_)) = self.player.view().sleep {
             ctx.request_repaint_after(Duration::from_secs(1));

@@ -1,6 +1,6 @@
 [package]
 name = "ytmusic-rs"
-version = "2.0.2"
+version = "2.1.0"
 edition = "2021"
 description = "Cliente desktop nativo e leve para o YouTube Music (InnerTube WEB_REMIX)"
 license = "Apache-2.0"
@@ -70,6 +70,10 @@ tray-icon = "0.21"
 # Botões "Colar" do Nightbot (v1.3.3): o mesmo arboard que o recurso `clipboard` do
 # eframe já traz (nenhum crate novo no Cargo.lock).
 arboard = { version = "3.6", default-features = false }
+# Modo vídeo (v2.1.0): Media Foundation (decodificador H.264 do Windows) e D3D11 (GPU).
+# A mesma versão 0.62 que o souvlaki e o accesskit já trazem: nenhum crate novo no
+# Cargo.lock, nenhuma DLL no pacote; nada é carregado com o vídeo desligado.
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant"] }
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_Memory", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Graphics_Gdi", "Win32_System_Registry", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Diagnostics_ToolHelp", "Win32_Storage_FileSystem", "Win32_System_Power"] }
 
 [features]

@@ -18,14 +18,14 @@ próprio e se integra ao Windows — sem navegador embutido, sem Electron.
 — um `.zip` portátil para Windows 10/11 x64, com o `.sha256` ao lado.
 
 **Estado do projeto:** em desenvolvimento ativo. Este documento descreve a versão
-2.0.2; o histórico de cada versão está nas
+2.1.0; o histórico de cada versão está nas
 [Releases](https://github.com/pedrobarbosa9/ytmusic-rs/releases).
 
 ## Sumário
 
 - [Destaques](#destaques)
 - [Capturas](#capturas)
-- [Recursos](#recursos)
+- [Recursos](#recursos) ([letras](#letras), [modo vídeo](#modo-vídeo))
 - [Instalação](#instalação)
 - [Atalhos](#atalhos)
 - [Configurações](#configurações)
@@ -46,6 +46,9 @@ próprio e se integra ao Windows — sem navegador embutido, sem Electron.
   equalizador de 10 bandas, normalização, velocidade de 0,5× a 2× **com o tom
   preservado**, fades curtos em seek/troca/parada, Modo Falar e mixagem de
   arquivos 5.1 para estéreo.
+- **Letras que dá para cantar.** Sincronizadas, com **romanização** (feita no próprio
+  PC) e **tradução** sob cada verso, seis estilos e, se você quiser, o **vídeo** da
+  música no lugar da capa.
 - **Feito para quem faz live.** O app vira o player do **Nightbot Song Request**
   (fila do chat, pool da comunidade, moderação), atualiza o comando `!musica` com a
   música atual, gera overlay para o OBS e ajuda a deixar a música fora do VOD.
@@ -56,14 +59,14 @@ próprio e se integra ao Windows — sem navegador embutido, sem Electron.
 
 ## Capturas
 
-Capturas reais da versão 2.0.0, feitas pelo próprio app (modo `--shots`, janela de
+Capturas reais do app (a tela Tocando agora é da 2.1.0; as outras, da 2.0.0), feitas pelo próprio app (modo `--shots`, janela de
 1280×720, sem conta logada; os pedidos do Song Request e o canal do Nightbot são
-fictícios, só para a demonstração).
+fictícios, e a letra de exemplo, "Furusato", está em domínio público).
 
 | | |
 |---|---|
-| ![Tocando agora com letra sincronizada](docs/img/tocando-agora.png) | ![Tela Song Request com a fila do chat e o pool](docs/img/song-request.png) |
-| **Tocando agora** — capa, cores da capa e letra karaokê | **Song Request** — fila do chat, pool da comunidade e moderação |
+| ![Tocando agora com letra em japonês, romanização e tradução](docs/img/tocando-agora.png) | ![Tela Song Request com a fila do chat e o pool](docs/img/song-request.png) |
+| **Tocando agora** — capa, letra, romanização e tradução | **Song Request** — fila do chat, pool da comunidade e moderação |
 | ![Configurações de áudio: canais, velocidade e Modo Falar](docs/img/configuracoes-audio.png) | ![Inspetor de áudio aberto sobre a tela inicial](docs/img/inspetor.png) |
 | **Áudio** — balanço, mono, tom preservado e Modo Falar | **Inspetor de áudio** — origem, codec, taxa, buffer e normalização |
 | ![Integrações: música atual no chat](docs/img/musica-atual.png) | ![Mini-player compacto e sempre no topo](docs/img/mini-player.png) |
@@ -98,11 +101,17 @@ fictícios, só para a demonstração).
 
 ### Experiência de uso
 
-- Início, Explorar, busca com autocomplete, artistas, álbuns e playlists; cole um
+- Início, Explorar, busca com autocomplete, artistas (com a lista completa das músicas
+  mais ouvidas em **Top músicas › Mais**), álbuns e playlists; cole um
   link do YouTube Music ou `youtu.be` na busca e ele abre na hora.
 - **Tocando agora** (tecla F): tela imersiva com a capa, as cores dela e a **letra
   sincronizada em modo karaokê** (YouTube Music ou LRCLIB), com ajuste fino de
-  sincronia salvo por música.
+  sincronia salvo por música e tamanho de letra ajustável.
+- **Romanização e tradução** (2.1): os botões `あa Romaji` e `文A Translation` mostram,
+  sob cada verso, a pronúncia em letras latinas (japonês, coreano, chinês, cirílico,
+  grego e outros) e a tradução em 8 idiomas. Veja [Letras](#letras).
+- **Vídeo** (2.1, desligado por padrão): **Áudio | Vídeo** na tela Tocando agora, com
+  tela cheia. Veja [Modo vídeo](#modo-vídeo).
 - **Mini-player** (Ctrl+M), sempre no topo, que se adapta ao tamanho que você der.
 - **Paleta de comandos** (Ctrl+K) para playlists, dispositivo de saída, presets do
   equalizador, temas, velocidade, canais e as ações do player.
@@ -115,6 +124,34 @@ fictícios, só para a demonstração).
   cor de destaque e a opção de seguir o modo claro/escuro do Windows.
 - **Visualizador de áudio** opcional e **estatísticas locais** (mais tocadas,
   artistas, histórico pesquisável).
+
+### Letras
+
+- **Estilos**: Classic, Apple Music, Lyric Glow, Burn, Opacity Karaoke e Spotlight, no
+  topo da tela Tocando agora ou em **Configurações › Aparência**. Quando a fonte traz o
+  tempo de cada palavra, o destaque acompanha a palavra.
+- **Romanização** feita no próprio PC, sem enviar nada: o japonês usa um dicionário
+  embutido (1,6 MB); coreano, kana, cirílico e grego, regras próprias; o chinês (pinyin)
+  e outros, o componente ICU do Windows. Tailandês, árabe e hebraico ficam sem, porque
+  não há regra confiável.
+- **Tradução** pelo serviço público [MyMemory](https://mymemory.translated.net): vai só o
+  texto dos versos. Ele aceita **5.000 caracteres por dia por conexão** (umas 4 a 8
+  letras), então cada letra é pedida uma vez e fica guardada. Sem cota ou sem rede, a
+  letra aparece normalmente, só sem a tradução.
+
+### Modo vídeo
+
+- Ligue **Permitir reprodução de vídeo** em **Configurações › Reprodução & Offline** e
+  escolha a qualidade máxima (480p, 720p, 1080p ou Auto). Desligado, nada de vídeo é
+  baixado, decodificado nem alocado.
+- Na tela Tocando agora, **Áudio | Vídeo** aparece nas faixas com clipe. O som continua o
+  mesmo do app (equalizador, velocidade, crossfade); a imagem segue o relógio dele.
+- **Tela cheia** com F11, o botão no canto do vídeo ou dois cliques; a letra pode ficar
+  por cima.
+- O vídeo só existe enquanto está na tela: na bandeja, minimizado ou com a tela fechada,
+  o download e a decodificação param e voltam na posição da música.
+- Usa o decodificador H.264 do próprio Windows, pela GPU quando dá: o pacote não traz
+  nenhuma DLL nova. Nas edições **N** do Windows é preciso o Media Feature Pack.
 
 ### Biblioteca e playlists
 
@@ -149,9 +186,9 @@ fictícios, só para a demonstração).
 
 ## Instalação
 
-1. **Baixe** `ytmusic-rs-v2.0.0-windows-x64.zip` na
+1. **Baixe** `ytmusic-rs-v2.1.0-windows-x64.zip` na
    [última release](https://github.com/pedrobarbosa9/ytmusic-rs/releases/latest). Para
-   conferir, compare `Get-FileHash .\ytmusic-rs-v2.0.0-windows-x64.zip` com o
+   conferir, compare `Get-FileHash .\ytmusic-rs-v2.1.0-windows-x64.zip` com o
    `.sha256` publicado ao lado.
 2. **Extraia** numa pasta qualquer, por exemplo `C:\Programas\ytmusic-rs`.
 3. **Abra** o `ytmusic-rs.exe`. Não precisa instalar nada (nem o Visual C++
@@ -201,6 +238,7 @@ $env:YTMUSIC_DATA_DIR = "D:\ytmusic-dados"; .\ytmusic-rs.exe
 | Shift+. / Shift+, | Velocidade um passo acima/abaixo |
 | Ctrl+K | Paleta de comandos |
 | F / Esc | Abrir/fechar a tela Tocando agora |
+| F11 | Vídeo em tela cheia (na tela Tocando agora) |
 | T | Modo Falar (abaixar a música / voltar) |
 | I | Inspetor de áudio |
 | Ctrl+Z | Desfazer a troca de fila |
@@ -221,9 +259,9 @@ Falar. As teclas de mídia do teclado funcionam sempre.
 | Categoria | O que tem |
 |---|---|
 | Geral & Janela | O que o X faz, bandeja, impedir a suspensão, iniciar com o Windows, atalho no Menu Iniciar |
-| Reprodução & Offline | Reprodução automática, qualidade, normalização, crossfade, reconexão, formato e downloads simultâneos, conversão e espaço dos downloads |
+| Reprodução & Offline | Reprodução automática, qualidade, normalização, crossfade, reconexão, **vídeo** (permitir e qualidade máxima), formato e downloads simultâneos, conversão e espaço dos downloads |
 | Áudio & Equalizador | Dispositivo de saída, pausar se o dispositivo desconectar, equalizador de 10 bandas, **canais** (balanço e mono), **velocidade** (preservar o tom, ligado por padrão) e **Modo Falar** (volume do modo) |
-| Aparência & Atalhos | Tema, seguir o modo do Windows, cor de destaque, exportar tema, visualizador, atalhos globais |
+| Aparência & Atalhos | Tema, seguir o modo do Windows, cor de destaque, exportar tema, visualizador, **letras** (estilo, romanização, tradução e idioma), atalhos globais |
 | Integrações | Nightbot (conexão, teste, limites, pool, moderação, **música atual no chat**), OBS, áudio separado para o VOD e Discord |
 | Sistema & Diagnóstico | Atualizações do app, versões e origem de yt-dlp/deno/libopus, atualizar yt-dlp, logs e resumo de diagnóstico |
 
@@ -336,6 +374,9 @@ Rich Presence com música, artista, capa e tempo, num clique.
   para ele pela entrada padrão, nunca em arquivo.
 - **LRCLIB** (`lrclib.net`): título, artista, álbum e duração, para buscar letras
   quando o YouTube Music não tem a letra sincronizada.
+- **MyMemory** (`api.mymemory.translated.net`), só com a tradução ligada e a letra na
+  tela: o texto dos versos e o idioma. Nada da sua conta, da música ou do app além do
+  nome e da versão dele.
 - **Nightbot** (`api.nightbot.tv`), só se conectado: as operações da fila de
   pedidos e, se você ligar a música atual no chat, o título, o artista, o álbum,
   quem pediu e o link do YouTube da música atual.
@@ -373,6 +414,8 @@ Rich Presence com música, artista, capa e tempo, num clique.
 | A música pausou ao desligar o fone | Opção **Pausar se o dispositivo de saída desconectar** (Áudio & Equalizador) |
 | O PC suspende no meio da playlist | Ligue **Impedir a suspensão do Windows enquanto a música toca** (Geral & Janela) |
 | A letra aparece antes/depois da voz | Na tela Tocando agora (F) ou na aba Letras: **+0,5 s** / **−0,5 s** (fica salvo) |
+| A tradução não aparece | A letra já está no seu idioma, ou a cota diária do serviço acabou (a dica do botão diz qual): ela volta no dia seguinte |
+| "Vídeo indisponível" | A faixa não tem clipe que o app consiga abrir (ou exige conta/idade); a música segue com a capa. No Windows N, instale o Media Feature Pack |
 | Arquivo do PC não entra na fila | Formatos aceitos: MP3, FLAC, M4A/AAC, OGG/Vorbis, Opus e WAV; arquivos com DRM são ignorados com aviso |
 | Relatar um problema | **Abrir pasta de logs** e **Copiar resumo de diagnóstico** (sem dados pessoais) |
 
@@ -383,6 +426,7 @@ Rich Presence com música, artista, capa e tempo, num clique.
 | **Rust** (edição 2021) | Todo o app, num único executável com o CRT estático |
 | **egui / eframe** (glow) | Interface imediata, com redesenho só quando algo muda |
 | **symphonia 0.6** + **libopus** | Demux e decodificação (AAC, Opus, Vorbis, MP3, FLAC, WAV); Opus pela libopus de referência |
+| **Media Foundation** + Direct3D 11 | Vídeo H.264 (opcional), com o decodificador do Windows; o MP4 fragmentado é lido por um demuxer próprio |
 | **cpal** (via rodio) | Saída de áudio; reamostragem, EQ, WSOLA, fades e limitador no callback, sem alocação |
 | **tokio** + **reqwest** (rustls) | Rede assíncrona, só HTTPS com as raízes da Mozilla |
 | **SQLite** (rusqlite) | Preferências, cache, histórico, pool do Nightbot e downloads |
@@ -416,4 +460,5 @@ alternativo, desligado; avaliado e não adotado).
 ## Licença
 
 [Apache License 2.0](LICENSE). As licenças dos componentes de terceiros vão no
-`THIRD_PARTY_NOTICES.txt` de cada pacote.
+`THIRD_PARTY_NOTICES.txt` de cada pacote, inclusive a do **mecab-ipadic**, de onde vêm
+as leituras do japonês.

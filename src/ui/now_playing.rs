@@ -5,20 +5,27 @@
 //! −0,5 s / +0,5 s ajustam a sincronia da faixa (lembrada por `video_id` no
 //! SQLite; vale também na aba Letras do painel).
 //!
-//! A barra do player continua embaixo (controles e progresso); a barra lateral
-//! e o painel somem enquanto a tela está aberta. Nenhuma fonte nova: só os
-//! tamanhos de `theme::SIZES`.
+//! A barra lateral e o painel somem enquanto a tela está aberta. Nenhuma fonte nova: só
+//! os tamanhos de `theme::SIZES`.
+//!
+//! v2.1.0: na janela larga os controles e o progresso ficam sob a capa (a barra do
+//! player mostra só o que eles não têm); no topo, `あa Romaji`, `文A Translation` e o
+//! estilo da letra (desenhada em [`super::lyrics_view`]); e o modo vídeo no lugar da
+//! capa, com tela cheia.
 
 use std::time::Duration;
 
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CursorIcon, Rect, Sense, Ui};
 
-use super::actions::Action;
+use super::actions::{Action, PlayerControl};
+use super::lyrics_view::{self, Alts, Follow, Prefs, Verses};
 use super::panel::Load;
 use super::theme;
 use super::thumbs::{Shape, ThumbCache};
 use super::widgets::{self, text_line};
-use crate::models::{lyrics_offset_label, speed_label, Lyrics, Track, LYRICS_OFFSET_STEP_MS};
+use crate::audio::queue::Repeat;
+use crate::models::{fmt_duration, lyrics_offset_label, speed_label, Lyrics, Track, LYRICS_OFFSET_STEP_MS};
+use crate::video::Phase;
 
 pub const TITLE: &str = "Tocando agora";
 /// Nome acessível do ⌄ (fecha a tela).
@@ -34,18 +41,74 @@ pub const WIDE_MIN: f32 = 960.0;
 /// Altura da faixa do visualizador no rodapé da tela.
 const VIZ_H: f32 = 56.0;
 
+/// v2.1.0: seletor Áudio | Vídeo e a tela cheia.
+pub const SHOW_AUDIO: &str = "Áudio";
+pub const SHOW_VIDEO: &str = "Vídeo";
+pub const FULL_OPEN: &str = "Vídeo em tela cheia";
+pub const FULL_CLOSE: &str = "Sair da tela cheia";
+pub const FULL_LYRICS: &str = "Letra sobre o vídeo";
+pub const SEEK: &str = "Posição da música";
+/// Progresso + botões sob a capa.
+const TRANSPORT_H: f32 = 92.0;
+/// Parado o mouse por este tempo, os controles da tela cheia somem.
+const IDLE_SECS: f64 = 2.5;
+
 /// Estado da tela entre frames.
 pub struct NowPlayingUi {
     pub open: bool,
-    /// Rolagem automática da letra (desliga quando o usuário rola à mão).
-    follow: bool,
-    last_line: Option<usize>,
+    /// v2.1.0: vídeo em tela cheia (só com vídeo na tela).
+    pub full: bool,
+    /// Letra por cima do vídeo em tela cheia.
+    full_lyrics: bool,
+    /// Último movimento do mouse na tela cheia (tempo do egui).
+    moved: f64,
+    /// Altura da área do vídeo em pixels físicos (qualidade Auto).
+    pub video_px: u32,
+    /// Arrastando a barra de progresso sob a capa.
+    seek: Option<f32>,
+    follow: Follow,
     video_id: Option<String>,
 }
 
 impl Default for NowPlayingUi {
     fn default() -> Self {
-        Self { open: false, follow: true, last_line: None, video_id: None }
+        Self { open: false, full: false, full_lyrics: true, moved: 0.0, video_px: 400, seek: None, follow: Follow::default(), video_id: None }
+    }
+}
+
+impl NowPlayingUi {
+    pub fn dragging(&self) -> bool {
+        self.seek.is_some()
+    }
+}
+
+/// v2.1.0: controles sob a capa (janela larga).
+#[derive(Debug, Clone, Copy)]
+pub struct Transport {
+    pub playing: bool,
+    pub loading: bool,
+    pub duration: Option<Duration>,
+    pub can_seek: bool,
+    pub shuffle: bool,
+    pub repeat: Repeat,
+}
+
+/// v2.1.0: o que a tela sabe do modo vídeo.
+#[derive(Debug, Clone, Default)]
+pub struct VideoView {
+    /// A faixa tem versão em vídeo e o recurso está permitido: mostra Áudio | Vídeo.
+    pub available: bool,
+    /// Vídeo escolhido para esta faixa.
+    pub on: bool,
+    /// Quadro atual (a textura única) e o tamanho dele.
+    pub frame: Option<(egui::TextureId, egui::Vec2)>,
+    pub phase: Phase,
+}
+
+impl VideoView {
+    /// Reserva a área do vídeo (ligado e não recusado); senão a tela é a da capa.
+    pub fn area(&self) -> bool {
+        self.on && !matches!(self.phase, Phase::Unavailable(_))
     }
 }
 
@@ -59,6 +122,15 @@ pub struct View<'a> {
     pub speed: f32,
     /// Níveis do visualizador (0..1) quando ligado.
     pub viz: Option<&'a [f32]>,
+    pub prefs: Prefs,
+    pub alts: &'a Alts,
+    pub transport: Option<Transport>,
+    pub video: VideoView,
+}
+
+/// A tela nesta largura leva os controles para baixo da capa (a barra do player os esconde)?
+pub fn hosts_transport(width: f32) -> bool {
+    width >= WIDE_MIN
 }
 
 fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
@@ -109,8 +181,9 @@ pub fn subtle_tint(cover: Color32, base: Color32, p: &theme::Palette) -> Color32
     base
 }
 
-/// Degradê vertical de 3 paradas (topo → meio → fundo do tema).
-fn backdrop(ui: &Ui, rect: Rect, colors: Option<[Color32; 2]>) {
+/// Degradê vertical de 3 paradas (topo → meio → fundo do tema). Devolve o tom do meio,
+/// o que fica atrás da letra.
+fn backdrop(ui: &Ui, rect: Rect, colors: Option<[Color32; 2]>) -> Color32 {
     let bg = theme::bg();
     let (top, mid) = match colors {
         Some([main, mean]) => (readable_tint(main), readable_tint(mix(main, mean, 0.5))),
@@ -128,6 +201,7 @@ fn backdrop(ui: &Ui, rect: Rect, colors: Option<[Color32; 2]>) {
         mesh.add_triangle(i + 1, i + 3, i + 2);
     }
     ui.painter().add(egui::Shape::mesh(mesh));
+    mid
 }
 
 /// Botão redondo com divisa (⌃ abre, ⌄ fecha), desenhada à mão (a fonte não
@@ -181,38 +255,30 @@ pub fn show(ui: &mut Ui, st: &mut NowPlayingUi, v: View<'_>, thumbs: &mut ThumbC
     let vid = v.track.map(|t| t.video_id.clone());
     if vid != st.video_id {
         st.video_id = vid;
-        st.follow = true;
-        st.last_line = None;
+        st.follow.resume();
+        st.seek = None;
     }
-    let wide = full.width() >= WIDE_MIN;
+    if st.full && v.video.area() {
+        // Por cima do vídeo as cores são sempre as do tema escuro.
+        return theme::over_video(|| full_screen(ui, st, &v, full, out));
+    }
+    let wide = hosts_transport(full.width());
     let ppp = ui.ctx().pixels_per_point();
     let viz_h = if v.viz.is_some() { VIZ_H } else { 0.0 };
     let body = Rect::from_min_max(pos2(full.left() + 24.0, full.top() + 60.0), pos2(full.right() - 24.0, full.bottom() - 12.0 - viz_h));
-    // Altura do bloco de texto sob a capa (larga): título, artista, tags e, com
-    // álbum (v1.8.1), a linha dele.
-    let info_h = if v.track.and_then(|t| t.album.as_deref()).is_some_and(|a| !a.is_empty()) { 112.0 } else { 96.0 };
+    // Altura do bloco sob a capa (larga): título, artista, tags, álbum (v1.8.1) e os
+    // controles (v2.1.0).
+    let transport = v.transport.filter(|_| wide);
+    let text_h = if v.track.and_then(|t| t.album.as_deref()).is_some_and(|a| !a.is_empty()) { 104.0 } else { 88.0 };
+    let info_h = text_h + if transport.is_some() { TRANSPORT_H } else { 0.0 };
     // Capa: grande à esquerda (larga) ou pequena no topo (estreita).
-    let cover_side = if wide {
-        (body.width() * 0.40).min(body.height() - info_h).clamp(160.0, 620.0)
-    } else {
-        (body.height() * 0.28).clamp(72.0, 140.0)
-    };
+    let cover_side = if wide { (body.width() * 0.40).min(body.height() - info_h).clamp(140.0, 620.0) } else { (body.height() * 0.28).clamp(72.0, 140.0) };
     let cover_px = (cover_side * ppp).round() as u32;
     let thumb_url = v.track.and_then(|t| t.thumbnail.as_deref());
     let colors = thumb_url.and_then(|u| thumbs.colors(u, cover_px, Shape::Square));
-    backdrop(ui, full, colors);
+    let behind_lyrics = backdrop(ui, full, colors);
 
-    // Cabeçalho: ⌄ fecha + título da tela.
-    let head = Rect::from_min_size(pos2(full.left() + 16.0, full.top() + 12.0), vec2(full.width() - 32.0, 36.0));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(head), |ui| {
-        ui.horizontal_centered(|ui| {
-            if chevron_button(ui, false, false, CLOSE).on_hover_text("Fechar (Esc ou F)").clicked() {
-                out.push(Action::NowPlaying(Some(false)));
-            }
-            ui.add_space(6.0);
-            ui.label(egui::RichText::new(TITLE).font(theme::font_bold(15.0)).color(theme::text_dim()));
-        });
-    });
+    header(ui, &v, full, out);
 
     let Some(track) = v.track else {
         ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
@@ -221,24 +287,159 @@ pub fn show(ui: &mut Ui, st: &mut NowPlayingUi, v: View<'_>, thumbs: &mut ThumbC
         return;
     };
 
-    let (cover, info_pos, lyrics_rect) = if wide {
-        let col_w = cover_side + 24.0;
-        let top = body.top() + ((body.height() - cover_side - info_h) / 2.0).max(0.0);
-        let cover = Rect::from_min_size(pos2(body.left() + 24.0, top), vec2(cover_side, cover_side));
-        let lyr = Rect::from_min_max(pos2(body.left() + col_w + 48.0, body.top()), body.max);
-        (cover, pos2(cover.left(), cover.bottom() + 16.0), lyr)
+    // Mídia: a capa quadrada ou, no modo vídeo, uma área na proporção do vídeo.
+    let media = if v.video.area() {
+        let aspect = v.video.frame.map_or(16.0 / 9.0, |(_, s)| (s.x / s.y.max(1.0)).clamp(0.4, 3.0));
+        let (max_w, max_h) = if wide { (body.width() * 0.56, body.height() - info_h) } else { (body.width() * 0.62, body.height() * 0.42) };
+        let w = max_w.min(max_h.max(90.0) * aspect);
+        vec2(w, w / aspect)
     } else {
-        let cover = Rect::from_min_size(body.min, vec2(cover_side, cover_side));
-        let lyr = Rect::from_min_max(pos2(body.left(), cover.bottom() + 16.0), body.max);
-        (cover, pos2(cover.right() + 16.0, cover.top() + (cover_side - 72.0).max(0.0) / 2.0), lyr)
+        vec2(cover_side, cover_side)
     };
-    widgets::thumb(ui, thumbs, thumb_url, cover, 10);
-    if thumb_url.is_none() {
-        ui.painter().text(cover.center(), Align2::CENTER_CENTER, "♪", theme::font(44.0), theme::text_dim());
+    let (cover, info_pos, lyrics_rect) = if wide {
+        let top = body.top() + ((body.height() - media.y - info_h) / 2.0).max(0.0);
+        let cover = Rect::from_min_size(pos2(body.left() + 24.0, top), media);
+        let left = body.left() + media.x.max(cover_side) + 72.0;
+        (cover, pos2(cover.left(), cover.bottom() + 16.0), Rect::from_min_max(pos2(left, body.top()), body.max))
+    } else {
+        let cover = Rect::from_min_size(body.min, media);
+        let lyr = Rect::from_min_max(pos2(body.left(), cover.bottom() + 16.0), body.max);
+        (cover, pos2(cover.right() + 16.0, cover.top() + (media.y - 72.0).max(0.0) / 2.0), lyr)
+    };
+    if v.video.area() {
+        st.video_px = (cover.height() * ppp).round() as u32;
+        video_box(ui, &v, cover, thumbs, thumb_url, out);
+    } else {
+        widgets::thumb(ui, thumbs, thumb_url, cover, 10);
+        if thumb_url.is_none() {
+            ui.painter().text(cover.center(), Align2::CENTER_CENTER, "♪", theme::font(44.0), theme::text_dim());
+        }
     }
-    let info_w = if wide { cover_side } else { body.right() - info_pos.x };
+    let info_w = if wide { cover.width() } else { body.right() - info_pos.x };
+    if info_w >= 120.0 {
+        track_info(ui, track, &v, info_pos, info_w, wide);
+    }
+    if let Some(t) = transport {
+        // Alinhado à coluna; nunca mais largo que o confortável para um vídeo grande.
+        let r = Rect::from_min_size(pos2(cover.left(), info_pos.y + text_h - 12.0), vec2(cover.width(), TRANSPORT_H));
+        transport_bar(ui, st, &t, v.position, r, out);
+    }
+
+    ui.scope_builder(egui::UiBuilder::new().max_rect(lyrics_rect), |ui| lyrics(ui, st, &v, wide, behind_lyrics, out));
+
+    if let Some(levels) = v.viz {
+        let r = Rect::from_min_max(pos2(full.left() + 24.0, full.bottom() - VIZ_H - 4.0), pos2(full.right() - 24.0, full.bottom() - 4.0));
+        paint_spectrum(ui, r, levels, theme::accent().gamma_multiply(0.75));
+    }
+}
+
+/// Cabeçalho: ⌄ e o título à esquerda; Áudio | Vídeo no meio; à direita, as versões da
+/// letra e o estilo.
+fn header(ui: &mut Ui, v: &View<'_>, full: Rect, out: &mut Vec<Action>) {
+    let head = Rect::from_min_size(pos2(full.left() + 16.0, full.top() + 12.0), vec2(full.width() - 32.0, 36.0));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(head), |ui| {
+        ui.horizontal_centered(|ui| {
+            if chevron_button(ui, false, false, CLOSE).on_hover_text("Fechar (Esc ou F)").clicked() {
+                out.push(Action::NowPlaying(Some(false)));
+            }
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(TITLE).font(theme::font_bold(15.0)).color(theme::text_dim()));
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if v.track.is_some() {
+                    // Da direita para a esquerda: estilo, Translation, Romaji.
+                    lyrics_view::style_picker(ui, v.prefs.style, out);
+                    lyrics_view::version_pills(ui, v.prefs, v.alts, out);
+                }
+            });
+        });
+    });
+    if v.video.available {
+        // Centralizado na janela; na estreita, logo depois do título.
+        let x = (full.center().x - 78.0).min(full.right() - 660.0).max(full.left() + 186.0);
+        media_switch(ui, Rect::from_min_size(pos2(x, full.top() + 15.0), vec2(156.0, 30.0)), v, out);
+    }
+}
+
+/// Áudio | Vídeo.
+fn media_switch(ui: &mut Ui, rect: Rect, v: &View<'_>, out: &mut Vec<Action>) {
+    let half = rect.width() / 2.0;
+    ui.painter().rect_filled(rect, 15, theme::text().gamma_multiply(0.12));
+    for (i, (label, on)) in [(SHOW_AUDIO, !v.video.on), (SHOW_VIDEO, v.video.on)].into_iter().enumerate() {
+        let r = Rect::from_min_size(pos2(rect.left() + half * i as f32, rect.top()), vec2(half, rect.height()));
+        let resp = ui.interact(r, ui.scope_id().with(("media-switch", i)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, label));
+        if on {
+            ui.painter().rect_filled(r.shrink(2.0), 13, theme::text());
+        } else if resp.hovered() {
+            ui.painter().rect_filled(r.shrink(2.0), 13, theme::icon_hover());
+        }
+        if resp.has_focus() {
+            ui.painter().rect_stroke(r, 15, egui::Stroke::new(2.0_f32, theme::accent()), egui::StrokeKind::Inside);
+        }
+        let color = if on { theme::on_light() } else { theme::text() };
+        ui.painter().text(r.center(), Align2::CENTER_CENTER, label, theme::font_bold(13.0), color);
+        let hint = match (&v.video.phase, i) {
+            (Phase::Unavailable(e), 1) if v.video.on => format!("Vídeo indisponível: {}", crate::util::net::friendly(e)),
+            (_, 1) => "Mostrar o vídeo (o som continua o mesmo quando a faixa já é um vídeo)".to_owned(),
+            _ => "Mostrar a capa (para de baixar e decodificar o vídeo)".to_owned(),
+        };
+        if resp.on_hover_text(hint).clicked() && !on {
+            out.push(Action::ShowVideo(i == 1));
+        }
+    }
+}
+
+/// Área do vídeo: o quadro, ou a capa escurecida enquanto o primeiro não chega.
+fn video_box(ui: &mut Ui, v: &View<'_>, rect: Rect, thumbs: &mut ThumbCache, cover: Option<&str>, out: &mut Vec<Action>) {
+    let resp = ui.interact(rect, ui.scope_id().with("video"), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, "Vídeo da música"));
+    match v.video.frame {
+        Some((tex, _)) => {
+            egui::Image::new(egui::load::SizedTexture::new(tex, rect.size())).corner_radius(10).paint_at(ui, rect);
+        }
+        None => {
+            ui.painter().rect_filled(rect, 10, theme::placeholder());
+            let side = rect.height().min(rect.width());
+            widgets::thumb(ui, thumbs, cover, Rect::from_center_size(rect.center(), vec2(side, side)), 10);
+            ui.painter().rect_filled(rect, 10, theme::scrim());
+            ui.put(Rect::from_center_size(rect.center(), vec2(34.0, 34.0)), egui::Spinner::new().size(30.0).color(theme::on_dark()));
+        }
+    }
+    if resp.double_clicked() {
+        out.push(Action::VideoFull(Some(true)));
+    }
+    let b = Rect::from_center_size(rect.right_top() + vec2(-24.0, 24.0), vec2(34.0, 34.0));
+    if expand_button(ui, b, false, resp.hovered()).clicked() {
+        out.push(Action::VideoFull(Some(true)));
+    }
+}
+
+/// Botão de tela cheia: quatro cantos desenhados à mão (a fonte não tem o glifo).
+fn expand_button(ui: &mut Ui, rect: Rect, full: bool, visible: bool) -> egui::Response {
+    let label = if full { FULL_CLOSE } else { FULL_OPEN };
+    let resp = ui.interact(rect, ui.scope_id().with("video-full"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    if visible || resp.hovered() || resp.has_focus() {
+        ui.painter().circle_filled(rect.center(), rect.width() / 2.0, theme::scrim_strong());
+        let stroke = egui::Stroke::new(2.0_f32, theme::on_dark());
+        let (c, r, l) = (rect.center(), 7.0, 4.5);
+        for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+            let corner = c + vec2(sx * r, sy * r);
+            // Para fora (abrir) ou para dentro (fechar).
+            let (tip, d) = if full { (c + vec2(sx * (r - l), sy * (r - l)), 1.0) } else { (corner, -1.0) };
+            ui.painter().line_segment([tip, tip + vec2(d * sx * l, 0.0)], stroke);
+            ui.painter().line_segment([tip, tip + vec2(0.0, d * sy * l)], stroke);
+        }
+        widgets::focus_ring(ui, &resp, rect.center(), rect.width() / 2.0);
+    }
+    resp.on_hover_text(format!("{label} (F11)"))
+}
+
+/// Título, artista, álbum e etiquetas.
+fn track_info(ui: &mut Ui, track: &Track, v: &View<'_>, pos: egui::Pos2, width: f32, wide: bool) {
     let title_font = theme::font_bold(if wide { 24.0 } else { 20.0 });
-    let r = text_line(ui, info_pos, &track.title, title_font, theme::text(), info_w);
+    let r = text_line(ui, pos, &track.title, title_font, theme::text(), width);
     label_rect(ui, r, "np-title", &track.title);
     let album = track.album.as_deref().filter(|a| !a.is_empty());
     // v1.8.1 (hierarquia): larga = artista (15) e álbum (13, mais discreto) em
@@ -252,11 +453,11 @@ pub fn show(ui: &mut Ui, st: &mut NowPlayingUi, v: View<'_>, thumbs: &mut ThumbC
         }
         sub.push_str(a);
     }
-    let r = text_line(ui, info_pos + vec2(0.0, 34.0), &sub, theme::font(15.0), theme::text_dim(), info_w);
+    let r = text_line(ui, pos + vec2(0.0, 34.0), &sub, theme::font(15.0), theme::text_dim(), width);
     label_rect(ui, r, "np-sub", &sub);
     let mut tags_y = 58.0;
     if let Some(a) = album.filter(|_| split) {
-        let r = text_line(ui, info_pos + vec2(0.0, 56.0), a, theme::font(13.0), theme::text_dim(), info_w);
+        let r = text_line(ui, pos + vec2(0.0, 56.0), a, theme::font(13.0), theme::text_dim(), width);
         label_rect(ui, r, "np-album", a);
         tags_y = 76.0;
     }
@@ -267,17 +468,217 @@ pub fn show(ui: &mut Ui, st: &mut NowPlayingUi, v: View<'_>, thumbs: &mut ThumbC
     if track.is_local() {
         tags.push("Arquivo do PC".to_owned());
     }
+    if v.video.on && matches!(v.video.phase, Phase::Unavailable(_)) {
+        tags.push("Vídeo indisponível".to_owned());
+    }
     if !tags.is_empty() {
         let text = tags.join("  •  ");
-        let r = text_line(ui, info_pos + vec2(0.0, tags_y), &text, theme::font(13.0), theme::text_dim(), info_w);
+        let r = text_line(ui, pos + vec2(0.0, tags_y), &text, theme::font(13.0), theme::text_dim(), width);
         label_rect(ui, r, "np-tags", &text);
     }
+}
 
-    ui.scope_builder(egui::UiBuilder::new().max_rect(lyrics_rect), |ui| lyrics(ui, st, &v, wide, out));
+/// Progresso (na cor de destaque) com os tempos e, embaixo, os botões.
+fn transport_bar(ui: &mut Ui, st: &mut NowPlayingUi, t: &Transport, position: Duration, rect: Rect, out: &mut Vec<Action>) {
+    let total = t.duration.unwrap_or_default().as_secs_f32();
+    let now = position.as_secs_f32().min(total);
+    let line = Rect::from_min_size(rect.min + vec2(0.0, 4.0), vec2(rect.width(), 14.0));
+    let resp = ui.interact(line, ui.scope_id().with("np-seek"), if t.can_seek { Sense::click_and_drag() } else { Sense::hover() });
+    resp.widget_info(|| egui::WidgetInfo::slider(t.can_seek, now as f64, SEEK));
+    if t.can_seek && total > 0.0 {
+        let at = resp.interact_pointer_pos().map(|p| ((p.x - line.left()) / line.width()).clamp(0.0, 1.0));
+        if resp.dragged() || resp.drag_started() {
+            st.seek = at;
+        }
+        if resp.drag_stopped() || resp.clicked() {
+            if let Some(f) = at.or(st.seek) {
+                out.push(Action::SeekTo(Duration::from_secs_f32(f * total)));
+            }
+            st.seek = None;
+        }
+        // Teclado: ←/→ com o foco na barra.
+        if resp.has_focus() {
+            let step = ui.input(|i| i.num_presses(egui::Key::ArrowRight) as f32 - i.num_presses(egui::Key::ArrowLeft) as f32) * 5.0;
+            if step != 0.0 {
+                out.push(Action::SeekTo(Duration::from_secs_f32((now + step).clamp(0.0, total))));
+            }
+        }
+    } else {
+        st.seek = None;
+    }
+    let frac = st.seek.unwrap_or(if total > 0.0 { now / total } else { 0.0 });
+    let hot = t.can_seek && (resp.hovered() || resp.has_focus() || st.seek.is_some());
+    let h = if hot { 6.0 } else { 4.0 };
+    let bar = Rect::from_center_size(line.center(), vec2(line.width(), h));
+    ui.painter().rect_filled(bar, 3, theme::text().gamma_multiply(0.18));
+    ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * frac, h)), 3, theme::accent());
+    if hot {
+        ui.painter().circle_filled(pos2(bar.left() + bar.width() * frac, bar.center().y), 7.0, theme::accent());
+    }
+    resp.on_hover_cursor(CursorIcon::PointingHand);
+    let y = line.bottom() + 1.0;
+    let shown = fmt_duration(Duration::from_secs_f32(frac * total));
+    let left = ui.painter().text(pos2(rect.left(), y), Align2::LEFT_TOP, &shown, theme::font(12.0), theme::text_dim());
+    label_rect(ui, left, "np-now", &shown);
+    let end = fmt_duration(Duration::from_secs_f32(total));
+    let right = ui.painter().text(pos2(rect.right(), y), Align2::RIGHT_TOP, &end, theme::font(12.0), theme::text_dim());
+    label_rect(ui, right, "np-end", &end);
 
-    if let Some(levels) = v.viz {
-        let r = Rect::from_min_max(pos2(full.left() + 24.0, full.bottom() - VIZ_H - 4.0), pos2(full.right() - 24.0, full.bottom() - 4.0));
-        paint_spectrum(ui, r, levels, theme::accent().gamma_multiply(0.75));
+    // Botões centralizados; coluna estreita fica só com ⏮ ▶ ⏭.
+    let all = rect.width() >= 236.0;
+    let w = if all { 236.0 } else { 140.0 };
+    let row = Rect::from_center_size(pos2(rect.center().x, y + 40.0), vec2(w, 48.0));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(row), |ui| {
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let control = |out: &mut Vec<Action>, c: PlayerControl| out.push(Action::Player(c));
+            if all {
+                let r = super::player_bar::toggle_button(ui, "🔀", 16.0, t.shuffle).on_hover_text(if t.shuffle { "Aleatório: ligado" } else { "Aleatório: desligado" });
+                r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Aleatório"));
+                if r.clicked() {
+                    control(out, PlayerControl::Shuffle);
+                }
+            }
+            if widgets::icon_button(ui, "⏮", 22.0, true).on_hover_text("Anterior").clicked() {
+                control(out, PlayerControl::Prev);
+            }
+            if t.loading {
+                let (r, _) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::hover());
+                ui.put(r, egui::Spinner::new().size(28.0).color(theme::text()));
+            } else if widgets::play_button(ui, t.playing, 48.0, true).on_hover_text("Reproduzir/pausar (espaço)").clicked() {
+                control(out, PlayerControl::TogglePause);
+            }
+            if widgets::icon_button(ui, "⏭", 22.0, true).on_hover_text("Próxima").clicked() {
+                control(out, PlayerControl::Next);
+            }
+            if all {
+                let icon = if t.repeat == Repeat::One { "🔂" } else { "🔁" };
+                let r = super::player_bar::toggle_button(ui, icon, 16.0, t.repeat != Repeat::Off).on_hover_text(t.repeat.label());
+                r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Repetir"));
+                if r.clicked() {
+                    control(out, PlayerControl::Repeat);
+                }
+            }
+        });
+    });
+}
+
+/// Vídeo ocupando a tela inteira: letra discreta embaixo e controles que somem com o
+/// mouse parado.
+fn full_screen(ui: &mut Ui, st: &mut NowPlayingUi, v: &View<'_>, rect: Rect, out: &mut Vec<Action>) {
+    st.video_px = (rect.height() * ui.ctx().pixels_per_point()).round() as u32;
+    ui.painter().rect_filled(rect, 0, theme::on_light());
+    let resp = ui.interact(rect, ui.scope_id().with("video-area"), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, "Vídeo da música"));
+    if let Some((tex, size)) = v.video.frame {
+        // Proporção preservada (faixas pretas quando sobra).
+        let k = (rect.width() / size.x.max(1.0)).min(rect.height() / size.y.max(1.0));
+        let r = Rect::from_center_size(rect.center(), size * k);
+        ui.painter().image(tex, r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), theme::on_dark());
+    } else {
+        ui.put(Rect::from_center_size(rect.center(), vec2(40.0, 40.0)), egui::Spinner::new().size(36.0).color(theme::on_dark()));
+    }
+    let (time, busy) = ui.input(|i| {
+        use egui::Event::{MouseWheel, PointerButton, PointerMoved, Touch};
+        (i.time, i.events.iter().any(|e| matches!(e, PointerMoved(_) | PointerButton { .. } | MouseWheel { .. } | Touch { .. })))
+    });
+    if busy || st.moved == 0.0 {
+        st.moved = time;
+    }
+    let playing = v.transport.is_none_or(|t| t.playing);
+    let idle = time - st.moved;
+    let controls = !playing || st.dragging() || idle < IDLE_SECS;
+    if playing && controls && !st.dragging() {
+        ui.ctx().request_repaint_after(Duration::from_secs_f64((IDLE_SECS - idle).clamp(0.05, IDLE_SECS)));
+    }
+    if !controls {
+        ui.ctx().set_cursor_icon(CursorIcon::None);
+    }
+    if resp.double_clicked() {
+        out.push(Action::VideoFull(Some(false)));
+    }
+
+    let floor = if controls { 132.0 } else { 36.0 };
+    if st.full_lyrics {
+        if let Some(Some(l)) = v.lyrics.ready() {
+            subtitle(ui, v, l, Rect::from_min_max(rect.min, pos2(rect.right(), rect.bottom() - floor)));
+        }
+    }
+    if !controls {
+        return;
+    }
+    // Faixas escuras em cima e embaixo só enquanto os controles aparecem.
+    let shade = theme::banner_shade();
+    let top = Rect::from_min_size(rect.min, vec2(rect.width(), 96.0));
+    let bottom = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 150.0), rect.max);
+    ui.painter().add(fade(top, shade, Color32::TRANSPARENT));
+    ui.painter().add(fade(bottom, Color32::TRANSPARENT, shade));
+    // Texto e ícones sobre o vídeo: sempre claros, em qualquer tema.
+    if let Some(t) = v.track {
+        let r = text_line(ui, rect.min + vec2(28.0, 20.0), &t.title, theme::font_bold(20.0), theme::on_dark(), rect.width() - 360.0);
+        label_rect(ui, r, "np-title", &t.title);
+        let r = text_line(ui, rect.min + vec2(28.0, 48.0), &t.artist, theme::font(14.0), theme::on_dark().gamma_multiply(0.8), rect.width() - 360.0);
+        label_rect(ui, r, "np-sub", &t.artist);
+    }
+    if expand_button(ui, Rect::from_center_size(rect.right_top() + vec2(-40.0, 36.0), vec2(38.0, 38.0)), true, true).clicked() {
+        out.push(Action::VideoFull(Some(false)));
+    }
+    let b = Rect::from_min_size(rect.right_top() + vec2(-238.0, 21.0), vec2(168.0, 30.0));
+    let r = ui.interact(b, ui.scope_id().with("full-lyrics"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, st.full_lyrics, FULL_LYRICS));
+    let (fill, ink) = if st.full_lyrics { (theme::on_dark(), theme::on_light()) } else { (theme::scrim_strong(), theme::on_dark()) };
+    ui.painter().rect_filled(b, 15, fill);
+    ui.painter().text(b.center(), Align2::CENTER_CENTER, FULL_LYRICS, theme::font_bold(13.0), ink);
+    if r.clicked() {
+        st.full_lyrics = !st.full_lyrics;
+    }
+    if let Some(t) = v.transport {
+        let w = (rect.width() - 64.0).min(760.0);
+        let r = Rect::from_center_size(pos2(rect.center().x, rect.bottom() - 64.0), vec2(w, TRANSPORT_H));
+        transport_bar(ui, st, &t, v.position, r, out);
+    }
+}
+
+/// Retângulo com degradê vertical.
+fn fade(r: Rect, top: Color32, bottom: Color32) -> egui::Shape {
+    let mut m = egui::Mesh::default();
+    for (p, c) in [(r.left_top(), top), (r.right_top(), top), (r.left_bottom(), bottom), (r.right_bottom(), bottom)] {
+        m.colored_vertex(p, c);
+    }
+    m.add_triangle(0, 1, 2);
+    m.add_triangle(1, 3, 2);
+    egui::Shape::mesh(m)
+}
+
+/// Só o verso atual (com romanização e tradução, se ligadas) sobre o vídeo.
+fn subtitle(ui: &mut Ui, v: &View<'_>, l: &Lyrics, area: Rect) {
+    let Some(i) = l.active_line_at(v.position.as_millis() as u64, v.offset_ms) else { return };
+    let pick = |on: bool, list: &Load<Vec<String>>| list.ready().filter(|_| on).and_then(|r| r.get(i)).cloned().unwrap_or_default();
+    let lines = [
+        (l.lines[i].text.clone(), theme::font_bold(24.0)),
+        (pick(v.prefs.romaji, &v.alts.roman), theme::font_bold(18.0)),
+        (pick(v.prefs.translate, &v.alts.trans), theme::font(18.0)),
+    ];
+    let galleys: Vec<_> = lines
+        .into_iter()
+        .filter(|(t, _)| !t.trim().is_empty())
+        .map(|(t, f)| {
+            let mut job = egui::text::LayoutJob::simple(t, f, theme::on_dark(), area.width() * 0.8);
+            job.halign = Align::Center;
+            ui.fonts_mut(|f| f.layout_job(job))
+        })
+        .collect();
+    let (w, h) = galleys.iter().fold((0.0_f32, 0.0), |(w, h), g| (w.max(g.size().x), h + g.size().y + 2.0));
+    if galleys.is_empty() {
+        return;
+    }
+    let mut y = area.bottom() - h;
+    ui.painter().rect_filled(Rect::from_min_size(pos2(area.center().x - w / 2.0 - 16.0, y - 8.0), vec2(w + 32.0, h + 14.0)), 10, theme::scrim_strong());
+    for (k, g) in galleys.into_iter().enumerate() {
+        let size = g.size();
+        label_rect(ui, Rect::from_min_size(pos2(area.center().x - size.x / 2.0, y), size), ["sub-0", "sub-1", "sub-2"][k.min(2)], g.text());
+        ui.painter().galley(pos2(area.center().x, y), g, theme::on_dark());
+        y += size.y + 2.0;
     }
 }
 
@@ -292,6 +693,8 @@ fn label_rect(ui: &Ui, r: Rect, id: &str, text: &str) {
 pub fn sync_controls(ui: &mut Ui, offset_ms: i32, out: &mut Vec<Action>) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
+        // Altura dos botões desde o começo: o rótulo fica no meio da linha.
+        ui.set_min_height(28.0);
         ui.label(egui::RichText::new(format!("Sincronia: {}", lyrics_offset_label(offset_ms))).font(theme::font(13.0)).color(theme::text_dim()))
             .on_hover_text("Letra adiantada? Use +0,5 s (atrasa a letra). Atrasada? Use −0,5 s. Fica salvo para esta música.");
         let small = |ui: &mut Ui, text: &str, name: &str, enabled: bool| {
@@ -318,74 +721,70 @@ fn centered_note(ui: &mut Ui, msg: &str) {
     ui.vertical_centered(|ui| ui.label(egui::RichText::new(msg).font(theme::font(15.0)).color(theme::text_dim())));
 }
 
-fn lyrics(ui: &mut Ui, st: &mut NowPlayingUi, v: &View<'_>, wide: bool, out: &mut Vec<Action>) {
+fn lyrics(ui: &mut Ui, st: &mut NowPlayingUi, v: &View<'_>, wide: bool, backdrop: Color32, out: &mut Vec<Action>) {
     let l = match v.lyrics {
         Load::Idle | Load::Loading => return widgets::spinner_centered(ui, 48.0),
         Load::Failed(e) => return centered_note(ui, &format!("Não foi possível carregar a letra.\n{e}")),
         Load::Ready(None) => return centered_note(ui, "Letra indisponível para esta faixa"),
         Load::Ready(Some(l)) => l,
     };
-    if l.synced {
-        ui.horizontal(|ui| {
+    // Sincronia e tamanho junto da letra.
+    ui.horizontal(|ui| {
+        if l.synced {
             sync_controls(ui, v.offset_ms, out);
-            if !st.follow {
-                ui.add_space(8.0);
-                if ui.button(FOLLOW).clicked() {
-                    st.follow = true;
-                    st.last_line = None;
-                }
+            ui.add_space(8.0);
+        }
+        lyrics_view::size_controls(ui, v.prefs.zoom, out);
+        if l.synced && !st.follow.on {
+            ui.add_space(8.0);
+            if ui.button(FOLLOW).clicked() {
+                st.follow.resume();
             }
-        });
-        ui.add_space(8.0);
-    }
-    let active = l.active_line_at(v.position.as_millis() as u64, v.offset_ms);
-    let size = if wide { 24.0 } else { 20.0 };
-    let font = if l.synced { theme::font_bold(size) } else { theme::font(18.0) };
+        }
+    });
+    ui.add_space(8.0);
+    let size = match (l.synced, wide) {
+        (false, _) => 18.0,
+        (true, true) if ui.available_width() >= 560.0 && ui.available_height() >= 380.0 => 34.0,
+        (true, true) => 24.0,
+        (true, false) => 20.0,
+    };
+    let size = theme::step(size, v.prefs.zoom);
     let id = ("now-playing-lyrics", st.video_id.clone().unwrap_or_default());
     // Sem o esmaecimento das bordas do egui: ele pinta a cor do painel por cima do
     // degradê da capa (faixa escura/clara no topo da letra).
     ui.spacing_mut().scroll.fade.strength = 0.0;
+    let room = ui.available_height();
+    let empty: &[String] = &[];
+    let version = |on: bool, list: &'_ Load<Vec<String>>| if on { list.ready().map(|v| v.to_vec()) } else { None };
+    let (roman, trans) = (version(v.prefs.romaji, &v.alts.roman), version(v.prefs.translate, &v.alts.trans));
     let area = egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, false]);
     let shown = area.show(ui, |ui| {
-        ui.with_layout(egui::Layout::top_down(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.y = if l.synced { 14.0 } else { 6.0 };
-            // Respiro em cima: o verso atual fica no meio da área desde o 1º.
-            ui.add_space(ui.available_height().min(240.0) * 0.3);
-            for (i, line) in l.lines.iter().enumerate() {
-                let text = if line.text.trim().is_empty() { if l.synced { "♪" } else { " " } } else { line.text.as_str() };
-                let color = match active {
-                    Some(a) if a == i => active_line_color(),
-                    _ if l.synced => theme::text_dim(),
-                    _ => theme::text(),
-                };
-                let label = egui::Label::new(egui::RichText::new(text).font(font.clone()).color(color)).wrap();
-                if !l.synced {
-                    ui.add(label);
-                    continue;
-                }
-                let resp = ui.add(label.sense(Sense::click())).on_hover_cursor(CursorIcon::PointingHand);
-                if resp.clicked() {
-                    if let Some(to) = l.seek_target(i, v.offset_ms) {
-                        out.push(Action::SeekTo(to));
-                        st.follow = true;
-                    }
-                }
-                if active == Some(i) && st.follow && st.last_line != Some(i) {
-                    resp.scroll_to_me(Some(Align::Center));
-                    st.last_line = Some(i);
-                }
-            }
-            ui.add_space(24.0);
-            if !l.source.is_empty() {
-                ui.label(egui::RichText::new(&l.source).font(theme::font(12.0)).color(theme::text_dim()));
-            }
-            ui.add_space(ui.available_height().min(240.0) * 0.3);
-        });
+        // Respiro em cima e embaixo: do 1º ao último, o verso atual fica perto do meio.
+        ui.add_space(if l.synced { room * 0.28 } else { 24.0 });
+        let verses = Verses {
+            lyrics: l,
+            roman: roman.as_deref().unwrap_or(empty),
+            trans: trans.as_deref().unwrap_or(empty),
+            style: v.prefs.style,
+            centered: true,
+            position: v.position,
+            offset_ms: v.offset_ms,
+            size,
+            backdrop,
+        };
+        lyrics_view::verses(ui, &mut st.follow, &verses, out);
+        ui.add_space(12.0);
+        if !l.source.is_empty() {
+            let align = if matches!(v.prefs.style, crate::models::LyricsStyle::AppleMusic | crate::models::LyricsStyle::OpacityKaraoke) { Align::Min } else { Align::Center };
+            ui.with_layout(egui::Layout::top_down(align), |ui| ui.label(egui::RichText::new(&l.source).font(theme::font(12.0)).color(theme::text_dim())));
+        }
+        ui.add_space(if l.synced { room * 0.42 } else { 24.0 });
     });
     // Rolagem manual pausa o acompanhamento (como no site).
     let scrolled = ui.input(|i| i.smooth_scroll_delta.y != 0.0);
     if l.synced && scrolled && ui.rect_contains_pointer(shown.inner_rect) {
-        st.follow = false;
+        st.follow.on = false;
     }
 }
 

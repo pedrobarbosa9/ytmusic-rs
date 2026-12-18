@@ -8,7 +8,7 @@
 use std::sync::OnceLock;
 
 use eframe::egui::{self, Vec2};
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::Harness;
 
 use super::{StartOptions, YtmApp};
@@ -83,7 +83,8 @@ fn v13_stats_tab_works_offline_without_login() {
         assert!(s.top_artists.iter().any(|a| a.name == "Artista V13"), "artista principal agrupado");
         assert!(s.history.tracks.iter().any(|x| x.video_id == "v13StatsAAA" && x.album.as_deref().is_some_and(|a| a.contains("reproduções"))));
     }
-    h.get_by_label_contains("Artista V13, ").click_accesskit();
+    // As linhas de faixa também têm o artista no nome (v2.1.0): o card dele começa por ele.
+    h.get_all_by_label_contains("Artista V13, ").find(|n| !n.accesskit_node().label().is_some_and(|l| l.contains(" — "))).expect("artista").click_accesskit();
     h.run_steps(1);
     assert!(matches!(&h.state().nav.current().route, Route::Search { query, .. } if query == "Artista V13"), "clique no artista busca por ele");
 

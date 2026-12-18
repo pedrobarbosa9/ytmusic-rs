@@ -290,7 +290,7 @@ fn qa_hostile_scalars() {
     let mut lrc = String::from("[99999999999999999999:00.00]x\n[18446744073709551615:00]y\n[00:59.99999999]z\n[-1:00]a\n[00:00\n[[[[\n]]]]\n[1:1e999]b\n");
     lrc.push_str(&"[00:01.00]".repeat(5_000));
     lrc.push_str("refrão\n");
-    let lines = crate::api::lrclib::parse_lrc(&lrc);
+    let (lines, _) = crate::api::lrclib::parse_lrc(&lrc);
     assert!(lines.iter().all(|l| l.start_ms.is_some()));
 
     let cp = Counterpart {
@@ -311,9 +311,18 @@ fn qa_hostile_scalars() {
         ],
         synced: true,
         source: String::new(),
+        words: vec![
+            vec![crate::models::LyricWord { start_ms: u64::MAX, at: u32::MAX }],
+            vec![],
+            vec![crate::models::LyricWord { start_ms: 0, at: 9 }],
+        ],
+        embedded: Default::default(),
     };
     for pos in [0, 9_000, u64::MAX] {
         let _ = unsorted.active_line(pos);
+        for i in 0..4 {
+            let _ = unsorted.sung(i, pos);
+        }
     }
     let _ = fmt_duration(Duration::from_secs(u64::MAX));
     for u in ["=", "https://lh3.googleusercontent.com/=", "https://yt3.ggpht.com/a=s", "=w=s=", ""] {

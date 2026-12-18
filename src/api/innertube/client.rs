@@ -831,6 +831,34 @@ mod live_tests {
         }
     }
 
+    /// v2.1.0: "Mais" de *Top músicas* de artistas reais, até a última página:
+    /// `cargo test live_v210_artist -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn live_v210_artist_top_songs_every_page() {
+        let api = api().await;
+        for (name, id) in [("Oasis", "UCmMUZbaYdNH0bEd1PAlAqsA"), ("Queen", "UCEPMVbUzImPl4p8k4LkGevA")] {
+            let artist = api.browse(&BrowseTarget::new(id)).await.expect("artista");
+            let top = artist.sections.iter().find(|s| s.items.iter().any(|i| i.kind == ItemKind::Song) && s.more.is_some()).expect("Top músicas com Mais");
+            let shown: Vec<&str> = top.items.iter().filter_map(|i| i.video_id.as_deref()).collect();
+            let list = api.browse(top.more.as_ref().unwrap()).await.expect("lista");
+            let first = list.tracks.len();
+            assert!(first >= shown.len(), "{name}: {first} faixas");
+            assert_eq!(list.tracks[0].video_id, shown[0], "{name}: mesma ordem da página do artista");
+            let mut ids: Vec<String> = list.tracks.iter().map(|t| t.video_id.clone()).collect();
+            let (mut cont, mut pages) = (list.tracks_continuation.clone(), 1);
+            while let Some(c) = cont.take().filter(|_| pages < 12) {
+                let more = api.browse_continuation(&c).await.expect("página seguinte");
+                assert!(!more.tracks.is_empty(), "{name}: página {pages} vazia");
+                ids.extend(more.tracks.iter().map(|t| t.video_id.clone()));
+                cont = more.continuation;
+                pages += 1;
+            }
+            println!("{name}: {first} + {} faixas em {pages} páginas ({})", ids.len() - first, list.header.as_ref().map_or("?", |h| h.title.as_str()));
+            assert!(list.tracks.iter().all(|t| !t.artist.is_empty() && t.duration.is_some()), "{name}: linhas completas");
+        }
+    }
+
     #[tokio::test]
     #[ignore]
     async fn live_explore_search_and_pages() {

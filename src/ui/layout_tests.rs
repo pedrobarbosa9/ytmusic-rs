@@ -96,7 +96,7 @@ pub(super) fn app_harness(v: Variant) -> Harness<'static, YtmApp> {
     h
 }
 
-pub(super) fn texts(shape: &Shape, clip: Rect, out: &mut Vec<(Rect, Rect, String)>) {
+pub(in crate::ui) fn texts(shape: &Shape, clip: Rect, out: &mut Vec<(Rect, Rect, String)>) {
     match shape {
         Shape::Text(t) => {
             let r = t.visual_bounding_rect();
@@ -115,7 +115,20 @@ fn bands(h: &Harness<'_, YtmApp>, screen: Rect) -> (f32, f32) {
         .state()
         .ctx
         .memory(|m| m.layer_ids().filter_map(|id| m.area_rect(id.id)).fold(64.0f32, |acc, r| if r.top() <= 0.5 && r.height() < 200.0 { acc.max(r.bottom()) } else { acc }));
-    (top, screen.bottom() - player_bar::BAR_HEIGHT)
+    (top, screen.bottom() - bar_height(h, screen))
+}
+
+/// v2.1.0: com a tela Tocando agora larga a barra é a compacta (e some em tela cheia).
+fn bar_height(h: &Harness<'_, YtmApp>, screen: Rect) -> f32 {
+    let np = &h.state().np;
+    let hosted = np.open && h.state().mini.is_none() && crate::ui::now_playing::hosts_transport(screen.width());
+    if np.full {
+        0.0
+    } else if hosted {
+        player_bar::BAR_IMMERSIVE
+    } else {
+        player_bar::BAR_HEIGHT
+    }
 }
 
 /// Retorna a lista de problemas encontrados.
@@ -125,8 +138,12 @@ pub(super) fn audit(h: &Harness<'_, YtmApp>, label: &str, whole_screen: bool) ->
     let top_band = Rect::from_min_max(screen.min, pos2(screen.right(), top));
     let bottom_band = Rect::from_min_max(pos2(0.0, bottom), screen.max);
     let tol = 1.5;
+    // v2.1.0: a tela Tocando agora é fixa (só a letra rola, com recorte próprio).
+    let np_open = h.state().np.open && h.state().mini.is_none();
+    let np_rect = Rect::from_min_max(screen.min, pos2(screen.right(), bottom));
+    let in_np = |r: Rect| np_open && r.width() >= np_rect.width() - 2.0 && r.expand(tol).contains_rect(np_rect);
     // Pertence a uma faixa fixa (barra superior/banners ou barra do player)?
-    let in_band = |r: Rect| whole_screen || top_band.expand(tol).contains_rect(r) || bottom_band.expand(tol).contains_rect(r);
+    let in_band = |r: Rect| whole_screen || in_np(r) || top_band.expand(tol).contains_rect(r) || bottom_band.expand(tol).contains_rect(r);
     let mut problems = Vec::new();
 
     // 1) Textos de painéis fixos cortados pelo próprio recorte ou fora da tela.
@@ -148,7 +165,7 @@ pub(super) fn audit(h: &Harness<'_, YtmApp>, label: &str, whole_screen: bool) ->
     // sobrepostos. Coordenadas do accesskit em pixels físicos.
     let ppp = h.state().ctx.pixels_per_point();
     let mut ctrls: Vec<(Rect, String)> = Vec::new();
-    for group in ["top-bar", "banner", "player-bar", "mini-player"] {
+    for group in ["top-bar", "banner", "player-bar", "mini-player", "now-playing"] {
         // egui 0.37: o grupo é o próprio `Ui` do painel, rotulado por `a11y_group`.
         let mut nodes = Vec::new();
         find_groups(h.root(), group, &mut nodes);

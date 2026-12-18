@@ -61,6 +61,34 @@ pub enum Step {
     Speed(f32),
     /// v1.6: abre (com uma busca) e fecha a paleta de comandos.
     Palette(bool),
+    /// v2.1.0: estilo da letra e romanização (só nesta execução, não salvos).
+    Lyrics(crate::models::LyricsStyle, bool),
+    /// v2.1.0 (`--soak N video`): toca um clipe oficial com o vídeo na tela Tocando agora
+    /// por [`VIDEO_WATCH`], com um seek no meio; `false` desliga o recurso.
+    Video(bool),
+}
+
+/// Quanto o passo `Video(true)` assiste, contado do 1º quadro.
+pub const VIDEO_WATCH: Duration = Duration::from_secs(45);
+/// Aquecimento antes da 1ª medição de memória do vídeo.
+pub const VIDEO_WARMUP: Duration = Duration::from_secs(10);
+/// Clipes oficiais usados (16:9, com 1080p).
+pub const VIDEO_IDS: [&str; 3] = ["fJ9rUzIMcZQ", "HgzGwKwLmgM", "f4Mc-NYPHaQ"];
+
+/// v2.1.0: o que o modo vídeo fez no ciclo.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VideoSeen {
+    /// Contadores da thread ([`crate::video::Stats`]) no fim da observação.
+    pub stats: crate::video::Stats,
+    /// Texturas `video` criadas enquanto assistia (esperado: 1) e o máximo ao mesmo tempo.
+    pub textures: u32,
+    pub at_once: u32,
+    /// Privado do processo depois do aquecimento e no fim; heap vivo do Rust idem.
+    pub private: [u64; 2],
+    pub rust_heap: [usize; 2],
+    /// CPU do processo entre as duas medições (% de um núcleo) e quadros da janela/s.
+    pub cpu_pct: f32,
+    pub window_fps: f32,
 }
 
 /// Tempo oculto na bandeja em cada ciclo.
@@ -118,6 +146,11 @@ const CYCLE: &[Step] = &[
     Step::ThemeBurst,
     Step::Panel(SoakTab::Lyrics),
     Step::NowPlaying(true),
+    Step::Lyrics(crate::models::LyricsStyle::AppleMusic, true),
+    Step::Lyrics(crate::models::LyricsStyle::LyricGlow, true),
+    Step::Lyrics(crate::models::LyricsStyle::Burn, true),
+    Step::Lyrics(crate::models::LyricsStyle::Spotlight, true),
+    Step::Lyrics(crate::models::LyricsStyle::Classic, false),
     Step::Visualizer(true),
     Step::Speed(1.5),
     Step::Palette(true),
@@ -206,9 +239,14 @@ pub struct Seen {
     /// v1.6: máximo de texturas de capa residentes no fim de um frame (depois do
     /// despejo do LRU) no ciclo — teto 80, salvo se mais que isso estiver visível.
     pub max_textures: usize,
+    /// v2.1.0: threads de vídeo criadas até agora (0 com o recurso desligado).
+    pub video_threads: u64,
+    pub video: Option<VideoSeen>,
 }
 
 pub struct Soak {
+    /// Passos de um ciclo (o vídeo entra só em `--soak N video`).
+    steps: Vec<Step>,
     cycles: u32,
     cycle: u32,
     step: usize,
@@ -220,7 +258,15 @@ pub struct Soak {
 }
 
 impl Soak {
-    pub fn new(cycles: u32) -> Self {
+    pub fn new(cycles: u32, video: bool) -> Self {
+        let mut steps = CYCLE.to_vec();
+        if video {
+            // O vídeo começa na tela Tocando agora e continua ligado na bandeja.
+            let close = steps.iter().position(|s| *s == Step::NowPlaying(false)).expect("passo");
+            steps.splice(close..close + 1, [Step::Video(true), Step::Tray, Step::Video(false), Step::NowPlaying(false)]);
+            let tray = steps.iter().rposition(|s| *s == Step::Tray).expect("passo");
+            steps.remove(tray);
+        }
         Self {
             cycles: cycles.max(2),
             cycle: 0,
@@ -229,11 +275,13 @@ impl Soak {
             ready_since: None,
             samples: Vec::new(),
             lines: vec![format!(
-                "soak: {} ciclos de {} passos | alocador {}",
+                "soak: {} ciclos de {} passos | alocador {} | vídeo {}",
                 cycles.max(2),
-                CYCLE.len(),
-                crate::util::sysinfo::ALLOCATOR
+                steps.len(),
+                crate::util::sysinfo::ALLOCATOR,
+                if video { "ligado" } else { "desligado" }
             )],
+            steps,
             finished: false,
         }
     }
@@ -246,7 +294,9 @@ impl Soak {
         }
         let now = Instant::now();
         if let Some(t) = self.issued_at {
-            let timed_out = now.duration_since(t) > STEP_TIMEOUT;
+            let current = self.steps[self.step.saturating_sub(1)];
+            let limit = if current == Step::Video(true) { VIDEO_WATCH * 3 } else { STEP_TIMEOUT };
+            let timed_out = now.duration_since(t) > limit;
             if !page_ready && !timed_out {
                 self.ready_since = None;
                 return None;
@@ -256,16 +306,16 @@ impl Soak {
                 return None;
             }
             if timed_out {
-                self.lines.push(format!("  passo {:?} excedeu {:?}", CYCLE[self.step.saturating_sub(1)], STEP_TIMEOUT));
+                self.lines.push(format!("  passo {current:?} excedeu {limit:?}"));
             }
         }
-        if self.step == CYCLE.len() {
+        if self.step == self.steps.len() {
             self.end_cycle(sample());
             if self.finished {
                 return None;
             }
         }
-        let s = CYCLE[self.step];
+        let s = self.steps[self.step];
         self.step += 1;
         self.issued_at = Some(now);
         self.ready_since = None;
@@ -311,6 +361,27 @@ impl Soak {
             crate::ui::thumbs::MAX_TEXTURES,
             if v.max_textures <= crate::ui::thumbs::MAX_TEXTURES { "" } else { " ACIMA DO TETO" }
         ));
+        let mib = |b: u64| b as f64 / 1048576.0;
+        self.lines.push(match v.video {
+            None => format!("          v2.1.0: vídeo desligado | threads de vídeo criadas {}{}", v.video_threads, if v.video_threads == 0 { "" } else { " (ESPERADO 0)" }),
+            Some(w) => format!(
+                "          v2.1.0: vídeo {} | quadros {} (descartados {}) | segmentos {} ({:.1} MB) | seeks {} | texturas criadas {} (máx. ao mesmo tempo {}) | privado {:.1} → {:.1} MB | heap Rust {:.1} → {:.1} MB | CPU {:.1}% de um núcleo | janela {:.1} qps",
+                if w.stats.hardware { "pela GPU" } else { "em software" },
+                w.stats.shown,
+                w.stats.skipped,
+                w.stats.segments,
+                mib(w.stats.bytes),
+                w.stats.seeks,
+                w.textures,
+                w.at_once,
+                mib(w.private[0]),
+                mib(w.private[1]),
+                mib(w.rust_heap[0] as u64),
+                mib(w.rust_heap[1] as u64),
+                w.cpu_pct,
+                w.window_fps
+            ),
+        });
         if let Some(t) = v.tray {
             self.lines.push(format!(
                 "          bandeja: {:.1} s oculta | frames {} | CPU {:.2}% | música andou {:.1} s | WS oculto {:.1} MB | privado {:.1} MB | visível p/ o SO {} | posição mantida {} | mini-player {}",
@@ -435,5 +506,29 @@ pub fn sample_now(
         pending_thumbs: pending,
         loaded_pages,
         covers_disk_kb: covers_bytes / 1024,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// O modo `video` troca a ordem (a bandeja é medida com o vídeo ligado) sem perder passo
+    /// nenhum do ciclo normal, e o normal nunca liga o vídeo.
+    #[test]
+    fn v210_soak_video_cycle() {
+        let plain = Soak::new(5, false);
+        assert_eq!(plain.steps, CYCLE);
+        assert!(!plain.steps.iter().any(|s| matches!(s, Step::Video(_))));
+        let video = Soak::new(5, true);
+        assert_eq!(video.steps.len(), CYCLE.len() + 2);
+        let at = |s: Step| video.steps.iter().position(|x| *x == s).unwrap();
+        assert!(at(Step::NowPlaying(true)) < at(Step::Video(true)) && at(Step::Video(true)) < at(Step::Tray));
+        assert!(at(Step::Tray) < at(Step::Video(false)) && at(Step::Video(false)) < at(Step::NowPlaying(false)));
+        assert_eq!(video.steps.iter().filter(|s| **s == Step::Tray).count(), 1);
+        for s in CYCLE {
+            assert!(video.steps.contains(s), "{s:?}");
+        }
+        assert!(VIDEO_IDS.iter().all(|id| crate::util::validate::is_video_id(id)));
     }
 }

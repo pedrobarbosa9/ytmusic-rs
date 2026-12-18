@@ -47,6 +47,13 @@ pub fn request_repaint(ctx: &egui::Context) {
     }
 }
 
+/// [`request_repaint`] daqui a `delay` (um quadro só, sem o segundo de acomodação do egui).
+pub fn request_repaint_after(ctx: &egui::Context, delay: std::time::Duration) {
+    if !is_hidden() {
+        ctx.request_repaint_after(delay);
+    }
+}
+
 /// Oculta a janela (chamar na thread da UI, depois de liberar texturas).
 ///
 /// v1.5: só `SW_HIDE`. Janela invisível não tem botão na barra de tarefas nem
@@ -185,6 +192,13 @@ pub fn is_mini() -> bool {
     MINI.load(Ordering::Acquire)
 }
 
+/// v2.1.0: vídeo em tela cheia (a geometria da tela não é a da janela).
+static FULLSCREEN: AtomicBool = AtomicBool::new(false);
+
+pub fn set_fullscreen_flag(on: bool) {
+    FULLSCREEN.store(on, Ordering::Release);
+}
+
 /// Chave no banco da geometria da janela atual.
 pub fn geometry_key() -> &'static str {
     if is_mini() {
@@ -195,13 +209,13 @@ pub fn geometry_key() -> &'static str {
 }
 
 /// Retângulo da janela em pixels físicos (x, y, largura, altura), só com ela
-/// visível, normal (nem minimizada, nem maximizada, nem oculta na bandeja).
+/// visível, normal (nem minimizada, nem maximizada, nem em tela cheia, nem oculta).
 pub fn outer_rect() -> Option<[i32; 4]> {
     #[cfg(windows)]
     if let Some(h) = hwnd() {
         use windows_sys::Win32::Foundation::RECT;
         use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsZoomed};
-        if is_hidden() {
+        if is_hidden() || FULLSCREEN.load(Ordering::Acquire) {
             return None;
         }
         let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };

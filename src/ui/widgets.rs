@@ -560,8 +560,13 @@ pub fn track_row(
 ) -> (Response, Vec<Action>) {
     let mut out = Vec::new();
     let resp = ui.interact(rect, ui.scope_id().with(("track", idx)), Sense::click());
+    // v2.1.0: nome da linha para leitores de tela (como na fila).
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, playing, format!("{} — {}", t.title, t.artist)));
     if resp.hovered() || playing {
         ui.painter().rect_filled(rect, 4, if playing { theme::row_active() } else { theme::row_hover() });
+    }
+    if resp.has_focus() {
+        ui.painter().rect_stroke(rect.shrink(1.0), 4, egui::Stroke::new(2.0_f32, theme::accent()), egui::StrokeKind::Inside);
     }
     let cy = rect.center().y;
     let idx_label = if playing { "🔊".to_owned() } else { (idx + 1).to_string() };

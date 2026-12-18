@@ -36,6 +36,13 @@ pub fn parse_page(v: &Value) -> anyhow::Result<Page> {
         }
         _ => (PageKind::Feed, None),
     };
+    // Lista de faixas sem cabeçalho próprio: o "Mais" de Top músicas/Vídeos do artista.
+    if kind == PageKind::Feed {
+        let shelf = list.and_then(|l| nav_arr(l, &["contents"]).iter().find_map(|r| r.get("musicPlaylistShelfRenderer")));
+        if let Some(shelf) = shelf {
+            return Ok(parse_shelf_playlist(v, shelf));
+        }
+    }
     let mut page = Page::empty(kind);
     page.title = header
         .as_ref()
@@ -50,6 +57,43 @@ pub fn parse_page(v: &Value) -> anyhow::Result<Page> {
         page.continuation = chunk.continuation.or_else(|| legacy_continuation(list));
     }
     Ok(page)
+}
+
+/// v2.1.0: `VLOLAK5uy_…` + `params` do "Mais" de **Top músicas** (e de Vídeos) na
+/// página de artista. Ao contrário das playlists comuns, a resposta vem em **uma**
+/// coluna: `musicHeaderRenderer` só com o título e um `musicPlaylistShelfRenderer`
+/// com as faixas (100 por página, continuação no último item). O artista e a capa só
+/// aparecem em `microformat` ("Playlist • Oasis").
+fn parse_shelf_playlist(v: &Value, shelf: &Value) -> Page {
+    let micro = nav(v, &["microformat", "microformatDataRenderer"]);
+    let description = micro.and_then(|m| nav_str(m, &["description"])).map(clean_label).unwrap_or_default();
+    let (kind_label, owner) = match description.rsplit_once(" • ") {
+        Some((k, o)) if !o.trim().is_empty() => (k.trim().to_owned(), Some(o.trim().to_owned())),
+        _ => (description, None),
+    };
+    let thumbnail = micro.and_then(|m| best_thumbnail(nav_arr(m, &["thumbnail", "thumbnails"])));
+    let mut page = Page::empty(PageKind::Playlist);
+    let (tracks, cont) = parse_track_rows(nav_arr(shelf, &["contents"]), owner.as_deref(), thumbnail.as_deref());
+    page.tracks_continuation = cont.or_else(|| legacy_continuation(shelf));
+    // Link do dono: o artista de mesmo nome nas próprias faixas.
+    let owner_id = owner.as_deref().and_then(|o| tracks.iter().flat_map(|t| &t.artists).find(|a| a.name == o)).and_then(|a| a.id.clone());
+    page.tracks = tracks;
+    let playlist_id = nav_str(shelf, &["playlistId"]).filter(|p| crate::util::validate::is_safe_token(p)).map(str::to_owned);
+    page.title = nav(v, &["header", "musicHeaderRenderer", "title"])
+        .and_then(text_of)
+        .or_else(|| micro.and_then(|m| nav_str(m, &["title"])).map(clean_label));
+    page.header = Some(PageHeader {
+        title: page.title.clone().unwrap_or_default(),
+        subtitle: kind_label,
+        thumbnail,
+        strapline: owner,
+        strapline_target: owner_id.map(BrowseTarget::new),
+        play: playlist_id.clone().map(|p| PlayTarget { playlist_id: Some(p), ..Default::default() }),
+        library_playlist_id: playlist_id,
+        generated: true,
+        ..Default::default()
+    });
+    page
 }
 
 fn parse_two_column(v: &Value) -> Page {
@@ -1232,9 +1276,55 @@ mod tests {
         let top = &p.sections[0];
         assert_eq!(top.layout, SectionLayout::List);
         assert!(top.items.iter().all(|i| i.video_id.is_some()), "Top músicas tocáveis");
-        assert!(top.more.is_some(), "ver tudo");
+        let more = top.more.as_ref().expect("Mais");
+        assert_eq!(more.browse_id, "VLOLAK5uy_k1shthGfZd9raDVyW94KdQI-Mv1zbvGsQ");
+        assert_eq!(more.params.as_deref(), Some("ggMCCAI%3D"), "params do botão chegam inteiros");
         assert!(p.sections.iter().any(|s| s.items.iter().any(|i| i.kind == ItemKind::Album)));
         assert!(p.sections.iter().any(|s| s.items.iter().any(|i| i.kind == ItemKind::Artist)), "semelhantes");
+    }
+
+    /// v2.1.0: destino do "Mais" de Top músicas (payload real de 17/12/2026, enxuto):
+    /// coluna única com `musicPlaylistShelfRenderer`, que antes era descartado e
+    /// virava "Nada por aqui ainda".
+    #[test]
+    fn v210_artist_top_songs_list_and_continuation() {
+        let p = parse_page(&fixture("artist_top_songs")).unwrap();
+        assert_eq!(p.kind, PageKind::Playlist);
+        assert!(p.sections.is_empty() && p.continuation.is_none());
+        let titles: Vec<&str> = p.tracks.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles.len(), 6);
+        assert_eq!(titles[0], "Wonderwall", "ordem do YouTube Music");
+        let t = &p.tracks[0];
+        assert_eq!((t.video_id.as_str(), t.artist.as_str()), ("hpSrLjc5SMs", "Oasis"));
+        assert_eq!(t.album.as_deref(), Some("(What's The Story) Morning Glory?"));
+        assert_eq!(t.duration, Some(std::time::Duration::from_secs(259)));
+        assert!(t.thumbnail.is_some() && t.album_id.is_some() && t.artists[0].id.is_some(), "menu completo da faixa");
+        assert!(p.tracks.iter().all(|t| !t.artist.contains("Tocou")), "a coluna de reproduções não vira artista");
+        let h = p.header.as_ref().expect("cabeçalho");
+        assert_eq!(h.title, "Músicas em alta");
+        assert_eq!((h.subtitle.as_str(), h.strapline.as_deref()), ("Playlist", Some("Oasis")));
+        assert_eq!(h.strapline_target.as_ref().unwrap().browse_id, "UCmMUZbaYdNH0bEd1PAlAqsA");
+        assert_eq!(h.library_playlist_id.as_deref(), Some("OLAK5uy_kGykcqHKDHRHuJ2sE8EcduYEr1FtafoQs"));
+        assert!(h.thumbnail.is_some() && h.generated && !h.owned);
+        assert_eq!(p.tracks_continuation, Some(Continuation::Command("TOKEN_TOP_2".into())));
+        let more = parse_continuation(&fixture("artist_top_songs_cont"));
+        assert_eq!(more.tracks.len(), 3);
+        assert!(more.continuation.is_none(), "última página");
+        assert!(more.tracks.iter().all(|t| !p.tracks.iter().any(|a| a.video_id == t.video_id)));
+    }
+
+    /// Lista sem `microformat`, sem faixas ou com token inválido: página vazia, sem pânico.
+    #[test]
+    fn v210_shelf_playlist_is_tolerant() {
+        let wrap = |shelf: Value| {
+            serde_json::json!({"contents": {"singleColumnBrowseResultsRenderer": {"tabs": [{"tabRenderer": {"content":
+                {"sectionListRenderer": {"contents": [{"musicPlaylistShelfRenderer": shelf}]}}}}]}}})
+        };
+        let p = parse_page(&wrap(serde_json::json!({}))).unwrap();
+        assert!(p.tracks.is_empty() && p.tracks_continuation.is_none());
+        assert!(p.header.unwrap().library_playlist_id.is_none());
+        let p = parse_page(&wrap(serde_json::json!({"playlistId": "a b/..", "contents": [{}, {"x": 1}]}))).unwrap();
+        assert!(p.header.unwrap().library_playlist_id.is_none(), "id inseguro não é usado");
     }
 
     #[test]

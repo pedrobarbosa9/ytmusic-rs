@@ -89,6 +89,10 @@ fn np_harness(w: f32, h: f32) -> Harness<'static, NpState> {
                     offset_ms: s.offset,
                     speed: 1.5,
                     viz: Some(&[0.2, 0.8, 0.5]),
+                    prefs: Default::default(),
+                    alts: &Default::default(),
+                    transport: None,
+                    video: Default::default(),
                 };
                 now_playing::show(ui, &mut s.np, view, &mut s.thumbs, &mut s.actions);
             });
@@ -182,7 +186,7 @@ fn v16_panel_lyrics_tab_uses_the_sync_offset() {
                 return;
             }
             egui::CentralPanel::default().show(ui, |ui| {
-                super::panel::show(ui, &mut s.panel, &s.view, Duration::from_millis(6_000), s.offset, &mut s.thumbs, None, super::likes::RowLikes::NONE, &mut s.actions);
+                super::panel::show(ui, &mut s.panel, &s.view, Duration::from_millis(6_000), s.offset, Default::default(), &mut s.thumbs, None, super::likes::RowLikes::NONE, &mut s.actions);
             });
         },
         state,

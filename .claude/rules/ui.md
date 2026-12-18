@@ -12,12 +12,12 @@ Detalhes: `docs/ai/technical-map.md` §2 (`ui/`), §3 (`Action`, `DialogAction`,
 - Texturas de capa: LRU de no máximo **80** (`thumbs::MAX_TEXTURES`, não despeja o visível), 6 downloads simultâneos; `cancel_pending` ao trocar de tela; `clear` ao ir para a bandeja.
 
 ## Renderização reativa
-- Repaint só quando preciso: tocando 500 ms, letra sincronizada visível 150 ms, arrastando seek 16 ms, download ativo 1 s, minimizado/oculto nada.
+- Repaint só quando preciso: tocando 500 ms, letra sincronizada visível: no começo do verso seguinte (v2.1.0, `PanelState::lyrics_wake`; 33 ms só no verso com tempo por palavra), vídeo na tela: a cada quadro dele, arrastando seek 16 ms, download ativo 1 s, minimizado/oculto nada.
 - Bandeja = **0% de GPU**: desde a v1.5 a janela oculta é só `SW_HIDE` (o eframe 0.37 não entra mais em `Poll`; medido no `--soak`: CPU ~0%, invisível ao SO, posição/Snap intactos — minimizar + cloak + tool window saíram); oculta, todo repaint passa por `os::window::request_repaint` (no-op) e o `update` retorna logo no início.
 - Nada de trabalho pesado por frame: HTTP/yt-dlp/SQLite lentos vão por `spawn` → `AppMsg`.
 
 ## Fontes e glifos
-- CJK vem das fontes do Windows (`theme::install_cjk`: Yu Gothic/Meiryo/MS Gothic, Malgun/Gulim, YaHei/SimSun), por último no fallback de regular e negrito, mapeadas com `MapViewOfFile` (`FontData::from_static`), nunca `fs::read`/`from_owned`.
+- CJK vem das fontes do Windows (`theme::install_cjk`: Yu Gothic/Meiryo/MS Gothic, Malgun/Gulim, YaHei/SimSun), por último no fallback de regular e negrito (v2.1.0: a família em negrito tem as versões em negrito delas, e todas levam `FontTweak::y_offset_factor` de `baseline_shift` — o egui centraliza a altura das fontes na linha e a Yu Gothic subia ⅓ do corpo ao lado do latim), mapeadas com `MapViewOfFile` (`FontData::from_static`), nunca `fs::read`/`from_owned`.
 - A fonte padrão não tem `⋮` nem `🗗`: o ⋮ é desenhado e o mini-player usa `🗕`. `layout_no_tofu_in_ui_strings` varre os literais.
 
 ## Cores e textos
@@ -41,6 +41,11 @@ Detalhes: `docs/ai/technical-map.md` §2 (`ui/`), §3 (`Action`, `DialogAction`,
 - Menu de música: `widgets::song_menu_items(ui, track, extra, rows, out)` — passe o `RowLikes` da tela (logado ganha "Não gostei"); a barra do player passa `RowLikes::NONE` (tem os polegares).
 - Barra de tarefas (`os::taskbar`) e "impedir suspensão" (`os::power`) não passam pela UI: estado publicado pela thread `ytm-os`; nada de chamar `ITaskbarList3` fora da thread da janela.
 
+- 2.1.0: letra só por `lyrics_view::{verses, version_pills, style_picker, size_controls}` (Tocando agora e aba Letras): estilo novo = variante em `LyricsStyle` + braços de `falloff`/`verses`; nunca textura nem tamanho fora da escala (`theme::step`). O texto é medido com cor de marcador e pintado com a cor do momento (mudar de verso não refaz layout).
+- 2.1.0: com a tela Tocando agora larga (`now_playing::hosts_transport`) a barra do player é a compacta (`BarState::immersive`, 52 px): controle novo na barra precisa existir nos dois desenhos. Por cima do vídeo, cores só dentro de `theme::over_video` (paleta escura, só nesta thread).
+- 2.1.0: estado do vídeo só por `YtmApp::video_view` (um lugar liga, dorme e encerra); quem esconde a janela chama `video.hide()`. Tela cheia = `set_video_full` (marca `window::set_fullscreen_flag`: a geometria dela nunca é salva).
+- Linha "rótulo + controle": `ui.set_min_height(…)` antes do rótulo (senão ele fica no topo da linha).
+
 ## Testes
 - `egui_kittest` 0.37 (`cargo test layout_`, `v11_`, `v112_`, `v113_`, `v12_`, `v13_`, `v131_`, `v132_`, `v133_`, `v134_`, `v135_`, `v14_`, `v15_`); spinners repintam sempre: `run_steps`, não `run`. `click()` é clique de ponteiro (precisa estar visível): use `click_accesskit()`; eventos por `h.event(…)` (1 frame de 0,25 s por evento: duplo clique = os 2 cliques em `h.input_mut().events` + `h.step()`).
-- Sem mouse real: nunca cliques por PostMessage nem captura de tela inteira; auditoria visual só por `--shots` (PrintWindow). v2.0: `--shots <pasta> v20` (roteiro da 2.0; `ShotStep::SettingsAnchor` rola até a seção pelo título) e `scripts/readme-images.ps1` (imagens do README; recusa captura preta). 2.0.0: o roteiro `v20` cobre 900×560 a 2560×1440, escalas de 125% a 200% (`ShotStep::Zoom`) e limpa os avisos antes de cada captura (`ShotStep::ClearToasts`). Com o monitor em repouso o PrintWindow devolve preto: capture com a tela ligada.
+- Sem mouse real: nunca cliques por PostMessage nem captura de tela inteira; auditoria visual só por `--shots` (PrintWindow). v2.0: `--shots <pasta> v20` (roteiro da 2.0; `ShotStep::SettingsAnchor` rola até a seção pelo título) e `scripts/readme-images.ps1` (imagens do README; recusa captura preta). 2.0.0: o roteiro `v20` cobre 900×560 a 2560×1440, escalas de 125% a 200% (`ShotStep::Zoom`) e limpa os avisos antes de cada captura (`ShotStep::ClearToasts`). Com o monitor em repouso o PrintWindow devolve preto: capture com a tela ligada. 2.1.0: `--shots <pasta> v21` (artista e "Mais", letras nos seis estilos, vídeo real, Configurações; 3 temas, 4 tamanhos e 4 escalas). Teste que confere preferência salva usa banco próprio (`own_store` em `v210_app_tests`): o dos outros é um arquivo só do processo.

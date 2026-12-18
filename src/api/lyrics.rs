@@ -99,13 +99,21 @@ pub fn sidecar_lrc(audio: &std::path::Path) -> Option<Lyrics> {
     }
     let text = decode_text(&std::fs::read(&p).ok()?);
     let clean = |t: &str| t.chars().filter(|c| !c.is_control()).take(500).collect::<String>();
-    let synced: Vec<crate::models::LyricLine> = crate::api::lrclib::parse_lrc(&text)
-        .into_iter()
-        .take(5000)
-        .map(|l| crate::models::LyricLine { start_ms: l.start_ms, text: clean(&l.text) })
-        .collect();
+    let (mut synced, mut words) = crate::api::lrclib::parse_lrc(&text);
+    synced.truncate(5000);
+    words.truncate(5000);
+    for (i, l) in synced.iter_mut().enumerate() {
+        let t = clean(&l.text);
+        if t != l.text {
+            // Texto encurtado: as posições das palavras deixam de valer.
+            if let Some(w) = words.get_mut(i) {
+                w.clear();
+            }
+            l.text = t;
+        }
+    }
     if !synced.is_empty() {
-        return Some(Lyrics::new(synced, SOURCE_LOCAL));
+        return Some(Lyrics { words, ..Lyrics::new(synced, SOURCE_LOCAL) });
     }
     let plain: Vec<crate::models::LyricLine> = text
         .lines()
@@ -117,9 +125,62 @@ pub fn sidecar_lrc(audio: &std::path::Path) -> Option<Lyrics> {
     (!plain.is_empty()).then(|| Lyrics::new(plain, SOURCE_LOCAL))
 }
 
+/// v2.1.0: letras que trazem a romanização e/ou a tradução como versos extras **com o
+/// mesmo tempo** do original (comum em `.lrc` de músicas asiáticas e no LRCLIB) ficam só
+/// com o original na lista; as outras versões vão para [`Lyrics::embedded`], mostradas
+/// pelos botões Romaji/Translation. Só quando é o padrão da letra inteira: dois versos
+/// cantados juntos uma vez ou outra (dueto) continuam como estão.
+pub fn fold_alternates(l: Lyrics) -> Lyrics {
+    if !l.synced || !l.embedded.is_empty() || l.lines.len() < 4 {
+        return l;
+    }
+    // Grupos de versos no mesmo instante (repetição idêntica conta uma vez).
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (i, line) in l.lines.iter().enumerate() {
+        match groups.last_mut() {
+            Some(g) if l.lines[g[0]].start_ms == line.start_ms => {
+                if g.iter().all(|k| l.lines[*k].text != line.text) {
+                    g.push(i);
+                }
+            }
+            _ => groups.push(vec![i]),
+        }
+    }
+    let sung = groups.iter().filter(|g| !l.lines[g[0]].text.trim().is_empty()).count();
+    let doubled = groups.iter().filter(|g| g.len() > 1).count();
+    if doubled < 3 || doubled * 2 < sung || groups.iter().any(|g| g.len() > 4) {
+        return l;
+    }
+    let text = |g: &[usize], k: usize| g.get(k).map_or("", |i| l.lines[*i].text.as_str());
+    let main: Vec<&str> = groups.iter().map(|g| text(g, 0)).collect();
+    let script = crate::util::romanize::detect(main.iter().copied());
+    let mut embedded = crate::models::LyricsAlt::default();
+    for k in 1..4 {
+        let (mains, alts): (Vec<&str>, Vec<&str>) = groups.iter().filter(|g| g.len() > k).map(|g| (text(g, 0), text(g, k))).unzip();
+        if alts.len() < 3 {
+            continue;
+        }
+        let column = || groups.iter().map(|g| text(g, k).to_owned()).collect::<Vec<_>>();
+        let roman = script.is_some_and(|s| crate::util::romanize::looks_romanized(s, &mains, &alts));
+        if roman && embedded.roman.is_empty() {
+            embedded.roman = column();
+        } else if !roman && embedded.trans.is_empty() {
+            embedded.trans = column();
+        }
+    }
+    let lines = groups.iter().map(|g| l.lines[g[0]].clone()).collect();
+    let words = if l.words.is_empty() { Vec::new() } else { groups.iter().map(|g| l.words.get(g[0]).cloned().unwrap_or_default()).collect() };
+    Lyrics { words, embedded, ..Lyrics::new(lines, l.source) }
+}
+
 /// Cache primeiro; senão busca e grava. `lyrics_id` vem do `next` da faixa.
 /// v2.0: arquivo do PC com `.lrc` ao lado = essa letra, antes do cache.
+/// v2.1.0: sempre passada por [`fold_alternates`] (vale para o que já estava guardado).
 pub async fn cached(api: &InnerTube, store: &Store, lyrics_id: Option<&str>, track: &Track) -> anyhow::Result<Option<Lyrics>> {
+    Ok(load(api, store, lyrics_id, track).await?.map(fold_alternates))
+}
+
+async fn load(api: &InnerTube, store: &Store, lyrics_id: Option<&str>, track: &Track) -> anyhow::Result<Option<Lyrics>> {
     if let Some(path) = track.local_path.clone() {
         let local = tokio::task::spawn_blocking(move || sidecar_lrc(std::path::Path::new(&path))).await.ok().flatten();
         if local.is_some() {
@@ -202,6 +263,40 @@ mod tests {
         Store::open(&db).unwrap().lyrics_put("ccccccccccc", Some(&lyr));
         assert_eq!(Store::open(&db).unwrap().lyrics_get("ccccccccccc"), Some(Some(lyr)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// v2.1.0: LRC com original, romaji e tradução no mesmo tempo vira uma lista só com o
+    /// original; dueto ocasional fica como está.
+    #[test]
+    fn v210_same_time_lines_become_versions() {
+        let lrc = |s: &str| {
+            let (lines, words) = crate::api::lrclib::parse_lrc(s);
+            fold_alternates(Lyrics { words, ..Lyrics::new(lines, "x") })
+        };
+        let l = lrc(
+            "[00:00.85]夢を見るのも悪くないでしょう\n[00:00.85]Yume o miru no mo warukunai deshō\n[00:00.85]Sonhar também não faz mal\n\
+             [00:06.65]今でも海のことを思い出す\n[00:06.65]Ima demo umi no koto o omoidasu\n[00:06.65]Ainda me lembro do mar\n\
+             [00:12.34]荷物を取りに戻るように\n[00:12.34]Nimotsu o tori ni modoru yō ni\n[00:12.34]Como quem volta para buscar a mala\n\
+             [00:18.00]\n[00:20.00]Oh my love\n",
+        );
+        assert_eq!(l.lines.len(), 5);
+        assert_eq!(l.lines[1].text, "今でも海のことを思い出す");
+        assert_eq!(l.embedded.roman[0], "Yume o miru no mo warukunai deshō");
+        assert_eq!(l.embedded.trans[2], "Como quem volta para buscar a mala");
+        assert_eq!((l.embedded.roman[4].as_str(), l.embedded.roman.len(), l.embedded.trans.len()), ("", 5, 5));
+        assert!(l.synced);
+        // Só a tradução (caso real do LRCLIB, em vietnamita).
+        let l = lrc("[00:01.00]海へ行く\n[00:01.00]Chúng ta đi biển\n[00:02.00]今日は\n[00:02.00]Hôm nay trời đẹp\n[00:03.00]荷物\n[00:03.00]Hành lý ở đây\n");
+        assert_eq!((l.lines.len(), l.embedded.roman.len(), l.embedded.trans.len()), (3, 0, 3));
+        // Dueto: uma coincidência não muda a letra.
+        let duet = "[00:01.00]a\n[00:02.00]b\n[00:02.00]c\n[00:03.00]d\n[00:04.00]e\n";
+        let l = lrc(duet);
+        assert_eq!(l.lines.len(), 5);
+        assert!(l.embedded.is_empty());
+        // Sem tempo, vazia ou gigante: intacta, sem pânico.
+        for l in [Lyrics::new(vec![], ""), Lyrics::new(vec![LyricLine { start_ms: None, text: "x".into() }; 9], "")] {
+            assert_eq!(fold_alternates(l.clone()), l);
+        }
     }
 
     /// v2.0: `.lrc` ao lado do arquivo do PC — UTF-8 com BOM, UTF-16 e Latin-1;

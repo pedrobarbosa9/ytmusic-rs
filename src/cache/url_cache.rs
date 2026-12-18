@@ -29,10 +29,7 @@ impl UrlCache {
 
     pub fn put(&self, video_id: &str, url: &str, ext: &str, duration: Option<Duration>) {
         let now = now_unix();
-        let mut expires_at = now + MAX_AGE_SECS;
-        if let Some(exp) = url_expire_param(url) {
-            expires_at = expires_at.min(exp.saturating_sub(SAFETY_SECS));
-        }
+        let expires_at = valid_until(url, now);
         if expires_at <= now {
             return;
         }
@@ -57,6 +54,13 @@ impl UrlCache {
     pub fn remember_loudness(&self, video_id: &str, lufs: Option<f32>) {
         self.store.loudness_put(video_id, lufs);
     }
+}
+
+/// Até quando a URL pode ser usada: a validade dela com margem, no máximo
+/// [`MAX_AGE_SECS`] a partir de `now`.
+pub fn valid_until(url: &str, now: u64) -> u64 {
+    let cap = now + MAX_AGE_SECS;
+    url_expire_param(url).map_or(cap, |exp| cap.min(exp.saturating_sub(SAFETY_SECS)))
 }
 
 /// Extrai o parâmetro `expire=<unix>` das URLs do googlevideo.

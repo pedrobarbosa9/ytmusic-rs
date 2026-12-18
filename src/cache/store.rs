@@ -36,6 +36,8 @@ pub const HISTORY_MAX: usize = 2000;
 pub const OFFLINE_EXTS: [&str; 2] = ["m4a", "webm"];
 /// v1.6: faixas com ajuste de sincronia da letra lembrado (as mais recentes ficam).
 pub const LYRICS_OFFSETS_MAX: usize = 2000;
+/// v2.1.0: romanizações/traduções de letra guardadas (~2–6 KB cada).
+pub const LYRICS_EXTRA_MAX: i64 = 4000;
 /// v1.6: faixas longas com posição lembrada para retomar.
 pub const RESUME_MAX: usize = 500;
 /// 2.0.0: teto da tabela `loudness` (~20 bytes de dado por linha).
@@ -135,7 +137,13 @@ impl Store {
              -- 2.0.0: loudness (LUFS) do endpoint `player` por vídeo (NULL = o YouTube não
              -- informa). Com ele o som não espera o `player` quando a URL já está em cache.
              CREATE TABLE IF NOT EXISTS loudness(
-                 video_id TEXT PRIMARY KEY, lufs REAL, updated_at INTEGER NOT NULL);",
+                 video_id TEXT PRIMARY KEY, lufs REAL, updated_at INTEGER NOT NULL);
+             -- v2.1.0: romanização (`romaji`) e tradução (`tr:<idioma>`) da letra. `hash` =
+             -- versos de origem (letra trocada = busca de novo); json = um texto por verso
+             -- ou `[]` (nada a mostrar: já no alfabeto/idioma do usuário).
+             CREATE TABLE IF NOT EXISTS lyrics_extra(
+                 video_id TEXT NOT NULL, kind TEXT NOT NULL, hash TEXT NOT NULL, json TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL, PRIMARY KEY(video_id, kind));",
         )?;
         // v1.3: formato do arquivo offline (`m4a` até a v1.2; `webm` = Opus).
         let has_ext = conn
@@ -471,6 +479,33 @@ impl Store {
                 lyrics.map_or("", |l| l.source.as_str()),
                 now_unix() as i64
             ],
+        );
+    }
+
+    /// v2.1.0: romanização/tradução guardada para estes versos (`hash`). Vetor vazio
+    /// = já confirmado que não há o que mostrar; `None` = nunca buscada (ou letra trocada).
+    pub fn lyrics_extra_get(&self, video_id: &str, kind: &str, hash: &str) -> Option<Vec<String>> {
+        let json: String = self
+            .conn()
+            .query_row("SELECT json FROM lyrics_extra WHERE video_id=?1 AND kind=?2 AND hash=?3", [video_id, kind, hash], |r| r.get(0))
+            .optional()
+            .ok()??;
+        serde_json::from_str(&json).ok()
+    }
+
+    /// Grava a versão da letra; no máximo [`LYRICS_EXTRA_MAX`] linhas (as mais antigas saem).
+    pub fn lyrics_extra_put(&self, video_id: &str, kind: &str, hash: &str, lines: &[String]) {
+        let Ok(json) = serde_json::to_string(lines) else { return };
+        let id: String = video_id.chars().take(MAX_ID_CHARS).collect();
+        let stamp = self.stamp();
+        let conn = self.conn();
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO lyrics_extra(video_id,kind,hash,json,updated_at) VALUES(?1,?2,?3,?4,?5)",
+            params![id, kind, hash, json, stamp],
+        );
+        let _ = conn.execute(
+            "DELETE FROM lyrics_extra WHERE rowid NOT IN (SELECT rowid FROM lyrics_extra ORDER BY updated_at DESC LIMIT ?1)",
+            [LYRICS_EXTRA_MAX],
         );
     }
 
@@ -825,6 +860,15 @@ impl Store {
             duck_percent: get("duck_percent")
                 .and_then(|v| v.parse().ok())
                 .map_or(d.duck_percent, |v: u8| v.clamp(crate::models::MIN_DUCK_PERCENT, crate::models::MAX_DUCK_PERCENT)),
+            lyrics_romaji: flag("lyrics_romaji", d.lyrics_romaji),
+            lyrics_translate: flag("lyrics_translate", d.lyrics_translate),
+            lyrics_lang: get("lyrics_lang").map_or(d.lyrics_lang, |v| crate::models::clean_lyrics_lang(&v)),
+            lyrics_style: get("lyrics_style").map_or(d.lyrics_style, |v| crate::models::LyricsStyle::from_key(&v)),
+            lyrics_zoom: get("lyrics_zoom")
+                .and_then(|v| v.parse().ok())
+                .map_or(d.lyrics_zoom, |v: i8| v.clamp(-crate::models::MAX_LYRICS_ZOOM, crate::models::MAX_LYRICS_ZOOM)),
+            video_enabled: flag("video_enabled", d.video_enabled),
+            video_quality: get("video_quality").map_or(d.video_quality, |v| crate::models::VideoQuality::from_key(&v)),
         }
     }
 
@@ -840,6 +884,8 @@ impl Store {
         let crossfade = s.crossfade_secs.min(MAX_CROSSFADE_SECS).to_string();
         let reconnect = s.reconnect_secs.min(MAX_RECONNECT_SECS).to_string();
         let accent = crate::models::clean_accent(&s.accent);
+        let lyrics_lang = crate::models::clean_lyrics_lang(&s.lyrics_lang);
+        let lyrics_zoom = s.lyrics_zoom.to_string();
         let obs_port = crate::models::clean_obs_port(s.obs_server_port).to_string();
         let cooldown = s.nightbot_user_cooldown_min.min(crate::models::MAX_USER_COOLDOWN_MINUTES).to_string();
         let repeat = s.nightbot_repeat_min.min(crate::models::MAX_REPEAT_MINUTES).to_string();
@@ -905,6 +951,13 @@ impl Store {
             ("nightbot_announce", b(s.nightbot_announce)),
             ("nightbot_announce_template", announce_template.as_str()),
             ("nightbot_announce_gap_secs", announce_gap.as_str()),
+            ("lyrics_romaji", b(s.lyrics_romaji)),
+            ("lyrics_translate", b(s.lyrics_translate)),
+            ("lyrics_lang", lyrics_lang.as_str()),
+            ("lyrics_style", s.lyrics_style.key()),
+            ("lyrics_zoom", lyrics_zoom.as_str()),
+            ("video_enabled", b(s.video_enabled)),
+            ("video_quality", s.video_quality.key()),
         ];
         for (k, _, v) in s.hotkeys.entries() {
             pairs.push((k, v.as_str()));
@@ -1311,6 +1364,13 @@ mod tests {
             nightbot_announce: true,
             nightbot_announce_template: "Agora: {titulo}{pedido}".into(),
             nightbot_announce_gap_secs: 120,
+            lyrics_romaji: true,
+            lyrics_translate: true,
+            lyrics_lang: "es".into(),
+            lyrics_style: crate::models::LyricsStyle::Spotlight,
+            lyrics_zoom: -2,
+            video_enabled: true,
+            video_quality: crate::models::VideoQuality::P720,
         };
         store.save_settings(&s);
         assert_eq!(store.settings(), s);
@@ -1331,12 +1391,17 @@ mod tests {
             ("duck_percent", "90"),
             ("nightbot_announce_gap_secs", "5"),
             ("nightbot_now_command_id", "../1/me"),
+            ("lyrics_lang", "xx&q=1"),
+            ("lyrics_style", "neon"),
+            ("lyrics_zoom", "90"),
+            ("video_quality", "4320"),
         ] {
             conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,?2)", params![k, v]).unwrap();
         }
         conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('eq_preamp','abc')", []).unwrap();
         drop(conn);
         let got = store.settings();
+        assert_eq!((got.lyrics_lang.as_str(), got.lyrics_style, got.lyrics_zoom, got.video_quality), ("pt", Default::default(), 2, Default::default()));
         assert_eq!(&got.eq.bands[..2], &[120, -120]);
         assert_eq!(got.eq.preamp, 0, "texto inválido = padrão");
         assert_eq!(got.crossfade_secs, MAX_CROSSFADE_SECS);

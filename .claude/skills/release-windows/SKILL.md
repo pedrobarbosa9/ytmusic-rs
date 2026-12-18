@@ -32,7 +32,7 @@ O ID do Discord **precisa** estar no ambiente (embutido via `option_env!`); sem 
 $env:YTMUSIC_DISCORD_APP_ID = "1576937265693855836"
 powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
 ```
-O script compila `--release --target x86_64-pc-windows-msvc` (CRT estático pelo `.cargo/config.toml`), baixa `yt-dlp.exe` e `deno.exe` das releases oficiais no GitHub conferindo SHA-256 (e Authenticode do deno), gera `THIRD_PARTY_NOTICES.txt` (inclui o COPYING do libopus) e produz `dist\ytmusic-rs-vX.Y.Z-windows-x64.zip` + `.zip.sha256`. Opções: `-SkipBuild`, `-YtDlpTag <tag>`, `-DenoTag <tag>`.
+O script compila `--release --target x86_64-pc-windows-msvc` (CRT estático pelo `.cargo/config.toml`), baixa `yt-dlp.exe` e `deno.exe` das releases oficiais no GitHub conferindo SHA-256 (e Authenticode do deno), gera `THIRD_PARTY_NOTICES.txt` (inclui o COPYING do libopus e o aviso do mecab-ipadic, `assets/ja-readings.NOTICE.txt`) e produz `dist\ytmusic-rs-vX.Y.Z-windows-x64.zip` + `.zip.sha256`. Opções: `-SkipBuild`, `-YtDlpTag <tag>`, `-DenoTag <tag>`.
 
 ## 3. Conferências do binário e do pacote
 ```powershell

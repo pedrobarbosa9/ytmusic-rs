@@ -121,8 +121,28 @@ palette! {
 
 static CURRENT: RwLock<Palette> = RwLock::new(Palette::DEFAULT);
 
+thread_local! {
+    /// v2.1.0: paleta usada só durante [`over_video`].
+    static OVER_VIDEO: std::cell::Cell<Option<Palette>> = const { std::cell::Cell::new(None) };
+}
+
+/// Desenha `f` com a paleta escura padrão (e o destaque do tema): por cima do vídeo o
+/// fundo é sempre escuro, seja qual for o tema.
+pub fn over_video<R>(f: impl FnOnce() -> R) -> R {
+    let now = current();
+    // O destaque do Claro é escurecido para fundo branco: aqui vale o padrão.
+    let accent = if contrast_ratio(now.accent, Color32::BLACK) >= 3.0 { now.accent } else { Palette::DEFAULT.accent };
+    let before = OVER_VIDEO.replace(Some(Palette { accent, ..Palette::DEFAULT }));
+    let r = f();
+    OVER_VIDEO.set(before);
+    r
+}
+
 /// Paleta ativa (cópia barata; leitura sem disputa).
 pub fn current() -> Palette {
+    if let Some(p) = OVER_VIDEO.get() {
+        return p;
+    }
     *CURRENT.read().unwrap_or_else(|p| p.into_inner())
 }
 
@@ -654,6 +674,12 @@ pub fn snap(size: f32) -> f32 {
     SIZES.iter().copied().min_by(|a, b| (a - size).abs().total_cmp(&(b - size).abs())).unwrap_or(size)
 }
 
+/// `size` andando `steps` degraus na escala (sem sair dela).
+pub fn step(size: f32, steps: i8) -> f32 {
+    let at = SIZES.iter().position(|s| *s == snap(size)).unwrap_or(0) as i32;
+    SIZES[(at + steps as i32).clamp(0, SIZES.len() as i32 - 1) as usize]
+}
+
 /// v1.6: tamanhos da escala já pedidos (bit i = `SIZES[i]`); o `--soak` relata
 /// quantos (teto: 9). Uma operação atômica por chamada, sem alocação.
 static SIZES_USED: AtomicU16 = AtomicU16::new(0);
@@ -695,6 +721,12 @@ const CJK_FONTS: &[(&str, &[&str])] = &[
     ("cjk-ja", &["YuGothR.ttc", "YuGothM.ttc", "meiryo.ttc", "msgothic.ttc"]),
     ("cjk-ko", &["malgun.ttf", "gulim.ttc"]),
     ("cjk-zh", &["msyh.ttc", "simsun.ttc"]),
+];
+/// As mesmas em negrito, para a família em negrito (títulos, verso atual da letra).
+const CJK_BOLD_FONTS: &[(&str, &[&str])] = &[
+    ("cjk-ja-bold", &["YuGothB.ttc", "meiryob.ttc"]),
+    ("cjk-ko-bold", &["malgunbd.ttf"]),
+    ("cjk-zh-bold", &["msyhbd.ttc"]),
 ];
 /// Teto por arquivo (os maiores do Windows 11 têm ~20 MB).
 const CJK_MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -741,12 +773,42 @@ fn map_system_font(_file: &str) -> Option<&'static [u8]> {
     None
 }
 
-/// Registra as fontes CJK presentes e devolve as chaves, em ordem de fallback.
-fn install_cjk(defs: &mut FontDefinitions) -> Vec<String> {
+/// Métricas verticais de uma fonte, em fração do tamanho: (ascendente, altura da linha).
+/// Lê só `head`, `hhea` e `OS/2` (a 1ª face de um `.ttc`), com todos os acessos conferidos.
+fn vertical_metrics(b: &[u8]) -> Option<(f32, f32)> {
+    let u16_at = |o: usize| Some(u16::from_be_bytes(b.get(o..o + 2)?.try_into().ok()?));
+    let i16_at = |o: usize| Some(u16_at(o)? as i16 as f32);
+    let u32_at = |o: usize| Some(u32::from_be_bytes(b.get(o..o + 4)?.try_into().ok()?) as usize);
+    let face = if b.get(..4)? == b"ttcf" { u32_at(12)? } else { 0 };
+    let table = |tag: &[u8; 4]| {
+        (0..u16_at(face + 4)? as usize).map(|i| face + 12 + i * 16).find(|r| b.get(*r..*r + 4) == Some(tag)).and_then(|r| u32_at(r + 8))
+    };
+    let em = u16_at(table(b"head")? + 18)? as f32;
+    // `USE_TYPO_METRICS` (bit 7 de fsSelection) troca de tabela, como no egui.
+    let os2 = table(b"OS/2").filter(|o| u16_at(o + 62).is_some_and(|f| f & 0x80 != 0));
+    let at = os2.map_or(table(b"hhea")? + 4, |o| o + 68);
+    let (asc, desc, gap) = (i16_at(at)?, i16_at(at + 2)?, i16_at(at + 4)?);
+    (em > 0.0).then_some((asc / em, (asc - desc + gap) / em))
+}
+
+/// Quanto baixar os glifos de `font` para a linha de base coincidir com a de `main`
+/// (fração do tamanho). O egui centraliza a **altura** das duas fontes na linha: com a Yu
+/// Gothic, que reserva meio corpo de entrelinha, os kanji subiam um terço do tamanho ao
+/// lado do texto latino ("lemon 米津玄師").
+fn baseline_shift(main: &[u8], font: &[u8]) -> f32 {
+    let (Some((a, h)), Some((fa, fh))) = (vertical_metrics(main), vertical_metrics(font)) else { return 0.0 };
+    (a - fa - 0.5 * (h - fh)).clamp(-0.5, 0.5)
+}
+
+/// Registra as fontes CJK presentes e devolve as chaves, em ordem de fallback. `main` =
+/// fonte latina da família (alinhamento pela linha de base).
+fn install_cjk(defs: &mut FontDefinitions, list: &[(&str, &[&str])], main: &str) -> Vec<String> {
     let mut keys = Vec::new();
-    for (key, files) in CJK_FONTS {
+    for (key, files) in list {
         if let Some((file, bytes)) = files.iter().find_map(|f| map_system_font(f).map(|b| (*f, b))) {
-            defs.font_data.insert((*key).to_owned(), Arc::new(FontData::from_static(bytes)));
+            let y_offset_factor = defs.font_data.get(main).map_or(0.0, |m| baseline_shift((*m.font).as_ref(), bytes));
+            let tweak = egui::FontTweak { y_offset_factor, ..Default::default() };
+            defs.font_data.insert((*key).to_owned(), Arc::new(FontData::from_static(bytes).tweak(tweak)));
             tracing::debug!("fonte {key}: {file}");
             keys.push((*key).to_owned());
         }
@@ -773,7 +835,9 @@ pub fn install(ctx: &egui::Context) {
     }
     // Japonês/coreano/chinês por último: só caem nelas os glifos que a Segoe UI e
     // as fontes do egui não têm (títulos como "宇多田ヒカル - First Love").
-    let cjk = install_cjk(&mut defs);
+    let cjk = install_cjk(&mut defs, CJK_FONTS, "segoe");
+    // Em negrito primeiro; a regular cobre o que faltar (Windows sem as fontes em negrito).
+    bold_family.extend(install_cjk(&mut defs, CJK_BOLD_FONTS, "segoe-bold"));
     regular.extend(cjk.iter().cloned());
     bold_family.extend(cjk);
     defs.families.insert(FontFamily::Proportional, regular);
@@ -842,6 +906,44 @@ pub fn apply(ctx: &egui::Context, p: Palette) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// v2.1.0: kanji, Hangul e pinyin ao lado de texto latino ficam na mesma linha de base
+    /// (o meio do ideograma perto do meio das maiúsculas), em regular e negrito, e a linha
+    /// tem a mesma altura.
+    #[test]
+    fn v210_cjk_sits_on_the_latin_baseline() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        if map_system_font("YuGothR.ttc").is_none() {
+            return; // Windows sem as fontes japonesas
+        }
+        for f in [font(14.0), font(24.0), font_bold(13.0), font_bold(34.0)] {
+            let size = f.size;
+            let g = ctx.fonts_mut(|fo| fo.layout_no_wrap("H夢한中".to_owned(), f.clone(), Color32::WHITE));
+            let latin = ctx.fonts_mut(|fo| fo.layout_no_wrap("H".to_owned(), f, Color32::WHITE));
+            let mid: Vec<f32> = g.rows[0].glyphs.iter().map(|g| g.pos.y + g.uv_rect.offset.y + g.uv_rect.size.y / 2.0).collect();
+            for (c, m) in "夢한中".chars().zip(&mid[1..]) {
+                assert!((m - mid[0]).abs() <= size * 0.11 + 0.5, "{c} a {:.1} pt do meio do H em {size} pt: {mid:?}", m - mid[0]);
+            }
+            assert!((g.size().y - latin.size().y).abs() < 0.6, "altura da linha: {} × {}", g.size().y, latin.size().y);
+        }
+    }
+
+    #[test]
+    fn v210_font_metrics_never_panic() {
+        assert_eq!(baseline_shift(b"", b"ttcf"), 0.0);
+        let Some(b) = map_system_font("YuGothR.ttc").or_else(|| map_system_font("msyh.ttc")) else { return };
+        assert!(vertical_metrics(b).is_some_and(|(a, h)| (0.7..1.3).contains(&a) && (0.9..2.0).contains(&h)));
+        for n in [4, 12, 16, 40, 300, 2_000] {
+            vertical_metrics(&b[..n]);
+        }
+        let mut broken = b[..4_096].to_vec();
+        for at in [4, 12, 13, 16, 17, 60, 100] {
+            broken[at] = 0xFF;
+            vertical_metrics(&broken);
+        }
+    }
 
     #[test]
     fn accent_override_and_theme_json_roundtrip() {

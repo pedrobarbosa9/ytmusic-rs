@@ -4,9 +4,10 @@
 
 use std::time::Duration;
 
-use eframe::egui::{self, vec2, Align, CursorIcon, Sense, Ui};
+use eframe::egui::{self, vec2, CursorIcon, Sense, Ui};
 
 use super::actions::Action;
+use super::lyrics_view::{self, Alts, Follow, Prefs, Verses};
 use super::queue::{self, QueueUi};
 use super::theme;
 use super::thumbs::ThumbCache;
@@ -68,9 +69,10 @@ pub struct PanelState {
     pub queue: QueueUi,
     /// Resumo do Song Request para o cartão compacto da aba A seguir.
     pub song_request: Option<super::song_request::Summary>,
+    /// v2.1.0: romanização e tradução da letra (pedidas só com o botão ligado).
+    pub alts: Alts,
     /// Rolagem automática da letra (desliga quando o usuário rola à mão).
-    follow: bool,
-    last_line: Option<usize>,
+    follow: Follow,
     /// v1.6: a tela Tocando agora está aberta (a letra carrega sem a aba Letras).
     pub immersive: bool,
 }
@@ -86,8 +88,8 @@ impl Default for PanelState {
             related: Load::Idle,
             queue: QueueUi::default(),
             song_request: None,
-            follow: true,
-            last_line: None,
+            alts: Alts::default(),
+            follow: Follow::default(),
             immersive: false,
         }
     }
@@ -100,8 +102,8 @@ impl PanelState {
         self.info = Load::Idle;
         self.lyrics = Load::Idle;
         self.related = Load::Idle;
-        self.follow = true;
-        self.last_line = None;
+        self.alts = Alts::default();
+        self.follow.resume();
     }
 
     pub fn wants_lyrics(&self) -> bool {
@@ -109,7 +111,7 @@ impl PanelState {
     }
 
     /// Letra à vista: aba Letras do painel ou a tela Tocando agora (v1.6).
-    fn lyrics_visible(&self) -> bool {
+    pub fn lyrics_visible(&self) -> bool {
         (self.open && self.tab == PanelTab::Lyrics) || self.immersive
     }
 
@@ -120,9 +122,18 @@ impl PanelState {
             && self.info.ready().is_some_and(|i| i.related_id.is_some())
     }
 
-    /// Letra sincronizada visível enquanto toca: precisa de frames mais frequentes.
-    pub fn animating_lyrics(&self) -> bool {
-        self.lyrics_visible() && self.lyrics.ready().is_some_and(|l| l.as_ref().is_some_and(|l| l.synced))
+    /// Letra sincronizada à vista tocando: quanto falta para o próximo quadro. Com tempo
+    /// por palavra o destaque anda sem parar (~30 fps); senão, só no próximo verso.
+    pub fn lyrics_wake(&self, position: Duration, offset_ms: i32, speed: f32) -> Option<Duration> {
+        let l = self.lyrics.ready()?.as_ref().filter(|l| l.synced && self.lyrics_visible())?;
+        let active = l.active_line_at(position.as_millis() as u64, offset_ms);
+        if active.is_some_and(|i| l.words.get(i).is_some_and(|w| !w.is_empty())) {
+            return Some(Duration::from_millis(33));
+        }
+        let pos = position.as_millis() as i64 - offset_ms as i64;
+        let next = l.lines.iter().filter_map(|l| l.start_ms).find(|s| *s as i64 > pos)?;
+        let wait = (next as i64 - pos) as f32 / speed.max(0.1);
+        Some(Duration::from_millis((wait.ceil() as u64).max(16)))
     }
 }
 
@@ -133,6 +144,7 @@ pub fn show(
     view: &PlayerView,
     position: Duration,
     offset_ms: i32,
+    prefs: Prefs,
     thumbs: &mut ThumbCache,
     playing: Option<&str>,
     rows: super::likes::RowLikes<'_>,
@@ -149,7 +161,7 @@ pub fn show(
             let likes = queue::QueueLikes { rows, current };
             queue::show(ui, view, &mut st.queue, thumbs, st.song_request.as_ref(), likes, out)
         }
-        PanelTab::Lyrics => lyrics_tab(ui, st, view, position, offset_ms, out),
+        PanelTab::Lyrics => lyrics_tab(ui, st, view, position, offset_ms, prefs, out),
         PanelTab::Related => related_tab(ui, st, view, thumbs, playing, out),
     }
 }
@@ -181,7 +193,8 @@ fn empty(ui: &mut Ui, msg: &str) {
     ui.vertical_centered(|ui| ui.label(egui::RichText::new(msg).color(theme::text_dim())));
 }
 
-fn lyrics_tab(ui: &mut Ui, st: &mut PanelState, view: &PlayerView, position: Duration, offset_ms: i32, out: &mut Vec<Action>) {
+#[allow(clippy::too_many_arguments)]
+fn lyrics_tab(ui: &mut Ui, st: &mut PanelState, view: &PlayerView, position: Duration, offset_ms: i32, prefs: Prefs, out: &mut Vec<Action>) {
     if view.current().is_none() {
         return empty(ui, "Toque uma música para ver a letra");
     }
@@ -191,44 +204,38 @@ fn lyrics_tab(ui: &mut Ui, st: &mut PanelState, view: &PlayerView, position: Dur
         Load::Ready(None) => return empty(ui, "Letra indisponível para esta faixa"),
         Load::Ready(Some(l)) => l,
     };
-    let active = lyrics.active_line_at(position.as_millis() as u64, offset_ms);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        lyrics_view::version_pills(ui, prefs, &st.alts, out);
+        lyrics_view::size_controls(ui, prefs.zoom, out);
+    });
+    ui.add_space(4.0);
     if lyrics.synced {
         // v1.6: ajuste fino da sincronia (lembrado por faixa).
         super::now_playing::sync_controls(ui, offset_ms, out);
         ui.add_space(4.0);
     }
-    if lyrics.synced && !st.follow && ui.button("↻  Acompanhar a letra").clicked() {
-        st.follow = true;
-        st.last_line = None;
+    if lyrics.synced && !st.follow.on && ui.button(super::now_playing::FOLLOW).clicked() {
+        st.follow.resume();
     }
-    let font = if lyrics.synced { theme::font_bold(18.0) } else { theme::font(15.0) };
+    let version = |on: bool, list: &Load<Vec<String>>| list.ready().filter(|_| on).cloned().unwrap_or_default();
+    let (roman, trans) = (version(prefs.romaji, &st.alts.roman), version(prefs.translate, &st.alts.trans));
     let area = egui::ScrollArea::vertical().id_salt(("lyrics", st.video_id.as_deref().unwrap_or(""))).auto_shrink([false, false]);
     let out_area = area.show(ui, |ui| {
-        ui.spacing_mut().item_spacing.y = if lyrics.synced { 12.0 } else { 4.0 };
-        for (i, line) in lyrics.lines.iter().enumerate() {
-            let text = if line.text.trim().is_empty() { if lyrics.synced { "♪" } else { " " } } else { line.text.as_str() };
-            let color = match active {
-                Some(a) if a == i => super::now_playing::active_line_color(),
-                _ if lyrics.synced => theme::text_dim(),
-                _ => theme::text(),
-            };
-            let label = egui::Label::new(egui::RichText::new(text).font(font.clone()).color(color)).wrap();
-            let resp = if lyrics.synced { ui.add(label.sense(Sense::click())) } else { ui.add(label) };
-            if lyrics.synced {
-                let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-                if resp.clicked() {
-                    if let Some(to) = lyrics.seek_target(i, offset_ms) {
-                        out.push(Action::SeekTo(to));
-                        st.follow = true;
-                    }
-                }
-                if active == Some(i) && st.follow && st.last_line != Some(i) {
-                    resp.scroll_to_me(Some(Align::Center));
-                    st.last_line = Some(i);
-                }
-            }
-        }
-        ui.add_space(16.0);
+        let verses = Verses {
+            lyrics,
+            roman: &roman,
+            trans: &trans,
+            style: prefs.style,
+            // Coluna estreita: sempre à esquerda; o resto do estilo vale aqui também.
+            centered: false,
+            position,
+            offset_ms,
+            size: theme::step(if lyrics.synced { 18.0 } else { 15.0 }, prefs.zoom),
+            backdrop: theme::sidebar(),
+        };
+        lyrics_view::verses(ui, &mut st.follow, &verses, out);
+        ui.add_space(4.0);
         if !lyrics.source.is_empty() {
             ui.label(egui::RichText::new(&lyrics.source).font(theme::font(12.0)).color(theme::text_dim()));
         }
@@ -236,7 +243,7 @@ fn lyrics_tab(ui: &mut Ui, st: &mut PanelState, view: &PlayerView, position: Dur
     // Rolagem manual pausa o acompanhamento (como no site).
     let scrolled = ui.input(|i| i.smooth_scroll_delta.y != 0.0);
     if lyrics.synced && scrolled && ui.rect_contains_pointer(out_area.inner_rect) {
-        st.follow = false;
+        st.follow.on = false;
     }
 }
 
@@ -315,7 +322,7 @@ mod tests {
                 }
                 egui::CentralPanel::default().show(ui, |ui| {
                     let thumbs = s.thumbs.as_mut().unwrap();
-                    show(ui, &mut s.panel, &s.view, Duration::from_millis(6_000), 0, thumbs, None, crate::ui::likes::RowLikes::NONE, &mut s.actions);
+                    show(ui, &mut s.panel, &s.view, Duration::from_millis(6_000), 0, Prefs::default(), thumbs, None, crate::ui::likes::RowLikes::NONE, &mut s.actions);
                 });
             },
             state,

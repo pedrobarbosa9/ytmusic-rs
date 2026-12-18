@@ -7,8 +7,8 @@ use super::theme;
 use super::widgets;
 use crate::audio::eq::{EqPreset, BANDS, MAX_TENTHS};
 use crate::models::{
-    AudioQuality, BlockEntry, BlockKind, CloseAction, NightbotFallback, OfflineFormat, Privacy, Settings, MAX_CROSSFADE_SECS,
-    MAX_OFFLINE_PARALLEL, MAX_RECONNECT_SECS, MAX_REPEAT_MINUTES, MAX_REQUEST_MINUTES, MAX_USER_COOLDOWN_MINUTES,
+    AudioQuality, BlockEntry, BlockKind, CloseAction, LyricsStyle, NightbotFallback, OfflineFormat, Privacy, Settings, VideoQuality, LYRICS_LANGS,
+    MAX_CROSSFADE_SECS, MAX_OFFLINE_PARALLEL, MAX_RECONNECT_SECS, MAX_REPEAT_MINUTES, MAX_REQUEST_MINUTES, MAX_USER_COOLDOWN_MINUTES,
 };
 
 // Um diálogo aberto por vez (`Option<Dialog>` no app): o tamanho do maior não pesa.
@@ -543,13 +543,14 @@ pub const ADD_FILTER_HINT: &str = "Buscar playlists";
 pub const NEW_PLAYLIST: &str = "➕  Nova playlist";
 
 /// Atalhos dentro do app (mostrados nas Configurações).
-pub const APP_SHORTCUTS: [(&str, &str); 19] = [
+pub const APP_SHORTCUTS: [(&str, &str); 20] = [
     ("Espaço", "Reproduzir/pausar"),
     ("← / →", "Voltar/avançar 5 s"),
     ("↑ / ↓", "Volume +5% / −5%"),
     ("Shift+N / Shift+P", "Próxima/anterior"),
     ("Ctrl+K", "Paleta de comandos"),
     ("F", "Tocando agora (capa e letra em tela cheia)"),
+    ("F11", "Vídeo em tela cheia (no Tocando agora)"),
     ("Shift+. / Shift+,", "Velocidade um passo acima/abaixo"),
     ("Ctrl+O", "Abrir arquivos de áudio do PC"),
     ("S", "Aleatório"),
@@ -576,6 +577,14 @@ pub const START_MENU_SHORTCUT: &str = "Criar atalho no Menu Iniciar";
 pub const DEFAULT_DEVICE: &str = "Padrão do sistema";
 /// v1.6: "Seguir tema do Windows" e o visualizador (Aparência).
 pub const FOLLOW_SYSTEM_THEME: &str = "Seguir o modo claro/escuro do Windows";
+/// v2.1.0: modo vídeo e letras.
+pub const VIDEO_TITLE: &str = "Vídeo";
+pub const VIDEO_ENABLE: &str = "Permitir reprodução de vídeo (usa mais CPU/GPU e banda)";
+pub const VIDEO_QUALITY: &str = "Qualidade máxima do vídeo";
+pub const LYRICS_TITLE: &str = "Letras";
+pub const LYRICS_ROMAJI: &str = "Mostrar a romanização sob cada verso (あa Romaji)";
+pub const LYRICS_TRANSLATE: &str = "Mostrar a tradução sob cada verso (文A Translation)";
+pub const LYRICS_LANG: &str = "Traduzir para";
 pub const VISUALIZER: &str = "Visualizador de áudio (barras do espectro)";
 pub const EQ_ENABLE: &str = "Equalizador";
 
@@ -608,6 +617,8 @@ pub fn filter_playlists<'a>(playlists: &'a [(String, String)], filter: &str) -> 
 /// kittest 0.37 recusa entradas sem nome).
 fn labeled_row<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     ui.horizontal(|ui| {
+        // v2.1.0: altura dos controles desde o começo: o rótulo fica no meio da linha.
+        ui.set_min_height(30.0);
         let id = ui.label(label).id;
         ui.label_inputs_by(id, add)
     })
@@ -1055,6 +1066,19 @@ fn playback_tab(ui: &mut egui::Ui, draft: &mut Settings, storage: &mut StoragePa
     ui.checkbox(&mut draft.report_history, "Registrar o que eu ouço no histórico da minha conta");
     hint(ui, "Envia stats/playback e stats/watchtime, como o site; alimenta o histórico e as recomendações.");
 
+    section(ui, VIDEO_TITLE);
+    ui.checkbox(&mut draft.video_enabled, VIDEO_ENABLE);
+    ui.add_enabled_ui(draft.video_enabled, |ui| {
+        labeled_row(ui, VIDEO_QUALITY, |ui| {
+            egui::ComboBox::from_id_salt("video-quality").selected_text(draft.video_quality.label()).width(240.0).show_ui(ui, |ui| {
+                for q in VideoQuality::ALL {
+                    ui.selectable_value(&mut draft.video_quality, q, q.label());
+                }
+            });
+        });
+    });
+    hint(ui, "Com a opção ligada, a tela Tocando agora (F) ganha Áudio | Vídeo nas faixas com clipe. O som continua o mesmo, com equalizador e velocidade; o vídeo é baixado só enquanto está na tela. Desligada, nada de vídeo é baixado nem carregado.");
+
     section(ui, "Modo offline");
     slider_row(ui, "Espaço máximo", |ui| {
         let mut gb = draft.offline_limit_mb as f32 / 1024.0;
@@ -1104,9 +1128,39 @@ fn playback_tab(ui: &mut egui::Ui, draft: &mut Settings, storage: &mut StoragePa
     storage_section(ui, draft, storage).or(action)
 }
 
+/// v2.1.0: estilo da letra, romanização e tradução.
+fn lyrics_section(ui: &mut egui::Ui, draft: &mut Settings) {
+    section(ui, LYRICS_TITLE);
+    labeled_row(ui, super::lyrics_view::STYLE, |ui| {
+        egui::ComboBox::from_id_salt("lyrics-style").selected_text(draft.lyrics_style.label()).width(240.0).show_ui(ui, |ui| {
+            for s in LyricsStyle::ALL {
+                ui.selectable_value(&mut draft.lyrics_style, s, s.label()).on_hover_text(s.describe());
+            }
+        });
+    });
+    ui.checkbox(&mut draft.lyrics_romaji, LYRICS_ROMAJI);
+    hint(ui, "Japonês, coreano, chinês, cirílico, grego e outros, feita no próprio PC: nada é enviado.");
+    ui.checkbox(&mut draft.lyrics_translate, LYRICS_TRANSLATE);
+    ui.add_enabled_ui(draft.lyrics_translate, |ui| {
+        labeled_row(ui, LYRICS_LANG, |ui| {
+            let label = |code: &str| LYRICS_LANGS.iter().find(|(c, _)| *c == code).map_or(LYRICS_LANGS[0].1, |(_, n)| *n);
+            egui::ComboBox::from_id_salt("lyrics-lang").selected_text(label(&draft.lyrics_lang)).width(240.0).show_ui(ui, |ui| {
+                for (code, name) in LYRICS_LANGS {
+                    if ui.selectable_label(draft.lyrics_lang == code, name).clicked() {
+                        draft.lyrics_lang = code.to_owned();
+                    }
+                }
+            });
+        });
+    });
+    hint(ui, "Os versos (só o texto) vão ao serviço público MyMemory, que aceita 5.000 caracteres por dia por conexão. Cada letra é pedida uma vez e fica guardada; sem cota ou sem rede, a letra aparece sem a tradução.");
+    ui.add_space(10.0);
+}
+
 /// Aparência & Atalhos: tema, destaque, atalhos globais e tabela dos atalhos do app.
 fn appearance_tab(ui: &mut egui::Ui, draft: &mut Settings, themes: &[(String, String)]) -> Option<DialogAction> {
     let action = theme_section(ui, draft, themes);
+    lyrics_section(ui, draft);
 
     section(ui, "Atalhos globais");
     ui.checkbox(&mut draft.global_hotkeys, "Ativar atalhos globais (funcionam com o app em segundo plano)");

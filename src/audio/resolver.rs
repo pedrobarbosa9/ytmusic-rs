@@ -177,6 +177,8 @@ pub struct Resolver {
     inflight: Mutex<HashMap<String, Inflight>>,
     /// Execuções do yt-dlp desde o início (testes e diagnóstico).
     runs: std::sync::atomic::AtomicU64,
+    /// v2.1.0: formatos de vídeo por faixa: (id, validade unix, formatos).
+    videos: Mutex<Vec<(String, u64, Vec<crate::video::Format>)>>,
     /// Testes: URL devolvida no lugar do stream da qualidade escolhida (simula um
     /// stream primário que não abre; o plano B continua real).
     #[cfg(test)]
@@ -313,6 +315,7 @@ impl Resolver {
             cache: UrlCache::new(store),
             inflight: Mutex::default(),
             runs: Default::default(),
+            videos: Mutex::default(),
             #[cfg(test)]
             primary_override: Default::default(),
         }
@@ -376,6 +379,7 @@ impl Resolver {
             cache: UrlCache::new(store),
             inflight: Mutex::default(),
             runs: Default::default(),
+            videos: Mutex::default(),
             primary_override: Default::default(),
         }
     }
@@ -470,6 +474,55 @@ impl Resolver {
             .await
     }
 
+    /// v2.1.0: formatos de vídeo (só imagem) da faixa, para o modo vídeo. Uma execução do
+    /// yt-dlp traz todas as qualidades; ficam em memória até a URL vencer (nunca no
+    /// SQLite). `fresh` = ignora o guardado (o googlevideo recusou a URL).
+    pub async fn resolve_video(&self, video_id: &str, session: Option<&Session>, fresh: bool) -> Result<Vec<crate::video::Format>> {
+        use crate::video::NoVideo;
+        if !is_video_id(video_id) {
+            bail!("videoId inválido");
+        }
+        let now = crate::cache::url_cache::now_unix();
+        {
+            let mut videos = self.videos.lock().unwrap_or_else(|p| p.into_inner());
+            videos.retain(|(id, until, _)| *until > now && !(fresh && id == video_id));
+            if let Some((_, _, list)) = videos.iter().find(|(id, _, _)| id == video_id) {
+                return Ok(list.clone());
+            }
+        }
+        let run = |s| self.exec(video_id, VIDEO_FORMAT, &[VIDEO_PRINT], s);
+        let out = match run(None).await {
+            Err(RunError::Auth(msg)) => match session {
+                Some(s) => run(Some(s)).await,
+                None => return Err(anyhow::Error::new(NoVideo).context(format!("yt-dlp: {msg}"))),
+            },
+            other => other,
+        };
+        let list = match out {
+            Ok(json) => parse_videos(&json),
+            Err(e) => {
+                let e = e.into_anyhow();
+                let msg = format!("{e:#}");
+                // "Requested format is not available" = só áudio; sem yt-dlp, repetir não ajuda.
+                if msg.contains("format is not available") {
+                    return Err(NoVideo.into());
+                }
+                return Err(if msg.contains(YTDLP_MISSING) { anyhow::Error::new(NoVideo).context(msg) } else { e });
+            }
+        };
+        if list.is_empty() {
+            return Err(NoVideo.into());
+        }
+        let until = list.iter().map(|f| crate::cache::url_cache::valid_until(&f.url, now)).min().unwrap_or(now);
+        let mut videos = self.videos.lock().unwrap_or_else(|p| p.into_inner());
+        videos.retain(|(id, _, _)| id != video_id);
+        if videos.len() >= VIDEO_CACHE {
+            videos.remove(0);
+        }
+        videos.push((video_id.to_owned(), until, list.clone()));
+        Ok(list)
+    }
+
     /// Arquivo para o modo offline: sempre AAC-LC/M4A (ver [`OFFLINE_HIGH_FORMAT`]).
     pub async fn resolve_offline(&self, video_id: &str, quality: AudioQuality, session: Option<&Session>) -> Result<ResolvedStream> {
         if !is_video_id(video_id) {
@@ -555,9 +608,15 @@ impl Resolver {
     /// [`Self::run_once`] com até 2 novas execuções para falhas de rede (gateway,
     /// tempo esgotado, conexão derrubada), já com `--force-ipv4`.
     async fn run(&self, video_id: &str, format: &str, session: Option<&Session>) -> Result<ResolvedStream, RunError> {
+        let stdout = self.exec(video_id, format, &["%(url)s", "%(ext)s", "%(duration)s"], session).await?;
+        parse_stream(&stdout).map_err(RunError::Other)
+    }
+
+    /// Executa o yt-dlp com as novas tentativas de rede e devolve o que ele imprimiu.
+    async fn exec(&self, video_id: &str, format: &str, print: &[&str], session: Option<&Session>) -> Result<String, RunError> {
         let mut attempt = 0;
         loop {
-            let r = self.run_once(video_id, format, session, attempt > 0).await;
+            let r = self.run_once(video_id, format, print, session, attempt > 0).await;
             let delay = match &r {
                 Err(RunError::Other(e)) => ytdlp_retry_delay(&format!("{e:#}"), attempt),
                 _ => None,
@@ -575,9 +634,10 @@ impl Resolver {
         &self,
         video_id: &str,
         format: &str,
+        print: &[&str],
         session: Option<&Session>,
         force_ipv4: bool,
-    ) -> Result<ResolvedStream, RunError> {
+    ) -> Result<String, RunError> {
         let mut tools = self.tools();
         if tools.ytdlp.as_ref().is_none_or(|p| !p.is_file()) {
             // Instalado/copiado depois de abrir o app, ou apagado: procura de novo.
@@ -619,7 +679,11 @@ impl Resolver {
             // (14/15 em 29/11/2026). Era o "formato de áudio não suportado" da v1.1.1.
             cmd.arg("--no-js-runtimes");
         }
-        cmd.args(["-f", format, "-O", "%(url)s", "-O", "%(ext)s", "-O", "%(duration)s", "--"])
+        cmd.args(["-f", format]);
+        for field in print {
+            cmd.args(["-O", field]);
+        }
+        cmd.arg("--")
             // Com cookies, `www`: o yt-dlp escopa o header Cookie ao host da URL e
             // chama a API em www.youtube.com.
             .arg(if authed {
@@ -666,22 +730,55 @@ impl Resolver {
                 RunError::Other(anyhow!("yt-dlp: {msg}"))
             });
         }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let mut lines = stdout.lines().map(str::trim).filter(|l| !l.is_empty());
-        let url = lines.next().ok_or_else(|| RunError::Other(anyhow!("yt-dlp não retornou URL")))?;
-        if !is_allowed_stream_url(url) {
-            return Err(RunError::Other(anyhow!("yt-dlp retornou uma URL de mídia inesperada")));
-        }
-        if is_manifest_url(url) {
-            return Err(RunError::Other(anyhow!("yt-dlp escolheu um manifesto HLS/DASH em vez do arquivo de áudio")));
-        }
-        let ext = lines.next().unwrap_or("m4a").to_ascii_lowercase();
-        if !is_supported_ext(&ext) {
-            return Err(RunError::Other(anyhow!("yt-dlp escolheu um contêiner sem suporte ({ext})")));
-        }
-        let duration = lines.next().and_then(parse_ytdlp_duration);
-        Ok(ResolvedStream { url: url.to_owned(), ext, duration })
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
+}
+
+/// URL, extensão e duração impressas pelo yt-dlp, conferidas.
+fn parse_stream(stdout: &str) -> Result<ResolvedStream> {
+    let mut lines = stdout.lines().map(str::trim).filter(|l| !l.is_empty());
+    let url = lines.next().ok_or_else(|| anyhow!("yt-dlp não retornou URL"))?;
+    if !is_allowed_stream_url(url) {
+        bail!("yt-dlp retornou uma URL de mídia inesperada");
+    }
+    if is_manifest_url(url) {
+        bail!("yt-dlp escolheu um manifesto HLS/DASH em vez do arquivo de áudio");
+    }
+    let ext = lines.next().unwrap_or("m4a").to_ascii_lowercase();
+    if !is_supported_ext(&ext) {
+        bail!("yt-dlp escolheu um contêiner sem suporte ({ext})");
+    }
+    let duration = lines.next().and_then(parse_ytdlp_duration);
+    Ok(ResolvedStream { url: url.to_owned(), ext, duration })
+}
+
+/// v2.1.0: vídeos aceitos no modo vídeo: H.264 progressivo em MP4, sem áudio, até 1080p
+/// (o decodificador do Windows abre sempre; VP9/AV1 dependem de extensão da loja).
+const VIDEO_FORMAT: &str = "bv[vcodec^=avc1][protocol=https][ext=mp4]";
+/// Um objeto JSON por formato, só com os campos usados.
+const VIDEO_PRINT: &str = "%(formats.:.{url,width,height,fps,vcodec,acodec,protocol,ext})j";
+/// Vídeos com os formatos guardados em memória.
+const VIDEO_CACHE: usize = 8;
+
+/// Formatos úteis da lista que o yt-dlp imprimiu (dado externo: tudo conferido).
+fn parse_videos(json: &str) -> Vec<crate::video::Format> {
+    let Ok(serde_json::Value::Array(list)) = serde_json::from_str(json.trim()) else { return Vec::new() };
+    list.iter()
+        .filter_map(|f| {
+            let text = |k: &str| f.get(k).and_then(|v| v.as_str()).unwrap_or_default();
+            let num = |k: &str| f.get(k).and_then(|v| v.as_f64()).filter(|n| (1.0..=8192.0).contains(n)).map(|n| n.round() as u32);
+            let url = text("url");
+            let ok = text("vcodec").starts_with("avc1")
+                && text("acodec") == "none"
+                && text("protocol") == "https"
+                && text("ext") == "mp4"
+                && is_allowed_stream_url(url)
+                && !is_manifest_url(url);
+            let (width, height) = (num("width")?, num("height")?);
+            // Abaixo de 240p não vale a tela; acima de 1080p não há teto que peça.
+            (ok && (240..=1088).contains(&width.min(height))).then(|| crate::video::Format { url: url.to_owned(), width, height, fps: num("fps").unwrap_or(30) })
+        })
+        .collect()
 }
 
 /// Executa o yt-dlp com argumentos fixos (sem cookies, sem shell) e devolve
@@ -908,6 +1005,36 @@ fn clean_update_leftovers(exe: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// v2.1.0: só H.264 progressivo em MP4, sem áudio, de 240p a 1080p e do googlevideo
+    /// entra no modo vídeo; o resto da lista (dado externo) é ignorado sem erro.
+    #[test]
+    fn v210_video_formats_are_filtered() {
+        let f = |url: &str, w: i32, h: i32, vcodec: &str, acodec: &str, protocol: &str, ext: &str| {
+            serde_json::json!({"url": url, "width": w, "height": h, "fps": 25, "vcodec": vcodec, "acodec": acodec, "protocol": protocol, "ext": ext})
+        };
+        let ok = "https://rr1---sn-abc.googlevideo.com/videoplayback?expire=1&itag=136";
+        let good = |h| f(ok, h * 16 / 9, h, "avc1.4d401f", "none", "https", "mp4");
+        let list = serde_json::json!([
+            good(720), good(1080), good(360),
+            f(ok, 1080, 1920, "avc1.640028", "none", "https", "mp4"),          // em pé: 1080p
+            good(144), good(2160),                                              // pequeno e grande demais
+            f(ok, 1280, 720, "vp9", "none", "https", "webm"),
+            f(ok, 1280, 720, "avc1.4d401f", "mp4a.40.2", "https", "mp4"),       // com áudio junto
+            f(ok, 1280, 720, "avc1.4d401f", "none", "m3u8_native", "mp4"),
+            f("https://evil.example/videoplayback", 1280, 720, "avc1.4d401f", "none", "https", "mp4"),
+            f("http://rr1---sn-abc.googlevideo.com/videoplayback", 1280, 720, "avc1.4d401f", "none", "https", "mp4"),
+            {"url": ok}, null, 7, {"url": ok, "width": "720", "height": -1, "vcodec": "avc1", "acodec": "none", "protocol": "https", "ext": "mp4"}
+        ]);
+        let got = parse_videos(&list.to_string());
+        assert_eq!(got.iter().map(|f| (f.width, f.height, f.fps)).collect::<Vec<_>>(), [(1280, 720, 25), (1920, 1080, 25), (640, 360, 25), (1080, 1920, 25)]);
+        assert_eq!(crate::video::pick(&got, 720).map(|f| f.height), Some(720));
+        for bad in ["", "null", "{}", "[", "NA", "https://x"] {
+            assert!(parse_videos(bad).is_empty(), "{bad:?}");
+        }
+        // A seleção pedida ao yt-dlp vai em argumentos separados, nunca por shell.
+        assert!(VIDEO_FORMAT.contains("avc1") && !VIDEO_FORMAT.contains(' ') && VIDEO_PRINT.ends_with('j'));
+    }
 
     /// Duas resoluções iguais ao mesmo tempo (pré-resolução + clique) = um yt-dlp só;
     /// a que inicializa cancelada passa a vez para a que espera.

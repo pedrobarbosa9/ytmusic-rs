@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{ensure, Result};
 use serde::Deserialize;
 
-use crate::models::{LyricLine, Lyrics, Track};
+use crate::models::{LyricLine, LyricWord, Lyrics, Track};
 
 const BASE: &str = "https://lrclib.net/api";
 /// O LRCLIB pede um User-Agent que identifique o cliente (sem dados pessoais).
@@ -35,9 +35,9 @@ impl Entry {
             return None;
         }
         if let Some(lrc) = self.synced_lyrics.as_deref().filter(|s| !s.trim().is_empty()) {
-            let lines = parse_lrc(lrc);
+            let (lines, words) = parse_lrc(lrc);
             if !lines.is_empty() {
-                return Some(Lyrics::new(lines, SOURCE));
+                return Some(Lyrics { words, ..Lyrics::new(lines, SOURCE) });
             }
         }
         let plain = self.plain_lyrics.filter(|s| !s.trim().is_empty())?;
@@ -226,8 +226,11 @@ pub async fn fetch(http: &reqwest::Client, track: &Track) -> Result<Option<Lyric
 }
 
 /// `[mm:ss.xx]texto` (vários tempos por linha permitidos; tags de metadados ignoradas).
-pub fn parse_lrc(text: &str) -> Vec<LyricLine> {
-    let mut out = Vec::new();
+/// v2.1.0: também o LRC estendido, `[00:12.00]<00:12.00>Uma <00:12.40>palavra`: as
+/// marcas saem do texto e viram o tempo de cada palavra (2º valor; vazio quando nenhum
+/// verso as tem).
+pub fn parse_lrc(text: &str) -> (Vec<LyricLine>, Vec<Vec<LyricWord>>) {
+    let mut out: Vec<(LyricLine, Vec<LyricWord>)> = Vec::new();
     for raw in text.lines() {
         let mut rest = raw.trim();
         let mut times = Vec::new();
@@ -238,13 +241,54 @@ pub fn parse_lrc(text: &str) -> Vec<LyricLine> {
             }
             rest = &stripped[end + 1..];
         }
-        let line = rest.trim();
-        for ms in times {
-            out.push(LyricLine { start_ms: Some(ms), text: line.to_owned() });
+        let (line, words) = parse_words(rest.trim());
+        // Verso repetido em vários tempos: as marcas de palavra valem só para o 1º.
+        for (k, ms) in times.into_iter().enumerate() {
+            out.push((LyricLine { start_ms: Some(ms), text: line.clone() }, if k == 0 { words.clone() } else { Vec::new() }));
         }
     }
-    out.sort_by_key(|l| l.start_ms);
-    out
+    out.sort_by_key(|(l, _)| l.start_ms);
+    let (lines, mut words): (Vec<_>, Vec<_>) = out.into_iter().unzip();
+    if words.iter().all(Vec::is_empty) {
+        words.clear();
+    }
+    (lines, words)
+}
+
+/// Texto sem as marcas `<mm:ss.xx>` e o início de cada palavra. Marcas fora de ordem =
+/// sem tempo por palavra (o texto limpo continua valendo).
+fn parse_words(line: &str) -> (String, Vec<LyricWord>) {
+    if !line.contains('<') {
+        return (line.to_owned(), Vec::new());
+    }
+    let (mut text, mut words, mut rest) = (String::with_capacity(line.len()), Vec::<LyricWord>::new(), line);
+    while let Some(open) = rest.find('<') {
+        let after = &rest[open + 1..];
+        let mark = after.find('>').and_then(|end| Some((parse_timestamp(&after[..end])?, end)));
+        match mark {
+            Some((ms, end)) => {
+                text.push_str(&rest[..open]);
+                words.push(LyricWord { start_ms: ms, at: text.len() as u32 });
+                rest = &after[end + 1..];
+            }
+            None => {
+                text.push_str(&rest[..=open]);
+                rest = after;
+            }
+        }
+    }
+    text.push_str(rest);
+    // Espaços antes da 1ª palavra saem (as posições andam junto); a marca do fim do
+    // verso ("…fim<00:15.00>") fica e fecha a última palavra.
+    let lead = text.len() - text.trim_start().len();
+    let clean = text.trim().to_owned();
+    for w in &mut words {
+        w.at = (w.at as usize).saturating_sub(lead).min(clean.len()) as u32;
+    }
+    if words.windows(2).any(|w| w[1].start_ms < w[0].start_ms) {
+        words.clear();
+    }
+    (clean, words)
 }
 
 fn parse_timestamp(s: &str) -> Option<u64> {
@@ -264,13 +308,38 @@ mod tests {
     #[test]
     fn lrc_parsing() {
         let lrc = "[ar:Queen]\n[ti:Teste]\n[00:12.50]Primeira\n[00:15.00][01:15.00]Refrão\n[00:20.1]\n[xx]lixo\n";
-        let l = parse_lrc(lrc);
+        let (l, words) = parse_lrc(lrc);
+        assert!(words.is_empty(), "LRC simples não tem tempo por palavra");
         assert_eq!(l.len(), 4);
         assert_eq!(l[0], LyricLine { start_ms: Some(12_500), text: "Primeira".into() });
         assert_eq!(l[1].start_ms, Some(15_000));
         assert_eq!(l[2].text, "", "linha vazia marca pausa instrumental");
         assert_eq!(l[3], LyricLine { start_ms: Some(75_000), text: "Refrão".into() });
         assert!(Lyrics::new(l, SOURCE).synced);
+    }
+
+    /// v2.1.0: LRC estendido — as marcas viram tempo por palavra, nunca texto na tela.
+    #[test]
+    fn v210_enhanced_lrc_word_times() {
+        let lrc = "[00:12.00] <00:12.00> Você <00:12.50>não <00:13.00>está<00:14.00>\n[00:15.00]verso comum <3\n[00:16.00]<00:16.50>b <00:16.10>a\n";
+        let (l, w) = parse_lrc(lrc);
+        assert_eq!(l.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["Você não está", "verso comum <3", "b a"]);
+        assert_eq!(w[0].iter().map(|w| (w.start_ms, w.at)).collect::<Vec<_>>(), [(12_000, 0), (12_500, 6), (13_000, 11), (14_000, 16)]);
+        assert!(w[1].is_empty() && w[2].is_empty(), "fora de ordem = só o tempo do verso");
+        let lyr = Lyrics { words: w, ..Lyrics::new(l, SOURCE) };
+        assert_eq!(lyr.sung(0, 11_000), Some((0, 0, 0.0)));
+        assert_eq!(lyr.sung(0, 12_250), Some((0, 6, 0.5)), "metade de \"Você\"");
+        assert_eq!(lyr.sung(0, 12_500), Some((6, 11, 0.0)));
+        assert_eq!(lyr.sung(0, 14_500).map(|s| s.1), Some(16), "verso inteiro cantado");
+        assert_eq!(lyr.sung(1, 15_500), None, "sem marcas: destaque do verso inteiro");
+        // Marcas no meio de um caractere, vazias ou quebradas nunca entram em pânico.
+        for s in ["[00:01.00]<", "[00:01.00]<>", "[00:01.00]<00:02.00", "[00:01.00]é<00:01.50>ã<00:99.00>ü", "[00:01.00]<00:01.00><00:01.00>"] {
+            let (l, w) = parse_lrc(s);
+            let lyr = Lyrics { words: w, ..Lyrics::new(l, "") };
+            if let Some((a, b, _)) = lyr.sung(0, 1_600) {
+                assert!(lyr.lines[0].text.is_char_boundary(a) && lyr.lines[0].text.is_char_boundary(b), "{s}");
+            }
+        }
     }
 
     #[test]

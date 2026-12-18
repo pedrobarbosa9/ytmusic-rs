@@ -145,6 +145,17 @@ $sep
 $opusNotice
 "@
 }
+# The Japanese readings embedded in ytmusic-rs.exe (lyrics romanization, v2.1.0)
+# come from mecab-ipadic: its notice must ship with the binary.
+$jaNotice = Get-Content -Raw -Encoding UTF8 (Join-Path $root 'assets\ja-readings.NOTICE.txt')
+$notices += @"
+
+
+$sep
+$(if ($opusNotice) { '5' } else { '4' }). mecab-ipadic (Japanese readings embedded in ytmusic-rs.exe)
+$sep
+$jaNotice
+"@
 
 # 5) Stage + zip + checksum
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }

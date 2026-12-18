@@ -15,7 +15,7 @@ use super::pages::detail::fold;
 use super::router::Route;
 use super::theme;
 use crate::audio::eq::EqPreset;
-use crate::models::{speed_label, BrowseTarget, LibraryTab, Settings, PLAYBACK_SPEEDS};
+use crate::models::{speed_label, BrowseTarget, LibraryTab, LyricsStyle, Settings, PLAYBACK_SPEEDS};
 
 pub const TITLE: &str = "Paleta de comandos";
 /// Nome acessível do campo de busca.
@@ -113,6 +113,15 @@ pub fn commands(c: &Ctx<'_>) -> Vec<Command> {
     v.push(cmd("Velocidade", if pp { "Tom preservado: desligar (o tom acompanha a velocidade)" } else { "Preservar o tom ao mudar a velocidade" }, Action::TogglePreservePitch, pp));
     for s in PLAYBACK_SPEEDS {
         v.push(cmd("Velocidade", format!("Velocidade {}", speed_label(s)), Action::SetSpeed(s), (c.speed - s).abs() < 0.01));
+    }
+
+    // v2.1.0
+    let ly = "Letra";
+    let (romaji, translate) = (c.settings.lyrics_romaji, c.settings.lyrics_translate);
+    v.push(cmd(ly, if romaji { "Romanização: desligar" } else { "Romanização: mostrar sob cada verso" }, Action::LyricsRomaji(!romaji), romaji));
+    v.push(cmd(ly, if translate { "Tradução: desligar" } else { "Tradução: mostrar sob cada verso" }, Action::LyricsTranslation(!translate), translate));
+    for s in LyricsStyle::ALL {
+        v.push(cmd(ly, format!("Estilo {}", s.label()), Action::LyricsStyle(s), c.settings.lyrics_style == s));
     }
 
     let out = "Saída de áudio";

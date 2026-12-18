@@ -13,6 +13,7 @@ pub mod appearance;
 pub mod browser;
 pub mod clipboard;
 pub mod discord;
+pub mod icu;
 pub mod instance;
 #[cfg(windows)]
 mod media;

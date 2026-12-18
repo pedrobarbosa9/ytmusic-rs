@@ -175,6 +175,9 @@ pub struct PageHeader {
     pub collaborative: bool,
     /// Avatares de colaboradores no cabeçalho (o YouTube mostra até 4 e "…").
     pub collaborators: usize,
+    /// v2.1.0: lista gerada pelo YouTube ("Mais" de Top músicas/Vídeos do artista):
+    /// o site não oferece "Salvar na biblioteca" para ela.
+    pub generated: bool,
 }
 
 /// Página navegável (feed, artista, álbum, playlist, categoria, biblioteca).
@@ -602,18 +605,68 @@ pub struct LyricLine {
     pub text: String,
 }
 
+/// v2.1.0: palavra/sílaba com tempo próprio (LRC estendido, `<mm:ss.xx>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LyricWord {
+    pub start_ms: u64,
+    /// Byte do verso em que ela começa (sempre um limite de caractere).
+    pub at: u32,
+}
+
+/// v2.1.0: versões que acompanham os versos (romanização e tradução). Cada vetor
+/// tem uma entrada por verso, ou está vazio; texto vazio = nada a mostrar naquele verso.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LyricsAlt {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roman: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trans: Vec<String>,
+}
+
+impl LyricsAlt {
+    pub fn is_empty(&self) -> bool {
+        self.roman.is_empty() && self.trans.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lyrics {
     pub lines: Vec<LyricLine>,
     /// Todas as linhas têm tempo (rolagem e clique para pular).
     pub synced: bool,
     pub source: String,
+    /// v2.1.0: tempos por palavra de cada verso (vazio = a fonte só tem o do verso).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<Vec<LyricWord>>,
+    /// v2.1.0: romanização/tradução que vieram na própria fonte.
+    #[serde(default, skip_serializing_if = "LyricsAlt::is_empty")]
+    pub embedded: LyricsAlt,
 }
 
 impl Lyrics {
     pub fn new(lines: Vec<LyricLine>, source: impl Into<String>) -> Self {
         let synced = !lines.is_empty() && lines.iter().all(|l| l.start_ms.is_some());
-        Self { lines, synced, source: source.into() }
+        Self { lines, synced, source: source.into(), words: Vec::new(), embedded: LyricsAlt::default() }
+    }
+
+    /// v2.1.0: até onde o verso `i` foi cantado em `pos_ms` (posição já com o ajuste
+    /// de sincronia): `(byte em que a parte cantada termina, byte em que a palavra
+    /// atual termina, fração da palavra atual)`. `None` = a fonte não tem tempo por palavra.
+    pub fn sung(&self, i: usize, pos_ms: u64) -> Option<(usize, usize, f32)> {
+        let words = self.words.get(i).filter(|w| !w.is_empty())?;
+        let len = self.lines.get(i)?.text.len();
+        let at = |k: usize| words.get(k).map_or(len, |w| (w.at as usize).min(len));
+        let k = words.partition_point(|w| w.start_ms <= pos_ms);
+        let Some(cur) = k.checked_sub(1) else { return Some((0, at(0), 0.0)) };
+        let start = words[cur].start_ms;
+        // Última palavra: até o próximo verso, no máximo 1,5 s (uma nota longa não
+        // deixa o preenchimento parado no fim de um verso antes de uma pausa).
+        let end = words.get(k).map(|w| w.start_ms).unwrap_or_else(|| {
+            let next = self.lines.get(i + 1).and_then(|l| l.start_ms).unwrap_or(u64::MAX);
+            next.min(start.saturating_add(1_500))
+        });
+        let frac = if end > start { ((pos_ms - start) as f32 / (end - start) as f32).clamp(0.0, 1.0) } else { 1.0 };
+        Some((at(cur), at(k), frac))
     }
 
     /// Índice do verso ativo em `pos_ms` (letras sincronizadas).
@@ -639,6 +692,142 @@ impl Lyrics {
     pub fn seek_target(&self, i: usize, offset_ms: i32) -> Option<Duration> {
         let ms = self.lines.get(i)?.start_ms? as i64 + offset_ms as i64;
         Some(Duration::from_millis(ms.max(0) as u64))
+    }
+}
+
+/// v2.1.0: estilo da letra na tela Tocando agora (nomes próprios, como no pedido).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LyricsStyle {
+    /// Verso atual em destaque, os outros no tom secundário (como até a v2.0).
+    #[default]
+    Classic,
+    /// À esquerda, com os versos distantes perdendo opacidade aos poucos.
+    AppleMusic,
+    /// Halo suave em volta do verso atual.
+    LyricGlow,
+    /// O verso "queima" na cor de destaque e esfria depois de cantado.
+    Burn,
+    /// Só a opacidade muda: cantado forte, por cantar transparente.
+    OpacityKaraoke,
+    /// Um foco de luz no verso atual; o resto quase some.
+    Spotlight,
+}
+
+impl LyricsStyle {
+    pub const ALL: [LyricsStyle; 6] = [
+        LyricsStyle::Classic,
+        LyricsStyle::AppleMusic,
+        LyricsStyle::LyricGlow,
+        LyricsStyle::Burn,
+        LyricsStyle::OpacityKaraoke,
+        LyricsStyle::Spotlight,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            LyricsStyle::Classic => "classic",
+            LyricsStyle::AppleMusic => "apple",
+            LyricsStyle::LyricGlow => "glow",
+            LyricsStyle::Burn => "burn",
+            LyricsStyle::OpacityKaraoke => "opacity",
+            LyricsStyle::Spotlight => "spotlight",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Self {
+        Self::ALL.into_iter().find(|v| v.key() == s).unwrap_or_default()
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LyricsStyle::Classic => "Classic",
+            LyricsStyle::AppleMusic => "Apple Music",
+            LyricsStyle::LyricGlow => "Lyric Glow",
+            LyricsStyle::Burn => "Burn",
+            LyricsStyle::OpacityKaraoke => "Opacity Karaoke",
+            LyricsStyle::Spotlight => "Spotlight",
+        }
+    }
+
+    /// O que o estilo faz (dica do seletor).
+    pub fn describe(self) -> &'static str {
+        match self {
+            LyricsStyle::Classic => "Verso atual em destaque",
+            LyricsStyle::AppleMusic => "À esquerda, com queda gradual de opacidade",
+            LyricsStyle::LyricGlow => "Halo suave em volta do verso atual",
+            LyricsStyle::Burn => "O verso acende na cor de destaque e esfria",
+            LyricsStyle::OpacityKaraoke => "A opacidade acompanha o que já foi cantado",
+            LyricsStyle::Spotlight => "Foco de luz no verso atual",
+        }
+    }
+}
+
+/// v2.1.0: idiomas da tradução da letra (código do provedor, nome). O 1º é o padrão.
+pub const LYRICS_LANGS: [(&str, &str); 8] = [
+    ("pt", "Português"),
+    ("en", "Inglês"),
+    ("es", "Espanhol"),
+    ("fr", "Francês"),
+    ("de", "Alemão"),
+    ("it", "Italiano"),
+    ("ja", "Japonês"),
+    ("ko", "Coreano"),
+];
+
+/// Idioma salvo, só se estiver em [`LYRICS_LANGS`] (senão, o padrão).
+pub fn clean_lyrics_lang(s: &str) -> String {
+    LYRICS_LANGS.iter().find(|(c, _)| *c == s).unwrap_or(&LYRICS_LANGS[0]).0.to_owned()
+}
+
+/// Degraus do tamanho da letra para menos e para mais ([`Settings::lyrics_zoom`]).
+pub const MAX_LYRICS_ZOOM: i8 = 2;
+
+/// v2.1.0: qualidade máxima do modo vídeo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VideoQuality {
+    /// Pela altura da área do vídeo na tela.
+    #[default]
+    Auto,
+    P480,
+    P720,
+    P1080,
+}
+
+impl VideoQuality {
+    pub const ALL: [VideoQuality; 4] = [VideoQuality::Auto, VideoQuality::P480, VideoQuality::P720, VideoQuality::P1080];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            VideoQuality::Auto => "auto",
+            VideoQuality::P480 => "480",
+            VideoQuality::P720 => "720",
+            VideoQuality::P1080 => "1080",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Self {
+        Self::ALL.into_iter().find(|v| v.key() == s).unwrap_or_default()
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            VideoQuality::Auto => "Auto (pelo tamanho na tela)",
+            VideoQuality::P480 => "480p",
+            VideoQuality::P720 => "720p",
+            VideoQuality::P1080 => "1080p",
+        }
+    }
+
+    /// Altura máxima para uma área de `shown_px` pixels físicos de altura.
+    pub fn max_height(self, shown_px: u32) -> u32 {
+        match self {
+            VideoQuality::Auto if shown_px <= 500 => 480,
+            VideoQuality::Auto if shown_px <= 800 => 720,
+            VideoQuality::Auto => 1080,
+            VideoQuality::P480 => 480,
+            VideoQuality::P720 => 720,
+            VideoQuality::P1080 => 1080,
+        }
     }
 }
 
@@ -870,6 +1059,21 @@ pub struct Settings {
     pub nightbot_announce_template: String,
     /// v2.0: intervalo mínimo entre anúncios (s).
     pub nightbot_announce_gap_secs: u32,
+    /// v2.1.0: mostra a romanização sob os versos em outro alfabeto (`あa Romaji`).
+    pub lyrics_romaji: bool,
+    /// v2.1.0: mostra a tradução sob os versos (`文A Translation`).
+    pub lyrics_translate: bool,
+    /// v2.1.0: idioma da tradução ([`LYRICS_LANGS`]).
+    pub lyrics_lang: String,
+    /// v2.1.0: estilo da letra na tela Tocando agora.
+    pub lyrics_style: LyricsStyle,
+    /// v2.1.0: tamanho da letra em degraus da escala de fontes (0 = automático).
+    pub lyrics_zoom: i8,
+    /// v2.1.0: permite o modo vídeo (desligado por padrão: nada de vídeo é baixado,
+    /// decodificado nem alocado).
+    pub video_enabled: bool,
+    /// v2.1.0: qualidade máxima do vídeo.
+    pub video_quality: VideoQuality,
 }
 
 /// v2.0: texto livre do Nightbot salvo (nome/modelo): sem controles, cortado.
@@ -1214,6 +1418,13 @@ impl Default for Settings {
             nightbot_announce: false,
             nightbot_announce_template: crate::nightbot::now_command::DEFAULT_ANNOUNCE.into(),
             nightbot_announce_gap_secs: crate::nightbot::now_command::DEFAULT_ANNOUNCE_GAP_SECS,
+            lyrics_romaji: false,
+            lyrics_translate: false,
+            lyrics_lang: LYRICS_LANGS[0].0.into(),
+            lyrics_style: LyricsStyle::default(),
+            lyrics_zoom: 0,
+            video_enabled: false,
+            video_quality: VideoQuality::default(),
         }
     }
 }

@@ -15,6 +15,7 @@ mod offline;
 mod os;
 mod ui;
 mod update;
+mod video;
 #[cfg(test)]
 mod live_auth;
 #[cfg(test)]
@@ -59,20 +60,22 @@ fn main() -> anyhow::Result<()> {
             init_logging();
             login_and_save()
         }
-        // Teste de estresse de navegação/memória: `--soak 5`.
+        // Teste de estresse de navegação/memória: `--soak 5` (`--soak 5 video` = com o
+        // modo vídeo tocando clipes reais).
         Some("--soak") => {
             isolate_automated_run("soak");
             // Reservas de memória que já existem antes da janela/OpenGL (relatório).
             util::sysinfo::mark_startup();
             let cycles = args.next().and_then(|n| n.parse().ok()).unwrap_or(5);
-            run_app(ui::StartOptions { soak_cycles: Some(cycles), ..Default::default() })
+            let soak_video = args.next().as_deref() == Some("video");
+            run_app(ui::StartOptions { soak_cycles: Some(cycles), soak_video, ..Default::default() })
         }
         // Auditoria visual: percorre telas/tamanhos/temas e sinaliza cada captura em `<pasta>\ready.txt`.
         Some("--shots") => {
             isolate_automated_run("shots");
             let dir = args.next().map(PathBuf::from).ok_or_else(|| anyhow::anyhow!("pasta das capturas ausente"))?;
             // v1.8.1: `--shots <pasta> foco` = roteiro curto (mini-player, Tocando agora,
-            // geometria); v2.0: `v20` = os elementos novos da 2.0.
+            // geometria); v2.0: `v20` = os elementos novos da 2.0; `v21` = os da 2.1.
             let shots_script = ui::shots::Script::from_arg(args.next().as_deref());
             run_app(ui::StartOptions { shots_dir: Some(dir), shots_script, ..Default::default() })
         }

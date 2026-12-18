@@ -31,6 +31,11 @@ Detalhes e histórico: `docs/ai/technical-map.md` §8 (segurança) e §7 (VPN/pr
 - Extração só por `update::zip::extract` (Zip Slip, links/reparse, limites, CRC, `create_new` em pasta nova); instala só `PACKAGE_FILES`; troca com `.new`/`.old` e rollback, sem seguir link/junção; reinício só por caminho absoluto.
 - v2.0.1: verificador com cliente próprio (`api::github::client`: sem cookies, `Referer` nem redirecionamento). API com 403/429 (limite por IP) → página `releases/latest` (`is_allowed_update_page_url` exata); do 302 só o `Location`, aceito na **mesma origem** e no caminho exato `/releases/tag/<tag>`, nunca seguido. Release sem tamanho da API mantém os tetos e o `.sha256` obrigatório. Falha HTTP = `HttpFailure` (etapa, status, host — domínio; IP só loopback —, código do CDN validado) e texto por `github::user_message`; nunca caminho, query assinada, corpo (o 403 da API traz o IP do usuário) nem `net::friendly` (fala do YouTube).
 
+## Tradução de letras e vídeo (v2.1.0)
+- Tradução só por `api::lyrics_alt::AltProvider`: cliente próprio sem cookies, `Referer` nem redirecionamento, host e caminho exatos (`validate::is_allowed_translate_url` = `https://api.mymemory.translated.net/get`), corpo ≤ 512 KB. Vai só o texto dos versos; erro sempre `.without_url()` (os versos estão na query). 429/403 descansa 15 min e cota esgotada 4 h: nunca insistir nem disfarçar o cliente. Provedor que responde com página antirrobô (o `gtx` do Google, 17/12/2026) não entra.
+- Vídeo só por `video::Source`: formatos do yt-dlp com os mesmos argumentos seguros do áudio, bytes por `is_allowed_stream_url` + `Range` com teto (`fmp4::MAX_SEGMENT_BYTES`). Todo tamanho, deslocamento e contagem do MP4 é conferido antes de usar (`v210_fmp4_hostile_files`); `unsafe` só em `video/mf.rs` (Media Foundation/D3D11), com a área do buffer conferida em `Layout`.
+- `os::icu` carrega `icu.dll` só do System32.
+
 ## Logs e mensagens
 - Nunca registrar cookies, `SAPISID`/`SAPISIDHASH`, `Bearer`, access/refresh token, `client_secret`, código OAuth, query de URL, IP ou credencial de proxy — em log, toast, erro, `Debug` ou panic.
 - Erros vão por `util::redact::error(&e)`; reqwest com `.without_url()`; UI usa `util::net::friendly`/`friendly_err`. Headers `Cookie`/`Authorization` com `set_sensitive`.

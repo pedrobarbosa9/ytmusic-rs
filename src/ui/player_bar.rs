@@ -135,6 +135,11 @@ pub struct BarState<'a> {
     pub viz: Option<&'a [f32]>,
     /// v2.0: "Modo Falar" ligado (🎤 aceso ao lado do volume).
     pub ducked: bool,
+    /// v2.1.0: a tela Tocando agora (larga) já mostra faixa, progresso e controles:
+    /// aqui ficam só Gostei, ⋮, volume e ⌃.
+    pub immersive: bool,
+    /// v2.1.0: o seletor Áudio | Vídeo da tela já troca a versão (esconde Música | Vídeo).
+    pub hide_switch: bool,
 }
 
 /// v2.0: item do ⋮ e dica do 🎤 aceso.
@@ -145,10 +150,12 @@ pub const SOURCE_OFFLINE: &str = "⬇ Offline";
 pub const SOURCE_STREAM: &str = "📶 Streaming";
 
 pub const BAR_HEIGHT: f32 = 76.0;
+/// v2.1.0: altura com [`BarState::immersive`].
+pub const BAR_IMMERSIVE: f32 = 52.0;
 /// v1.8.1: diâmetro do Reproduzir/Pausar da barra.
 pub const PLAY_D: f32 = 42.0;
 
-fn toggle_button(ui: &mut Ui, icon: &str, size: f32, on: bool) -> Response {
+pub fn toggle_button(ui: &mut Ui, icon: &str, size: f32, on: bool) -> Response {
     let side = size + 16.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(side, side), Sense::click());
     if on {
@@ -183,6 +190,187 @@ fn song_video_switch(ui: &mut Ui, rect: Rect, is_video: bool) -> bool {
     clicked
 }
 
+/// Origem do áudio: (texto, cor, dica).
+fn source(bar: &BarState<'_>) -> (&'static str, egui::Color32, &'static str) {
+    if bar.track.is_some_and(Track::is_local) {
+        (SOURCE_LOCAL, theme::text_dim(), "Tocando um arquivo de áudio do seu PC")
+    } else if bar.local {
+        (SOURCE_OFFLINE, theme::offline(), "Tocando do arquivo baixado (sem rede)")
+    } else {
+        (SOURCE_STREAM, theme::text_dim(), "Tocando pela internet")
+    }
+}
+
+/// 👍 👎 ⋮ da faixa atual (`compact`: só o ⋮, com a avaliação dentro dele).
+fn likes_and_menu(ui: &mut Ui, bar: &BarState<'_>, t: &Track, compact: bool, rect: Rect, action: &mut Option<PlayerAction>) {
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let liked = bar.like == Some(LikeStatus::Like);
+            let disliked = bar.like == Some(LikeStatus::Dislike);
+            if !compact {
+                let r = toggle_button(ui, "👍", 16.0, liked).on_hover_text(if liked { "Remover Gostei" } else { "Gostei" });
+                r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Gostei"));
+                if r.clicked() {
+                    *action = Some(PlayerAction::SetLike(if liked { LikeStatus::Indifferent } else { LikeStatus::Like }));
+                }
+                let r = toggle_button(ui, "👎", 16.0, disliked)
+                    .on_hover_text(if disliked { "Remover Não gostei" } else { "Não gostei" });
+                r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Não gostei"));
+                if r.clicked() {
+                    *action = Some(PlayerAction::SetLike(if disliked { LikeStatus::Indifferent } else { LikeStatus::Dislike }));
+                }
+            }
+            let (k, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+            let mut picked: Vec<Action> = Vec::new();
+            let mut sleep_pick = None;
+            let mut speed_pick = None;
+            let mut mini = false;
+            let mut duck = false;
+            let mut like_pick = None;
+            kebab(ui, k, ui.scope_id().with("bar-menu"), true, |ui| {
+                if compact && !t.is_local() {
+                    let label = if liked { "👍  Remover Gostei" } else { "👍  Gostei" };
+                    if ui.button(label).clicked() {
+                        like_pick = Some(if liked { LikeStatus::Indifferent } else { LikeStatus::Like });
+                        close_menus(ui);
+                    }
+                    let label = if disliked { "👎  Remover Não gostei" } else { "👎  Não gostei" };
+                    if ui.button(label).clicked() {
+                        like_pick = Some(if disliked { LikeStatus::Indifferent } else { LikeStatus::Dislike });
+                        close_menus(ui);
+                    }
+                    ui.separator();
+                }
+                song_menu_items(ui, t, RowExtra::None, super::likes::RowLikes::NONE, &mut picked);
+                ui.separator();
+                speed_menu(ui, bar.speed, &mut speed_pick);
+                sleep_menu(ui, bar.sleep, &mut sleep_pick);
+                if ui.button(MINI_PLAYER).clicked() {
+                    mini = true;
+                    close_menus(ui);
+                }
+                if ui.button(if bar.ducked { DUCK_OFF } else { DUCK_ON }).clicked() {
+                    duck = true;
+                    close_menus(ui);
+                }
+            })
+            .on_hover_text("Mais opções");
+            if let Some(s) = like_pick {
+                *action = Some(PlayerAction::SetLike(s));
+            } else if let Some(a) = picked.pop() {
+                *action = Some(PlayerAction::Song(a));
+            } else if let Some(s) = sleep_pick {
+                *action = Some(PlayerAction::Sleep(s));
+            } else if let Some(s) = speed_pick {
+                *action = Some(PlayerAction::Speed(s));
+            } else if mini {
+                *action = Some(PlayerAction::ToggleMini);
+            } else if duck {
+                *action = Some(PlayerAction::ToggleDuck);
+            }
+        });
+    });
+}
+
+/// Volume, repetir, aleatório, painel e ⌃.
+fn right_side(ui: &mut Ui, bar: &BarState<'_>, st: &mut PlayerUi, rect: Rect, narrow: bool, action: &mut Option<PlayerAction>) {
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // v1.6: ⌃ abre a tela Tocando agora (F); com ela aberta o painel some.
+            let r = super::now_playing::chevron_button(ui, !bar.now_playing, bar.now_playing, super::now_playing::OPEN)
+                .on_hover_text(if bar.now_playing { "Fechar Tocando agora (F)" } else { "Tocando agora: capa e letra em tela cheia (F)" });
+            if r.clicked() {
+                *action = Some(PlayerAction::NowPlaying);
+            }
+            if !bar.now_playing {
+                let r = toggle_button(ui, "☰", 18.0, bar.panel_open).on_hover_text("A seguir / Letras / Relacionados");
+                if r.clicked() {
+                    *action = Some(PlayerAction::TogglePanel);
+                }
+            }
+            if !bar.immersive {
+                let (icon, on) = match bar.repeat {
+                    Repeat::Off => ("🔁", false),
+                    Repeat::All => ("🔁", true),
+                    Repeat::One => ("🔂", true),
+                };
+                let r = toggle_button(ui, icon, 18.0, on).on_hover_text(bar.repeat.label());
+                r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Repetir"));
+                if r.clicked() {
+                    *action = Some(PlayerAction::Repeat);
+                }
+                let r = toggle_button(ui, "🔀", 18.0, bar.shuffle)
+                    .on_hover_text(if bar.shuffle { "Aleatório: ligado" } else { "Aleatório: desligado" });
+                r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Aleatório"));
+                if r.clicked() {
+                    *action = Some(PlayerAction::Shuffle);
+                }
+            }
+            ui.add_space(6.0);
+            // v2.0: Modo Falar ligado = 🎤 aceso no lugar de parte do volume (a área
+            // da direita não cresce; o controle encolhe 34 px enquanto o modo vale).
+            let duck_w = if bar.ducked { 34.0 } else { 0.0 };
+            ui.spacing_mut().slider_width = if narrow { 64.0 } else { 100.0 } - duck_w;
+            let before = st.volume;
+            let slider = ui.name_inputs("Volume", |ui| super::widgets::slider(ui, egui::Slider::new(&mut st.volume, 0.0..=1.0).show_value(false)));
+            if slider.changed() && st.volume != before {
+                st.muted = false;
+                *action = Some(PlayerAction::Volume(st.effective_volume()));
+            }
+            let vol_icon = if st.muted || st.volume <= 0.001 { "🔇" } else if st.volume < 0.5 { "🔉" } else { "🔊" };
+            // v1.7.1: nome acessível (era o emoji "🔊") e dica coerentes com o estado.
+            let name = if st.muted { "Ativar som" } else { "Silenciar" };
+            let mute = icon_button(ui, vol_icon, 18.0, true).on_hover_text(name);
+            mute.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+            if mute.clicked() {
+                st.muted = !st.muted;
+                *action = Some(PlayerAction::Volume(st.effective_volume()));
+            }
+            if bar.ducked {
+                let r = toggle_button(ui, "🎤", 14.0, true).on_hover_text("Modo Falar ligado: clique (ou T) para a música voltar");
+                r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Sair do Modo Falar"));
+                if r.clicked() {
+                    *action = Some(PlayerAction::ToggleDuck);
+                }
+            }
+        });
+    });
+}
+
+/// v2.1.0: barra com a tela Tocando agora larga aberta: o que a tela não tem, uma vez só.
+fn immersive(ui: &mut Ui, bar: &BarState<'_>, st: &mut PlayerUi, action: &mut Option<PlayerAction>) {
+    let full = ui.max_rect();
+    let cy = full.center().y;
+    ui.painter().hline(full.x_range(), full.top() + 0.5, egui::Stroke::new(1.0_f32, theme::separator()));
+    let mut x = full.left() + 24.0;
+    if bar.track.is_some() {
+        let (label, color, hint) = source(bar);
+        let r = ui.painter().text(pos2(x, cy), Align2::LEFT_CENTER, label, theme::font(12.0), color);
+        x = r.right() + 16.0;
+        let resp = ui.interact(r, ui.scope_id().with("source"), Sense::hover());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, label));
+        resp.on_hover_text(hint);
+    }
+    if let Some(s) = bar.sleep {
+        let label = sleep_label(s);
+        let r = ui.painter().text(pos2(x, cy), Align2::LEFT_CENTER, &label, theme::font(12.0), theme::accent());
+        let resp = ui.interact(r, ui.scope_id().with("sleep-indicator"), Sense::hover());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &label));
+        resp.on_hover_text("Timer de desligamento ativo");
+    }
+    if let Some(t) = bar.track {
+        let switch_w = if t.counterpart.is_some() && !bar.hide_switch { 132.0 } else { 0.0 };
+        let likes_w = if t.is_local() { 36.0 } else { 116.0 };
+        let left = full.center().x - (likes_w + switch_w) / 2.0;
+        likes_and_menu(ui, bar, t, t.is_local(), Rect::from_min_size(pos2(left, cy - 18.0), vec2(likes_w, 36.0)), action);
+        if switch_w > 0.0 && song_video_switch(ui, Rect::from_min_size(pos2(left + likes_w + 8.0, cy - 14.0), vec2(switch_w - 8.0, 28.0)), t.is_video) {
+            *action = Some(PlayerAction::SwitchCounterpart);
+        }
+    }
+    right_side(ui, bar, st, Rect::from_min_size(pos2(full.right() - 286.0, cy - 18.0), vec2(274.0, 36.0)), false, action);
+}
+
 pub fn show(
     ui: &mut Ui,
     bar: &BarState<'_>,
@@ -193,6 +381,10 @@ pub fn show(
     let track = bar.track;
     let mut action = None;
     let full = ui.max_rect();
+    if bar.immersive {
+        immersive(ui, bar, st, &mut action);
+        return action;
+    }
 
     // --- Barra de progresso (largura total, arrastável) ---
     let progress_rect = Rect::from_min_size(full.min, vec2(full.width(), 14.0));
@@ -273,13 +465,7 @@ pub fn show(
     let mut left_edge = r.right();
     // Origem do áudio (acima do tempo): arquivo baixado ou rede.
     if track.is_some() && status.state != PlaybackState::Stopped {
-        let (label, color, hint) = if track.is_some_and(Track::is_local) {
-            (SOURCE_LOCAL, theme::text_dim(), "Tocando um arquivo de áudio do seu PC")
-        } else if bar.local {
-            (SOURCE_OFFLINE, theme::offline(), "Tocando do arquivo baixado (sem rede)")
-        } else {
-            (SOURCE_STREAM, theme::text_dim(), "Tocando pela internet")
-        };
+        let (label, color, hint) = source(bar);
         let r = ui.painter().text(pos2(controls.right() + 4.0, cy - 16.0), Align2::LEFT_CENTER, label, theme::font(11.0), color);
         left_edge = left_edge.max(r.right());
         let resp = ui.interact(r, ui.scope_id().with("source"), Sense::hover());
@@ -313,7 +499,7 @@ pub fn show(
     if let Some(t) = track {
         let img = Rect::from_min_size(info.min, vec2(48.0, 48.0));
         thumb(ui, thumbs, t.thumbnail.as_deref(), img, 3);
-        let switch_w = if t.counterpart.is_some() && center_w >= 420.0 { 132.0 } else { 0.0 };
+        let switch_w = if t.counterpart.is_some() && !bar.hide_switch && center_w >= 420.0 { 132.0 } else { 0.0 };
         // Estreito: só o ⋮ (Gostei/Não gostei continuam no menu e no atalho L).
         // Arquivo do PC (v1.6): não existe no YouTube, então nada de polegares.
         let compact = center_w < 330.0 || t.is_local();
@@ -322,74 +508,7 @@ pub fn show(
         let w = info.right() - x - likes_w - switch_w - 8.0;
 
         let likes = Rect::from_min_size(pos2(info.right() - likes_w - switch_w, info.top() + 6.0), vec2(likes_w, 36.0));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(likes), |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                let liked = bar.like == Some(LikeStatus::Like);
-                let disliked = bar.like == Some(LikeStatus::Dislike);
-                if !compact {
-                    let r = toggle_button(ui, "👍", 16.0, liked).on_hover_text(if liked { "Remover Gostei" } else { "Gostei" });
-                    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Gostei"));
-                    if r.clicked() {
-                        action = Some(PlayerAction::SetLike(if liked { LikeStatus::Indifferent } else { LikeStatus::Like }));
-                    }
-                    let r = toggle_button(ui, "👎", 16.0, disliked)
-                        .on_hover_text(if disliked { "Remover Não gostei" } else { "Não gostei" });
-                    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Não gostei"));
-                    if r.clicked() {
-                        action = Some(PlayerAction::SetLike(if disliked { LikeStatus::Indifferent } else { LikeStatus::Dislike }));
-                    }
-                }
-                let (k, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
-                let mut picked: Vec<Action> = Vec::new();
-                let mut sleep_pick = None;
-                let mut speed_pick = None;
-                let mut mini = false;
-                let mut duck = false;
-                let mut like_pick = None;
-                kebab(ui, k, ui.scope_id().with("bar-menu"), true, |ui| {
-                    if compact && !t.is_local() {
-                        let label = if liked { "👍  Remover Gostei" } else { "👍  Gostei" };
-                        if ui.button(label).clicked() {
-                            like_pick = Some(if liked { LikeStatus::Indifferent } else { LikeStatus::Like });
-                            close_menus(ui);
-                        }
-                        let label = if disliked { "👎  Remover Não gostei" } else { "👎  Não gostei" };
-                        if ui.button(label).clicked() {
-                            like_pick = Some(if disliked { LikeStatus::Indifferent } else { LikeStatus::Dislike });
-                            close_menus(ui);
-                        }
-                        ui.separator();
-                    }
-                    song_menu_items(ui, t, RowExtra::None, super::likes::RowLikes::NONE, &mut picked);
-                    ui.separator();
-                    speed_menu(ui, bar.speed, &mut speed_pick);
-                    sleep_menu(ui, bar.sleep, &mut sleep_pick);
-                    if ui.button(MINI_PLAYER).clicked() {
-                        mini = true;
-                        close_menus(ui);
-                    }
-                    if ui.button(if bar.ducked { DUCK_OFF } else { DUCK_ON }).clicked() {
-                        duck = true;
-                        close_menus(ui);
-                    }
-                })
-                .on_hover_text("Mais opções");
-                if let Some(s) = like_pick {
-                    action = Some(PlayerAction::SetLike(s));
-                } else if let Some(a) = picked.pop() {
-                    action = Some(PlayerAction::Song(a));
-                } else if let Some(s) = sleep_pick {
-                    action = Some(PlayerAction::Sleep(s));
-                } else if let Some(s) = speed_pick {
-                    action = Some(PlayerAction::Speed(s));
-                } else if mini {
-                    action = Some(PlayerAction::ToggleMini);
-                } else if duck {
-                    action = Some(PlayerAction::ToggleDuck);
-                }
-            });
-        });
+        likes_and_menu(ui, bar, t, compact, likes, &mut action);
         if switch_w > 0.0 {
             let sw = Rect::from_min_size(pos2(info.right() - switch_w + 8.0, info.center().y - 14.0), vec2(switch_w - 8.0, 28.0));
             if song_video_switch(ui, sw, t.is_video) {
@@ -407,65 +526,7 @@ pub fn show(
 
     // --- Volume, repetir, aleatório e painel (direita) ---
     let right = Rect::from_min_size(pos2(row.right() - right_w, cy - 18.0), vec2(right_w - 12.0, 36.0));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            // v1.6: ⌃ abre a tela Tocando agora (F); com ela aberta o painel some.
-            let r = super::now_playing::chevron_button(ui, !bar.now_playing, bar.now_playing, super::now_playing::OPEN)
-                .on_hover_text(if bar.now_playing { "Fechar Tocando agora (F)" } else { "Tocando agora: capa e letra em tela cheia (F)" });
-            if r.clicked() {
-                action = Some(PlayerAction::NowPlaying);
-            }
-            if !bar.now_playing {
-                let r = toggle_button(ui, "☰", 18.0, bar.panel_open).on_hover_text("A seguir / Letras / Relacionados");
-                if r.clicked() {
-                    action = Some(PlayerAction::TogglePanel);
-                }
-            }
-            let (icon, on) = match bar.repeat {
-                Repeat::Off => ("🔁", false),
-                Repeat::All => ("🔁", true),
-                Repeat::One => ("🔂", true),
-            };
-            let r = toggle_button(ui, icon, 18.0, on).on_hover_text(bar.repeat.label());
-            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Repetir"));
-            if r.clicked() {
-                action = Some(PlayerAction::Repeat);
-            }
-            let r = toggle_button(ui, "🔀", 18.0, bar.shuffle)
-                .on_hover_text(if bar.shuffle { "Aleatório: ligado" } else { "Aleatório: desligado" });
-            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Aleatório"));
-            if r.clicked() {
-                action = Some(PlayerAction::Shuffle);
-            }
-            ui.add_space(6.0);
-            // v2.0: Modo Falar ligado = 🎤 aceso no lugar de parte do volume (a área
-            // da direita não cresce; o controle encolhe 34 px enquanto o modo vale).
-            let duck_w = if bar.ducked { 34.0 } else { 0.0 };
-            ui.spacing_mut().slider_width = if narrow { 64.0 } else { 100.0 } - duck_w;
-            let before = st.volume;
-            let slider = ui.name_inputs("Volume", |ui| super::widgets::slider(ui, egui::Slider::new(&mut st.volume, 0.0..=1.0).show_value(false)));
-            if slider.changed() && st.volume != before {
-                st.muted = false;
-                action = Some(PlayerAction::Volume(st.effective_volume()));
-            }
-            let vol_icon = if st.muted || st.volume <= 0.001 { "🔇" } else if st.volume < 0.5 { "🔉" } else { "🔊" };
-            // v1.7.1: nome acessível (era o emoji "🔊") e dica coerentes com o estado.
-            let name = if st.muted { "Ativar som" } else { "Silenciar" };
-            let mute = icon_button(ui, vol_icon, 18.0, true).on_hover_text(name);
-            mute.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
-            if mute.clicked() {
-                st.muted = !st.muted;
-                action = Some(PlayerAction::Volume(st.effective_volume()));
-            }
-            if bar.ducked {
-                let r = toggle_button(ui, "🎤", 14.0, true).on_hover_text("Modo Falar ligado: clique (ou T) para a música voltar");
-                r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Sair do Modo Falar"));
-                if r.clicked() {
-                    action = Some(PlayerAction::ToggleDuck);
-                }
-            }
-        });
-    });
+    right_side(ui, bar, st, right, narrow, &mut action);
 
     // v1.6: visualizador discreto no rodapé da barra (opcional).
     if let Some(levels) = bar.viz {

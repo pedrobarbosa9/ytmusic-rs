@@ -5,6 +5,7 @@ mod app;
 mod dialogs;
 mod likes;
 mod login;
+mod lyrics_view;
 mod mini;
 mod inspector;
 mod now_playing;
@@ -29,6 +30,8 @@ mod v133_tests;
 mod v15_tests;
 #[cfg(test)]
 mod v16_tests;
+#[cfg(test)]
+mod v210_tests;
 mod player_bar;
 mod queue;
 mod router;

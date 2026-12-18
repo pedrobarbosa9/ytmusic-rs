@@ -1,4 +1,5 @@
-# Gera as imagens do README a partir de capturas reais do app (roteiro --shots v20)
+# Gera as imagens do README a partir de capturas reais do app (roteiros --shots v20 e
+# v21; a Tocando agora vem do v21, com uma letra em dominio publico)
 # e as copia para docs\img. Rode com a tela LIGADA e desbloqueada: com o monitor em
 # repouso o DWM nao compoe a janela OpenGL e o PrintWindow devolve uma imagem preta
 # (o script recusa capturas assim, em vez de copiar lixo para o repositorio).
@@ -16,6 +17,10 @@ $out = Join-Path $env:TEMP "ytm-readme-shots"
 $data = Join-Path $env:TEMP "ytm-readme-shots-data"
 Remove-Item -Recurse -Force $out -ErrorAction SilentlyContinue
 & powershell -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'capture-shots.ps1') -Exe $Exe -OutDir $out -DataDir $data -Script v20
+$out21 = "$out-v21"
+Remove-Item -Recurse -Force $out21 -ErrorAction SilentlyContinue
+& powershell -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'capture-shots.ps1') -Exe $Exe -OutDir $out21 -DataDir $data -Script v21
+Copy-Item (Join-Path $out21 '*.png') $out -Force
 Add-Type -AssemblyName System.Drawing
 
 # Captura "vazia": quase todos os pixels de uma amostra iguais ao primeiro.
@@ -38,7 +43,7 @@ function Test-Blank($path) {
 # Configuracoes mostram menos da secao).
 $map = [ordered]@{
     'inicio.png'              = '1280x720-padrao-inicio.png'
-    'tocando-agora.png'       = '1280x720-padrao-tocando-agora.png'
+    'tocando-agora.png'       = '1280x720-padrao-readme-tocando-agora.png'
     'song-request.png'        = '1280x720-padrao-song-request.png'
     'configuracoes-audio.png' = '1280x720-padrao-config-canais-velocidade.png'
     'inspetor.png'            = '1280x720-padrao-inspetor.png'

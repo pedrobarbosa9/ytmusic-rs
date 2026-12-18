@@ -28,6 +28,8 @@ pub enum ShotStep {
     Search(&'static str),
     /// Toca a 1ª música da busca, vai para `secs` e pausa (letra parada no mesmo verso).
     PlayFirstAndPark(u64),
+    /// v2.1.0: toca um clipe oficial (com letra sincronizada), vai para `secs` e pausa.
+    ClipAndPark(u64),
     /// Pedidos fictícios do chat + um do pool logo depois da atual; a faixa atual
     /// vira pedido do chat ("Tocando agora") e o pool ganha músicas fictícias.
     Requests,
@@ -108,6 +110,17 @@ pub enum ShotStep {
     /// v1.8.1 (geometria): oculta na bandeja e reaparece sozinha 1,5 s depois
     /// (o egui não roda com a janela oculta, então quem reabre é uma thread).
     Tray,
+    /// v2.1.0: versões e estilo da letra (só nesta execução).
+    Lyrics { romaji: bool, translate: bool, style: crate::models::LyricsStyle },
+    /// v2.1.0: modo vídeo: `None` = opção desligada; `Some(false)` = permitido, na capa;
+    /// `Some(true)` = vídeo na tela.
+    Video(Option<bool>),
+    /// v2.1.0: desenho da tela cheia do vídeo, no tamanho atual da janela.
+    FullLayout(bool),
+    /// v2.1.0 (imagem do README): [`SHOTS_LYRICS`] no lugar da letra da faixa atual.
+    PublicDomainLyrics,
+    /// v2.1.0: "Mais" da 1ª seção que tiver (Top músicas, na página de artista).
+    MoreSongs,
     Capture(String),
 }
 
@@ -319,6 +332,8 @@ pub enum Script {
     Focus,
     /// v2.0: `v20`.
     V20,
+    /// v2.1.0: `v21`.
+    V21,
 }
 
 impl Script {
@@ -326,6 +341,7 @@ impl Script {
         match a {
             Some("foco") => Script::Focus,
             Some("v20") => Script::V20,
+            Some("v21") => Script::V21,
             _ => Script::Full,
         }
     }
@@ -413,6 +429,95 @@ pub fn v20_script() -> Vec<ShotStep> {
     s
 }
 
+/// "Furusato" (Takano Tatsuyuki, 1914, domínio público): verso, romanização e tradução
+/// próprias para a imagem do README.
+pub const SHOTS_LYRICS: [[&str; 3]; 8] = [
+    ["兎追いし彼の山", "Usagi oishi kano yama", "Aquela montanha onde eu corria atrás das lebres"],
+    ["小鮒釣りし彼の川", "Kobuna tsurishi kano kawa", "Aquele rio onde eu pescava peixinhos"],
+    ["夢は今も巡りて", "Yume wa ima mo megurite", "Os sonhos ainda hoje voltam a rondar"],
+    ["忘れ難き故郷", "Wasure gataki furusato", "Minha terra natal, difícil de esquecer"],
+    ["如何に在ます父母", "Ika ni imasu chichi haha", "Como estarão meu pai e minha mãe?"],
+    ["恙無しや友垣", "Tsutsuga nashi ya tomogaki", "Estarão bem os meus amigos?"],
+    ["雨に風につけても", "Ame ni kaze ni tsukete mo", "Quando chove e quando venta"],
+    ["思い出づる故郷", "Omoi izuru furusato", "É dela que eu me lembro"],
+];
+
+/// Clipe oficial usado nas capturas do modo vídeo: (id, título, artista).
+pub const SHOTS_CLIP: (&str, &str, &str) = ("SX_ViT4Ra7k", "Lemon", "Kenshi Yonezu");
+/// Artista público usado na captura da página de artista e do "Mais".
+pub const SHOTS_ARTIST: &str = "UCmMUZbaYdNH0bEd1PAlAqsA";
+
+/// v2.1.0 (`--shots <pasta> v21`): página de artista e a lista do "Mais", Tocando agora com
+/// romanização, tradução, os seis estilos e o modo vídeo, aba Letras e as seções novas das
+/// Configurações, em 900×560 e 1280×720 nos temas Padrão, Claro e Alto Contraste; mais
+/// Full HD, QHD e as escalas de DPI.
+pub fn v21_script() -> Vec<ShotStep> {
+    use super::dialogs::{self, SettingsTab};
+    use super::soak::SoakTab;
+    use crate::models::LyricsStyle;
+    use ShotStep::*;
+    let cap = |name: String| [ClearToasts, Capture(name)];
+    let lyrics = |on: bool, style| Lyrics { romaji: on, translate: on, style };
+    let classic = LyricsStyle::Classic;
+    // Letra em japonês, sincronizada, com clipe oficial.
+    let mut s = vec![Size(1280.0, 720.0), Theme(0), Search("lemon 米津玄師"), PlayFirstAndPark(62)];
+    for (t, theme) in [(0usize, "padrao"), (4, "claro"), (3, "alto-contraste")] {
+        s.push(Theme(t));
+        for (w, h) in [(900.0, 560.0), (1280.0, 720.0)] {
+            let tag = format!("{}x{}-{theme}", w as u32, h as u32);
+            s.extend([Size(w, h), Home]);
+            s.extend(cap(format!("{tag}-inicio")));
+            s.push(Album(SHOTS_ARTIST));
+            s.extend(cap(format!("{tag}-artista")));
+            s.push(MoreSongs);
+            s.extend(cap(format!("{tag}-artista-mais")));
+            s.extend([Panel(Some(SoakTab::Lyrics)), lyrics(true, classic)]);
+            s.extend(cap(format!("{tag}-letras-painel")));
+            s.extend([Panel(None), lyrics(false, classic), NowPlaying(true)]);
+            s.extend(cap(format!("{tag}-tocando-agora")));
+            s.extend([lyrics(true, classic), Video(Some(false))]);
+            s.extend(cap(format!("{tag}-tocando-agora-versoes")));
+            s.extend([ClipAndPark(75), Video(Some(true))]);
+            s.extend(cap(format!("{tag}-tocando-agora-video")));
+            s.extend([Video(None), NowPlaying(false), Settings(false), SettingsTab(SettingsTab::Playback), SettingsAnchor(dialogs::VIDEO_TITLE)]);
+            s.extend(cap(format!("{tag}-config-video")));
+            s.extend([SettingsTab(SettingsTab::Appearance), SettingsAnchor(dialogs::LYRICS_TITLE)]);
+            s.extend(cap(format!("{tag}-config-letras")));
+            s.push(CloseDialog);
+        }
+    }
+    s.extend([Theme(0), Size(1280.0, 720.0), NowPlaying(true)]);
+    for style in LyricsStyle::ALL {
+        s.push(lyrics(true, style));
+        s.extend(cap(format!("1280x720-padrao-estilo-{}", style.key())));
+    }
+    s.extend([lyrics(true, classic), Video(Some(true)), FullLayout(true)]);
+    s.extend(cap("1280x720-padrao-video-tela-cheia".into()));
+    s.extend([FullLayout(false), Video(Some(false))]);
+    for (w, h) in [(1920.0, 1080.0), (2560.0, 1440.0)] {
+        let tag = format!("{}x{}-padrao", w as u32, h as u32);
+        s.push(Size(w, h));
+        s.extend(cap(format!("{tag}-tocando-agora-versoes")));
+        s.push(Video(Some(true)));
+        s.extend(cap(format!("{tag}-tocando-agora-video")));
+        s.push(Video(Some(false)));
+    }
+    for z in V20_ZOOMS {
+        let tag = format!("escala{}-900x560", (z * 100.0).round() as u32);
+        s.extend([Zoom(z), Size(900.0, 560.0)]);
+        s.extend(cap(format!("{tag}-tocando-agora-versoes")));
+        s.push(Video(Some(true)));
+        s.extend(cap(format!("{tag}-tocando-agora-video")));
+        s.push(Video(Some(false)));
+    }
+    // Imagem do README: letra em domínio público, com as duas versões.
+    s.extend([Zoom(1.0), NowPlaying(false), Size(1280.0, 720.0), Search("故郷 ふるさと 唱歌"), PlayFirstAndPark(40)]);
+    s.extend([NowPlaying(true), Video(None), lyrics(true, LyricsStyle::AppleMusic), PublicDomainLyrics]);
+    s.extend(cap("1280x720-padrao-readme-tocando-agora".into()));
+    s.extend([lyrics(false, classic), NowPlaying(false)]);
+    s
+}
+
 /// 2.0.0: tamanhos além de 900×560 e 1280×720 no roteiro `v20` (tema Padrão).
 pub const V20_EXTRA_SIZES: [(f32, f32); 4] = [(1024.0, 768.0), (1366.0, 768.0), (1920.0, 1080.0), (2560.0, 1440.0)];
 /// 2.0.0: escalas da interface no roteiro `v20` (125%, 150%, 175%, 200%).
@@ -450,6 +555,7 @@ impl Shots {
                 Script::Full => self::script(),
                 Script::Focus => focus_script(),
                 Script::V20 => v20_script(),
+                Script::V21 => v21_script(),
             },
             next: 0,
             last_step: Instant::now(),
@@ -568,6 +674,34 @@ mod tests {
         assert_eq!(Script::from_arg(None), Script::Full);
         assert_eq!(THEME_NAMES[3], "alto-contraste");
         assert_eq!(THEME_NAMES[4], "claro");
+    }
+
+    /// v2.1.0: o roteiro `v21` cobre cada elemento novo nos tamanhos e temas pedidos, os
+    /// seis estilos e as escalas, e termina com tudo desligado.
+    #[test]
+    fn v210_script_covers_new_elements() {
+        let steps = v21_script();
+        let names: Vec<&String> = steps.iter().filter_map(|s| if let ShotStep::Capture(n) = s { Some(n) } else { None }).collect();
+        let has = |n: String| assert!(names.contains(&&n), "falta {n}");
+        for size in ["900x560", "1280x720"] {
+            for theme in ["padrao", "claro", "alto-contraste"] {
+                for what in ["inicio", "artista", "artista-mais", "letras-painel", "tocando-agora", "tocando-agora-versoes", "tocando-agora-video", "config-video", "config-letras"] {
+                    has(format!("{size}-{theme}-{what}"));
+                }
+            }
+        }
+        for style in crate::models::LyricsStyle::ALL {
+            has(format!("1280x720-padrao-estilo-{}", style.key()));
+        }
+        for z in ["125", "150", "175", "200"] {
+            has(format!("escala{z}-900x560-tocando-agora-video"));
+        }
+        let mut uniq = names.clone();
+        uniq.sort();
+        uniq.dedup();
+        assert_eq!(uniq.len(), names.len(), "nomes repetidos");
+        assert_eq!(steps.iter().rev().find(|s| matches!(s, ShotStep::Video(_))), Some(&ShotStep::Video(None)));
+        assert_eq!(Script::from_arg(Some("v21")), Script::V21);
     }
 
     #[test]

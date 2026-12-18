@@ -63,6 +63,13 @@ pub fn is_allowed_redirect(url: &reqwest::Url) -> bool {
     https_host(url.as_str()).is_some_and(|h| host_in(&h, HOSTS))
 }
 
+/// v2.1.0: serviço de tradução das letras (MyMemory). Host e caminho exatos, sem
+/// credenciais, query nem fragmento (os parâmetros entram depois da conferência).
+pub fn is_allowed_translate_url(url: &str) -> bool {
+    https_host(url).as_deref() == Some("api.mymemory.translated.net")
+        && reqwest::Url::parse(url).is_ok_and(|u| u.path() == "/get" && u.query().is_none() && u.fragment().is_none())
+}
+
 /// Único endpoint do GitHub que o app consulta (verificador de atualização, v1.3).
 pub const UPDATE_URL: &str = "https://api.github.com/repos/pedrobarbosa9/ytmusic-rs/releases/latest";
 
@@ -211,6 +218,27 @@ pub fn parse_music_link(text: &str) -> Option<MusicLink> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// v2.1.0: só o endpoint de tradução exato; e ele não entra na allowlist de
+    /// redirecionamento do cliente principal.
+    #[test]
+    fn v210_translate_allowlist_is_exact() {
+        assert!(is_allowed_translate_url("https://api.mymemory.translated.net/get"));
+        for bad in [
+            "http://api.mymemory.translated.net/get",
+            "https://mymemory.translated.net/get",
+            "https://x.api.mymemory.translated.net/get",
+            "https://api.mymemory.translated.net.evil.com/get",
+            "https://api.mymemory.translated.net:8443/get",
+            "https://u:p@api.mymemory.translated.net/get",
+            "https://api.mymemory.translated.net/set",
+            "https://api.mymemory.translated.net/get?key=x",
+            r"https://evil.com\.api.mymemory.translated.net/get",
+        ] {
+            assert!(!is_allowed_translate_url(bad), "{bad}");
+        }
+        assert!(!is_allowed_redirect(&reqwest::Url::parse("https://api.mymemory.translated.net/").unwrap()));
+    }
 
     #[test]
     fn pasted_links_are_parsed_by_the_real_url_parser() {

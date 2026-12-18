@@ -32,7 +32,9 @@ pub fn artist(ui: &mut Ui, st: &PageState, p: &Page, cx: &mut Ctx, out: &mut Vec
     let Some(h) = &p.header else { return };
     let width = ui.available_width();
     // Banner largo com o nome por cima (como no site).
-    let banner_h = (width * 225.0 / 540.0).clamp(220.0, 360.0);
+    // v2.1.0: nunca mais que ~45% da área visível: em 1280×720 as Top músicas (e o "Mais")
+    // já aparecem sem rolar.
+    let banner_h = (width * 225.0 / 540.0).min(ui.clip_rect().height() * 0.45).clamp(200.0, 360.0);
     let (banner, _) = ui.allocate_exact_size(vec2(width, banner_h), Sense::hover());
     if ui.is_rect_visible(banner) {
         thumb_shaped(ui, cx.thumbs, h.thumbnail.as_deref(), banner, 8, Shape::Banner);
@@ -108,7 +110,7 @@ pub fn collection(ui: &mut Ui, st: &PageState, p: &Page, cx: &mut Ctx, out: &mut
     if !p.sections.is_empty() {
         ui.add_space(32.0);
         let rows = cx.rows();
-    widgets::sections(ui, st.id, &p.sections, cx.thumbs, cx.playing, rows, out);
+        widgets::sections(ui, st.id, &p.sections, cx.thumbs, cx.playing, rows, out);
     }
 }
 
@@ -404,7 +406,7 @@ pub fn header_buttons(p: &Page, h: &PageHeader, browse: Option<BrowseTarget>, cx
                 Action::OpenEditPlaylist { playlist_id: pid.clone(), title: h.title.clone(), description: h.description.clone().unwrap_or_default() },
             );
             add("🗑  Excluir", false, None, Action::OpenDeletePlaylist { playlist_id: pid.clone(), title: h.title.clone() });
-        } else if cx.logged_in && pid != "LM" {
+        } else if cx.logged_in && pid != "LM" && !h.generated {
             let saved = h.in_library.unwrap_or(false);
             let (label, hover) = if saved { ("✔  Na biblioteca", "Remover da biblioteca") } else { ("➕  Salvar na biblioteca", "Salvar na biblioteca") };
             add(label, false, Some(hover), Action::SetInLibrary { playlist_id: pid.clone(), saved: !saved });
@@ -450,6 +452,24 @@ pub const TEST_HEADER_LAYOUT: &str = "test-header-layout";
 #[cfg(test)]
 pub const TEST_LIST_WIDTH: &str = "test-list-width";
 
+/// Título da coleção: 34 pt numa linha; sem espaço (janela estreita com o painel aberto),
+/// 20 pt em até duas, em vez de "Músic…".
+fn title(ui: &Ui, pos: egui::Pos2, text: &str, w: f32) -> Rect {
+    let layout = |size: f32, rows: usize| {
+        let mut job = egui::text::LayoutJob::simple(text.to_owned(), theme::font_bold(size), theme::text(), w);
+        job.wrap.max_rows = rows;
+        job.wrap.overflow_character = Some('…');
+        ui.ctx().fonts_mut(|f| f.layout_job(job))
+    };
+    let mut g = layout(32.0, 1);
+    if g.elided {
+        g = layout(if w >= 320.0 { 24.0 } else { 20.0 }, 2);
+    }
+    let r = Rect::from_min_size(pos, g.size());
+    ui.painter().galley(pos, g, theme::text());
+    r
+}
+
 fn collection_header(ui: &mut Ui, p: &Page, h: &PageHeader, browse: Option<BrowseTarget>, cx: &mut Ctx, out: &mut Vec<Action>) {
     let width = ui.available_width();
     let cover = 240.0_f32.min(width * 0.3);
@@ -462,7 +482,7 @@ fn collection_header(ui: &mut Ui, p: &Page, h: &PageHeader, browse: Option<Brows
     let right = top.x + width;
     let w = right - x;
     let mut y = top.y + 4.0;
-    y = text_line(ui, pos2(x, y), &h.title, theme::font_bold(32.0), theme::text(), w).bottom() + 8.0;
+    y = title(ui, pos2(x, y), &h.title, w).bottom() + 8.0;
     if let Some(artist) = &h.strapline {
         let r = text_line(ui, pos2(x, y), artist, theme::font_bold(16.0), theme::text(), w);
         if let Some(target) = &h.strapline_target {
@@ -479,7 +499,12 @@ fn collection_header(ui: &mut Ui, p: &Page, h: &PageHeader, browse: Option<Brows
     if h.collaborative {
         y = text_line(ui, pos2(x, y), &collab_badge(h, p), theme::font_bold(13.0), theme::accent(), w).bottom() + 6.0;
     }
-    for line in [&h.subtitle, &h.second_subtitle] {
+    // v2.1.0: lista do "Mais" (gerada, sem contagem própria): quantas já chegaram.
+    let counted = match (p.tracks.len(), p.tracks_continuation.is_some()) {
+        (n, more) if h.generated && h.second_subtitle.is_empty() && n > 0 => format!("{n}{} músicas", if more { "+" } else { "" }),
+        _ => h.second_subtitle.clone(),
+    };
+    for line in [&h.subtitle, &counted] {
         if !line.is_empty() {
             y = text_line(ui, pos2(x, y), line, theme::font(14.0), theme::text_dim(), w).bottom() + 4.0;
         }
