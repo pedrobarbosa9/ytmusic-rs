@@ -657,7 +657,7 @@ pub const AUTOPLAY_TOGGLE: &str = "Reprodução automática";
 pub const CROSSFADE_PLAYLISTS: &str = "Usar crossfade também em playlists ordenadas";
 pub const PAUSE_ON_DEVICE_LOSS: &str = "Pausar se a saída escolhida desconectar";
 pub const KEEP_AWAKE: &str = "Impedir a suspensão do Windows enquanto a música toca";
-pub const VIDEO_HINT: &str = "Nas faixas com clipe, o seletor Música | Vídeo fica sobre a capa. No modo Música nada de vídeo é baixado nem carregado.";
+pub const VIDEO_HINT: &str = "O seletor Música | Vídeo fica sobre a capa; em Vídeo, o app procura o clipe oficial quando o YouTube não o informa. Em Música, nada de vídeo é buscado nem baixado.";
 /// v2.1.2: por que os atalhos globais nascem desligados (a decisão está em `Settings::global_hotkeys`).
 pub const HOTKEYS_HINT: &str = "Vêm desligados: um atalho global toma a combinação de todos os programas do Windows, e Ctrl+Alt equivale a AltGr em vários teclados. As teclas de mídia já funcionam sem isto.";
 pub const HOTKEYS_TOGGLE: &str = "Ativar atalhos globais";

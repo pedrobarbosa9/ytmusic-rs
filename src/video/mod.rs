@@ -272,6 +272,12 @@ impl Video {
         self.started
     }
 
+    /// v2.1.4: o motor tem posição para `id` (tocando, pausado ou carregando)? Parado, não há
+    /// quadro a mostrar.
+    pub fn has_clock(&self, id: &str) -> bool {
+        (self.clock)(id).is_some()
+    }
+
     pub fn phase(&self) -> Phase {
         self.job.as_ref().map_or(Phase::Off, |j| j.shared.lock().phase.clone())
     }

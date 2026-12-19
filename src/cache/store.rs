@@ -40,6 +40,11 @@ pub const LYRICS_OFFSETS_MAX: usize = 2000;
 pub const LYRICS_MAX: i64 = 5000;
 /// v2.1.0: romanizações/traduções de letra guardadas (~2–6 KB cada).
 pub const LYRICS_EXTRA_MAX: i64 = 4000;
+/// v2.1.4: "sem clipe" vale 14 dias (o artista pode publicar um); um clipe achado é
+/// conferido de novo depois de 90 (títulos e canais mudam).
+pub const CLIP_MISS_TTL: i64 = 14 * 24 * 3600;
+pub const CLIP_TTL: i64 = 90 * 24 * 3600;
+pub const CLIP_LINKS_MAX: i64 = 4000;
 /// v1.6: faixas longas com posição lembrada para retomar.
 pub const RESUME_MAX: usize = 500;
 /// 2.0.0: teto da tabela `loudness` (~20 bytes de dado por linha).
@@ -145,7 +150,11 @@ impl Store {
              -- ou `[]` (nada a mostrar: já no alfabeto/idioma do usuário).
              CREATE TABLE IF NOT EXISTS lyrics_extra(
                  video_id TEXT NOT NULL, kind TEXT NOT NULL, hash TEXT NOT NULL, json TEXT NOT NULL,
-                 updated_at INTEGER NOT NULL, PRIMARY KEY(video_id, kind));",
+                 updated_at INTEGER NOT NULL, PRIMARY KEY(video_id, kind));
+             -- v2.1.4: clipe oficial achado pela busca (JSON de `Track`; NULL = nenhum
+             -- passou nos critérios). `rules` = versão dos critérios (`api::clip::RULES`).
+             CREATE TABLE IF NOT EXISTS clip_links(
+                 video_id TEXT PRIMARY KEY, clip TEXT, rules INTEGER NOT NULL, checked_at INTEGER NOT NULL);",
         )?;
         // v1.3: formato do arquivo offline (`m4a` até a v1.2; `webm` = Opus).
         let has_ext = conn
@@ -519,6 +528,43 @@ impl Store {
             "DELETE FROM lyrics_extra WHERE rowid NOT IN (SELECT rowid FROM lyrics_extra ORDER BY updated_at DESC LIMIT ?1)",
             [LYRICS_EXTRA_MAX],
         );
+    }
+
+    /// v2.1.4: clipe da música: `Some(Some(t))` = achado, `Some(None)` = nenhum passou
+    /// ([`CLIP_MISS_TTL`]), `None` = nunca buscado, vencido ou de outra regra.
+    pub fn clip_get(&self, video_id: &str, rules: i64) -> Option<Option<Track>> {
+        let (json, at): (Option<String>, i64) = self
+            .conn()
+            .query_row("SELECT clip, checked_at FROM clip_links WHERE video_id=?1 AND rules=?2", params![video_id, rules], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+            .ok()??;
+        let age = now_unix() as i64 - at;
+        match json {
+            Some(j) if (0..CLIP_TTL).contains(&age) => {
+                serde_json::from_str::<Track>(&j).ok().filter(|t| t.is_video && crate::util::validate::is_video_id(&t.video_id)).map(Some)
+            }
+            None if (0..CLIP_MISS_TTL).contains(&age) => Some(None),
+            _ => None,
+        }
+    }
+
+    /// Grava o resultado da busca do clipe (nunca uma falha); no máximo [`CLIP_LINKS_MAX`] linhas.
+    pub fn clip_put(&self, video_id: &str, rules: i64, clip: Option<&Track>) {
+        let json = clip.and_then(|t| serde_json::to_string(t).ok());
+        let conn = self.conn();
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO clip_links(video_id,clip,rules,checked_at) VALUES(?1,?2,?3,?4)",
+            params![video_id, json, rules, now_unix() as i64],
+        );
+        let _ = conn.execute(
+            "DELETE FROM clip_links WHERE video_id NOT IN (SELECT video_id FROM clip_links ORDER BY checked_at DESC, rowid DESC LIMIT ?1)",
+            [CLIP_LINKS_MAX],
+        );
+    }
+
+    #[cfg(test)]
+    pub fn clip_age_for_test(&self, video_id: &str, secs: i64) {
+        let _ = self.conn().execute("UPDATE clip_links SET checked_at=checked_at-?2 WHERE video_id=?1", params![video_id, secs]);
     }
 
     /// 2.0.0: loudness conhecido do vídeo: `Some(Some(lufs))`, `Some(None)` = o

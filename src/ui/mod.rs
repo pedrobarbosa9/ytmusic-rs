@@ -2,6 +2,7 @@
 
 mod actions;
 mod app;
+mod clip_hunt;
 mod dialogs;
 mod likes;
 mod login;

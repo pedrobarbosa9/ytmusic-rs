@@ -419,7 +419,9 @@ pub enum PlayerCmd {
     /// Alterna Música ↔ Vídeo mantendo a posição.
     SwitchCounterpart,
     /// Versão vinculada descoberta depois (aba da faixa atual no `next`).
-    SetCounterpart { video_id: String, counterpart: Box<Counterpart> },
+    /// `switch` (v2.1.4, modo Vídeo): troca já, se ela ainda for a faixa atual. Conferido
+    /// aqui, junto com a fila: a resposta atrasada de uma faixa nunca mexe na seguinte.
+    SetCounterpart { video_id: String, counterpart: Box<Counterpart>, switch: bool },
     Settings(Box<Settings>),
     /// Play/pause; parado = retoma a faixa atual (na posição restaurada, se houver).
     TogglePause,
@@ -653,6 +655,7 @@ impl PlayerHandle {
             automix_from: None,
             metas: HashMap::new(),
             pending_seek: None,
+            hold: false,
             telemetry: None,
             telemetry_wanted: None,
             sleep: None,
@@ -829,6 +832,8 @@ struct Ctl {
     metas: HashMap<u64, PlayerMeta>,
     /// Posição a aplicar quando o slot começar (troca Música ↔ Vídeo).
     pending_seek: Option<(u64, Duration)>,
+    /// v2.1.4: a faixa em carregamento é a outra versão de uma que estava pausada: abre pausada.
+    hold: bool,
     telemetry: Option<Telemetry>,
     /// Slot que começou a tocar antes dos metadados chegarem.
     telemetry_wanted: Option<u64>,
@@ -1018,6 +1023,7 @@ impl Ctl {
     /// Play com o motor parado: retoma a faixa atual (na posição restaurada).
     fn resume_stopped(&mut self) {
         if self.loading.is_some() {
+            self.hold = false;
             return;
         }
         let (idx, resume) = {
@@ -1186,10 +1192,17 @@ impl Ctl {
             }
             PlayerCmd::QueueChip(i) => self.apply_chip(i),
             PlayerCmd::SwitchCounterpart => self.switch_counterpart(),
-            PlayerCmd::SetCounterpart { video_id, counterpart } => {
-                let mut v = self.view();
-                if let Some(t) = v.queue.items.iter_mut().find(|t| t.video_id == video_id && t.counterpart.is_none()) {
-                    t.counterpart = Some(counterpart);
+            PlayerCmd::SetCounterpart { video_id, counterpart, switch } => {
+                let current = {
+                    let mut v = self.view();
+                    // A mesma música pode estar duas vezes na fila.
+                    for t in v.queue.items.iter_mut().filter(|t| t.video_id == video_id && t.counterpart.is_none()) {
+                        t.counterpart = Some(counterpart.clone());
+                    }
+                    v.current().is_some_and(|t| t.video_id == video_id)
+                };
+                if switch && current {
+                    self.switch_counterpart();
                 }
             }
             PlayerCmd::Settings(s) => {
@@ -2052,21 +2065,29 @@ impl Ctl {
     }
 
     fn switch_counterpart(&mut self) {
+        let status = self.engine.status();
         let (idx, swapped, cp_pos) = {
             let v = self.view();
             let Some(i) = v.queue.index else { return };
             let Some(t) = v.queue.items.get(i) else { return };
             let Some(cp) = t.counterpart.as_ref() else { return };
-            let pos = self.engine.status().position.as_millis() as u64;
+            let pos = status.position.as_millis() as u64;
             (i, t.swapped(), cp.map_position(pos))
         };
         let Some(swapped) = swapped else { return };
-        self.end_telemetry(self.engine.status().position.as_secs_f64(), false);
+        self.end_telemetry(status.position.as_secs_f64(), false);
         self.view().queue.items[idx] = swapped;
+        // v2.1.4: trocar de versão nunca põe para tocar o que estava parado (sessão restaurada,
+        // que abre no play, na posição guardada) nem o que estava pausado.
+        if status.state == PlaybackState::Stopped && self.loading.is_none() {
+            return;
+        }
+        let hold = status.state == PlaybackState::Paused || self.hold;
         self.current = None;
         self.play_index(idx);
         if let Some(l) = self.loading {
             self.pending_seek = Some((l.id, Duration::from_millis(cp_pos)));
+            self.hold = hold;
         }
     }
 
@@ -2074,6 +2095,7 @@ impl Ctl {
         super::trace::mark("clique");
         let Some(track) = self.view().queue.items.get(idx).cloned() else { return };
         self.ended = false;
+        self.hold = false;
         self.cancel_wait();
         self.view().resume_at = None;
         if self.aac_fallback.as_deref() != Some(track.video_id.as_str()) {
@@ -2336,6 +2358,9 @@ impl Ctl {
                         self.engine.seek(pos);
                     }
                 }
+                if std::mem::take(&mut self.hold) {
+                    self.engine.pause();
+                }
                 self.current = Some(Slot { id, idx });
                 self.announce(idx);
                 self.preload_next();
@@ -2353,7 +2378,9 @@ impl Ctl {
                 if helps && self.aac_fallback.as_deref() != Some(video_id.as_str()) {
                     tracing::info!("{video_id}: resolução falhou ({msg}); tentando AAC-LC");
                     self.aac_fallback = Some(video_id);
+                    let hold = self.hold;
                     self.play_index(idx);
+                    self.hold = hold;
                     if let (Some(p), Some(l)) = (pos, self.loading) {
                         self.pending_seek = Some((l.id, p));
                     }
@@ -3522,7 +3549,7 @@ mod live_qa {
         // Música ↔ Vídeo durante o buffering: versão vinculada sintética (a 12ª faixa).
         let other = r.p.view().queue.items[11].clone();
         let cp = Counterpart { track: other, segments: vec![Segment { primary_ms: 0, counterpart_ms: 0, duration_ms: 600_000 }] };
-        r.p.send(PlayerCmd::SetCounterpart { video_id: ids[10].clone(), counterpart: Box::new(cp) });
+        r.p.send(PlayerCmd::SetCounterpart { video_id: ids[10].clone(), counterpart: Box::new(cp), switch: false });
         r.p.send(PlayerCmd::PlayIndex(10));
         for _ in 0..5 {
             r.p.send(PlayerCmd::SwitchCounterpart);
@@ -4560,6 +4587,57 @@ mod tests {
         c.events();
         c.ctl.on_cmd(PlayerCmd::Next);
         assert!(c.events().is_empty() && c.ctl.current.is_some() && !c.ctl.ended, "catálogo: comportamento de antes");
+    }
+
+    /// v2.1.4: Música ↔ Vídeo não põe para tocar o que estava parado ou pausado, e a resposta
+    /// da busca do clipe só mexe na faixa para a qual foi feita.
+    #[test]
+    fn v214_switching_versions_keeps_paused_and_stopped() {
+        let rt = rt();
+        let _g = rt.enter();
+        let path = std::env::temp_dir().join(format!("ytm-v214-{}.wav", std::process::id()));
+        std::fs::write(&path, crate::audio::local::tests::wav_bytes(8_000, 30.0, "t", "a")).unwrap();
+        let ready = || Prepared { source: MediaSource::File(path.clone()), ..missing_file() };
+        let clip = || Box::new(Counterpart { track: Track { is_video: true, ..t("clip0000001") }, segments: Vec::new() });
+        let switch = |id: &str| PlayerCmd::SetCounterpart { video_id: id.into(), counterpart: clip(), switch: true };
+        let playing = |r: &Rig| r.ctl.view().current().map(|t| t.video_id.clone()).unwrap();
+        for state in [PlaybackState::Stopped, PlaybackState::Paused, PlaybackState::Playing] {
+            let mut r = rig(&rt, false, "v214-pausa");
+            let tracks = vec![t("song0000001"), t("song0000002")];
+            if state == PlaybackState::Stopped {
+                r.ctl.on_cmd(PlayerCmd::Restore(Box::new(SavedPlayer { tracks, index: Some(0), position_secs: 12.0, ..Default::default() })));
+            } else {
+                r.ctl.on_cmd(PlayerCmd::PlayTracks { tracks, start: 0, shuffle: false, playlist_id: None });
+                let id = r.ctl.loading.unwrap().id;
+                r.ctl.on_resolved(id, 0, false, "song0000001".into(), Ok(ready()));
+                if state == PlaybackState::Paused {
+                    r.ctl.on_cmd(PlayerCmd::Pause);
+                }
+            }
+            // Resposta de outra faixa: só anota o vínculo dela.
+            r.ctl.on_cmd(switch("song0000002"));
+            assert_eq!(playing(&r), "song0000001", "{state:?}");
+            assert!(r.ctl.view().queue.items[1].counterpart.is_some() && r.ctl.loading.is_none());
+            r.ctl.on_cmd(switch("song0000001"));
+            assert_eq!(playing(&r), "clip0000001", "{state:?}");
+            if state == PlaybackState::Stopped {
+                assert!(r.ctl.loading.is_none() && r.ctl.view().resume_at.is_some(), "espera o play, na posição guardada");
+                continue;
+            }
+            let id = r.ctl.loading.expect("abrindo o clipe").id;
+            r.ctl.on_resolved(id, 0, false, "clip0000001".into(), Ok(ready()));
+            assert_eq!(r.ctl.engine.status().state == PlaybackState::Paused, state == PlaybackState::Paused, "{state:?}");
+            // Play enquanto o clipe ainda abre: vale o play.
+            if state == PlaybackState::Paused {
+                r.ctl.on_cmd(PlayerCmd::SwitchCounterpart);
+                r.ctl.on_cmd(PlayerCmd::TogglePause);
+                let id = r.ctl.loading.unwrap().id;
+                r.ctl.on_resolved(id, 0, false, "song0000001".into(), Ok(ready()));
+                assert_ne!(r.ctl.engine.status().state, PlaybackState::Paused);
+            }
+            r.ctl.engine.stop();
+        }
+        let _ = std::fs::remove_file(path);
     }
 
     /// Faixa "pronta" que o motor real não consegue abrir (os testes não tocam som).

@@ -91,8 +91,9 @@ fn video_side(h: &App) -> Option<bool> {
 }
 
 /// Com o modo vídeo permitido, Música | Vídeo está na tela Tocando agora e no painel lateral
-/// em **toda** faixa: com clipe e vídeo, clicável; sem clipe, arquivo do PC ou com a resposta
-/// do YouTube a caminho, apagado (e o clique não faz nada). Desligado nas Configurações: some.
+/// em **toda** faixa: com clipe, com vídeo ou (v2.1.4) sem clipe informado, clicável; arquivo do
+/// PC ou com a resposta do YouTube a caminho, apagado (e o clique não faz nada). Desligado nas
+/// Configurações: some.
 #[test]
 fn v213_switch_is_always_there_on_both_places() {
     let mut h = harness(1280.0, 720.0);
@@ -106,7 +107,7 @@ fn v213_switch_is_always_there_on_both_places() {
             h.state_mut().panel.open = true;
             h.state_mut().panel.tab = PanelTab::Queue;
         }
-        for (index, id, want) in [(0, SONG, true), (1, VIDEO, true), (2, PLAIN, false), (3, "local:abcdef", false)] {
+        for (index, id, want) in [(0, SONG, true), (1, VIDEO, true), (2, PLAIN, true), (3, "local:abcdef", false)] {
             go_to(&mut h, index, id);
             if index == 2 {
                 h.state_mut().panel.info = Load::Loading;

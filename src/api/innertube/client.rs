@@ -52,7 +52,19 @@ enum ClientKind {
     WebRemix,
     /// Anônimo (sem cookies): `timedLyricsModel` só vem para clientes móveis.
     AndroidMusic,
+    /// v2.1.4: `WEB_REMIX` sem cookies nem `visitorData`: a busca do clipe não entra no
+    /// histórico de buscas da conta.
+    Visitor,
+    /// v2.1.4: site do YouTube, também anônimo: título original e selo do canal.
+    Web,
 }
+
+/// `params` da busca filtrada em **Vídeos**.
+const VIDEOS_FILTER: &str = "EgWKAQIQAWoMEA4QChADEAQQCRAF";
+/// Só o título e quem publicou: ~2 KB no lugar dos ~450 KB do `next` inteiro.
+const UPLOAD_FIELDS: &str = "contents.twoColumnWatchNextResults.results.results.contents.videoPrimaryInfoRenderer.title,\
+contents.twoColumnWatchNextResults.results.results.contents.videoSecondaryInfoRenderer.owner.videoOwnerRenderer.title,\
+contents.twoColumnWatchNextResults.results.results.contents.videoSecondaryInfoRenderer.owner.videoOwnerRenderer.badges";
 
 const ANDROID_MUSIC_VERSION: &str = "7.21.50";
 
@@ -238,6 +250,29 @@ impl InnerTube {
                     .header("X-Youtube-Client-Version", ANDROID_MUSIC_VERSION)
                     .header(ACCEPT_LANGUAGE, self.accept_language())
             }
+            ClientKind::Visitor | ClientKind::Web => {
+                let (hl, gl, version) = {
+                    let cfg = self.cfg.read().unwrap();
+                    (cfg.hl.clone(), cfg.gl.clone(), cfg.client_version.clone())
+                };
+                // O site usa a mesma numeração por data, com "2." na frente.
+                let (name, id, version) = match client {
+                    ClientKind::Web => ("WEB", "1", format!("2.{}", version.split_once('.').map_or("20261201.01.00", |v| v.1))),
+                    _ => (super::context::CLIENT_NAME, CLIENT_ID, version),
+                };
+                body["context"] = json!({ "client": { "clientName": name, "clientVersion": version, "hl": hl, "gl": gl } });
+                let req = self
+                    .http
+                    .post(url)
+                    .query(&q)
+                    .json(&body)
+                    .header(ORIGIN, YTM_ORIGIN)
+                    .header("X-Youtube-Client-Name", id)
+                    .header("X-Youtube-Client-Version", version)
+                    .header(COOKIE, HeaderValue::from_static("SOCS=CAI"))
+                    .header(ACCEPT_LANGUAGE, self.accept_language());
+                if client == ClientKind::Web { req.header("X-Goog-FieldMask", UPLOAD_FIELDS) } else { req }
+            }
         };
 
         // `without_url`: tokens de continuação na query não vão para mensagens de erro.
@@ -324,6 +359,21 @@ impl InnerTube {
             body["params"] = json!(p);
         }
         parser::parse_search(&self.post("search", body, &[]).await?)
+    }
+
+    /// v2.1.4: vídeos para `query`, com a classificação do YouTube Music (sempre anônimo).
+    pub async fn clip_search(&self, query: &str) -> Result<Vec<crate::api::clip::Candidate>> {
+        let query = query.trim();
+        ensure!(!query.is_empty() && query.len() <= 600, "busca vazia ou longa demais");
+        let body = json!({ "query": query, "params": VIDEOS_FILTER });
+        parser::parse_clip_search(&self.post_as(ClientKind::Visitor, "search", body, &[]).await?)
+    }
+
+    /// v2.1.4: título original do vídeo, canal que publicou e o selo dele (sempre anônimo).
+    pub async fn video_upload(&self, video_id: &str) -> Result<crate::api::clip::Upload> {
+        ensure!(is_video_id(video_id), "videoId inválido");
+        let v = self.post_as(ClientKind::Web, "next", json!({ "videoId": video_id }), &[]).await?;
+        parser::parse_upload(&v).context("o YouTube não informou o canal do vídeo")
     }
 
     #[cfg(test)]

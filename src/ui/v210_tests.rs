@@ -441,7 +441,7 @@ fn v210_video_switch_frame_and_cover_fallback() {
         h.run_steps(3);
         assert!(h.query_by_label(now_playing::SHOW_VIDEO).is_none(), "recurso desligado: sem seletor");
         // v2.1.3: sem clipe (ou ainda procurando) o seletor fica, com Vídeo desligado.
-        for clip in [Clip::Checking, Clip::Missing(now_playing::CLIP_MISSING)] {
+        for clip in [Clip::Checking, Clip::Missing(now_playing::CLIP_NOT_FOUND)] {
             h.state_mut().video.clip = clip;
             h.run_steps(2);
             assert!(h.get_by_label(now_playing::SHOW_VIDEO).accesskit_node().is_disabled(), "{clip:?}");

@@ -350,9 +350,15 @@ fn now_playing_header(ui: &mut Ui, view: &PlayerView, cur: &Track, st: &mut Queu
     if side >= COVER_MIN {
         let (rect, _) = ui.allocate_exact_size(vec2(width, side), Sense::hover());
         thumb(ui, thumbs, cur.thumbnail.as_deref(), Rect::from_center_size(rect.center(), vec2(side, side)), 8);
+        now_playing::clip_note(ui, &st.video, rect);
         ui.add_space(8.0);
         title(ui, 18.0);
     } else {
+        if st.video.note().is_some() {
+            let (line, _) = ui.allocate_exact_size(vec2(width, 18.0), Sense::hover());
+            now_playing::clip_line(ui, &st.video, line, true);
+            ui.add_space(4.0);
+        }
         let (rect, _) = ui.allocate_exact_size(vec2(width, COVER_SMALL), Sense::hover());
         thumb(ui, thumbs, cur.thumbnail.as_deref(), Rect::from_min_size(rect.min, vec2(COVER_SMALL, COVER_SMALL)), 6);
         let text = Rect::from_min_max(pos2(rect.left() + COVER_SMALL + 12.0, rect.top() + 6.0), rect.max);

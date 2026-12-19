@@ -10,6 +10,8 @@
 use serde_json::Value;
 
 use super::nav::{best_thumbnail, first_entry, nav, nav_arr, nav_str, page_type, text_of};
+use crate::api::clip::{Badge, Candidate, Upload};
+use crate::util::validate::is_video_id;
 use crate::models::{
     parse_duration, AccountInfo, ArtistRef, BrowseTarget, Chip, Continuation, Counterpart, ItemKind, LikeStatus, LyricLine, Lyrics,
     MediaItem, Page, PageChunk, PageHeader, PageKind, PlayTarget, PlayerMeta, QueueChip, Related, SearchResults, Section,
@@ -868,6 +870,47 @@ pub fn parse_search(v: &Value) -> anyhow::Result<SearchResults> {
         }
     }
     Ok(res)
+}
+
+/// v2.1.4: linhas da busca filtrada em Vídeos, com o tipo que o YouTube Music deu a cada uma.
+pub fn parse_clip_search(v: &Value) -> anyhow::Result<Vec<Candidate>> {
+    let list = nav(v, &["contents", "tabbedSearchResultsRenderer", "tabs", "0", "tabRenderer", "content", "sectionListRenderer"])
+        .ok_or_else(|| anyhow::anyhow!("formato inesperado da busca"))?;
+    let rows = nav_arr(list, &["contents"]).iter().flat_map(|s| nav_arr(s, &["musicShelfRenderer", "contents"]));
+    Ok(rows
+        .filter_map(|row| {
+            let item = parse_item(row)?;
+            // "Artista • 57 mi de visualizações • 8:31".
+            let duration = item.subtitle.rsplit('•').next().and_then(parse_duration);
+            Some(Candidate {
+                video_id: item.video_id.or_else(|| item.play.and_then(|p| p.video_id)).filter(|id| is_video_id(id))?,
+                title: item.title,
+                artists: item.artist_refs,
+                duration,
+                thumbnail: item.thumbnail,
+                omv: find_key(row, "musicVideoType", 0).and_then(Value::as_str) == Some("MUSIC_VIDEO_TYPE_OMV"),
+            })
+        })
+        .collect())
+}
+
+/// v2.1.4: página do vídeo no site do YouTube: título original, canal e selo. `None` se
+/// faltar o título ou o canal (resposta diferente da esperada, nunca "reprovado").
+pub fn parse_upload(v: &Value) -> Option<Upload> {
+    let rows = nav_arr(v, &["contents", "twoColumnWatchNextResults", "results", "results", "contents"]);
+    let title = rows.iter().find_map(|r| nav(r, &["videoPrimaryInfoRenderer", "title"]).and_then(text_of))?;
+    let owner = rows.iter().find_map(|r| nav(r, &["videoSecondaryInfoRenderer", "owner", "videoOwnerRenderer"]))?;
+    let style = |b: &Value| nav_str(b, &["metadataBadgeRenderer", "style"]).map(str::to_owned);
+    let styles: Vec<String> = nav_arr(owner, &["badges"]).iter().filter_map(style).collect();
+    let has = |s: &str| styles.iter().any(|x| x == s);
+    let badge = if has("BADGE_STYLE_TYPE_VERIFIED_ARTIST") {
+        Badge::Artist
+    } else if has("BADGE_STYLE_TYPE_VERIFIED") {
+        Badge::Verified
+    } else {
+        Badge::None
+    };
+    Some(Upload { title, channel: owner.get("title").and_then(text_of)?, badge })
 }
 
 fn parse_top_result(card: &Value) -> Option<TopResult> {

@@ -1,3 +1,4 @@
+pub mod clip;
 pub mod github;
 pub mod import;
 pub mod innertube;

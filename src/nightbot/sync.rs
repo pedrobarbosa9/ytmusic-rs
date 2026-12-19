@@ -1285,7 +1285,9 @@ impl<P: SongRequestProvider> SyncTask<P> {
         let now = Instant::now();
         self.now.announce_at = None;
         let Some(t) = self.now.track.clone() else { return };
-        if !self.now.announce || self.now.announce_halted || self.now.announced.as_deref() == Some(t.video_id.as_str()) {
+        // v2.1.4: música que virou o clipe dela (ou voltou) já foi anunciada.
+        let same = |id: &str| id == t.video_id || t.counterpart.as_ref().is_some_and(|c| c.track.video_id == id);
+        if !self.now.announce || self.now.announce_halted || self.now.announced.as_deref().is_some_and(same) {
             return;
         }
         let gap = self.now.gap.max(now_command::SEND_GAP);

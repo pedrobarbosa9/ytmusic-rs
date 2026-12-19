@@ -108,10 +108,18 @@ novidades de cada versão estão nas [Releases](https://github.com/pedrobarbosa9
 - **Música | Vídeo** aparece sobre a capa na tela Tocando agora e no painel lateral (☰). O som
   continua o mesmo do app (equalizador, velocidade, crossfade); a imagem segue o relógio dele.
   Sem clipe que abra, a capa volta sozinha.
-- **Vídeo** apagado quer dizer que a faixa não tem um: é um arquivo do PC ou o YouTube não
-  informou o clipe dela. Para as músicas (as que não são vídeos), ele só informa com a **conta
-  conectada**, e nem toda música tem. A dica do botão diz qual é o caso.
-- Em **Música** nada de vídeo é baixado, decodificado nem alocado. Para o seletor nem aparecer,
+- Ao escolher **Vídeo**, a faixa passa para o clipe oficial, com o som dele. Se o YouTube não
+  informar qual é, o app **procura**, com a música tocando, e só troca quando tem certeza: tipo
+  "clipe oficial", mesmo artista, mesmo título, canal oficial do artista (ou a gravadora) e
+  duração a até 5 segundos da faixa. Ao vivo, cover, remix, *lyric video* e envios de
+  terceiros ficam de fora.
+- Na dúvida, fica a capa com o aviso **Nenhum clipe confirmado**. Isso inclui clipes verdadeiros
+  bem mais longos ou mais curtos que a faixa (com cena de abertura, por exemplo). O resultado
+  fica guardado; sem clipe, o app procura de novo depois de 14 dias. Falha de rede não conta:
+  clique em **Vídeo** para tentar outra vez.
+- O modo vale para as próximas faixas. A busca não usa a sua conta e só leva o nome do artista e
+  da música ao YouTube. **Vídeo** apagado = arquivo do PC ou faixa já procurada sem resultado.
+- Em **Música** nada de vídeo é buscado, baixado, decodificado nem alocado. Para o seletor nem aparecer,
   desligue **Permitir vídeo** em **Configurações › Reprodução & Offline**; ali também se escolhe
   a qualidade máxima (480p, 720p, 1080p ou Auto).
 - **Tela cheia** com F11, o botão no canto do vídeo ou dois cliques; a letra pode ficar

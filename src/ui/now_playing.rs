@@ -19,6 +19,9 @@
 //! v2.1.3: o seletor aparece em toda faixa enquanto o modo vídeo está permitido ([`Clip`]):
 //! até a v2.1.2 ele sumia quando o YouTube não informava um clipe (a resposta só traz a
 //! versão vinculada com a conta conectada), e parecia que o recurso tinha sido removido.
+//!
+//! v2.1.4: numa música sem clipe informado, **Vídeo** procura o clipe oficial
+//! (`clip_hunt`, regras em `api::clip`); enquanto só há a capa, um aviso diz por quê.
 
 use std::time::Duration;
 
@@ -119,21 +122,30 @@ pub enum Clip {
     Yes,
     /// A resposta do YouTube sobre a faixa ainda não chegou.
     Checking,
+    /// v2.1.4: música sem clipe informado: **Vídeo** procura o clipe oficial.
+    Ask,
+    /// v2.1.4: procurando (ou abrindo) o clipe; a música segue tocando com a capa.
+    Searching,
+    /// v2.1.4: a busca não chegou ao fim (rede, recusa): outro clique tenta de novo.
+    Failed,
     /// Sem vídeo: o seletor fica, com **Vídeo** desligado e o motivo na dica.
     Missing(&'static str),
 }
 
 pub const CLIP_CHECKING: &str = "Procurando o vídeo desta faixa…";
 pub const CLIP_LOCAL: &str = "Arquivo do PC: só a capa.";
-pub const CLIP_MISSING: &str = "O YouTube não informou um vídeo para esta faixa: só a capa.";
-pub const CLIP_LOGGED_OUT: &str = "O YouTube só informa o clipe de uma música com a conta conectada. Sem login, só a capa.";
+pub const CLIP_ASK: &str = "Procurar o clipe oficial desta música";
+pub const CLIP_SEARCHING: &str = "Procurando o clipe oficial…";
+pub const CLIP_NOT_FOUND: &str = "Nenhum clipe confirmado: só a capa.";
+pub const CLIP_FAILED: &str = "Não deu para procurar o clipe: tente de novo.";
 
 /// v2.1.0: o que a tela sabe do modo vídeo.
 #[derive(Debug, Clone, Default)]
 pub struct VideoView {
     /// v2.1.3: situação do vídeo da faixa (decide o seletor Música | Vídeo).
     pub clip: Clip,
-    /// Vídeo escolhido para esta faixa.
+    /// **Vídeo** é o lado escolhido do seletor (v2.1.4: também enquanto procura ou sem clipe;
+    /// vale para as próximas faixas).
     pub on: bool,
     /// Quadro atual (a textura única) e o tamanho dele.
     pub frame: Option<(egui::TextureId, egui::Vec2)>,
@@ -148,7 +160,18 @@ impl VideoView {
 
     /// Reserva a área do vídeo (ligado e não recusado); senão a tela é a da capa.
     pub fn area(&self) -> bool {
-        self.on && !matches!(self.phase, Phase::Unavailable(_))
+        self.on && self.clip == Clip::Yes && !matches!(self.phase, Phase::Unavailable(_))
+    }
+
+    /// v2.1.4: com Vídeo escolhido e só a capa na tela, o porquê.
+    pub fn note(&self) -> Option<&'static str> {
+        match self.clip {
+            _ if !self.on => None,
+            Clip::Searching => Some(CLIP_SEARCHING),
+            Clip::Failed => Some(CLIP_FAILED),
+            Clip::Missing(why) => Some(why),
+            _ => None,
+        }
     }
 }
 
@@ -376,6 +399,12 @@ pub fn show(ui: &mut Ui, st: &mut NowPlayingUi, v: View<'_>, side: &mut Side<'_>
         if thumb_url.is_none() {
             ui.painter().text(cover.center(), Align2::CENTER_CENTER, "♪", theme::font(44.0), theme::text_dim());
         }
+        if wide {
+            clip_note(ui, &v.video, cover);
+        } else {
+            let x = switch.right() + 12.0;
+            clip_line(ui, &v.video, Rect::from_min_max(pos2(x, switch.top()), pos2(full.right() - 24.0, switch.bottom())), false);
+        }
     }
     let info_w = if wide { cover.width() } else { body.right() - info_pos.x };
     if info_w >= 120.0 {
@@ -421,15 +450,14 @@ fn header(ui: &mut Ui, full: Rect, title: bool, out: &mut Vec<Action>) {
     });
 }
 
-/// Música | Vídeo: na tela, sobre a capa, e no painel lateral (v2.1.3). Sem vídeo na faixa,
-/// **Vídeo** fica apagado e a dica diz por quê.
+/// Música | Vídeo: na tela, sobre a capa, e no painel lateral (v2.1.3). O lado aceso é o modo
+/// escolhido; em Música, **Vídeo** fica apagado quando já se sabe que a faixa não tem um.
 pub fn media_switch(ui: &mut Ui, rect: Rect, v: &VideoView, out: &mut Vec<Action>) {
     let half = rect.width() / 2.0;
     let round = (rect.height() / 2.0) as u8;
     ui.painter().rect_filled(rect, round, theme::text().gamma_multiply(0.12));
-    let on = v.on && v.clip == Clip::Yes;
-    for (i, (label, on)) in [(SHOW_SONG, !on), (SHOW_VIDEO, on)].into_iter().enumerate() {
-        let enabled = i == 0 || v.clip == Clip::Yes;
+    for (i, (label, on)) in [(SHOW_SONG, !v.on), (SHOW_VIDEO, v.on)].into_iter().enumerate() {
+        let enabled = i == 0 || on || matches!(v.clip, Clip::Yes | Clip::Ask | Clip::Failed);
         let r = Rect::from_min_size(pos2(rect.left() + half * i as f32, rect.top()), vec2(half, rect.height()));
         let resp = ui.interact(r, ui.scope_id().with(("media-switch", i)), if enabled { Sense::click() } else { Sense::hover() });
         resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, on, label));
@@ -446,19 +474,57 @@ pub fn media_switch(ui: &mut Ui, rect: Rect, v: &VideoView, out: &mut Vec<Action
             (false, true) => theme::text(),
             (false, false) => theme::text_dim().gamma_multiply(0.7),
         };
-        ui.painter().text(r.center(), Align2::CENTER_CENTER, label, theme::font_bold(if rect.height() < 30.0 { 13.0 } else { 14.0 }), color);
+        let text = ui.painter().text(r.center(), Align2::CENTER_CENTER, label, theme::font_bold(if rect.height() < 30.0 { 13.0 } else { 14.0 }), color);
+        if on && i == 1 && v.clip == Clip::Searching {
+            let c = pos2((r.left() + text.left()) / 2.0 + 2.0, r.center().y);
+            // Pintado, não posto: `ui.put` moveria o cursor e o painel subiria uns pixels.
+            egui::Spinner::new().color(color).paint_at(ui, Rect::from_center_size(c, vec2(12.0, 12.0)));
+        }
         let hint = match (v.clip, &v.phase, i) {
             (Clip::Checking, _, 1) => CLIP_CHECKING.to_owned(),
+            (Clip::Ask, _, 1) => CLIP_ASK.to_owned(),
+            (Clip::Searching, _, 1) => CLIP_SEARCHING.to_owned(),
+            (Clip::Failed, _, 1) => CLIP_FAILED.to_owned(),
             (Clip::Missing(why), _, 1) => why.to_owned(),
             (_, Phase::Unavailable(e), 1) if v.on => format!("Vídeo indisponível: {}", crate::util::net::friendly(e)),
             (_, _, 1) => "Mostrar o vídeo (só é baixado enquanto está na tela)".to_owned(),
             _ => "Mostrar a capa (o vídeo para de ser baixado)".to_owned(),
         };
         let resp = if enabled { resp.on_hover_cursor(CursorIcon::PointingHand) } else { resp };
-        if resp.on_hover_text(hint).clicked() && !on {
+        let again = i == 1 && v.clip == Clip::Failed;
+        if resp.on_hover_text(hint).clicked() && (!on || again) {
             out.push(Action::ShowVideo(i == 1));
         }
     }
+}
+
+/// v2.1.4: por que só há a capa com **Vídeo** escolhido, numa tarja na base de `over`.
+pub fn clip_note(ui: &mut Ui, v: &VideoView, over: Rect) {
+    let Some(text) = v.note() else { return };
+    // Fundo opaco do tema: legível sobre qualquer capa (uma tarja translúcida some na branca).
+    let galley = egui::WidgetText::from(egui::RichText::new(text).font(theme::font(13.0)).color(theme::text()));
+    let galley = galley.into_galley(ui, Some(egui::TextWrapMode::Truncate), over.width() - 36.0, egui::FontSelection::Default);
+    let pill = Rect::from_center_size(pos2(over.center().x, over.bottom() - 24.0), galley.size() + vec2(24.0, 12.0));
+    ui.painter().rect_filled(pill, 14, theme::surface());
+    ui.painter().galley(pill.center() - galley.size() / 2.0, galley, theme::text());
+    name_note(ui, pill, text);
+}
+
+/// Nome acessível do aviso de [`clip_note`] e [`clip_line`].
+fn name_note(ui: &mut Ui, rect: Rect, text: &'static str) {
+    ui.interact(rect, ui.scope_id().with("clip-note"), Sense::hover()).widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
+}
+
+/// v2.1.4: o mesmo aviso numa linha (capa pequena, sem espaço para a tarja), dentro de `rect`.
+pub fn clip_line(ui: &mut Ui, v: &VideoView, rect: Rect, centered: bool) {
+    let Some(text) = v.note().filter(|_| rect.width() >= 60.0) else { return };
+    let galley = egui::WidgetText::from(egui::RichText::new(text).font(theme::font(13.0)).color(theme::text_dim()));
+    let galley = galley.into_galley(ui, Some(egui::TextWrapMode::Truncate), rect.width(), egui::FontSelection::Default);
+    let x = if centered { rect.center().x - galley.size().x / 2.0 } else { rect.left() };
+    let at = pos2(x, rect.center().y - galley.size().y / 2.0);
+    let r = Rect::from_min_size(at, galley.size());
+    ui.painter().galley(at, galley, theme::text_dim());
+    name_note(ui, r, text);
 }
 
 /// Área do vídeo: o quadro, ou a capa escurecida enquanto o primeiro não chega. `expand` =
@@ -474,8 +540,11 @@ pub fn video_box(ui: &mut Ui, v: &VideoView, rect: Rect, thumbs: &mut ThumbCache
             ui.painter().rect_filled(rect, 10, theme::placeholder());
             let side = rect.height().min(rect.width());
             widgets::thumb(ui, thumbs, cover, Rect::from_center_size(rect.center(), vec2(side, side)), 10);
-            ui.painter().rect_filled(rect, 10, theme::scrim());
-            ui.put(Rect::from_center_size(rect.center(), vec2(34.0, 34.0)), egui::Spinner::new().size(30.0).color(theme::on_dark()));
+            // Parado (`Phase::Off`): só a capa, sem nada girando.
+            if v.phase != Phase::Off {
+                ui.painter().rect_filled(rect, 10, theme::scrim());
+                egui::Spinner::new().color(theme::on_dark()).paint_at(ui, Rect::from_center_size(rect.center(), vec2(30.0, 30.0)));
+            }
         }
     }
     let b = Rect::from_center_size(rect.right_top() + vec2(-24.0, 24.0), vec2(34.0, 34.0));

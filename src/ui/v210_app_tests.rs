@@ -305,11 +305,12 @@ fn v210_video_lives_only_while_visible() {
     h.run_steps(1);
     until(&mut h, "volta da bandeja", |a| a.ctx.tex_manager().read().allocated().any(|(_, m)| m.name == "video"));
 
-    // Faixa sem vídeo: capa, seletor apagado e o trabalho anterior acaba.
+    // Faixa sem vídeo: capa, seletor à vista e o trabalho anterior acaba.
     go_to(&mut h, 2);
     h.run_steps(2);
     assert!(h.query_by_label("Vídeo da música").is_none());
-    assert!(h.get_by_label(now_playing::SHOW_VIDEO).accesskit_node().is_disabled(), "v2.1.3: o seletor fica, com Vídeo desligado");
+    let side = h.get_by_label(now_playing::SHOW_VIDEO).accesskit_node().toggled();
+    assert_eq!(side, Some(egui::accesskit::Toggled::True), "v2.1.4: o modo continua escolhido enquanto procura o clipe");
     assert_eq!(h.state().video.phase(), Phase::Off);
     assert!(named(&h).is_empty(), "nada da faixa anterior fica na tela");
     // A escolha vale para o próximo vídeo da fila.

@@ -306,6 +306,10 @@ impl Demo {
         let clock: ClockFn = Arc::new(move |_| Some(Clock { pos_ms: w.pos.load(Ordering::SeqCst), playing: true, speed: 1.0, slot: 1 }));
         Video::new(rt, Arc::new(Fake(self.0.clone())), clock, Arc::new(|| {}))
     }
+    /// v2.1.4: o mesmo, com o motor de áudio parado (sessão restaurada).
+    pub(crate) fn stopped(&self, rt: tokio::runtime::Handle) -> Video {
+        Video::new(rt, Arc::new(Fake(self.0.clone())), Arc::new(|_| None), Arc::new(|| {}))
+    }
     pub(crate) fn seek(&self, ms: u64) {
         self.0.pos.store(ms, Ordering::SeqCst);
     }
