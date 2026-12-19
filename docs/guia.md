@@ -92,8 +92,8 @@ novidades de cada versão estão nas [Releases](https://github.com/pedrobarbosa9
   *Burn* e *Opacity Karaoke* estimam o canto ao longo da linha e os outros destacam o verso
   inteiro. Nenhum verso fica abaixo do contraste legível, com qualquer capa ou tema; no Alto
   Contraste nenhum perde opacidade.
-- O botão **Aa ⏱** reúne o tamanho da letra (A− / A+) e a sincronia (−0,5 s / +0,5 s), que
-  fica guardada para cada música.
+- O botão **Aa ⏱** reúne o tamanho da letra (A− / A+) e a sincronia (−0,5 s / +0,5 s, até 2 min),
+  que fica guardada para cada música.
 - **Romanização** feita no próprio PC, sem enviar nada: o japonês usa um dicionário
   embutido (1,6 MB); coreano, kana, cirílico e grego, regras próprias; o chinês (pinyin)
   e outros, o componente ICU do Windows. Tailandês, árabe e hebraico ficam sem, porque
@@ -108,15 +108,22 @@ novidades de cada versão estão nas [Releases](https://github.com/pedrobarbosa9
 - **Música | Vídeo** aparece sobre a capa na tela Tocando agora e no painel lateral (☰). O som
   continua o mesmo do app (equalizador, velocidade, crossfade); a imagem segue o relógio dele.
   Sem clipe que abra, a capa volta sozinha.
-- Ao escolher **Vídeo**, a faixa passa para o clipe oficial, com o som dele. Se o YouTube não
-  informar qual é, o app **procura**, com a música tocando, e só troca quando tem certeza: tipo
-  "clipe oficial", mesmo artista, mesmo título, canal oficial do artista (ou a gravadora) e
-  duração a até 5 segundos da faixa. Ao vivo, cover, remix, *lyric video* e envios de
-  terceiros ficam de fora.
-- Na dúvida, fica a capa com o aviso **Nenhum clipe confirmado**. Isso inclui clipes verdadeiros
-  bem mais longos ou mais curtos que a faixa (com cena de abertura, por exemplo). O resultado
-  fica guardado; sem clipe, o app procura de novo depois de 14 dias. Falha de rede não conta:
-  clique em **Vídeo** para tentar outra vez.
+- **O que já é um vídeo toca como está**: pedidos do chat (Nightbot), resultados da busca de
+  vídeos, clipes, shows e envios de fãs mostram a própria imagem, sem procurar outra. Se ela não
+  abrir, fica a capa com o aviso **Vídeo indisponível** e o som continua.
+- **Nas músicas do catálogo**, que só têm capa, a faixa passa para o clipe oficial, com o som
+  dele. Se o YouTube não informar qual é, o app **procura**, com a música tocando, e só troca
+  quando tem certeza: tipo "clipe oficial", mesmo artista, mesmo título e canal oficial do
+  artista (ou a gravadora). Ao vivo, cover, remix, *lyric video* e envios de terceiros ficam de
+  fora. Na dúvida, fica a capa com **Nenhum clipe oficial encontrado**.
+- **Clipe com outra duração** (cena de abertura, introdução, corte): se você clicou em **Vídeo**
+  nessa música, ele abre. Quando ela entra sozinha com o modo ligado, o app só oferece: **Abrir
+  clipe oficial (+0:42)**. Shows inteiros, curtas-metragens e trechos continuam de fora (até 2
+  minutos a mais, ou ¾ da música).
+- Nesses clipes, a letra vem com os tempos do próprio clipe quando existem. Senão, entra a da
+  faixa do álbum com o aviso de que pode sair do lugar, e o botão **Aa ⏱** ganha passos de 5 s.
+- O resultado da busca fica guardado; sem clipe, o app procura de novo depois de 14 dias. Falha
+  de rede não conta: clique em **Vídeo** para tentar outra vez.
 - O modo vale para as próximas faixas. A busca não usa a sua conta e só leva o nome do artista e
   da música ao YouTube. **Vídeo** apagado = arquivo do PC ou faixa já procurada sem resultado.
 - Em **Música** nada de vídeo é buscado, baixado, decodificado nem alocado. Para o seletor nem aparecer,
@@ -401,7 +408,8 @@ Rich Presence com música, artista, capa e tempo, num clique.
 | O PC suspende no meio da playlist | Ligue **Impedir a suspensão do Windows enquanto a música toca** (Geral & Janela) |
 | A letra aparece antes/depois da voz | Na tela Tocando agora (F) ou no painel lateral, aba Letra: **+0,5 s** / **−0,5 s** (fica salvo) |
 | A tradução não aparece | A letra já está no seu idioma, ou a cota diária do serviço acabou (a dica do botão diz qual): ela volta no dia seguinte |
-| "Vídeo indisponível" | A faixa não tem clipe que o app consiga abrir (ou exige conta/idade); a música segue com a capa. No Windows N, instale o Media Feature Pack |
+| "Vídeo indisponível" | O vídeo só tem som, foi recusado ou exige conta/idade; a música segue com a capa. No Windows N, instale o Media Feature Pack |
+| "Nenhum clipe oficial encontrado" | O app não achou um clipe do canal oficial com o mesmo título, ou achou mais de um e não escolheu no chute. Para ver um envio de fã, busque e toque o próprio vídeo |
 | Arquivo do PC não entra na fila | Formatos aceitos: MP3, FLAC, M4A/AAC, OGG/Vorbis, Opus e WAV; arquivos com DRM são ignorados com aviso |
 | Relatar um problema | **Abrir pasta de logs** e **Copiar resumo de diagnóstico** (sem dados pessoais). O log da sessão anterior fica guardado: dá para reiniciar o app antes de copiar |
 

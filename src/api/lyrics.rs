@@ -225,6 +225,22 @@ async fn load(api: &InnerTube, store: &Store, official: OfficialId<'_>, track: &
     Ok(f.lyrics)
 }
 
+/// v2.1.5: letra de um clipe com outra duração (`clip::gap_of`) que a da música `song`. A dele
+/// mesmo vale quando tem tempos: o LRCLIB guarda letras por duração, e as músicas com cena ou
+/// introdução no clipe costumam ter a da versão em vídeo (o YouTube só dá o texto). Sem ela,
+/// entram os tempos da faixa do álbum, marcados com [`Lyrics::shifted`].
+pub async fn for_clip(api: &InnerTube, store: &Store, official: OfficialId<'_>, clip: &Track, song: &Track) -> anyhow::Result<Option<Lyrics>> {
+    let own = cached(api, store, official, clip).await;
+    if matches!(&own, Ok(Some(l)) if l.synced) {
+        return own;
+    }
+    prefetch(api, store, song).await;
+    match store.lyrics_get(&song.video_id).flatten().filter(|l| l.synced) {
+        Some(l) => Ok(Some(Lyrics { shifted: true, ..fold_alternates(l) })),
+        None => own,
+    }
+}
+
 /// Para downloads offline: garante a letra no cache (descobre o `MPLY…` pelo `next`).
 pub async fn prefetch(api: &InnerTube, store: &Store, track: &Track) {
     if store.lyrics_get(&track.video_id).is_some() {
@@ -252,6 +268,31 @@ mod tests {
     fn l(synced: bool, src: &str) -> Lyrics {
         let line = LyricLine { start_ms: synced.then_some(1000), text: "a".into() };
         Lyrics::new(vec![line], src)
+    }
+
+    /// v2.1.5: clipe com outra duração: a letra dele com tempos vale como está; sem ela, entra
+    /// a da música, marcada; sem nenhuma com tempos, fica o texto do clipe.
+    #[tokio::test]
+    async fn v215_clip_borrows_the_song_times() {
+        let api = InnerTube::new(crate::api::build_http_client().unwrap(), "pt", "BR");
+        let t = |id: &str| Track { video_id: id.into(), title: "t".into(), artist: "a".into(), ..Default::default() };
+        let (clip, song) = (t("ccccccccc01"), t("sssssssss01"));
+        for (own, album, want) in [
+            (Some(l(true, "clipe")), Some(l(true, "álbum")), Some((true, "clipe", false))),
+            (Some(l(false, "clipe")), Some(l(true, "álbum")), Some((true, "álbum", true))),
+            (None, Some(l(true, "álbum")), Some((true, "álbum", true))),
+            (Some(l(false, "clipe")), Some(l(false, "álbum")), Some((false, "clipe", false))),
+            (Some(l(false, "clipe")), None, Some((false, "clipe", false))),
+            (None, None, None),
+        ] {
+            // Tudo já em cache: nada vai à rede.
+            let store = Store::in_memory(1).unwrap();
+            store.lyrics_put(&clip.video_id, own.as_ref());
+            store.lyrics_put(&song.video_id, album.as_ref());
+            let got = for_clip(&api, &store, OfficialId::Absent, &clip, &song).await.unwrap();
+            assert_eq!(got.as_ref().map(|l| (l.synced, l.source.as_str(), l.shifted)), want);
+            assert_eq!(store.lyrics_get(&clip.video_id).flatten(), own, "a emprestada nunca vira a do clipe");
+        }
     }
 
     /// v2.1.1: falha de rede no `next` ou na fonte oficial não vira "sem letra" (nem texto

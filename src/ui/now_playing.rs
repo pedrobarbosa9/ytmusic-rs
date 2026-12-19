@@ -22,6 +22,9 @@
 //!
 //! v2.1.4: numa música sem clipe informado, **Vídeo** procura o clipe oficial
 //! (`clip_hunt`, regras em `api::clip`); enquanto só há a capa, um aviso diz por quê.
+//!
+//! v2.1.5: três respostas diferentes: nenhum clipe oficial, clipe na duração da faixa (troca na
+//! hora) e clipe oficial com outra duração ([`Clip::Far`]: o aviso vira o botão que o abre).
 
 use std::time::Duration;
 
@@ -33,6 +36,7 @@ use super::panel::{self, Load, PanelTab};
 use super::theme;
 use super::thumbs::{Shape, ThumbCache};
 use super::widgets::{self, text_line};
+use crate::api::clip::{gap_label, gap_of};
 use crate::audio::queue::Repeat;
 use crate::models::{fmt_duration, speed_label, Lyrics, Track};
 use crate::video::Phase;
@@ -124,8 +128,13 @@ pub enum Clip {
     Checking,
     /// v2.1.4: música sem clipe informado: **Vídeo** procura o clipe oficial.
     Ask,
-    /// v2.1.4: procurando (ou abrindo) o clipe; a música segue tocando com a capa.
+    /// v2.1.4: procurando o clipe; a música segue tocando com a capa.
     Searching,
+    /// v2.1.5: já se sabe qual é: falta o áudio dele ficar pronto.
+    Opening,
+    /// v2.1.5: o clipe oficial tem estes segundos a mais (ou a menos) que a música: um clique
+    /// abre.
+    Far(i64),
     /// v2.1.4: a busca não chegou ao fim (rede, recusa): outro clique tenta de novo.
     Failed,
     /// Sem vídeo: o seletor fica, com **Vídeo** desligado e o motivo na dica.
@@ -136,8 +145,23 @@ pub const CLIP_CHECKING: &str = "Procurando o vídeo desta faixa…";
 pub const CLIP_LOCAL: &str = "Arquivo do PC: só a capa.";
 pub const CLIP_ASK: &str = "Procurar o clipe oficial desta música";
 pub const CLIP_SEARCHING: &str = "Procurando o clipe oficial…";
-pub const CLIP_NOT_FOUND: &str = "Nenhum clipe confirmado: só a capa.";
-pub const CLIP_FAILED: &str = "Não deu para procurar o clipe: tente de novo.";
+pub const CLIP_OPENING: &str = "Abrindo o clipe oficial…";
+pub const CLIP_NOT_FOUND: &str = "Nenhum clipe oficial encontrado: só a capa.";
+pub const CLIP_UPLOAD: &str = "Música enviada por você: só a capa.";
+pub const CLIP_FAILED: &str = "Não deu para abrir o clipe agora: tente de novo.";
+
+/// v2.1.5: a faixa é um vídeo, mas a imagem não abriu (só áudio, recusa, rede).
+pub const VIDEO_GONE: &str = "Vídeo indisponível: só a capa.";
+
+/// v2.1.5: oferta do clipe com outra duração ("Abrir clipe oficial (+0:42)").
+pub fn clip_offer(gap: i64) -> String {
+    format!("Abrir clipe oficial ({})", gap_label(gap))
+}
+
+/// "0:42 a mais" / "1:03 a menos".
+fn gap_words(gap: i64) -> String {
+    format!("{} a {}", fmt_duration(Duration::from_secs(gap.unsigned_abs())), if gap < 0 { "menos" } else { "mais" })
+}
 
 /// v2.1.0: o que a tela sabe do modo vídeo.
 #[derive(Debug, Clone, Default)]
@@ -168,8 +192,18 @@ impl VideoView {
         match self.clip {
             _ if !self.on => None,
             Clip::Searching => Some(CLIP_SEARCHING),
+            Clip::Opening => Some(CLIP_OPENING),
             Clip::Failed => Some(CLIP_FAILED),
             Clip::Missing(why) => Some(why),
+            Clip::Yes if matches!(self.phase, Phase::Unavailable(_)) => Some(VIDEO_GONE),
+            _ => None,
+        }
+    }
+
+    /// v2.1.5: clipe com outra duração esperando o clique.
+    pub fn offer(&self) -> Option<i64> {
+        match self.clip {
+            Clip::Far(gap) if self.on => Some(gap),
             _ => None,
         }
     }
@@ -400,10 +434,10 @@ pub fn show(ui: &mut Ui, st: &mut NowPlayingUi, v: View<'_>, side: &mut Side<'_>
             ui.painter().text(cover.center(), Align2::CENTER_CENTER, "♪", theme::font(44.0), theme::text_dim());
         }
         if wide {
-            clip_note(ui, &v.video, cover);
+            clip_note(ui, &v.video, cover, out);
         } else {
             let x = switch.right() + 12.0;
-            clip_line(ui, &v.video, Rect::from_min_max(pos2(x, switch.top()), pos2(full.right() - 24.0, switch.bottom())), false);
+            clip_line(ui, &v.video, Rect::from_min_max(pos2(x, switch.top()), pos2(full.right() - 24.0, switch.bottom())), false, out);
         }
     }
     let info_w = if wide { cover.width() } else { body.right() - info_pos.x };
@@ -457,7 +491,7 @@ pub fn media_switch(ui: &mut Ui, rect: Rect, v: &VideoView, out: &mut Vec<Action
     let round = (rect.height() / 2.0) as u8;
     ui.painter().rect_filled(rect, round, theme::text().gamma_multiply(0.12));
     for (i, (label, on)) in [(SHOW_SONG, !v.on), (SHOW_VIDEO, v.on)].into_iter().enumerate() {
-        let enabled = i == 0 || on || matches!(v.clip, Clip::Yes | Clip::Ask | Clip::Failed);
+        let enabled = i == 0 || on || matches!(v.clip, Clip::Yes | Clip::Ask | Clip::Failed | Clip::Far(_));
         let r = Rect::from_min_size(pos2(rect.left() + half * i as f32, rect.top()), vec2(half, rect.height()));
         let resp = ui.interact(r, ui.scope_id().with(("media-switch", i)), if enabled { Sense::click() } else { Sense::hover() });
         resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, on, label));
@@ -475,7 +509,7 @@ pub fn media_switch(ui: &mut Ui, rect: Rect, v: &VideoView, out: &mut Vec<Action
             (false, false) => theme::text_dim().gamma_multiply(0.7),
         };
         let text = ui.painter().text(r.center(), Align2::CENTER_CENTER, label, theme::font_bold(if rect.height() < 30.0 { 13.0 } else { 14.0 }), color);
-        if on && i == 1 && v.clip == Clip::Searching {
+        if on && i == 1 && matches!(v.clip, Clip::Searching | Clip::Opening) {
             let c = pos2((r.left() + text.left()) / 2.0 + 2.0, r.center().y);
             // Pintado, não posto: `ui.put` moveria o cursor e o painel subiria uns pixels.
             egui::Spinner::new().color(color).paint_at(ui, Rect::from_center_size(c, vec2(12.0, 12.0)));
@@ -484,6 +518,8 @@ pub fn media_switch(ui: &mut Ui, rect: Rect, v: &VideoView, out: &mut Vec<Action
             (Clip::Checking, _, 1) => CLIP_CHECKING.to_owned(),
             (Clip::Ask, _, 1) => CLIP_ASK.to_owned(),
             (Clip::Searching, _, 1) => CLIP_SEARCHING.to_owned(),
+            (Clip::Opening, _, 1) => CLIP_OPENING.to_owned(),
+            (Clip::Far(gap), _, 1) => offer_hint(gap),
             (Clip::Failed, _, 1) => CLIP_FAILED.to_owned(),
             (Clip::Missing(why), _, 1) => why.to_owned(),
             (_, Phase::Unavailable(e), 1) if v.on => format!("Vídeo indisponível: {}", crate::util::net::friendly(e)),
@@ -491,15 +527,20 @@ pub fn media_switch(ui: &mut Ui, rect: Rect, v: &VideoView, out: &mut Vec<Action
             _ => "Mostrar a capa (o vídeo para de ser baixado)".to_owned(),
         };
         let resp = if enabled { resp.on_hover_cursor(CursorIcon::PointingHand) } else { resp };
-        let again = i == 1 && v.clip == Clip::Failed;
+        let again = i == 1 && matches!(v.clip, Clip::Failed | Clip::Far(_));
         if resp.on_hover_text(hint).clicked() && (!on || again) {
             out.push(Action::ShowVideo(i == 1));
         }
     }
 }
 
-/// v2.1.4: por que só há a capa com **Vídeo** escolhido, numa tarja na base de `over`.
-pub fn clip_note(ui: &mut Ui, v: &VideoView, over: Rect) {
+/// v2.1.4: por que só há a capa com **Vídeo** escolhido, numa tarja na base de `over`. v2.1.5:
+/// com o clipe de outra duração, a tarja é o botão que o abre.
+pub fn clip_note(ui: &mut Ui, v: &VideoView, over: Rect, out: &mut Vec<Action>) {
+    if let Some(gap) = v.offer() {
+        let at = Rect::from_center_size(pos2(over.center().x, over.bottom() - 26.0), vec2(over.width() - 16.0, 32.0));
+        return offer_button(ui, gap, at, true, out);
+    }
     let Some(text) = v.note() else { return };
     // Fundo opaco do tema: legível sobre qualquer capa (uma tarja translúcida some na branca).
     let galley = egui::WidgetText::from(egui::RichText::new(text).font(theme::font(13.0)).color(theme::text()));
@@ -510,14 +551,45 @@ pub fn clip_note(ui: &mut Ui, v: &VideoView, over: Rect) {
     name_note(ui, pill, text);
 }
 
+fn offer_hint(gap: i64) -> String {
+    format!("O clipe oficial tem {} que a música (cena, introdução ou corte).\nA posição muda, e a letra pode sair do lugar.", gap_words(gap))
+}
+
+/// v2.1.5: "▶ Abrir clipe oficial (+0:42)", com as cores do lado aceso do seletor.
+fn offer_button(ui: &mut Ui, gap: i64, rect: Rect, centered: bool, out: &mut Vec<Action>) {
+    let text = clip_offer(gap);
+    let galley = egui::WidgetText::from(egui::RichText::new(format!("▶  {text}")).font(theme::font_bold(13.0)).color(theme::on_light()));
+    let galley = galley.into_galley(ui, Some(egui::TextWrapMode::Truncate), rect.width() - 28.0, egui::FontSelection::Default);
+    let size = vec2(galley.size().x + 28.0, rect.height().min(30.0));
+    let x = if centered { rect.center().x - size.x / 2.0 } else { rect.left() };
+    let pill = Rect::from_min_size(pos2(x, rect.center().y - size.y / 2.0), size);
+    let resp = ui.interact(pill, ui.scope_id().with("clip-offer"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &text));
+    let round = (size.y / 2.0) as u8;
+    ui.painter().rect_filled(if resp.hovered() { pill.expand(1.0) } else { pill }, round, theme::text());
+    ui.painter().galley(pill.center() - galley.size() / 2.0, galley, theme::on_light());
+    if resp.has_focus() {
+        ui.painter().rect_stroke(pill.expand(2.0), round + 2, egui::Stroke::new(2.0_f32, theme::accent()), egui::StrokeKind::Outside);
+    }
+    if resp.on_hover_text(offer_hint(gap)).clicked() {
+        out.push(Action::ShowVideo(true));
+    }
+}
+
 /// Nome acessível do aviso de [`clip_note`] e [`clip_line`].
 fn name_note(ui: &mut Ui, rect: Rect, text: &'static str) {
     ui.interact(rect, ui.scope_id().with("clip-note"), Sense::hover()).widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
 }
 
 /// v2.1.4: o mesmo aviso numa linha (capa pequena, sem espaço para a tarja), dentro de `rect`.
-pub fn clip_line(ui: &mut Ui, v: &VideoView, rect: Rect, centered: bool) {
-    let Some(text) = v.note().filter(|_| rect.width() >= 60.0) else { return };
+pub fn clip_line(ui: &mut Ui, v: &VideoView, rect: Rect, centered: bool, out: &mut Vec<Action>) {
+    if rect.width() < 60.0 {
+        return;
+    }
+    if let Some(gap) = v.offer() {
+        return offer_button(ui, gap, rect, centered, out);
+    }
+    let Some(text) = v.note() else { return };
     let galley = egui::WidgetText::from(egui::RichText::new(text).font(theme::font(13.0)).color(theme::text_dim()));
     let galley = galley.into_galley(ui, Some(egui::TextWrapMode::Truncate), rect.width(), egui::FontSelection::Default);
     let x = if centered { rect.center().x - galley.size().x / 2.0 } else { rect.left() };
@@ -606,8 +678,8 @@ fn track_info(ui: &mut Ui, track: &Track, v: &View<'_>, pos: egui::Pos2, width: 
     if track.is_local() {
         tags.push("Arquivo do PC".to_owned());
     }
-    if v.video.on && matches!(v.video.phase, Phase::Unavailable(_)) {
-        tags.push("Vídeo indisponível".to_owned());
+    if let Some(gap) = gap_of(track) {
+        tags.push(format!("Clipe com {}", gap_words(gap)));
     }
     if !tags.is_empty() {
         let text = tags.join("  •  ");

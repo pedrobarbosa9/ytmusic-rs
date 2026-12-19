@@ -107,6 +107,15 @@ fn upload(title: &str, channel: &str, badge: Badge) -> Upload {
     Upload { title: title.into(), channel: channel.into(), badge }
 }
 
+/// [`find`] e [`cached`] sem adiantar nada.
+async fn seek(src: &dyn Source, t: &Track, d: Duration) -> Result<Option<Track>> {
+    find(src, t, d, &mut |_, _| {}).await
+}
+
+async fn keep(src: &dyn Source, s: &Store, t: &Track, d: Duration) -> Result<Option<Track>> {
+    cached(src, s, t, d, &mut |_, _| {}).await
+}
+
 /// Os dois passos num candidato só.
 fn judge(t: &Track, c: &Candidate, up: &Upload) -> Result<(), Reject> {
     let s = Song::of(t, t.duration.unwrap()).expect("faixa com dados");
@@ -227,13 +236,10 @@ fn v214_rejects_everything_else() {
     assert_eq!(with(&|c| c.artists = artists(&[("Avenged Sevenfold", "UChomonimo")])), Err(Reject::OtherArtist), "homônimo com outro canal");
     assert_eq!(with(&|c| c.artists = artists(&[A7X, ("Outro Convidado", "UCx")])), Err(Reject::OtherArtist), "convidado que a faixa não cita");
     assert_eq!(with(&|c| c.artists.clear()), Err(Reject::OtherArtist));
-    for (s, dif) in [(507, -6), (519, 6), (540, 27), (240, -273)] {
+    for (s, dif) in [(240, -273), (384, -129), (634, 121), (3600, 3087)] {
         assert_eq!(with(&|c| c.duration = Some(secs(s))), Err(Reject::Duration(Some(dif))));
     }
     assert_eq!(with(&|c| c.duration = None), Err(Reject::Duration(None)));
-    for s in [508, 513, 518] {
-        assert_eq!(with(&|c| c.duration = Some(secs(s))), Ok(()), "até 5 s");
-    }
 }
 
 /// Cada termo da lista derruba o candidato, no título da busca ou no original; se a faixa já
@@ -327,7 +333,7 @@ fn v214_ambiguity_means_no_clip() {
     let up = |s: &str| upload(s, "Avenged Sevenfold", Badge::Artist);
     let (plain, official) = (up("Avenged Sevenfold - The Stage"), up("Avenged Sevenfold - The Stage (Official Music Video)"));
     let c = |i: usize| video(&format!("vvvvvvvvvv{i}"), "The Stage", &[A7X], 511);
-    let id = |list: &[(Candidate, Upload)]| block(find(&source(list), &t, secs(513))).unwrap().map(|t| t.video_id);
+    let id = |list: &[(Candidate, Upload)]| block(seek(&source(list), &t, secs(513))).unwrap().map(|t| t.video_id);
     assert_eq!(id(&[]), None);
     assert_eq!(id(&[(c(1), plain.clone())]).as_deref(), Some("vvvvvvvvvv1"));
     assert_eq!(id(&[(c(1), plain.clone()), (c(2), official.clone())]).as_deref(), Some("vvvvvvvvvv2"));
@@ -338,13 +344,13 @@ fn v214_ambiguity_means_no_clip() {
     assert_eq!(id(&[(c(1), plain.clone()), (c(1), plain.clone())]).as_deref(), Some("vvvvvvvvvv1"), "linha repetida");
     let many: Vec<_> = (1..=7).map(|i| (c(i), if i == 1 { plain.clone() } else { fan.clone() })).collect();
     let f = source(&many);
-    assert_eq!(block(find(&f, &t, secs(513))).unwrap(), None);
+    assert_eq!(block(seek(&f, &t, secs(513))).unwrap(), None);
     assert_eq!(f.calls(), (1, 0, 0), "candidatos demais: nem confere");
     // Faixa sem artista ou sem duração: não há o que conferir, nem pedido.
     let f = source(&[(c(1), plain)]);
     let nobody = Track { title: "The Stage".into(), ..Default::default() };
-    assert_eq!(block(find(&f, &nobody, secs(513))).unwrap(), None);
-    assert_eq!(block(find(&f, &t, Duration::ZERO)).unwrap(), None);
+    assert_eq!(block(seek(&f, &nobody, secs(513))).unwrap(), None);
+    assert_eq!(block(seek(&f, &t, Duration::ZERO)).unwrap(), None);
     assert_eq!(f.calls(), (0, 0, 0));
 }
 
@@ -354,7 +360,7 @@ fn v214_ambiguity_means_no_clip() {
 fn v214_cache_never_keeps_a_failure() {
     let t = the_stage();
     let good = || Fake::with(video("vvvvvvvvvv1", "The Stage", &[A7X], 511), upload("Avenged Sevenfold - The Stage", "Avenged Sevenfold", Badge::Artist));
-    let run = |f: &Fake, s: &Store| block(cached(f, s, &t, secs(513)));
+    let run = |f: &Fake, s: &Store| block(keep(f, s, &t, secs(513)));
     for (step, msg) in [
         ("search", "InnerTube /search respondeu HTTP 429: "),
         ("search", "InnerTube /search respondeu HTTP 403: "),
@@ -385,7 +391,7 @@ fn v214_cache_never_keeps_a_failure() {
     }
     let f = good();
     f.add(video("vvvvvvvvvv2", "The Stage", &[A7X], 513), Upload::default());
-    assert!(block(find(&Half(f), &t, secs(513))).is_err());
+    assert!(block(seek(&Half(f), &t, secs(513))).is_err());
 
     let (f, s) = (good(), Store::in_memory(1).unwrap());
     let clip = run(&f, &s).unwrap().unwrap();
@@ -415,7 +421,11 @@ fn v214_cache_never_keeps_a_failure() {
 fn v214_clip_must_be_playable() {
     let t = the_stage();
     let good = || Fake::with(video("vvvvvvvvvv1", "The Stage", &[A7X], 511), upload("Avenged Sevenfold - The Stage", "Avenged Sevenfold", Badge::Artist));
-    let run = |f: &Arc<Fake>, s: &Arc<Store>, t: &Track| block(ready(f.clone(), s.clone(), t.clone(), secs(513)));
+    let run = |f: &Arc<Fake>, s: &Arc<Store>, t: &Track| block(ready(f.clone(), s.clone(), t.clone(), secs(513), false)).map(|a| match a {
+        Answer::Clip(t) => Some(*t),
+        Answer::Missing => None,
+        Answer::Offer(gap) => panic!("oferta de {gap} s"),
+    });
     let store = || Arc::new(Store::in_memory(1).unwrap());
 
     let (f, s) = (good(), store());
@@ -440,6 +450,208 @@ fn v214_clip_must_be_playable() {
     assert_eq!(run(&f, &s, &linked).unwrap().unwrap().video_id, "llllllllll1");
     assert_eq!(f.calls(), (0, 0, 1));
     assert_eq!(s.clip_get(&t.video_id, RULES), None);
+}
+
+/// v2.1.5: a duração separa três casos. Os números são de músicas reais (a faixa do álbum e o
+/// clipe oficial dela, 18/12/2026); as outras regras não mudam com ela.
+#[test]
+fn v215_duration_tiers() {
+    for (what, song, clip, want) in [
+        ("Never Gonna Give You Up", 214, 214, Some(Fit::Close)),
+        ("Bohemian Rhapsody", 355, 360, Some(Fit::Close)),
+        ("Toxicity", 219, 225, Some(Fit::Far)),
+        ("Hello (Adele)", 296, 367, Some(Fit::Far)),
+        ("Anti-Hero", 201, 310, Some(Fit::Far)),
+        ("Show das Poderosas", 151, 175, Some(Fit::Far)),
+        ("Halo", 262, 225, Some(Fit::Far)),
+        ("Relicário", 348, 285, Some(Fit::Far)),
+        ("Thriller (curta-metragem)", 358, 822, None),
+        ("Get Lucky (versão de rádio)", 370, 248, None),
+        ("trecho", 240, 30, None),
+        ("show inteiro", 240, 5400, None),
+    ] {
+        assert_eq!(fit(secs(song), secs(clip)), want, "{what}");
+    }
+    assert_eq!([42, -63, 109, 6].map(gap_label), ["+0:42", "−1:03", "+1:49", "+0:06"]);
+
+    // O que a faixa na fila sabe dela mesma: só um clipe no lugar de uma música.
+    let clip = Track { is_video: true, ..song("Hello", &[A7X], 367) };
+    let of = |t: &Track, back: Track| gap_of(&Track { counterpart: Some(Box::new(crate::models::Counterpart { track: back, segments: Vec::new() })), ..t.clone() });
+    assert_eq!(of(&clip, song("Hello", &[A7X], 296)), Some(71));
+    assert_eq!(of(&clip, song("Hello", &[A7X], 365)), None, "até 5 s não desloca nada");
+    assert_eq!(of(&song("Hello", &[A7X], 296), clip.clone()), None, "tocando a música");
+    assert_eq!(of(&clip, Track { duration: None, ..song("Hello", &[A7X], 1) }), None);
+    assert_eq!(gap_of(&clip), None, "vídeo avulso");
+}
+
+fn hello() -> Track {
+    song("Hello", &[("Adele", "UCa")], 296)
+}
+
+/// O clipe oficial real: 1:11 a mais, por causa da cena de abertura.
+fn hello_clip(id: &str) -> (Candidate, Upload) {
+    (video(id, "Hello", &[("Adele", "UCa")], 367), upload("Adele - Hello (Official Music Video)", "Adele", Badge::Artist))
+}
+
+/// v2.1.5: clipe oficial com outra duração: sem pedido, só a oferta, sem resolver nada; com
+/// pedido, abre. Nos dois casos fica guardado como achado, nunca como "sem clipe".
+#[test]
+fn v215_far_clip_waits_for_a_request() {
+    let run = |f: &Arc<Fake>, s: &Arc<Store>, asked| block(ready(f.clone(), s.clone(), hello(), secs(296), asked));
+    let store = || Arc::new(Store::in_memory(1).unwrap());
+    let new = || { let (c, up) = hello_clip("vvvvvvvvvv1"); Fake::with(c, up) };
+
+    let (f, s) = (new(), store());
+    assert_eq!(run(&f, &s, false).unwrap(), Answer::Offer(71));
+    assert_eq!(f.calls(), (1, 1, 0), "oferecer não abre o yt-dlp");
+    assert!(matches!(s.clip_get("ssssssssss1", RULES), Some(Some(_))));
+    assert_eq!(run(&f, &s, false).unwrap(), Answer::Offer(71), "do cache");
+    assert!(matches!(run(&f, &s, true).unwrap(), Answer::Clip(c) if c.video_id == "vvvvvvvvvv1"));
+    assert_eq!(f.calls(), (1, 1, 1), "o clique só prepara");
+    let (f, s) = (new(), store());
+    assert!(matches!(run(&f, &s, true).unwrap(), Answer::Clip(_)), "clique em Vídeo: direto");
+    assert_eq!(f.calls(), (1, 1, 1));
+
+    // O "nenhum" da v2.1.4 (critérios antigos) não vale mais.
+    let (f, s) = (new(), store());
+    s.clip_put("ssssssssss1", 1, None);
+    assert_eq!(run(&f, &s, false).unwrap(), Answer::Offer(71));
+
+    // Envio de fã, letra, ao vivo e outra música continuam barrados, pedindo ou não.
+    for (title, channel, badge) in [
+        ("Adele - Hello (Official Music Video)", "Canal de fã", Badge::None),
+        ("Adele - Hello (Official Lyric Video)", "Adele", Badge::Artist),
+        ("Adele - Hello (Live at the NRJ Awards)", "Adele", Badge::Artist),
+        ("Adele - Hello (Extended)", "Adele", Badge::Artist),
+        ("Adele - Skyfall", "Adele", Badge::Artist),
+    ] {
+        let f = Fake::with(hello_clip("vvvvvvvvvv1").0, upload(title, channel, badge));
+        assert_eq!(run(&f, &store(), true).unwrap(), Answer::Missing, "{title} por {channel}");
+    }
+    // Vinculado pelo próprio YouTube: ele garante o par (e o mapa de trechos): nunca pergunta.
+    let cp = Track { video_id: "llllllllll1".into(), is_video: true, duration: Some(secs(400)), ..Default::default() };
+    let linked = Track { counterpart: Some(Box::new(crate::models::Counterpart { track: cp, segments: Vec::new() })), ..hello() };
+    assert!(matches!(block(ready(new(), store(), linked, secs(296), false)).unwrap(), Answer::Clip(_)));
+}
+
+/// Responde na hora só para os vídeos liberados; os outros nunca respondem.
+struct Slow {
+    fake: Arc<Fake>,
+    answers: &'static [&'static str],
+    fails: &'static [&'static str],
+}
+
+impl Source for Slow {
+    fn search(&self, q: String) -> Boxed<Vec<Candidate>> {
+        self.fake.search(q)
+    }
+    fn upload(&self, id: String) -> Boxed<Upload> {
+        if self.fails.contains(&id.as_str()) {
+            return Box::pin(async { Err(anyhow!("InnerTube /next respondeu HTTP 503: ")) });
+        }
+        if self.answers.contains(&id.as_str()) { self.fake.upload(id) } else { Box::pin(std::future::pending()) }
+    }
+    fn prepare(&self, id: String) -> Boxed<()> {
+        self.fake.prepare(id)
+    }
+}
+
+/// v2.1.5: um clipe confirmado na duração da faixa encerra a busca sem esperar os de outra
+/// duração; sem ele, todos precisam responder, e empate continua sendo "nenhum".
+#[test]
+fn v215_close_clip_settles_the_search() {
+    let near = |id: &str| (Candidate { duration: Some(secs(298)), ..hello_clip(id).0 }, hello_clip(id).1);
+    let fan = |id: &str| (near(id).0, upload("Adele - Hello", "Canal de fã", Badge::None));
+    let id = |list: &[(Candidate, Upload)], answers, fails| {
+        let src = Slow { fake: Arc::new(source(list)), answers, fails };
+        block(async { tokio::time::timeout(secs(2), seek(&src, &hello(), secs(296))).await.expect("esperou quem não precisava") }).map(|c| c.map(|c| c.video_id))
+    };
+    const A: &str = "aaaaaaaaaaa";
+    const B: &str = "bbbbbbbbbbb";
+    let some = |s: &str| Some(s.to_owned());
+    assert_eq!(id(&[hello_clip(A), near(B)], &[B], &[]).unwrap(), some(B), "o mais longo nem respondeu");
+    assert_eq!(id(&[hello_clip(A), near(B)], &[B], &[A]).unwrap(), some(B), "ou falhou");
+    assert_eq!(id(&[fan(A), hello_clip(B)], &[A, B], &[]).unwrap(), some(B), "o de fã não conta");
+    assert!(id(&[fan(A), hello_clip(B)], &[A], &[B]).is_err(), "sem resposta do que decidiria: desconhecido");
+    assert!(id(&[near(A), near(B)], &[A], &[B]).is_err());
+    assert_eq!(id(&[near(A), near(B)], &[A, B], &[]).unwrap(), None, "empate perto");
+    assert_eq!(id(&[near(A), near(B), hello_clip("ccccccccccc")], &[A, B, "ccccccccccc"], &[]).unwrap(), None, "empate perto não cai no mais longo");
+    assert_eq!(id(&[hello_clip(A), hello_clip(B)], &[A, B], &[]).unwrap(), None, "empate longe");
+}
+
+/// v2.1.5: o áudio do candidato mais provável começa a ser preparado antes de as conferências
+/// terminarem. Aposta errada é derrubada e nunca vira resultado.
+#[test]
+fn v215_audio_is_prepared_while_checking() {
+    #[derive(Default)]
+    struct Log(Mutex<Vec<String>>);
+    impl Log {
+        fn add(&self, s: String) {
+            self.0.lock().unwrap().push(s);
+        }
+    }
+    struct Guard(Arc<Log>, String, bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.add(format!("{} {}", if self.2 { "pronto" } else { "derrubado" }, self.1));
+        }
+    }
+    struct Timed(Arc<Fake>, Arc<Log>);
+    impl Source for Timed {
+        fn search(&self, q: String) -> Boxed<Vec<Candidate>> {
+            self.0.search(q)
+        }
+        fn upload(&self, id: String) -> Boxed<Upload> {
+            let (f, log) = (self.0.upload(id.clone()), self.1.clone());
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                log.add(format!("conferido {id}"));
+                f.await
+            })
+        }
+        fn prepare(&self, id: String) -> Boxed<()> {
+            let log = self.1.clone();
+            Box::pin(async move {
+                log.add(format!("preparando {id}"));
+                let mut g = Guard(log, id, false);
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                g.2 = true;
+                Ok(())
+            })
+        }
+    }
+    let run = |list: &[(Candidate, Upload)], asked| {
+        let log = Arc::new(Log::default());
+        let src = Arc::new(Timed(Arc::new(source(list)), log.clone()));
+        let a = block(async {
+            let a = ready(src, Arc::new(Store::in_memory(1).unwrap()), hello(), secs(296), asked).await.unwrap();
+            tokio::task::yield_now().await;
+            a
+        });
+        let l = log.0.lock().unwrap().clone();
+        (a, l)
+    };
+    let near = |id: &str, up: Upload| (Candidate { duration: Some(secs(296)), ..hello_clip(id).0 }, up);
+    let official = || hello_clip("").1;
+    let fan = || upload("Adele - Hello", "Canal de fã", Badge::None);
+
+    let (a, log) = run(&[near("aaaaaaaaaaa", official())], false);
+    assert!(matches!(a, Answer::Clip(c) if c.video_id == "aaaaaaaaaaa"));
+    assert_eq!(log, ["preparando aaaaaaaaaaa", "conferido aaaaaaaaaaa", "pronto aaaaaaaaaaa"], "uma vez só, e em paralelo");
+
+    let (a, log) = run(&[near("aaaaaaaaaaa", fan()), near("bbbbbbbbbbb", official())], false);
+    assert!(matches!(a, Answer::Clip(c) if c.video_id == "bbbbbbbbbbb"));
+    assert_eq!(log[0], "preparando aaaaaaaaaaa");
+    assert!(log.contains(&"derrubado aaaaaaaaaaa".to_owned()) && log.contains(&"pronto bbbbbbbbbbb".to_owned()), "{log:?}");
+
+    let (a, log) = run(&[near("aaaaaaaaaaa", fan())], false);
+    assert_eq!((a, log.last().unwrap().as_str()), (Answer::Missing, "derrubado aaaaaaaaaaa"));
+
+    // Clipe com outra duração que ninguém pediu: nada é adiantado.
+    let (a, log) = run(&[hello_clip("aaaaaaaaaaa")], false);
+    assert_eq!((a, log), (Answer::Offer(71), vec!["conferido aaaaaaaaaaa".to_owned()]));
+    let (a, log) = run(&[hello_clip("aaaaaaaaaaa")], true);
+    assert!(matches!(a, Answer::Clip(_)) && log[0] == "preparando aaaaaaaaaaa", "{log:?}");
 }
 
 /// As respostas do YouTube, no formato real (só o que é lido).
@@ -513,7 +725,8 @@ async fn report(src: &Loud, query: &str, verbose: bool) -> (Track, Option<Track>
     let t = info.tracks.into_iter().find(|t| Some(&t.video_id) == item.video_id.as_ref()).expect("a faixa na fila dela");
     let d = t.duration.expect("duração");
     let s = Song::of(&t, d).unwrap();
-    let clip = find(src, &t, d).await.unwrap();
+    let mut bet = None;
+    let clip = find(src, &t, d, &mut |id, _| bet = Some(id.to_owned())).await.unwrap();
     println!("\n{} — {} ({}, {}): vínculo no `next`: {}", t.artist, t.title, t.video_id, crate::models::fmt_duration(d), if t.counterpart.is_some() { "sim" } else { "não" });
     if verbose {
         for c in src.search(format!("{} {}", s.artists[0].name, t.title)).await.unwrap() {
@@ -521,24 +734,36 @@ async fn report(src: &Loud, query: &str, verbose: bool) -> (Track, Option<Track>
             let len = c.duration.map(crate::models::fmt_duration).unwrap_or_default();
             match screen(&s, &c) {
                 Err(why) => println!("    - {} [{}] {} · {by} · {len}: {why:?}", c.video_id, if c.omv { "OMV" } else { "outro" }, c.title),
-                Ok(()) => {
+                Ok(_) => {
                     let up = src.upload(c.video_id.clone()).await.unwrap();
                     println!("    + {} [OMV] {} · {len} · publicado como \"{}\" por \"{}\" ({:?}): {:?}", c.video_id, c.title, up.title, up.channel, up.badge, confirm(&s, &up));
                 }
             }
         }
     }
-    if !verbose && clip.is_none() {
-        // Barrados só pela duração: a conta que justifica [`MAX_GAP`].
+    if !verbose {
+        let (mut close, mut far) = (0, 0);
         for c in src.search(format!("{} {}", s.artists[0].name, t.title)).await.unwrap() {
-            let Err(Reject::Duration(Some(gap))) = screen(&s, &c) else { continue };
-            let up = src.upload(c.video_id.clone()).await.unwrap();
-            if confirm(&s, &up).is_ok() {
-                println!("    só a duração: {gap:+} s, \"{}\" por \"{}\"", up.title, up.channel);
+            match screen(&s, &c) {
+                Ok(Fit::Close) => close += 1,
+                Ok(Fit::Far) => far += 1,
+                // Fora do teto: a conta que justifica [`fit`].
+                Err(Reject::Duration(Some(gap))) => {
+                    let up = src.upload(c.video_id.clone()).await.unwrap();
+                    if confirm(&s, &up).is_ok() {
+                        println!("    fora do teto: {gap:+} s, \"{}\" por \"{}\"", up.title, up.channel);
+                    }
+                }
+                Err(_) => {}
             }
         }
+        println!("    candidatos: {close} perto, {far} longe; aposta {}", match (&bet, &clip) {
+            (Some(b), Some(c)) if *b == c.video_id => "certa",
+            (None, _) => "nenhuma",
+            _ => "errada",
+        });
     }
-    println!("    => {}", clip.as_ref().map_or("sem clipe".into(), |c| format!("ACEITO {} ({})", c.video_id, crate::models::fmt_duration(c.duration.unwrap()))));
+    println!("    => {}", clip.as_ref().map_or("sem clipe".into(), |c| format!("ACEITO {} ({:+} s)", c.video_id, gap_secs(d, c.duration.unwrap()))));
     (t, clip)
 }
 
@@ -552,6 +777,8 @@ fn live_v214_clips() {
     rt.block_on(async {
         for (q, want) in [
             ("Tenacious D Kickapoo", None),
+            ("Adele Hello", Some("YQHsXMglC9A")),
+            ("Michael Jackson Thriller", None),
             ("Avenged Sevenfold The Stage", Some("fBYVlFXsEME")),
             ("Rick Astley Never Gonna Give You Up", Some("dQw4w9WgXcQ")),
             ("Tenacious D The Divide", None),

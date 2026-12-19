@@ -361,12 +361,23 @@ impl InnerTube {
         parser::parse_search(&self.post("search", body, &[]).await?)
     }
 
-    /// v2.1.4: vídeos para `query`, com a classificação do YouTube Music (sempre anônimo).
+    /// v2.1.4: vídeos para `query` ("Artista Título"), com a classificação do YouTube Music
+    /// (sempre anônimo).
+    ///
+    /// v2.1.5: duas consultas em paralelo, juntas numa lista só. A mesma busca repetida devolve
+    /// listas diferentes, e o clipe oficial faltava em 4 de cada 10 vezes (12 músicas, 4 vezes
+    /// cada: 29 de 48); com "official video" no fim vem em 44 de 48, mas algumas músicas
+    /// brasileiras só aparecem sem isso. Nada aqui é critério: quem decide é `api::clip`.
     pub async fn clip_search(&self, query: &str) -> Result<Vec<crate::api::clip::Candidate>> {
         let query = query.trim();
         ensure!(!query.is_empty() && query.len() <= 600, "busca vazia ou longa demais");
-        let body = json!({ "query": query, "params": VIDEOS_FILTER });
-        parser::parse_clip_search(&self.post_as(ClientKind::Visitor, "search", body, &[]).await?)
+        let ask = |query: String| async move {
+            let body = json!({ "query": query, "params": VIDEOS_FILTER });
+            parser::parse_clip_search(&self.post_as(ClientKind::Visitor, "search", body, &[]).await?)
+        };
+        let (mut list, plain) = tokio::try_join!(ask(format!("{query} official video")), ask(query.to_owned()))?;
+        list.extend(plain);
+        Ok(list)
     }
 
     /// v2.1.4: título original do vídeo, canal que publicou e o selo dele (sempre anônimo).

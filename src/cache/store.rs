@@ -1506,7 +1506,7 @@ mod tests {
         assert_eq!(store.lyrics_offset("abcdefghijk"), 0);
         store.set_lyrics_offset("abcdefghijk", 1_500);
         assert_eq!(store.lyrics_offset("abcdefghijk"), 1_500);
-        store.set_lyrics_offset("abcdefghijk", -99_999);
+        store.set_lyrics_offset("abcdefghijk", -999_999);
         assert_eq!(store.lyrics_offset("abcdefghijk"), -crate::models::MAX_LYRICS_OFFSET_MS, "limitado");
         store.set_lyrics_offset("abcdefghijk", 0);
         assert_eq!(store.lyrics_offset("abcdefghijk"), 0);

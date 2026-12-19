@@ -14,7 +14,7 @@ use crate::api::clip::{Badge, Candidate, Upload};
 use crate::util::validate::is_video_id;
 use crate::models::{
     parse_duration, AccountInfo, ArtistRef, BrowseTarget, Chip, Continuation, Counterpart, ItemKind, LikeStatus, LyricLine, Lyrics,
-    MediaItem, Page, PageChunk, PageHeader, PageKind, PlayTarget, PlayerMeta, QueueChip, Related, SearchResults, Section,
+    Media, MediaItem, Page, PageChunk, PageHeader, PageKind, PlayTarget, PlayerMeta, QueueChip, Related, SearchResults, Section,
     SectionLayout, Segment, Suggestions, TopResult, Track, Vote, VoteStatus, WatchInfo, WatchQueue,
 };
 
@@ -486,6 +486,16 @@ fn album_from_runs(runs: &[Value]) -> Option<(String, Option<String>)> {
 
 fn runs_joined(runs: &[Value]) -> String {
     runs.iter().filter_map(|r| r.get("text").and_then(Value::as_str)).collect()
+}
+
+/// v2.1.5: [`Media`] de um `watchEndpoint`. Tipo que o app não conhece conta como vídeo: se
+/// não houver imagem, o modo vídeo fica na capa.
+fn media_from_watch(watch: &Value) -> Option<Media> {
+    match nav_str(watch, &["watchEndpointMusicSupportedConfigs", "watchEndpointMusicConfig", "musicVideoType"])? {
+        "MUSIC_VIDEO_TYPE_ATV" => Some(Media::Song),
+        "MUSIC_VIDEO_TYPE_PRIVATELY_OWNED_TRACK" => Some(Media::Upload),
+        t => t.starts_with("MUSIC_VIDEO_TYPE_").then_some(Media::Video),
+    }
 }
 
 /// Card quadrado de carrossel (`musicTwoRowItemRenderer`).
@@ -1110,7 +1120,7 @@ fn parse_panel_video(r: &Value) -> Option<Track> {
     })
 }
 
-/// Abas (letras/relacionados), avaliação e versão vinculada da faixa atual.
+/// Abas (letras/relacionados), avaliação, tipo e versão vinculada da faixa atual.
 pub fn parse_watch_info(v: &Value, video_id: &str) -> WatchInfo {
     let mut info = WatchInfo::default();
     for t in watch_tabs(v) {
@@ -1127,11 +1137,16 @@ pub fn parse_watch_info(v: &Value, video_id: &str) -> WatchInfo {
         .and_then(Value::as_str)
         .and_then(LikeStatus::from_api);
     if let Some(q) = queue_renderer(v) {
-        info.counterpart = nav_arr(q, &["content", "playlistPanelRenderer", "contents"])
-            .iter()
-            .filter_map(parse_panel_item)
-            .find(|t| t.video_id == video_id)
-            .and_then(|t| t.counterpart);
+        let own = nav_arr(q, &["content", "playlistPanelRenderer", "contents"]).iter().find_map(|it| {
+            let t = parse_panel_item(it).filter(|t| t.video_id == video_id)?;
+            let r = nav(it, &["playlistPanelVideoWrapperRenderer", "primaryRenderer", "playlistPanelVideoRenderer"]);
+            let watch = nav(r.or_else(|| it.get("playlistPanelVideoRenderer"))?, &["navigationEndpoint", "watchEndpoint"]);
+            Some((t, watch.and_then(media_from_watch)))
+        });
+        if let Some((t, media)) = own {
+            info.counterpart = t.counterpart;
+            info.media = media;
+        }
     }
     info
 }
@@ -1660,6 +1675,35 @@ mod tests {
         assert!(cp.track.is_video);
         assert_eq!(cp.map_position(30_000), 42_000);
         assert!(parse_watch_info(&v, "AAAAAAAAAAA").counterpart.is_some());
+    }
+
+    /// v2.1.5: o `next` diz o que a própria faixa é (com e sem versão vinculada).
+    #[test]
+    fn v215_watch_info_says_what_the_track_is() {
+        let item = |id: &str, vt: &str| {
+            serde_json::json!({"playlistPanelVideoRenderer": {"videoId": id, "title": {"runs": [{"text": id}]},
+                "navigationEndpoint": {"watchEndpoint": {"videoId": id, "watchEndpointMusicSupportedConfigs":
+                    {"watchEndpointMusicConfig": {"musicVideoType": vt}}}}}})
+        };
+        let page = |items: Vec<Value>| serde_json::json!({"contents": {"singleColumnMusicWatchNextResultsRenderer": {"tabbedRenderer": {"watchNextTabbedResultsRenderer": {"tabs": [
+            {"tabRenderer": {"content": {"musicQueueRenderer": {"content": {"playlistPanelRenderer": {"contents": items}}}}}}]}}}}});
+        for (vt, want) in [
+            ("MUSIC_VIDEO_TYPE_ATV", Some(Media::Song)),
+            ("MUSIC_VIDEO_TYPE_OMV", Some(Media::Video)),
+            ("MUSIC_VIDEO_TYPE_UGC", Some(Media::Video)),
+            ("MUSIC_VIDEO_TYPE_OFFICIAL_SOURCE_MUSIC", Some(Media::Video)),
+            ("MUSIC_VIDEO_TYPE_PODCAST_EPISODE", Some(Media::Video)),
+            ("MUSIC_VIDEO_TYPE_PRIVATELY_OWNED_TRACK", Some(Media::Upload)),
+            ("", None),
+        ] {
+            // A rádio dela tem faixas de outros tipos.
+            let v = page(vec![item("BBBBBBBBBBB", "MUSIC_VIDEO_TYPE_OMV"), item("AAAAAAAAAAA", vt), item("CCCCCCCCCCC", "MUSIC_VIDEO_TYPE_ATV")]);
+            assert_eq!(parse_watch_info(&v, "AAAAAAAAAAA").media, want, "{vt}");
+        }
+        let wrapped = page(vec![serde_json::json!({"playlistPanelVideoWrapperRenderer": {"primaryRenderer": item("AAAAAAAAAAA", "MUSIC_VIDEO_TYPE_ATV"),
+            "counterpart": [{"counterpartRenderer": item("BBBBBBBBBBB", "MUSIC_VIDEO_TYPE_OMV")}]}})]);
+        assert_eq!(parse_watch_info(&wrapped, "AAAAAAAAAAA").media, Some(Media::Song));
+        assert_eq!(parse_watch_info(&wrapped, "DDDDDDDDDDD").media, None, "faixa fora da resposta");
     }
 
     #[test]

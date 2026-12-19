@@ -30,6 +30,7 @@ use super::song_request::{self, SongRequestUi, SrTab};
 use super::thumbs::ThumbCache;
 use super::widgets;
 use super::theme;
+use crate::api::clip::Answer;
 use crate::api::innertube::InnerTube;
 use crate::api::lyrics_alt::{AltKind, AltProvider};
 use crate::audio::controller::{PlayerCmd, PlayerHandle, SleepTimer};
@@ -39,7 +40,7 @@ use crate::auth::{self, Session};
 use crate::cache::paths;
 use crate::cache::store::Store;
 use crate::models::{
-    AccountInfo, BrowseTarget, CloseAction, Continuation, Counterpart, ItemKind, LibrarySort, LibraryTab, LikeStatus, Lyrics, MediaItem, Page, PageChunk,
+    AccountInfo, BrowseTarget, CloseAction, Continuation, Counterpart, ItemKind, LibrarySort, LibraryTab, LikeStatus, Lyrics, Media, MediaItem, Page, PageChunk,
     PageKind, Privacy, Related, RequestSource, SearchResults, Section, SectionLayout, Settings, Suggestions, Track, VoteStatus,
     WatchInfo,
 };
@@ -83,8 +84,8 @@ enum AppMsg {
     Lyrics { video_id: String, result: anyhow::Result<Option<Lyrics>> },
     /// v2.1.0: romanização ou tradução da letra de `video_id` (`lang` = idioma pedido).
     LyricsAlt { video_id: String, kind: AltKind, lang: String, result: anyhow::Result<Vec<String>> },
-    /// v2.1.4: clipe pronto para tocar da faixa da busca `ticket` (`None` = sem clipe).
-    Clip { ticket: u64, result: anyhow::Result<Option<Track>> },
+    /// v2.1.4: o que a busca `ticket` decidiu sobre o clipe da faixa dela.
+    Clip { ticket: u64, result: anyhow::Result<Answer> },
     Related { video_id: String, result: anyhow::Result<Related> },
     /// Todas as faixas de uma playlist/álbum para fixar offline.
     PinTracks { playlist_id: String, title: String, result: anyhow::Result<Vec<Track>> },
@@ -276,6 +277,9 @@ mod v213_app_tests;
 #[cfg(all(test, windows))]
 #[path = "v214_app_tests.rs"]
 mod v214_app_tests;
+#[cfg(all(test, windows))]
+#[path = "v215_app_tests.rs"]
+mod v215_app_tests;
 
 /// v2.1.0: passo `Video(true)` do soak em andamento.
 struct SoakVideo {
@@ -1968,6 +1972,9 @@ impl YtmApp {
                 if let Some(cp) = info.counterpart.take() {
                     self.player.send(PlayerCmd::SetCounterpart { video_id: video_id.clone(), counterpart: cp, switch: false });
                 }
+                if info.media == Some(Media::Video) && self.player.view().current().is_some_and(|t| t.video_id == video_id && !t.is_video) {
+                    self.player.send(PlayerCmd::IsVideo(video_id.clone()));
+                }
                 self.panel.info = Load::Ready(info);
             }
             Err(e) => {
@@ -2030,6 +2037,9 @@ impl YtmApp {
             // Cache local (SQLite): instantâneo e sem rede; senão busca e grava.
             // v2.0: arquivo do PC passa sempre pelo `cached` (o `.lrc` ao lado vence o cache).
             let hit = if track.local_path.is_some() { None } else { self.store.lyrics_get(&track.video_id) };
+            // v2.1.5: clipe com outra duração que a música: sem tempos próprios, usa os dela.
+            let song = crate::api::clip::gap_of(&track).and(track.counterpart.as_ref()).map(|c| c.track.clone());
+            let hit = hit.filter(|l| song.is_none() || l.as_ref().is_some_and(|l| l.synced));
             if let Some(hit) = hit {
                 self.panel.lyrics = Load::Ready(hit.map(crate::api::lyrics::fold_alternates));
             } else {
@@ -2045,7 +2055,10 @@ impl YtmApp {
                         None if unknown => OfficialId::Unknown,
                         None => OfficialId::Absent,
                     };
-                    let result = crate::api::lyrics::cached(&api, &store, official, &track).await;
+                    let result = match &song {
+                        Some(song) => crate::api::lyrics::for_clip(&api, &store, official, &track, song).await,
+                        None => crate::api::lyrics::cached(&api, &store, official, &track).await,
+                    };
                     AppMsg::Lyrics { video_id, result }
                 });
             }
@@ -2113,7 +2126,10 @@ impl YtmApp {
         // `is_hidden`: a janela pode ter ido para a bandeja no meio deste quadro.
         let visible = (self.np.open || in_panel) && self.mini.is_none() && !window::is_hidden() && !ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         let on = self.show_video;
-        if t.is_local() || !t.is_video {
+        // v2.1.5: o que já é um vídeo (pedido do Nightbot, busca de vídeos, envio de fã, show)
+        // toca a própria imagem, sem busca nem conferência de canal: essas são só para a
+        // **música** do catálogo, que não tem imagem.
+        if t.is_local() || !self.is_video(t) {
             // v2.1.3: sem vídeo, o seletor continua na tela e diz por quê.
             self.video.stop();
             let clip = if t.is_local() {
@@ -2140,12 +2156,26 @@ impl YtmApp {
         now_playing::VideoView { clip: Clip::Yes, on, frame: self.video.texture(ctx, &t.video_id), phase: self.video.phase() }
     }
 
+    /// v2.1.5: a faixa na tela é um vídeo? Pelo que a fila sabe ou, para o que veio do histórico
+    /// local e dos downloads (que não guardam isso), pelo que o `next` dela respondeu.
+    fn is_video(&self, t: &Track) -> bool {
+        t.is_video || self.media_of(t) == Some(Media::Video)
+    }
+
+    fn media_of(&self, t: &Track) -> Option<Media> {
+        self.panel.info.ready().filter(|_| self.panel.video_id.as_deref() == Some(t.video_id.as_str())).and_then(|i| i.media)
+    }
+
     /// v2.1.4: situação do clipe de uma **música**. Com Vídeo escolhido e a área à vista, o
     /// clipe (vinculado ou achado pela busca) fica pronto em segundo plano e só então a faixa
     /// vira ele: a música não para de tocar enquanto isso. Em Música, nada é pedido.
     fn clip_of(&mut self, t: &Track, visible: bool) -> Clip {
         use clip_hunt::State;
         self.clip_hunt.aim(&t.video_id);
+        if self.media_of(t) == Some(Media::Upload) {
+            self.clip_hunt.cancel();
+            return Clip::Missing(now_playing::CLIP_UPLOAD);
+        }
         let checking = matches!(self.panel.info, Load::Idle | Load::Loading) && t.counterpart.is_none();
         if !self.show_video {
             self.clip_hunt.cancel();
@@ -2156,7 +2186,7 @@ impl YtmApp {
                 _ => Clip::Ask,
             };
         }
-        if !visible && self.clip_hunt.state() == State::Searching {
+        if !visible && matches!(self.clip_hunt.state(), State::Searching | State::Opening) {
             self.clip_hunt.cancel();
         }
         if visible && !checking && self.clip_hunt.state() == State::Idle {
@@ -2168,7 +2198,9 @@ impl YtmApp {
         }
         match self.clip_hunt.state() {
             State::Idle => Clip::Checking,
-            State::Searching | State::Switching => Clip::Searching,
+            State::Searching => Clip::Searching,
+            State::Opening | State::Switching => Clip::Opening,
+            State::Offer(gap) => Clip::Far(gap),
             State::NotFound => Clip::Missing(now_playing::CLIP_NOT_FOUND),
             State::Failed => Clip::Failed,
         }
@@ -2182,19 +2214,21 @@ impl YtmApp {
     }
 
     fn hunt_clip(&mut self, t: Track, duration: Duration) {
-        let ticket = self.clip_hunt.start();
+        let asked = self.clip_hunt.asked();
+        let ticket = self.clip_hunt.start(t.counterpart.is_some());
         let (src, store) = (self.clip_source(), self.store.clone());
-        let task = self.spawn(async move { AppMsg::Clip { ticket, result: crate::api::clip::ready(src, store, t, duration).await } });
+        let task = self.spawn(async move { AppMsg::Clip { ticket, result: crate::api::clip::ready(src, store, t, duration, asked).await } });
         self.clip_hunt.follow(task);
     }
 
     /// Resposta da busca do clipe. A de uma faixa que já passou, ou depois de voltar para
     /// Música, não faz nada.
-    fn on_clip(&mut self, ticket: u64, result: anyhow::Result<Option<Track>>) {
+    fn on_clip(&mut self, ticket: u64, result: anyhow::Result<Answer>) {
         use clip_hunt::State;
         let to = match &result {
-            Ok(Some(_)) => State::Switching,
-            Ok(None) => State::NotFound,
+            Ok(Answer::Clip(_)) => State::Switching,
+            Ok(Answer::Offer(gap)) => State::Offer(*gap),
+            Ok(Answer::Missing) => State::NotFound,
             Err(e) => {
                 tracing::debug!("busca do clipe: {}", redact::error(e));
                 State::Failed
@@ -2202,9 +2236,12 @@ impl YtmApp {
         };
         let Some(song) = self.clip_hunt.finish(ticket, to) else { return };
         let current = self.player.view().current().is_some_and(|t| t.video_id == song && !t.is_video);
-        if let Some(clip) = result.ok().flatten().filter(|_| current && self.show_video) {
+        if !(current && self.show_video) {
+            return;
+        }
+        if let Ok(Answer::Clip(clip)) = result {
             self.video_from.insert(clip.video_id.clone());
-            let counterpart = Box::new(Counterpart { track: clip, segments: Vec::new() });
+            let counterpart = Box::new(Counterpart { track: *clip, segments: Vec::new() });
             self.player.send(PlayerCmd::SetCounterpart { video_id: song, counterpart, switch: true });
         }
     }
@@ -2259,7 +2296,9 @@ impl YtmApp {
     fn set_show_video(&mut self, on: bool) {
         let Some(t) = self.player.view().current().cloned() else { return };
         self.show_video = on && self.settings.video_enabled;
-        // Outro clique em Vídeo recomeça a busca que falhou; Música derruba a que estiver em curso.
+        // Outro clique em Vídeo recomeça a busca que falhou; Música derruba a que estiver em
+        // curso. v2.1.5: é também o "sim" para um clipe com outra duração.
+        self.clip_hunt.ask(&t.video_id, self.show_video);
         self.clip_hunt.cancel();
         if self.show_video && !t.is_video {
             if let Some(cp) = t.counterpart.as_ref().filter(|_| self.clip_hunt.state() != clip_hunt::State::NotFound) {
@@ -4528,6 +4567,12 @@ impl YtmApp {
                 let id = self.player.view().current().map(|t| t.video_id.clone()).unwrap_or_default();
                 self.show_video = true;
                 self.clip_hunt.pretend(&id, state);
+                None
+            }
+            ShotStep::AlbumTimes => {
+                if let Load::Ready(Some(l)) = &mut self.panel.lyrics {
+                    l.shifted = true;
+                }
                 None
             }
             ShotStep::ClearToasts => {

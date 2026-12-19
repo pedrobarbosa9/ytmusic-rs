@@ -32,7 +32,7 @@ use eframe::egui::{self, pos2, vec2, Align, Color32, CursorIcon, Galley, Pos2, R
 use super::actions::Action;
 use super::panel::Load;
 use super::theme;
-use crate::models::{lyrics_offset_label, Lyrics, LyricsStyle, Settings, LYRICS_OFFSET_STEP_MS, MAX_LYRICS_ZOOM};
+use crate::models::{lyrics_offset_label, Lyrics, LyricsStyle, Settings, LYRICS_OFFSET_JUMP_MS, LYRICS_OFFSET_STEP_MS, MAX_LYRICS_ZOOM};
 
 /// Rótulos dos botões (grafia pedida para a tela; a dica explica em português).
 pub const ROMAJI: &str = "あa Romaji";
@@ -48,6 +48,11 @@ pub const NORMAL_SIZE: &str = "Tamanho normal da letra";
 pub const ADJUST: &str = "Ajustes da letra: tamanho e sincronia";
 pub const SYNC_EARLIER: &str = "Adiantar a letra 0,5 s";
 pub const SYNC_LATER: &str = "Atrasar a letra 0,5 s";
+pub const SYNC_MUCH_EARLIER: &str = "Adiantar a letra 5 s";
+pub const SYNC_MUCH_LATER: &str = "Atrasar a letra 5 s";
+/// v2.1.5: aviso da letra com os tempos da faixa do álbum sobre um clipe de outra duração.
+pub const SHIFTED: &str = "Tempos da faixa do álbum: neste clipe a letra pode sair do lugar.";
+const SHIFTED_HINT: &str = "O clipe tem outra duração (cena, introdução ou corte).\nAjuste a sincronia em Aa ⏱: fica salva para este clipe.";
 pub const SYNC_RESET: &str = "Zerar a sincronia da letra";
 pub const FOLLOW: &str = "↻  Acompanhar a letra";
 
@@ -740,6 +745,11 @@ pub fn toolbar(ui: &mut Ui, t: &Tools<'_>, out: &mut Vec<Action>) {
         }
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| adjust_button(ui, t, out));
     });
+    if t.lyrics.is_some_and(|l| l.shifted) {
+        ui.add_space(4.0);
+        let text = egui::RichText::new(SHIFTED).font(theme::font(12.0)).color(theme::text_dim());
+        ui.add(egui::Label::new(text).wrap()).on_hover_text(SHIFTED_HINT);
+    }
 }
 
 /// As duas pílulas (`あa Romaji`, `文A Translation`). `latin`: a letra já está no nosso
@@ -811,6 +821,16 @@ fn adjust_button(ui: &mut Ui, t: &Tools<'_>, out: &mut Vec<Action>) {
                             }
                         }
                     });
+                    if t.lyrics.is_some_and(|l| l.shifted) {
+                        // Uma introdução de 40 s pediria 80 cliques de meio segundo.
+                        ui.horizontal(|ui| {
+                            for (text, name, step) in [("−5 s", SYNC_MUCH_EARLIER, -LYRICS_OFFSET_JUMP_MS), ("+5 s", SYNC_MUCH_LATER, LYRICS_OFFSET_JUMP_MS)] {
+                                if small(ui, text, name, true) {
+                                    out.push(Action::LyricsOffset(step));
+                                }
+                            }
+                        });
+                    }
                 }
                 if !t.style {
                     ui.add_space(6.0);

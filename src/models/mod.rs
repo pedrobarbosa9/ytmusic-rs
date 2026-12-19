@@ -532,8 +532,14 @@ pub struct Counterpart {
 
 impl Counterpart {
     /// Posição equivalente na versão vinculada (continuidade ao alternar).
-    /// Fora dos trechos mapeados, usa o trecho mais próximo.
+    /// Fora dos trechos mapeados, usa o trecho mais próximo. v2.1.5: a outra versão pode ser
+    /// bem mais curta: passado do fim dela, o início (buscar além do fim pularia a faixa).
     pub fn map_position(&self, pos_ms: u64) -> u64 {
+        let at = self.map_unbounded(pos_ms);
+        if self.track.duration.is_some_and(|d| at >= d.as_millis() as u64) { 0 } else { at }
+    }
+
+    fn map_unbounded(&self, pos_ms: u64) -> u64 {
         // Saturante: os trechos vêm do servidor (valores hostis não estouram).
         let inside =
             self.segments.iter().find(|s| pos_ms >= s.primary_ms && pos_ms < s.primary_ms.saturating_add(s.duration_ms));
@@ -597,6 +603,19 @@ pub struct WatchInfo {
     pub related_id: Option<String>,
     pub like_status: Option<LikeStatus>,
     pub counterpart: Option<Box<Counterpart>>,
+    /// v2.1.5: `None` = a resposta não disse.
+    pub media: Option<Media>,
+}
+
+/// v2.1.5: o que a faixa é, segundo o próprio YouTube Music (`musicVideoType`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Media {
+    /// `ATV`: faixa do catálogo; o "vídeo" dela é a capa parada.
+    Song,
+    /// Clipe, envio de fã, show, podcast…: tem imagem própria.
+    Video,
+    /// Música enviada pelo usuário à própria biblioteca (só áudio, fora do catálogo).
+    Upload,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -641,12 +660,16 @@ pub struct Lyrics {
     /// v2.1.0: romanização/tradução que vieram na própria fonte.
     #[serde(default, skip_serializing_if = "LyricsAlt::is_empty")]
     pub embedded: LyricsAlt,
+    /// v2.1.5: os tempos são os da faixa do álbum, e o que toca é um clipe com outra duração
+    /// (`api::lyrics::for_clip`): a letra pode sair do lugar. Nunca gravado.
+    #[serde(skip)]
+    pub shifted: bool,
 }
 
 impl Lyrics {
     pub fn new(lines: Vec<LyricLine>, source: impl Into<String>) -> Self {
         let synced = !lines.is_empty() && lines.iter().all(|l| l.start_ms.is_some());
-        Self { lines, synced, source: source.into(), words: Vec::new(), embedded: LyricsAlt::default() }
+        Self { lines, synced, source: source.into(), words: Vec::new(), embedded: LyricsAlt::default(), shifted: false }
     }
 
     /// v2.1.0: até onde o verso `i` foi cantado em `pos_ms` (posição já com o ajuste
@@ -852,8 +875,10 @@ impl VideoQuality {
 
 /// Passo dos botões de sincronia da letra (−0,5 s / +0,5 s).
 pub const LYRICS_OFFSET_STEP_MS: i32 = 500;
-/// Ajuste máximo da sincronia (±30 s).
-pub const MAX_LYRICS_OFFSET_MS: i32 = 30_000;
+/// v2.1.5: passo largo, para a letra com os tempos de outra versão ([`Lyrics::shifted`]).
+pub const LYRICS_OFFSET_JUMP_MS: i32 = 5_000;
+/// Ajuste máximo da sincronia (±2 min: o teto de diferença de um clipe, v2.1.5; antes ±30 s).
+pub const MAX_LYRICS_OFFSET_MS: i32 = 120_000;
 
 /// Ajuste limitado a ±[`MAX_LYRICS_OFFSET_MS`].
 pub fn clamp_lyrics_offset(ms: i64) -> i32 {
@@ -1690,6 +1715,16 @@ mod tests {
     }
 
     #[test]
+    fn v215_position_never_passes_the_end_of_the_other_version() {
+        let cp = |secs, segments| Counterpart { track: Track { duration: secs, ..Default::default() }, segments };
+        let short = cp(Some(Duration::from_secs(180)), Vec::new());
+        assert_eq!([0, 60_000, 179_999, 180_000, 210_000].map(|p| short.map_position(p)), [0, 60_000, 179_999, 0, 0]);
+        assert_eq!(cp(None, Vec::new()).map_position(210_000), 210_000, "duração desconhecida");
+        let mapped = cp(Some(Duration::from_secs(180)), vec![Segment { primary_ms: 0, counterpart_ms: 10_000, duration_ms: 200_000 }]);
+        assert_eq!([100_000, 169_999, 175_000].map(|p| mapped.map_position(p)), [110_000, 179_999, 0]);
+    }
+
+    #[test]
     fn counterpart_position_mapping_and_swap() {
         let video = Track { video_id: "OMV00000000".into(), is_video: true, ..Default::default() };
         let song = Track {
@@ -1738,7 +1773,7 @@ mod tests {
         assert_eq!(lyr.active_line_at(100, 500), None);
         assert_eq!(lyr.seek_target(1, 500), Some(Duration::from_millis(5_500)));
         assert_eq!(lyr.seek_target(0, -5_000), Some(Duration::ZERO), "nunca antes do início");
-        assert_eq!(clamp_lyrics_offset(99_999), MAX_LYRICS_OFFSET_MS);
+        assert_eq!(clamp_lyrics_offset(999_999), MAX_LYRICS_OFFSET_MS);
         assert_eq!(lyrics_offset_label(500), "+0,5 s");
         assert_eq!(lyrics_offset_label(-1500), "−1,5 s");
         assert_eq!(lyrics_offset_label(0), "0,0 s");

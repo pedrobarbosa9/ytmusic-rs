@@ -350,13 +350,14 @@ fn now_playing_header(ui: &mut Ui, view: &PlayerView, cur: &Track, st: &mut Queu
     if side >= COVER_MIN {
         let (rect, _) = ui.allocate_exact_size(vec2(width, side), Sense::hover());
         thumb(ui, thumbs, cur.thumbnail.as_deref(), Rect::from_center_size(rect.center(), vec2(side, side)), 8);
-        now_playing::clip_note(ui, &st.video, rect);
+        now_playing::clip_note(ui, &st.video, rect, out);
         ui.add_space(8.0);
         title(ui, 18.0);
     } else {
-        if st.video.note().is_some() {
-            let (line, _) = ui.allocate_exact_size(vec2(width, 18.0), Sense::hover());
-            now_playing::clip_line(ui, &st.video, line, true);
+        if st.video.offer().is_some() || st.video.note().is_some() {
+            // Altura de botão nos dois casos: a fila não pula quando a busca termina.
+            let (line, _) = ui.allocate_exact_size(vec2(width, 26.0), Sense::hover());
+            now_playing::clip_line(ui, &st.video, line, true, out);
             ui.add_space(4.0);
         }
         let (rect, _) = ui.allocate_exact_size(vec2(width, COVER_SMALL), Sense::hover());

@@ -131,6 +131,8 @@ pub enum ShotStep {
     LyricsAdjust(bool),
     /// v2.1.4: Vídeo escolhido com a busca do clipe neste estado (só o desenho).
     Clip(super::clip_hunt::State),
+    /// v2.1.5: a letra na tela passa a ser a da faixa do álbum sobre um clipe de outra duração.
+    AlbumTimes,
     Capture(String),
 }
 
@@ -365,6 +367,8 @@ pub enum Script {
     V213(Part),
     /// v2.1.4: `v214` — estados da busca do clipe, e a busca de verdade em duas faixas.
     V214,
+    /// v2.1.5: `v215` — clipe oficial com outra duração: oferta, abertura e aviso na letra.
+    V215,
 }
 
 impl Script {
@@ -382,6 +386,7 @@ impl Script {
             Some("v213-letras") => Script::V213(Part::Lyrics),
             Some("v213-tela") => Script::V213(Part::Screen),
             Some("v214") => Script::V214,
+            Some("v215") => Script::V215,
             Some("readme") => Script::V212(Part::Readme),
             _ => Script::Full,
         }
@@ -807,6 +812,51 @@ pub fn v214_script() -> Vec<ShotStep> {
     s
 }
 
+/// v2.1.5 (`--shots <pasta> v215`): a oferta do clipe com outra duração e "abrindo", na tela e
+/// no painel, em 900×560 e 1280×720, nos temas Padrão e Claro; depois o clipe de verdade de
+/// uma música com cena de abertura, com o aviso e os ajustes da letra.
+pub fn v215_script() -> Vec<ShotStep> {
+    use super::clip_hunt::State;
+    use super::soak::SoakTab;
+    use ShotStep::*;
+    let cap = |name: String| [ClearToasts, Capture(name)];
+    let sizes = [(1280.0, 720.0), (900.0, 560.0)];
+    let themes = [(0usize, "padrao"), (4, "claro")];
+    let mut s = vec![Size(1280.0, 720.0), Theme(0), DemoAccount(true), Search("adele hello"), PlayFirstAndPark(40)];
+    for (t, theme) in themes {
+        s.push(Theme(t));
+        for (w, h) in sizes {
+            s.push(Size(w, h));
+            for (place, open) in [("tela", [Panel(None), NowPlaying(true)]), ("painel", [NowPlaying(false), Panel(Some(SoakTab::Queue))])] {
+                s.push(Video(Some(false)));
+                s.extend(open);
+                for (state, name) in [(State::Offer(71), "oferta"), (State::Opening, "abrindo")] {
+                    s.push(Clip(state));
+                    s.extend(cap(format!("{place}-{}x{}-{theme}-{name}", w as u32, h as u32)));
+                }
+            }
+        }
+    }
+    s.extend([Theme(0), Size(1280.0, 720.0), Video(Some(false)), Panel(None), NowPlaying(true), Video(Some(true))]);
+    s.extend([Panel(Some(SoakTab::Lyrics)), Panel(None)]);
+    s.extend(cap("real-clipe-mais-longo".into()));
+    for (t, theme) in themes {
+        s.push(Theme(t));
+        for (w, h) in sizes {
+            let tag = format!("{}x{}-{theme}", w as u32, h as u32);
+            s.extend([Size(w, h), NowPlaying(true), DemoLyrics(false), AlbumTimes]);
+            s.extend(cap(format!("letra-tela-{tag}")));
+            s.push(LyricsAdjust(true));
+            s.extend(cap(format!("letra-ajustes-{tag}")));
+            s.extend([LyricsAdjust(false), NowPlaying(false), Panel(Some(SoakTab::Lyrics)), DemoLyrics(false), AlbumTimes]);
+            s.extend(cap(format!("letra-painel-{tag}")));
+            s.push(Panel(None));
+        }
+    }
+    s.extend([Theme(0), Video(None), NowPlaying(false), DemoAccount(false)]);
+    s
+}
+
 /// v2.1.3 (`--shots <pasta> v213`, ou só `v213-letras`, `v213-tela`): todas as telas em
 /// 900×560 e 1280×720, nos temas Padrão e Claro, com a conta fictícia na barra lateral; o
 /// painel lateral nas três abas (com faixas anteriores e com vídeo), a Tocando agora com os
@@ -964,6 +1014,7 @@ impl Shots {
                 Script::V212(part) => v212_script(part),
                 Script::V213(part) => v213_script(part),
                 Script::V214 => v214_script(),
+                Script::V215 => v215_script(),
             },
             next: 0,
             last_step: Instant::now(),
@@ -1120,6 +1171,16 @@ mod tests {
         assert_eq!(names.iter().collect::<std::collections::HashSet<_>>().len(), names.len(), "nomes repetidos");
         assert_eq!(steps.iter().rev().find(|s| matches!(s, ShotStep::Video(_))), Some(&ShotStep::Video(None)));
         assert_eq!(Script::from_arg(Some("v214")), Script::V214);
+    }
+
+    #[test]
+    fn v215_script_shows_the_offer_and_the_notice() {
+        let steps = v215_script();
+        let names: Vec<&String> = steps.iter().filter_map(|s| if let ShotStep::Capture(n) = s { Some(n) } else { None }).collect();
+        assert_eq!(names.len(), 2 * 2 * 2 * 2 + 1 + 2 * 2 * 3);
+        assert_eq!(names.iter().collect::<std::collections::HashSet<_>>().len(), names.len(), "nomes repetidos");
+        assert_eq!(steps.iter().rev().find(|s| matches!(s, ShotStep::Video(_))), Some(&ShotStep::Video(None)));
+        assert_eq!(Script::from_arg(Some("v215")), Script::V215);
     }
 
     /// v2.1.1: 8 tamanhos, 3 escalas além de 100% e 5 temas; os erros em todos os temas e

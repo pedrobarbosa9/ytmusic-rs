@@ -546,7 +546,14 @@ fn v212_lyric_styles_are_distinct_and_still_when_paused() {
                 crate::ui::theme::apply(&h.ctx, crate::ui::theme::presets()[theme].2);
                 // As animações de troca terminam e a tela para de pedir quadros.
                 h.run_steps(12);
-                let wait = h.output().viewport_output.values().map(|v| v.repaint_delay).min().unwrap();
+                let quiet = |h: &App| h.output().viewport_output.values().map(|v| v.repaint_delay).min().unwrap();
+                // Uma resposta da rede no meio pede um quadro avulso; animação pede todos.
+                for _ in 0..3 {
+                    if quiet(&h) < Duration::from_millis(200) {
+                        h.run_steps(3);
+                    }
+                }
+                let wait = quiet(&h);
                 assert!(wait >= Duration::from_millis(200), "{style:?}/{name}: quadro pedido em {wait:?} com a música parada");
                 // "Cara" do estilo: quantas vezes cada verso é pintado, onde e com que tom.
                 let mut look = Vec::new();

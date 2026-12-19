@@ -7,16 +7,20 @@
 //! (medido em 18/12/2026, 72 músicas). Por isso são duas etapas, e tudo precisa passar:
 //!
 //! 1. [`screen`] na linha da busca: `OMV`, mesmo artista (pelo `browseId` quando há),
-//!    título igual, nenhuma versão divergente, duração a ≤ [`MAX_GAP`] da faixa.
+//!    título igual, nenhuma versão divergente, duração plausível ([`fit`]).
 //! 2. [`confirm`] na página do vídeo: **título original** de novo pelas mesmas regras e
 //!    **canal oficial do artista** (o selo do YouTube), ou gravadora conhecida e verificada
 //!    que diz "clipe oficial".
 //!
 //! O modo vídeo troca a faixa inteira pelo clipe (som e imagem dele), então som e imagem
-//! nunca se desencontram; a duração existe para recusar cortes, versões e clipes com cena
-//! de abertura, que deslocariam a letra e a posição.
+//! nunca se desencontram. A duração decide outra coisa (v2.1.5): a ≤ [`MAX_GAP`] a troca é
+//! imediata; acima disso o clipe é o certo, mas tem cena, introdução ou corte que desloca a
+//! letra e a posição, e só abre a pedido ([`Answer::Offer`]); fora do teto de [`fit`] é outra
+//! coisa (show inteiro, curta-metragem, trecho) e nem conta.
 //!
-//! Só roda a pedido do modo Vídeo (`ui::clip_hunt`), sem cookies nem conta.
+//! Só roda a pedido do modo Vídeo (`ui::clip_hunt`), sem cookies nem conta, e só para uma
+//! **música** do catálogo: faixa que já é um vídeo (pedido do Nightbot, busca de vídeos, envio
+//! de fã) toca o próprio vídeo (`YtmApp::video_view`) e nunca chega aqui.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -29,13 +33,17 @@ use crate::cache::store::Store;
 use crate::models::{ArtistRef, Track};
 
 /// Muda quando os critérios mudam: o que foi guardado com outra regra é buscado de novo.
-pub const RULES: i64 = 1;
+pub const RULES: i64 = 2;
 
-/// Diferença máxima de duração. 5 s = a mesma folga com que a letra sincronizada do LRCLIB
-/// é aceita (`lrclib::search`): acima disso a letra já sairia do lugar.
+/// Até aqui o clipe entra no lugar da música sem perguntar. 5 s = a mesma folga com que a
+/// letra sincronizada do LRCLIB é aceita (`lrclib::search`): acima disso ela sairia do lugar.
 pub const MAX_GAP: Duration = Duration::from_secs(5);
 
-/// Vídeos conferidos por busca. Mais que isso empatados = ambíguo.
+/// v2.1.5: teto para cima. Em 92 músicas, os clipes oficiais com cena ou introdução vão até
+/// +1:49; curtas-metragens ("Thriller", +7:44) e shows ficam de fora.
+const MAX_LONGER: Duration = Duration::from_secs(120);
+
+/// Vídeos conferidos por busca, em cada faixa de duração. Mais que isso empatados = ambíguo.
 const MAX_CHECKS: usize = 6;
 
 /// Prazo da busca com as conferências.
@@ -81,16 +89,54 @@ pub enum Reject {
     /// Ao vivo, cover, remix, letra…: o termo encontrado.
     Version(&'static str),
     OtherTitle,
-    /// Segundos a mais (ou a menos) que a faixa; `None` = duração desconhecida.
+    /// Fora do teto de [`fit`], em segundos a mais (ou a menos) que a faixa; `None` =
+    /// duração desconhecida.
     Duration(Option<i64>),
     /// Nem canal oficial do artista, nem gravadora verificada.
     Channel,
+}
+
+/// A duração do clipe perto da da faixa.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fit {
+    /// Até [`MAX_GAP`].
+    Close,
+    /// v2.1.5: o mesmo clipe com cena, introdução ou corte.
+    Far,
+}
+
+/// `None` = longe demais para ser o clipe desta gravação: mais de [`MAX_LONGER`] a mais, ou
+/// menos de ¾ da faixa (trecho, versão de rádio).
+fn fit(song: Duration, clip: Duration) -> Option<Fit> {
+    if clip.abs_diff(song) <= MAX_GAP {
+        Some(Fit::Close)
+    } else {
+        (clip <= song + MAX_LONGER && clip * 4 >= song * 3).then_some(Fit::Far)
+    }
+}
+
+fn gap_secs(song: Duration, clip: Duration) -> i64 {
+    (clip.as_secs_f64() - song.as_secs_f64()).round() as i64
+}
+
+/// v2.1.5: `t` é um clipe no lugar de uma música com outra duração? Quantos segundos ele tem a
+/// mais (ou a menos); `None` = a diferença não desloca nada (ou `t` não é um clipe).
+pub fn gap_of(t: &Track) -> Option<i64> {
+    let song = t.counterpart.as_ref().map(|c| &c.track).filter(|s| t.is_video && !s.is_video)?;
+    let (song, clip) = (song.duration?, t.duration?);
+    (clip.abs_diff(song) > MAX_GAP).then(|| gap_secs(song, clip))
+}
+
+/// "+0:42" / "−1:03".
+pub fn gap_label(gap: i64) -> String {
+    format!("{}{}", if gap < 0 { "−" } else { "+" }, crate::models::fmt_duration(Duration::from_secs(gap.unsigned_abs())))
 }
 
 pub type Boxed<T> = Pin<Box<dyn Future<Output = Result<T>> + Send>>;
 
 /// De onde vêm os dados (o app usa `ui::clip_hunt::Live`; os testes, um dublê).
 pub trait Source: Send + Sync {
+    /// `query` = "Artista Título".
     fn search(&self, query: String) -> Boxed<Vec<Candidate>>;
     fn upload(&self, video_id: String) -> Boxed<Upload>;
     /// Deixa o áudio do clipe pronto para a troca não abrir um buraco no som.
@@ -291,7 +337,7 @@ fn only_known(part: &[String], names: &[&[String]]) -> bool {
 }
 
 /// 1ª etapa, na linha da busca.
-fn screen(song: &Song, c: &Candidate) -> Result<(), Reject> {
+fn screen(song: &Song, c: &Candidate) -> Result<Fit, Reject> {
     if !c.omv || c.video_id == song.id {
         return Err(Reject::NotOmv);
     }
@@ -310,10 +356,8 @@ fn screen(song: &Song, c: &Candidate) -> Result<(), Reject> {
     if !song.is_named_by(&Title::of(&c.title), &[]) {
         return Err(Reject::OtherTitle);
     }
-    match c.duration {
-        Some(d) if d.abs_diff(song.duration) <= MAX_GAP => Ok(()),
-        d => Err(Reject::Duration(d.map(|d| d.as_secs() as i64 - song.duration.as_secs() as i64))),
-    }
+    let fits = c.duration.and_then(|d| fit(song.duration, d));
+    fits.ok_or(Reject::Duration(c.duration.map(|d| gap_secs(song.duration, d))))
 }
 
 /// O canal com o selo de artista é o **deste** artista?
@@ -369,44 +413,89 @@ fn feats_are_there(song: &Song, c: &Candidate, up: &Upload) -> bool {
     song.title.feats.iter().all(|f| is(JOINERS, f) || there.contains(f))
 }
 
-/// O clipe oficial desta música, ou `None` se nenhum (ou mais de um) passar em tudo.
-/// `Err` = não deu para saber (rede, 403, 429, resposta estranha): nunca é "sem clipe".
-pub async fn find(src: &dyn Source, track: &Track, duration: Duration) -> Result<Option<Track>> {
-    tokio::time::timeout(DEADLINE, search(src, track, duration)).await.context("a busca do clipe demorou demais")?
+/// O que a busca decidiu para o modo Vídeo.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Answer {
+    /// Nenhum clipe oficial desta música.
+    Missing,
+    /// v2.1.5: o clipe oficial existe, com estes segundos a mais (ou a menos): só abre a pedido.
+    Offer(i64),
+    /// Pronto para tocar no lugar da música.
+    Clip(Box<Track>),
 }
 
-async fn search(src: &dyn Source, track: &Track, duration: Duration) -> Result<Option<Track>> {
+/// Recebe o id do candidato mais provável e se ele tem a duração da faixa.
+type Likely<'a> = dyn FnMut(&str, bool) + Send + 'a;
+
+/// O clipe oficial desta música, ou `None` se nenhum (ou mais de um) passar em tudo.
+/// `Err` = não deu para saber (rede, 403, 429, resposta estranha): nunca é "sem clipe".
+///
+/// `likely` recebe, antes das conferências, o vídeo que tem mais chance de ser o escolhido
+/// (v2.1.5): quem chama pode adiantar trabalho, que só vale se ele for confirmado.
+pub async fn find(src: &dyn Source, track: &Track, duration: Duration, likely: &mut Likely<'_>) -> Result<Option<Track>> {
+    tokio::time::timeout(DEADLINE, search(src, track, duration, likely)).await.context("a busca do clipe demorou demais")?
+}
+
+async fn search(src: &dyn Source, track: &Track, duration: Duration, likely: &mut Likely<'_>) -> Result<Option<Track>> {
     let Some(song) = Song::of(track, duration) else { return Ok(None) };
     let query: String = format!("{} {}", song.artists[0].name, track.title).chars().take(150).collect();
-    let mut list = src.search(query).await?;
     let mut seen = std::collections::HashSet::new();
-    list.retain(|c| {
-        let verdict = screen(&song, c);
-        if let Err(why) = verdict {
-            tracing::debug!("clipe de {}: {} recusado ({why:?})", song.id, c.video_id);
+    let (mut close, mut far) = (Vec::new(), Vec::new());
+    for c in src.search(query).await? {
+        match screen(&song, &c) {
+            Ok(_) if !seen.insert(c.video_id.clone()) => {}
+            Ok(Fit::Close) => close.push(c),
+            Ok(Fit::Far) => far.push(c),
+            Err(why) => tracing::debug!("clipe de {}: {} recusado ({why:?})", song.id, c.video_id),
         }
-        verdict.is_ok() && seen.insert(c.video_id.clone())
-    });
-    if list.is_empty() || list.len() > MAX_CHECKS {
-        tracing::debug!("clipe de {}: {} candidatos para conferir", song.id, list.len());
+    }
+    // Candidatos demais = ambíguo: nem confere.
+    if close.len() > MAX_CHECKS {
+        tracing::debug!("clipe de {}: {} candidatos, demais para conferir", song.id, close.len());
         return Ok(None);
     }
-    // Em paralelo; abandonar a busca derruba as conferências junto.
+    if far.len() > MAX_CHECKS {
+        far.clear();
+    }
+    if let Some(c) = close.first().or(far.first()) {
+        likely(&c.video_id, !close.is_empty());
+    }
+    // Tudo em paralelo; abandonar a busca derruba as conferências junto.
+    let near = close.len();
+    let list: Vec<Candidate> = close.into_iter().chain(far).collect();
     let mut checks = tokio::task::JoinSet::new();
     for (i, c) in list.iter().enumerate() {
         let up = src.upload(c.video_id.clone());
         checks.spawn(async move { (i, up.await) });
     }
-    let mut good = Vec::new();
-    while let Some(done) = checks.join_next().await {
+    let (mut good_close, mut good_far) = (Vec::new(), Vec::new());
+    let (mut waiting, mut unknown) = (near, None);
+    // Um clipe na duração da faixa encerra o assunto: o resto não precisa responder.
+    while waiting > 0 || good_close.is_empty() {
+        let Some(done) = checks.join_next().await else { break };
         let (i, up) = done.map_err(|_| anyhow!("conferência do clipe interrompida"))?;
-        // Uma conferência que falhou deixa o resultado desconhecido, mesmo com outro aceito.
-        let up = up?;
-        let c = &list[i];
+        let (c, is_near) = (&list[i], i < near);
+        waiting -= usize::from(is_near);
+        let up = match up {
+            Ok(up) => up,
+            // Uma conferência que falhou deixa o resultado desconhecido, mesmo com outro aceito.
+            Err(e) if is_near => return Err(e),
+            Err(e) => {
+                unknown = Some(e);
+                continue;
+            }
+        };
         match confirm(&song, &up) {
-            Ok(()) if feats_are_there(&song, c, &up) => good.push((c, says_official(&words(&up.title)))),
+            Ok(()) if feats_are_there(&song, c, &up) => if is_near { &mut good_close } else { &mut good_far }.push((c, says_official(&words(&up.title)))),
             verdict => tracing::debug!("clipe de {}: {} recusado ({:?})", song.id, c.video_id, verdict.err().unwrap_or(Reject::OtherTitle)),
         }
+    }
+    let mut good = good_close;
+    if good.is_empty() {
+        if let Some(e) = unknown {
+            return Err(e);
+        }
+        good = good_far;
     }
     if good.len() > 1 && good.iter().filter(|g| g.1).count() == 1 {
         good.retain(|g| g.1);
@@ -429,35 +518,59 @@ async fn search(src: &dyn Source, track: &Track, duration: Duration) -> Result<O
 }
 
 /// [`find`] com o resultado guardado (tabela `clip_links`). Erro nunca é guardado.
-pub async fn cached(src: &dyn Source, store: &Store, track: &Track, duration: Duration) -> Result<Option<Track>> {
+pub async fn cached(src: &dyn Source, store: &Store, track: &Track, duration: Duration, likely: &mut Likely<'_>) -> Result<Option<Track>> {
     if let Some(hit) = store.clip_get(&track.video_id, RULES) {
         return Ok(hit);
     }
-    let found = find(src, track, duration).await?;
+    let found = find(src, track, duration, likely).await?;
     store.clip_put(&track.video_id, RULES, found.as_ref());
     Ok(found)
 }
 
 /// O clipe da faixa (o vinculado pelo YouTube ou o da busca) já pronto para tocar. Clipe
 /// que o YouTube tirou do ar ou bloqueou aqui = sem clipe: a música continua.
-pub async fn ready(src: Arc<dyn Source>, store: Arc<Store>, track: Track, duration: Duration) -> Result<Option<Track>> {
+///
+/// `asked` = o usuário pediu o vídeo **desta** faixa (clique em Vídeo ou na oferta): um clipe
+/// com outra duração entra também. Sem isso ele só é oferecido, e nada é resolvido (v2.1.5).
+pub async fn ready(src: Arc<dyn Source>, store: Arc<Store>, track: Track, duration: Duration, asked: bool) -> Result<Answer> {
     use crate::audio::failure::Failure;
     let linked = track.counterpart.as_ref().map(|c| c.track.clone());
     let searched = linked.is_none();
+    // v2.1.5: o áudio do candidato mais provável começa a ser resolvido junto com as
+    // conferências (o yt-dlp é ~70% da espera). Só é usado se ele for o confirmado; senão a
+    // tarefa é derrubada, quase sempre antes de o yt-dlp terminar de abrir.
+    let mut early = None;
     let found = match linked {
         Some(t) => Some(t),
-        None => cached(&*src, &store, &track, duration).await?,
+        None => {
+            let mut bet = |id: &str, close: bool| {
+                if asked || close {
+                    let mut task = tokio::task::JoinSet::new();
+                    task.spawn(src.prepare(id.to_owned()));
+                    early = Some((id.to_owned(), task));
+                }
+            };
+            cached(&*src, &store, &track, duration, &mut bet).await?
+        }
     };
-    let Some(clip) = found else { return Ok(None) };
-    let Err(e) = src.prepare(clip.video_id.clone()).await else { return Ok(Some(clip)) };
+    let Some(clip) = found else { return Ok(Answer::Missing) };
+    let gap = clip.duration.filter(|d| searched && d.abs_diff(duration) > MAX_GAP).map(|d| gap_secs(duration, d));
+    if let Some(gap) = gap.filter(|_| !asked) {
+        return Ok(Answer::Offer(gap));
+    }
+    let prepared = match early.filter(|(id, _)| *id == clip.video_id) {
+        Some((_, mut task)) => task.join_next().await.and_then(Result::ok).unwrap_or_else(|| Err(anyhow!("preparo do clipe interrompido"))),
+        None => src.prepare(clip.video_id.clone()).await,
+    };
+    let Err(e) = prepared else { return Ok(Answer::Clip(Box::new(clip))) };
     match Failure::of(&crate::util::redact::error(&e)) {
         Failure::Gone(_) => {
             if searched {
                 store.clip_put(&track.video_id, RULES, None);
             }
-            Ok(None)
+            Ok(Answer::Missing)
         }
-        Failure::NeedsLogin => Ok(None),
+        Failure::NeedsLogin => Ok(Answer::Missing),
         _ => Err(e),
     }
 }

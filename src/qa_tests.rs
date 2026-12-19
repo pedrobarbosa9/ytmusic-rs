@@ -317,6 +317,7 @@ fn qa_hostile_scalars() {
             vec![crate::models::LyricWord { start_ms: 0, at: 9 }],
         ],
         embedded: Default::default(),
+        shifted: false,
     };
     for pos in [0, 9_000, u64::MAX] {
         let _ = unsorted.active_line(pos);

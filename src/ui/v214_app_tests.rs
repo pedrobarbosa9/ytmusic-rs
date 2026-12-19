@@ -15,7 +15,7 @@ use tokio::sync::Semaphore;
 use super::layout_tests::{app_harness, audit, Variant};
 use super::YtmApp;
 use crate::api::clip::tests::Fake;
-use crate::api::clip::{Badge, Candidate, Upload, RULES};
+use crate::api::clip::{Answer, Badge, Candidate, Upload, RULES};
 use crate::audio::controller::PlayerCmd;
 use crate::models::{ArtistRef, Counterpart, SavedPlayer, Settings, Track};
 use crate::ui::actions::Action;
@@ -26,25 +26,29 @@ use crate::ui::queue::SAVE_QUEUE;
 use crate::video::tests::Demo;
 use crate::video::Phase;
 
-type App = Harness<'static, YtmApp>;
+pub(super) type App = Harness<'static, YtmApp>;
 
-const ONE: &str = "ooooooooo01";
-const TWO: &str = "ttttttttt02";
+pub(super) const ONE: &str = "ooooooooo01";
+pub(super) const TWO: &str = "ttttttttt02";
 const LINKED: &str = "lllllllll03";
-const CLIP_ONE: &str = "ccccccccc01";
+pub(super) const CLIP_ONE: &str = "ccccccccc01";
 const CLIP_LINKED: &str = "ccccccccc03";
 const UPLOADED: &str = "vvvvvvvvv04";
 
-fn track(id: &str, is_video: bool) -> Track {
+pub(super) fn track(id: &str, is_video: bool) -> Track {
     let by = vec![ArtistRef { name: "Artista".into(), id: Some("UCartista".into()) }];
     Track { video_id: id.into(), title: format!("Faixa {id}"), artist: "Artista".into(), artists: by, is_video, duration: Some(Duration::from_secs(8)), ..Default::default() }
 }
 
 /// O clipe oficial de `song` no catálogo de mentira.
 fn offer(f: &Fake, song: &str, clip: &str) {
+    offer_lasting(f, song, clip, 9);
+}
+
+pub(super) fn offer_lasting(f: &Fake, song: &str, clip: &str, secs: u64) {
     let title = format!("Faixa {song}");
     let by = track(song, false).artists;
-    let c = Candidate { video_id: clip.into(), title: title.clone(), artists: by, duration: Some(Duration::from_secs(9)), thumbnail: None, omv: true };
+    let c = Candidate { video_id: clip.into(), title: title.clone(), artists: by, duration: Some(Duration::from_secs(secs)), thumbnail: None, omv: true };
     f.add(c, Upload { title: format!("Artista - {title} (Clipe Oficial)"), channel: "Artista".into(), badge: Badge::Artist });
 }
 
@@ -67,7 +71,7 @@ fn start(fake: &Arc<Fake>) -> (App, Demo) {
     (h, demo)
 }
 
-fn until(h: &mut App, what: &str, f: impl Fn(&YtmApp) -> bool) {
+pub(super) fn until(h: &mut App, what: &str, f: impl Fn(&YtmApp) -> bool) {
     let t = Instant::now();
     while !f(h.state()) {
         assert!(t.elapsed() < Duration::from_secs(10), "não aconteceu: {what} (busca: {:?}, vídeo: {:?})", h.state().clip_hunt.state(), h.state().video.phase());
@@ -77,36 +81,36 @@ fn until(h: &mut App, what: &str, f: impl Fn(&YtmApp) -> bool) {
 }
 
 /// O `next` da faixa chegou, sem clipe.
-fn settle(h: &mut App) {
+pub(super) fn settle(h: &mut App) {
     h.state_mut().panel.info = Load::Ready(Default::default());
     h.run_steps(3);
 }
 
-fn go_to(h: &mut App, index: usize, id: &'static str) {
+pub(super) fn go_to(h: &mut App, index: usize, id: &'static str) {
     h.state().player.view().queue.index = Some(index);
     until(h, "faixa", move |a| a.panel.video_id.as_deref() == Some(id));
     settle(h);
 }
 
-fn playing(h: &App) -> String {
+pub(super) fn playing(h: &App) -> String {
     h.state().player.view().current().map(|t| t.video_id.clone()).unwrap_or_default()
 }
 
-fn gate(f: &Fake) -> Arc<Semaphore> {
+pub(super) fn gate(f: &Fake) -> Arc<Semaphore> {
     let g = Arc::new(Semaphore::new(0));
     *f.gate.lock().unwrap() = Some(g.clone());
     g
 }
 
 /// Deixa uma resposta que não devia existir chegar, se existir.
-fn let_it_land(h: &mut App) {
+pub(super) fn let_it_land(h: &mut App) {
     for _ in 0..12 {
         std::thread::sleep(Duration::from_millis(10));
         h.run_steps(1);
     }
 }
 
-fn selected(h: &App, label: &str) -> bool {
+pub(super) fn selected(h: &App, label: &str) -> bool {
     h.get_by_label(label).accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)
 }
 
@@ -226,16 +230,16 @@ fn v214_stale_message_never_touches_the_next_track() {
     gate(&fake);
     h.state_mut().handle_action(Action::ShowVideo(true));
     h.run_steps(2);
-    let old = h.state_mut().clip_hunt.start();
+    let old = h.state_mut().clip_hunt.start(false);
     h.state().player.view().queue.index = Some(1);
     // A faixa já mudou e nenhum quadro passou: a resposta da 1ª chega agora.
-    h.state_mut().on_clip(old, Ok(Some(track(CLIP_ONE, true))));
+    h.state_mut().on_clip(old, Ok(Answer::Clip(Box::new(track(CLIP_ONE, true)))));
     let_it_land(&mut h);
     assert_eq!(playing(&h), TWO);
     // Número de uma busca anterior.
-    let new = h.state_mut().clip_hunt.start();
+    let new = h.state_mut().clip_hunt.start(false);
     assert!(new > old);
-    h.state_mut().on_clip(old, Ok(Some(track(CLIP_ONE, true))));
+    h.state_mut().on_clip(old, Ok(Answer::Clip(Box::new(track(CLIP_ONE, true)))));
     assert_eq!(h.state().clip_hunt.state(), State::Searching, "a busca em curso continua valendo");
     // Direto no player: pedido para a faixa 1 com a 2 tocando só anota o vínculo.
     let cp = Box::new(Counterpart { track: track(CLIP_ONE, true), segments: Vec::new() });

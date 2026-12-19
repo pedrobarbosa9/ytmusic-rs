@@ -422,6 +422,9 @@ pub enum PlayerCmd {
     /// `switch` (v2.1.4, modo Vídeo): troca já, se ela ainda for a faixa atual. Conferido
     /// aqui, junto com a fila: a resposta atrasada de uma faixa nunca mexe na seguinte.
     SetCounterpart { video_id: String, counterpart: Box<Counterpart>, switch: bool },
+    /// v2.1.5: o YouTube diz que esta faixa já é um vídeo (o histórico local e os downloads
+    /// não guardam isso): o modo Vídeo toca a imagem dela mesma.
+    IsVideo(String),
     Settings(Box<Settings>),
     /// Play/pause; parado = retoma a faixa atual (na posição restaurada, se houver).
     TogglePause,
@@ -1205,6 +1208,7 @@ impl Ctl {
                     self.switch_counterpart();
                 }
             }
+            PlayerCmd::IsVideo(id) => self.view().queue.items.iter_mut().filter(|t| t.video_id == id).for_each(|t| t.is_video = true),
             PlayerCmd::Settings(s) => {
                 let s = *s;
                 self.engine.set_device(&s.audio_device);
@@ -2071,8 +2075,12 @@ impl Ctl {
             let Some(i) = v.queue.index else { return };
             let Some(t) = v.queue.items.get(i) else { return };
             let Some(cp) = t.counterpart.as_ref() else { return };
-            let pos = status.position.as_millis() as u64;
-            (i, t.swapped(), cp.map_position(pos))
+            let pos = cp.map_position(status.position.as_millis() as u64);
+            let mut t = t.clone();
+            if self.loading.is_none() {
+                t.duration = t.duration.or(status.duration);
+            }
+            (i, t.swapped(), pos)
         };
         let Some(swapped) = swapped else { return };
         self.end_telemetry(status.position.as_secs_f64(), false);
@@ -2080,6 +2088,9 @@ impl Ctl {
         // v2.1.4: trocar de versão nunca põe para tocar o que estava parado (sessão restaurada,
         // que abre no play, na posição guardada) nem o que estava pausado.
         if status.state == PlaybackState::Stopped && self.loading.is_none() {
+            let mut v = self.view();
+            let end = v.current().and_then(|t| t.duration);
+            v.resume_at = v.resume_at.map(|at| if end.is_some_and(|d| at >= d) { Duration::ZERO } else { at });
             return;
         }
         let hold = status.state == PlaybackState::Paused || self.hold;
@@ -4638,6 +4649,29 @@ mod tests {
             r.ctl.engine.stop();
         }
         let _ = std::fs::remove_file(path);
+    }
+
+    /// v2.1.5: com um clipe bem mais curto, a posição depois do fim dele vira o início (buscar
+    /// além do fim pularia para a próxima). A música guarda a duração que o motor sabia. E a
+    /// faixa que o YouTube diz ser um vídeo passa a ser um na fila.
+    #[test]
+    fn v215_switch_to_a_shorter_clip() {
+        let rt = rt();
+        let _g = rt.enter();
+        let secs = |s| Some(Duration::from_secs(s));
+        let clip = |d| Box::new(Counterpart { track: Track { is_video: true, duration: secs(d), ..t("clip0000001") }, segments: Vec::new() });
+        for (at, clip_len, want) in [(12.0, 20, 12), (25.0, 20, 0), (20.0, 20, 0), (25.0, 60, 25)] {
+            let mut r = rig(&rt, false, "v215-curto");
+            let tracks = vec![Track { duration: secs(30), ..t("song0000001") }];
+            r.ctl.on_cmd(PlayerCmd::Restore(Box::new(SavedPlayer { tracks, index: Some(0), position_secs: at, ..Default::default() })));
+            r.ctl.on_cmd(PlayerCmd::SetCounterpart { video_id: "song0000001".into(), counterpart: clip(clip_len), switch: true });
+            assert_eq!(r.ctl.view().resume_at, secs(want), "{at} s num clipe de {clip_len} s");
+            // Tocando: a mesma regra vale para a busca feita quando o clipe abre.
+            r.ctl.on_cmd(PlayerCmd::SwitchCounterpart);
+            r.ctl.on_cmd(PlayerCmd::IsVideo("song0000001".into()));
+            let v = r.ctl.view();
+            assert!(v.current().is_some_and(|t| t.video_id == "song0000001" && t.is_video && t.duration == secs(30)));
+        }
     }
 
     /// Faixa "pronta" que o motor real não consegue abrir (os testes não tocam som).
